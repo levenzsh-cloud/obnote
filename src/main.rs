@@ -28,12 +28,14 @@ mod menu;
 mod plugin;
 mod plugin_host;
 mod properties;
+mod release;
 mod schema_ui;
 mod settings;
 mod theme;
 mod vault;
 mod vaultfs;
 mod watcher;
+mod welcome_ui;
 mod workspace;
 
 use std::cell::RefCell;
@@ -42,25 +44,29 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     canvas, div, point, prelude::*, px, rgb, size, AnyElement, App, Bounds, ClickEvent,
     ClipboardItem, Context, CursorStyle, Div, ElementInputHandler, EntityInputHandler,
     FocusHandle, Font, FontStyle, FontWeight, HighlightStyle, Hsla, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle, SharedString, Stateful,
+    InteractiveText, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle,
+    SharedString, Stateful,
     StyledText, TextRun, UTF16Selection, UnderlineStyle, Window, WindowBounds,
     WindowControlArea, WindowOptions, WrappedLine,
 };
 use gpui_platform::application;
 
-use editor::{display_line, EditorMode, EditorState, SpanKind};
+use editor::{
+    display_line, link_at, task_checkbox_range, toggle_task_line, EditorMode, EditorState,
+    InlineTarget, SpanKind,
+};
 use icons::icon;
 use markdown::{Block, Span};
 use plugin::{CommandAction, PluginOptions, Registry, ViewPlacement};
 use plugin_host::{DiscoveredPlugin, Effect, HostContext, PluginHost, PluginRuntime, TrustStore};
 use settings::{DefaultMode, LinkFormat, Settings, ThemeKind, WorkspaceState};
-use workspace::{Leaf, Node, SplitDir};
+use workspace::{Leaf, Node, SplitDir, NavHistory, OpenMode};
 use index::{NoteEntry, VaultIndex};
 use vault::TreeNode;
 
@@ -180,6 +186,8 @@ enum TextField {
     MarketSearch,
     RegistryUrl,
     ThemeImportPath,
+    WelcomeNewPath,
+    WelcomeOpenPath,
 }
 
 /// An in-progress mouse drag: sidebar resize, split divider, or a
@@ -209,7 +217,6 @@ enum MenuAction {
     TabCloseRight { leaf: u64, idx: usize },
     TabCloseAll { leaf: u64 },
     TabPin { leaf: u64, idx: usize },
-    TabLink { leaf: u64 },
     TabMode { leaf: u64, mode: EditorMode },
     TabFind { leaf: u64 },
     TabSplit { leaf: u64, idx: usize, dir: SplitDir },
@@ -243,6 +250,13 @@ enum MenuAction {
     MoreCloseTab { leaf: u64 },
     MoreRename { leaf: u64 },
     MoreSettings,
+    FolderRename { rel: String },
+    FolderDelete { rel: String },
+    TreeNewNote,
+    TreeNewFolder,
+    TabLinkTo { leaf: u64, target: Option<u64> },
+    ReadingCopy,
+    ReadingSelectAll,
     PropSetType { key: String, ty: properties::PropType },
     PropDelete { rel: String, key: String },
     AiInline { action: String },
@@ -261,6 +275,7 @@ struct OpenMenu {
 #[derive(Clone)]
 enum ConfirmAction {
     DeleteNote(String),
+    DeleteFolder(String),
     DeleteAsset(String),
     Merge { source: String, target: String },
 }
@@ -276,6 +291,60 @@ struct FindState {
     leaf: u64,
     query: String,
     current: usize,
+    /// Keyboard owner while true; clicking elsewhere blurs the bar
+    /// (it stays open, Obsidian-style) instead of hijacking typing.
+    focused: bool,
+}
+
+/// The single keyboard owner among inline text inputs. Exactly one
+/// input owns plain typing at a time; `set_active_input` blurs (and
+/// where Obsidian commits, commits) the previous owner, and clicking
+/// anywhere that is not an input clears it. Esc unwinds one layer:
+/// menu > confirm > modal > palette > settings > active input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveInput {
+    None,
+    Search,
+    Find,
+    Ai,
+    Prop,
+    Plugin,
+    SettingsField,
+    Palette,
+    TreeRename,
+    BaseCell,
+    AssetRename,
+}
+
+/// Reading-mode text selection inside one rendered block (byte
+/// offsets into the block's plain text). `block == usize::MAX`
+/// means select-all: `text` holds the whole note's plain text.
+#[derive(Clone)]
+struct ReadingSel {
+    leaf: u64,
+    rel: String,
+    block: usize,
+    anchor: usize,
+    head: usize,
+    text: String,
+}
+
+enum EditorHit {
+    Task { rel: String, line: usize },
+    Link {
+        target: String,
+        external: bool,
+        range: Range<usize>,
+        line: usize,
+    },
+    Tag(String),
+}
+
+/// Inline rename in the file tree (new note/folder, F2-style rename).
+struct TreeRename {
+    rel: String,
+    buffer: String,
+    is_dir: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -373,6 +442,46 @@ struct AppView {
     /// leaf id -> (x, y, width, tab width) of its tab bar.
     tab_bar_rects: RefCell<HashMap<u64, (f32, f32, f32, f32)>>,
     search_query: String,
+    /// File-tree scroll + one-shot "reveal active file" request.
+    tree_scroll: ScrollHandle,
+    tree_locate: RefCell<bool>,
+    tree_locate_rel: RefCell<Option<String>>,
+    /// Global search input owns plain typing while focused.
+    search_focused: bool,
+    /// Unified keyboard-owner model (see ActiveInput).
+    active_input: ActiveInput,
+    /// When the active input was set; the root click-outside
+    /// handler ignores the same click that focused an input.
+    active_input_at: Instant,
+    /// Per-leaf back/forward navigation history.
+    histories: HashMap<u64, NavHistory>,
+    nav_suppress: bool,
+    /// Recently opened notes, most recent first (quick switcher).
+    recent_notes: Vec<String>,
+    /// Global-search keyboard selection + scroll.
+    search_index: usize,
+    search_scroll: ScrollHandle,
+    /// Reading-mode scroll handles per leaf (outline jump).
+    reading_scrolls: HashMap<u64, ScrollHandle>,
+    reading_sel: Option<ReadingSel>,
+    /// Hovered link in reading view: (leaf, block, plain-text range).
+    reading_hover_link: Option<(u64, usize, Range<usize>)>,
+    /// Hovered link in the editor: (leaf, line, source range).
+    editor_hover_link: Option<(u64, usize, Range<usize>)>,
+    /// Button/modifier captured on mouse-down over a reading link,
+    /// consumed by InteractiveText's click (which lacks modifiers).
+    pending_link_new_tab: bool,
+    tree_rename: Option<TreeRename>,
+    /// OBNOTE_DEMO=tooltip screenshot state.
+    demo_tooltip: bool,
+    /// Leaves whose caret must be scrolled into view on next render
+    /// (set on caret move/edit only, never by blink/scroll).
+    caret_follow: HashSet<u64>,
+    /// Palette list scroll (selected item kept visible).
+    palette_scroll: ScrollHandle,
+    palette_scroll_to: RefCell<Option<usize>>,
+    /// Window-activation observer (transient overlays close on blur).
+    activation_sub: Option<gpui::Subscription>,
     /// (query, index generation, hits) — search runs once per change,
     /// not per render frame.
     search_cache: RefCell<Option<(String, u64, Vec<index::SearchHit>)>>,
@@ -448,9 +557,110 @@ struct AppView {
     custom_snippets: Vec<theme::Snippet>,
     plugin_mtimes: HashMap<String, u64>,
     last_hot_reload_check: Instant,
+    // --- P6 release state ---
+    welcome: bool,
+    welcome_new_path: String,
+    welcome_open_path: String,
+    welcome_error: Option<String>,
+    update_status: Option<String>,
+    update_checking: bool,
+    update_rx: Option<Receiver<Result<release::UpdateStatus, String>>>,
     focus: FocusHandle,
 }
 
+
+/// Empty ("new tab") tabs carry a sentinel rel so the workspace tree
+/// stays a plain Vec<String>; each empty tab is unique.
+fn empty_tab_id(n: u64) -> String {
+    format!("obnote:empty:{n}")
+}
+
+fn is_empty_tab(rel: &str) -> bool {
+    rel.starts_with("obnote:empty:")
+}
+
+/// Shortcut hint label for the platform modifier (menus/hotkey list).
+fn mod_hint(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlobalShortcut {
+    Palette,
+    QuickSwitcher,
+    Settings,
+    ToggleLeft,
+    AiSidebar,
+    SplitRight,
+    SplitDown,
+    CloseSplit,
+    NewNote,
+    NewTab,
+    CloseTab,
+    CycleTab(i32),
+    Graph,
+    ToggleEdit,
+    Find,
+    GlobalSearch,
+    InsertLink,
+    HistoryBack,
+    HistoryForward,
+}
+
+/// Pure global-shortcut routing: `secondary` is the platform
+/// modifier (Cmd on macOS, Ctrl elsewhere). Shift/Alt variants must
+/// not fall through to the unshifted binding (Ctrl+Shift+P is not
+/// the palette, Ctrl+Shift+F is global search, not find-in-note).
+fn global_shortcut(
+    key: &str,
+    secondary: bool,
+    shift: bool,
+    alt: bool,
+) -> Option<GlobalShortcut> {
+    if !secondary {
+        return None;
+    }
+    if alt {
+        if shift {
+            return None;
+        }
+        return match key {
+            "\\" => Some(GlobalShortcut::SplitRight),
+            "-" => Some(GlobalShortcut::SplitDown),
+            "w" => Some(GlobalShortcut::CloseSplit),
+            "left" => Some(GlobalShortcut::HistoryBack),
+            "right" => Some(GlobalShortcut::HistoryForward),
+            _ => None,
+        };
+    }
+    if shift {
+        return match key {
+            "a" => Some(GlobalShortcut::AiSidebar),
+            "f" => Some(GlobalShortcut::GlobalSearch),
+            "tab" => Some(GlobalShortcut::CycleTab(-1)),
+            _ => None,
+        };
+    }
+    match key {
+        "p" => Some(GlobalShortcut::Palette),
+        "o" => Some(GlobalShortcut::QuickSwitcher),
+        "," => Some(GlobalShortcut::Settings),
+        "\\" => Some(GlobalShortcut::ToggleLeft),
+        "n" => Some(GlobalShortcut::NewNote),
+        "t" => Some(GlobalShortcut::NewTab),
+        "w" => Some(GlobalShortcut::CloseTab),
+        "tab" => Some(GlobalShortcut::CycleTab(1)),
+        "g" => Some(GlobalShortcut::Graph),
+        "e" => Some(GlobalShortcut::ToggleEdit),
+        "f" => Some(GlobalShortcut::Find),
+        "k" => Some(GlobalShortcut::InsertLink),
+        _ => None,
+    }
+}
 
 fn bookmarks_path(root: &std::path::Path) -> PathBuf {
     root.join(".obnote").join("bookmarks.json")
@@ -501,6 +711,78 @@ fn open_with_system(path: &std::path::Path, reveal: bool) -> std::io::Result<()>
     cmd.arg(path).spawn().map(|_| ())
 }
 
+/// Open an external URL in the system browser.
+fn open_with_system_url(url: &str) -> std::io::Result<()> {
+    let mut cmd = if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else if cfg!(target_os = "windows") {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", ""]);
+        c
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    cmd.arg(url).spawn().map(|_| ())
+}
+
+/// Minimal percent-decoding for markdown link targets (%20 etc.).
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Fuzzy subsequence score for the quick switcher: None when `query`
+/// is not a subsequence of `text` (case-insensitive); higher is
+/// better (consecutive + word-start + early matches win).
+fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let q: Vec<char> = query.to_lowercase().chars().collect();
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let mut score = 0i32;
+    let mut qi = 0usize;
+    let mut prev_matched = false;
+    for (ti, ch) in t.iter().enumerate() {
+        if qi < q.len() && *ch == q[qi] {
+            score += 10;
+            if prev_matched {
+                score += 15;
+            }
+            if ti == 0 || matches!(t[ti - 1], ' ' | '/' | '-' | '_' | '（' | '(') {
+                score += 12;
+            }
+            if ti < 8 {
+                score += 4;
+            }
+            qi += 1;
+            prev_matched = true;
+        } else {
+            prev_matched = false;
+            score -= 1;
+        }
+    }
+    if qi == q.len() {
+        Some(score)
+    } else {
+        None
+    }
+}
+
 /// Insert a new frontmatter property line; returns (text, caret).
 /// Creates the frontmatter block when missing. Never rewrites
 /// existing properties.
@@ -548,7 +830,9 @@ impl AppView {
             }
             Node::Leaf(Leaf::new(1, tabs))
         });
-        layout.retain_tabs(&|t| index.contains_file(t));
+        layout.retain_tabs(&|t| {
+            index.contains_file(t) || is_empty_tab(t) || t.starts_with("plugin:")
+        });
         let focused_leaf = if layout.leaf(ws.focused_leaf).is_some() {
             ws.focused_leaf
         } else {
@@ -586,6 +870,28 @@ impl AppView {
             leaf_rects: RefCell::new(HashMap::new()),
             tab_bar_rects: RefCell::new(HashMap::new()),
             search_query: String::new(),
+            tree_scroll: ScrollHandle::new(),
+            tree_locate: RefCell::new(false),
+            tree_locate_rel: RefCell::new(None),
+            search_focused: false,
+            active_input: ActiveInput::None,
+            active_input_at: Instant::now(),
+            histories: HashMap::new(),
+            nav_suppress: false,
+            recent_notes: Vec::new(),
+            search_index: 0,
+            search_scroll: ScrollHandle::new(),
+            reading_scrolls: HashMap::new(),
+            reading_sel: None,
+            reading_hover_link: None,
+            editor_hover_link: None,
+            pending_link_new_tab: false,
+            tree_rename: None,
+            demo_tooltip: demo == "tooltip",
+            caret_follow: HashSet::new(),
+            palette_scroll: ScrollHandle::new(),
+            palette_scroll_to: RefCell::new(None),
+            activation_sub: None,
             search_cache: RefCell::new(None),
             palette_open: demo == "palette",
             palette_mode: PaletteMode::Commands,
@@ -648,6 +954,15 @@ impl AppView {
             custom_snippets,
             plugin_mtimes: HashMap::new(),
             last_hot_reload_check: Instant::now(),
+            welcome: demo == "welcome" || std::env::var("OBNOTE_WELCOME").is_ok(),
+            welcome_new_path: release::default_new_vault_path()
+                .to_string_lossy()
+                .into_owned(),
+            welcome_open_path: String::new(),
+            welcome_error: None,
+            update_status: None,
+            update_checking: false,
+            update_rx: None,
             focus: cx.focus_handle(),
         };
         view.load_prop_types();
@@ -984,7 +1299,16 @@ impl AppView {
             if this
                 .update(cx, |this, cx| {
                     this.blink_on = !this.blink_on;
-                    cx.notify();
+                    let editing = this.mode_of(this.focused_leaf)
+                        != EditorMode::Reading
+                        && !this.graph_open()
+                        && !this.palette_open
+                        && !this.settings_open
+                        && this.context_menu.is_none()
+                        && this.confirm.is_none();
+                    if editing {
+                        cx.notify();
+                    }
                 })
                 .is_err()
             {
@@ -1130,6 +1454,9 @@ impl AppView {
             changed = true;
         }
         if self.market_poll() {
+            changed = true;
+        }
+        if self.update_poll() {
             changed = true;
         }
         if self.hot_reload_check() {
@@ -1391,6 +1718,20 @@ impl AppView {
         self.index.remove(old_rel);
         self.index.upsert_from_disk(&new_rel);
         self.rename_open_refs(old_rel, &new_rel);
+        for hist in self.histories.values_mut() {
+            hist.rename(old_rel, &new_rel);
+        }
+        for b in self.bookmarks.iter_mut() {
+            if b == old_rel {
+                *b = new_rel.clone();
+            }
+        }
+        self.save_bookmarks();
+        for r in self.recent_notes.iter_mut() {
+            if r == old_rel {
+                *r = new_rel.clone();
+            }
+        }
         self.deleted_open.remove(old_rel);
         // Rewrite inbound links across the vault.
         let mut rewritten = 0usize;
@@ -1474,7 +1815,6 @@ impl AppView {
                     .px(px(10.))
                     .py(px(4.))
                     .rounded(px(6.))
-                    .cursor_pointer()
                     .bg(c(if primary { t.accent_deep } else { t.bg_hover }))
                     .text_color(c(if primary { 0xffffff } else { t.text }))
                     .child(label)
@@ -1517,61 +1857,587 @@ impl AppView {
         }
     }
 
-    /// Open a note in the focused leaf (file tree / quick switcher / links).
-    fn open_note(&mut self, rel_path: &str) {
-        if let Some(leaf) = self.layout.leaf_mut(self.focused_leaf) {
-            leaf.open(rel_path);
+    /// Make `input` the single keyboard owner, blurring/committing
+    /// the previous one (property/tree/base edits commit on blur,
+    /// Obsidian-style; find/search/AI just lose focus).
+    fn set_active_input(&mut self, input: ActiveInput) {
+        // Re-entering the same inline edit commits the previous one
+        // (clicking another property while editing commits first).
+        if input == ActiveInput::Prop && self.prop_edit.is_some() {
+            self.commit_prop_edit();
+            self.prop_edit = None;
         }
-        // Linked tabs (关联标签页): leaves linked to the focused leaf
-        // follow it to the same note.
-        let focused = self.focused_leaf;
-        let mut ids = Vec::new();
-        self.layout.leaf_ids(&mut ids);
-        for id in ids {
-            if id != focused
-                && self.layout.leaf(id).and_then(|l| l.linked) == Some(focused)
-            {
-                if let Some(leaf) = self.layout.leaf_mut(id) {
-                    leaf.open(rel_path);
+        if input == ActiveInput::TreeRename && self.tree_rename.is_some() {
+            self.commit_tree_rename();
+        }
+        if input != ActiveInput::SettingsField {
+            self.editing_field = None;
+        }
+        self.active_input_at = Instant::now();
+        if input != ActiveInput::Search {
+            self.search_focused = false;
+        } else {
+            self.search_focused = true;
+        }
+        if input != ActiveInput::Ai {
+            self.ai.input_focused = false;
+        } else {
+            self.ai.input_focused = true;
+        }
+        if input != ActiveInput::Find {
+            if let Some(find) = &mut self.find {
+                find.focused = false;
+            }
+        } else if let Some(find) = &mut self.find {
+            find.focused = true;
+        }
+        if input != ActiveInput::Prop && self.prop_edit.is_some() {
+            self.commit_prop_edit();
+            // commit may reopen as value-edit (key phase); blur then
+            // cancels that fresh edit rather than trapping typing.
+            if self.active_input == ActiveInput::Prop {
+                self.prop_edit = None;
+            }
+        }
+        if input != ActiveInput::Plugin {
+            self.plugin_input.focused_event = None;
+            self.plugin_input_target = None;
+        }
+        if input != ActiveInput::TreeRename && self.tree_rename.is_some() {
+            self.commit_tree_rename();
+        }
+        if input != ActiveInput::AssetRename {
+            if let Some((rel, buffer)) = self.asset_edit.take() {
+                self.rename_asset(&rel, &buffer);
+            }
+        }
+        if input != ActiveInput::BaseCell {
+            let editing: Vec<String> = self
+                .base_states
+                .iter()
+                .filter(|(_, st)| st.editing.is_some())
+                .map(|(rel, _)| rel.clone())
+                .collect();
+            for rel in editing {
+                self.commit_cell_edit(&rel);
+            }
+            for st in self.base_states.values_mut() {
+                st.filter_focused = false;
+            }
+        }
+        self.active_input = input;
+    }
+
+    fn clear_active_input(&mut self) {
+        self.set_active_input(ActiveInput::None);
+    }
+
+    fn touch_recent(&mut self, rel: &str) {
+        if is_empty_tab(rel) || rel.starts_with("plugin:") {
+            return;
+        }
+        self.recent_notes.retain(|r| r != rel);
+        self.recent_notes.insert(0, rel.to_string());
+        self.recent_notes.truncate(50);
+    }
+
+    fn record_history(&mut self, leaf_id: u64, from: Option<String>, to: &str) {
+        if self.nav_suppress {
+            return;
+        }
+        if let Some(from) = from {
+            if !is_empty_tab(&from) && !from.starts_with("plugin:") && from != to {
+                self.histories
+                    .entry(leaf_id)
+                    .or_default()
+                    .record(&from, to);
+            }
+        }
+    }
+
+    /// Open a note with Obsidian open policy, identical from every
+    /// source (file tree / search / backlinks / outline / quick
+    /// switcher / links):
+    /// - Current: focus the existing tab if open anywhere; else
+    ///   replace the focused leaf's active tab (pinned → new tab).
+    /// - NewTab (Ctrl/Cmd+click, middle click): focus if already in
+    ///   the focused leaf, else append a new tab there.
+    fn open_note_with(&mut self, rel_path: &str, mode: OpenMode) {
+        self.clear_active_input();
+        self.reading_sel = None;
+        if mode == OpenMode::Current {
+            // Already open in some leaf: focus that tab.
+            let mut ids = Vec::new();
+            self.layout.leaf_ids(&mut ids);
+            for id in ids {
+                if let Some(leaf) = self.layout.leaf(id) {
+                    if let Some(pos) = leaf.tabs.iter().position(|t| t == rel_path) {
+                        let prev = if id == self.focused_leaf {
+                            leaf.active_tab().map(|s| s.to_string())
+                        } else {
+                            None
+                        };
+                        self.focused_leaf = id;
+                        if let Some(leaf) = self.layout.leaf_mut(id) {
+                            leaf.active = pos;
+                            leaf.graph = false;
+                        }
+                        self.record_history(id, prev, rel_path);
+                        self.touch_recent(rel_path);
+                        self.caret_follow.insert(id);
+                        self.persist_workspace();
+                        return;
+                    }
                 }
             }
         }
-        if self.settings.default_mode == DefaultMode::Editing {
-            self.set_mode(self.focused_leaf, EditorMode::LivePreview);
+        let leaf_id = self.focused_leaf;
+        let prev = self
+            .layout
+            .leaf_mut(leaf_id)
+            .and_then(|leaf| leaf.open_with(rel_path, mode));
+        self.record_history(leaf_id, prev, rel_path);
+        // Linked tabs (关联标签页): leaves linked to the focused leaf
+        // follow it to the same note.
+        let mut ids = Vec::new();
+        self.layout.leaf_ids(&mut ids);
+        for id in ids {
+            if id != leaf_id
+                && self.layout.leaf(id).and_then(|l| l.linked) == Some(leaf_id)
+            {
+                if let Some(leaf) = self.layout.leaf_mut(id) {
+                    leaf.open_with(rel_path, OpenMode::Current);
+                }
+            }
+        }
+        self.touch_recent(rel_path);
+        self.caret_follow.insert(leaf_id);
+        // Current file auto-expands its ancestors in the tree.
+        self.expand_tree_ancestors(rel_path);
+        self.persist_workspace();
+    }
+
+    fn open_note(&mut self, rel_path: &str) {
+        self.open_note_with(rel_path, OpenMode::Current);
+    }
+
+    fn open_note_new_tab(&mut self, rel_path: &str) {
+        self.open_note_with(rel_path, OpenMode::NewTab);
+    }
+
+    /// Open honoring click modifiers: Ctrl/Cmd or middle = new tab.
+    fn open_note_click(&mut self, rel_path: &str, new_tab: bool) {
+        self.open_note_with(
+            rel_path,
+            if new_tab { OpenMode::NewTab } else { OpenMode::Current },
+        );
+    }
+
+    fn expand_tree_ancestors(&mut self, rel: &str) {
+        let mut parts: Vec<&str> = rel.split('/').collect();
+        parts.pop();
+        let mut acc = String::new();
+        for part in parts {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(part);
+            self.collapsed_dirs.remove(&acc);
+        }
+    }
+
+    fn can_go_back(&self, leaf_id: u64) -> bool {
+        self.histories.get(&leaf_id).map(|h| h.can_back()).unwrap_or(false)
+    }
+    fn can_go_forward(&self, leaf_id: u64) -> bool {
+        self.histories
+            .get(&leaf_id)
+            .map(|h| h.can_forward())
+            .unwrap_or(false)
+    }
+
+    /// Back/forward within a leaf: the target replaces the active
+    /// tab (or activates it if it is a tab here), history stacks
+    /// move browser-style, and the navigation itself is not
+    /// re-recorded.
+    fn navigate_history(&mut self, leaf_id: u64, back: bool) {
+        let current = self
+            .layout
+            .leaf(leaf_id)
+            .and_then(|l| l.active_tab().map(|s| s.to_string()))
+            .unwrap_or_default();
+        let target = {
+            let Some(hist) = self.histories.get_mut(&leaf_id) else {
+                return;
+            };
+            if back {
+                hist.go_back(&current)
+            } else {
+                hist.go_forward(&current)
+            }
+        };
+        let Some(target) = target else { return };
+        if !self.index.contains_file(&target) && !target.starts_with("plugin:") {
+            self.status_msg = format!("历史目标已不存在：{target}");
+            return;
+        }
+        self.focused_leaf = leaf_id;
+        self.nav_suppress = true;
+        if let Some(leaf) = self.layout.leaf_mut(leaf_id) {
+            if let Some(pos) = leaf.tabs.iter().position(|t| t == &target) {
+                leaf.active = pos;
+                leaf.graph = false;
+            } else if leaf.tabs.is_empty() {
+                leaf.tabs.push(target.clone());
+                leaf.active = 0;
+                leaf.graph = false;
+            } else {
+                let active = leaf.active.min(leaf.tabs.len() - 1);
+                leaf.tabs[active] = target.clone();
+                leaf.active = active;
+                leaf.graph = false;
+            }
+        }
+        self.nav_suppress = false;
+        self.touch_recent(&target);
+        self.caret_follow.insert(leaf_id);
+        self.expand_tree_ancestors(&target);
+        self.persist_workspace();
+    }
+
+    /// Follow a wikilink / markdown link / external URL.
+    /// Unresolved wikilinks create the note (Obsidian behaviour).
+    fn follow_link(&mut self, target: &str, external: bool, new_tab: bool) {
+        if external {
+            match open_with_system_url(target) {
+                Ok(()) => self.status_msg = format!("已在浏览器打开 {target}"),
+                Err(e) => self.status_msg = format!("打开链接失败：{e}"),
+            }
+            return;
+        }
+        let from = self.active_rel();
+        // Strip anchor for resolution; jump after opening.
+        let (path_part, anchor) = match target.split_once('#') {
+            Some((p, a)) => (p, Some(a.to_string())),
+            None => (target, None),
+        };
+        let decoded = percent_decode(path_part);
+        if let Some(rel) = self.index.resolve_link(&decoded, from.as_deref()) {
+            self.open_note_click(&rel, new_tab);
+            if let Some(anchor) = anchor {
+                self.jump_to_heading(&rel, &anchor);
+            }
+            return;
+        }
+        // Attachment / non-note file?
+        if let Some(rel) = self.index.resolve_asset(&decoded, from.as_deref()) {
+            self.open_note_click(&rel, new_tab);
+            return;
+        }
+        // Create the missing note next to the current one.
+        let title = decoded.trim().trim_end_matches(".md");
+        if title.is_empty() {
+            return;
+        }
+        let rel = match from.as_deref().and_then(|f| f.rsplit_once('/')) {
+            Some((dir, _)) if !title.contains('/') => format!("{dir}/{title}.md"),
+            _ => format!("{title}.md"),
+        };
+        match vaultfs::atomic_write(&self.index.root, &rel, b"") {
+            Ok(()) => {
+                self.record_self_write(&rel, "");
+                self.index.upsert_content(&rel, "");
+                self.open_note_click(&rel, new_tab);
+                self.status_msg = format!("已创建 {rel}");
+            }
+            Err(e) => self.status_msg = e,
+        }
+    }
+
+    fn jump_to_heading(&mut self, rel: &str, heading_text: &str) {
+        let Some(note) = self.index.note(rel) else { return };
+        let Some(heading) = note
+            .headings
+            .iter()
+            .find(|h| h.text == heading_text)
+            .cloned()
+        else {
+            return;
+        };
+        self.jump_to_offset(rel, heading.offset);
+    }
+
+    /// Move the focused leaf's caret to `offset` in `rel` and scroll
+    /// it into view (editor caret-follow / reading scroll_to_item).
+    fn jump_to_offset(&mut self, rel: &str, offset: usize) {
+        let leaf_id = self.focused_leaf;
+        self.ensure_editor(leaf_id, rel);
+        if let Some(ed) = self.editors.get_mut(&(leaf_id, rel.to_string())) {
+            let at = offset.min(ed.text.len());
+            ed.anchor = at;
+            ed.head = at;
+        }
+        self.caret_follow.insert(leaf_id);
+        self.blink_on = true;
+        if self.mode_of(leaf_id) == EditorMode::Reading {
+            // Reading: scroll to the block containing this offset.
+            if let Some(text) = self
+                .index
+                .note(rel)
+                .and_then(|n| n.content.clone())
+            {
+                let blocks = markdown::parse(&text);
+                let line = text[..offset.min(text.len())].matches('\n').count();
+                let mut block_idx = 0usize;
+                for (i, block) in blocks.iter().enumerate() {
+                    let bl = match block {
+                        Block::Heading { line, .. } => Some(*line),
+                        Block::ListItem { line, .. } => Some(*line),
+                        _ => None,
+                    };
+                    if let Some(bl) = bl {
+                        if bl <= line {
+                            block_idx = i;
+                        }
+                    }
+                }
+                let has_props = blocks
+                    .iter()
+                    .any(|b| matches!(b, Block::Properties(_)));
+                let item = block_idx + if has_props { 0 } else { 1 };
+                if let Some(handle) = self.reading_scrolls.get(&leaf_id) {
+                    handle.scroll_to_item(item);
+                }
+            }
+        }
+    }
+
+    /// What a click at `offset` in the editor hits: task checkbox,
+    /// link, or tag (Live Preview / source hit-testing).
+    fn editor_hit(&self, leaf_id: u64, offset: usize) -> Option<EditorHit> {
+        let rel = self
+            .layout
+            .leaf(leaf_id)
+            .and_then(|l| l.active_tab().map(|s| s.to_string()))?;
+        let text = self
+            .editors
+            .get(&(leaf_id, rel.clone()))
+            .map(|e| e.text.clone())
+            .or_else(|| self.index.note(&rel).and_then(|n| n.content.clone()))?;
+        let (line_no, _col_chars) = line_col_of(&text, offset);
+        let line_start = text
+            .split('\n')
+            .take(line_no)
+            .map(|l| l.len() + 1)
+            .sum::<usize>();
+        let line_text = text[line_start..].split('\n').next().unwrap_or("");
+        let col = offset.saturating_sub(line_start).min(line_text.len());
+        if let Some(range) = task_checkbox_range(line_text) {
+            // The whole marker ("- [ ]") is the click target; in LP
+            // it renders as one checkbox glyph.
+            let indent = line_text.len() - line_text.trim_start().len();
+            if col >= indent && col <= range.end {
+                return Some(EditorHit::Task { rel, line: line_no });
+            }
+        }
+        let hit = link_at(line_text, col)?;
+        Some(match hit.target {
+            InlineTarget::Wiki { target, anchor } => EditorHit::Link {
+                target: match anchor {
+                    Some(a) => format!("{target}#{a}"),
+                    None => target,
+                },
+                external: false,
+                range: (line_start + hit.range.start)..(line_start + hit.range.end),
+                line: line_no,
+            },
+            InlineTarget::Url { url, external } => EditorHit::Link {
+                target: url,
+                external,
+                range: (line_start + hit.range.start)..(line_start + hit.range.end),
+                line: line_no,
+            },
+            InlineTarget::Tag { tag } => EditorHit::Tag(tag),
+        })
+    }
+
+    /// Toggle a task checkbox by source line and write back to disk.
+    fn toggle_task_at_line(&mut self, rel: &str, line: usize, cx: &mut Context<Self>) {
+        let leaf_id = self.focused_leaf;
+        self.ensure_editor(leaf_id, rel);
+        let text = self
+            .editors
+            .get(&(leaf_id, rel.to_string()))
+            .map(|e| e.text.clone())
+            .or_else(|| self.index.note(rel).and_then(|n| n.content.clone()))
+            .unwrap_or_default();
+        let Some(new_text) = toggle_task_line(&text, line) else {
+            return;
+        };
+        for ((_, r), ed) in self.editors.iter_mut() {
+            if r == rel {
+                let (line, col) = line_col_of(&ed.text, ed.head);
+                ed.text = new_text.clone();
+                ed.head = offset_of_line_col(&new_text, line, col);
+                ed.anchor = ed.head;
+                ed.dirty = true;
+            }
+        }
+        self.index.upsert_content(rel, &new_text);
+        self.save_rel(rel);
+        cx.notify();
+    }
+
+    fn reading_selected_text(&self) -> Option<String> {
+        let sel = self.reading_sel.as_ref()?;
+        if sel.block == usize::MAX {
+            return Some(sel.text.clone());
+        }
+        let (a, b) = (sel.anchor.min(sel.head), sel.anchor.max(sel.head));
+        sel.text.get(a..b).map(|s| s.to_string())
+    }
+
+    fn reading_select_all(&mut self) {
+        let leaf_id = self.focused_leaf;
+        let Some(rel) = self.active_rel() else { return };
+        let Some(text) = self.index.note(&rel).and_then(|n| n.content.clone()) else {
+            return;
+        };
+        let mut plain = String::new();
+        for block in markdown::parse(&text) {
+            let line = match &block {
+                Block::Heading { spans, .. }
+                | Block::Paragraph(spans)
+                | Block::Quote(spans) => spans.iter().map(|s| s.text.as_str()).collect::<String>(),
+                Block::ListItem { checked, spans, .. } => {
+                    let prefix = match checked {
+                        Some(true) => "- [x] ",
+                        Some(false) => "- [ ] ",
+                        None => "- ",
+                    };
+                    format!("{prefix}{}", spans.iter().map(|s| s.text.as_str()).collect::<String>())
+                }
+                Block::Code { text, .. } => text.clone(),
+                _ => continue,
+            };
+            if !plain.is_empty() {
+                plain.push_str("\n\n");
+            }
+            plain.push_str(&line);
+        }
+        self.reading_sel = Some(ReadingSel {
+            leaf: leaf_id,
+            rel,
+            block: usize::MAX,
+            anchor: 0,
+            head: plain.len(),
+            text: plain,
+        });
+    }
+
+    /// Open a search hit and jump to the first match in the note.
+    fn open_search_hit(&mut self, rel: &str, query: &str, new_tab: bool) {
+        self.open_note_click(rel, new_tab);
+        let q = query.trim().trim_start_matches('#');
+        if q.is_empty() {
+            return;
+        }
+        if let Some(text) = self.index.note(rel).and_then(|n| n.content.clone()) {
+            if let Some(first) = find_matches(&text, q).first() {
+                let offset = first.start;
+                self.jump_to_offset(rel, offset);
+                // Select the match in the editor for visibility.
+                let leaf_id = self.focused_leaf;
+                if let Some(ed) = self.editors.get_mut(&(leaf_id, rel.to_string())) {
+                    ed.anchor = first.start;
+                    ed.head = first.end;
+                }
+            }
+        }
+    }
+
+    /// Tag click → global search filtered by the tag.
+    fn search_for_tag(&mut self, tag: &str) {
+        self.left_visible = true;
+        self.left_view = LeftView::Search;
+        self.search_query = format!("#{tag}");
+        self.search_index = 0;
+        self.set_active_input(ActiveInput::Search);
+        self.persist_workspace();
+    }
+
+    /// Ctrl/Cmd+T: a fresh empty tab in the focused leaf.
+    fn new_empty_tab(&mut self) {
+        let id = empty_tab_id(self.next_id);
+        self.next_id += 1;
+        if let Some(leaf) = self.layout.leaf_mut(self.focused_leaf) {
+            leaf.tabs.push(id);
+            leaf.active = leaf.tabs.len() - 1;
+            leaf.graph = false;
+        }
+        self.clear_active_input();
+        self.persist_workspace();
+    }
+
+    /// Ctrl/Cmd+W: close the focused leaf's active tab (graph first).
+    fn close_active_tab(&mut self) {
+        let leaf_id = self.focused_leaf;
+        if self.graph_open() {
+            if let Some(leaf) = self.layout.leaf_mut(leaf_id) {
+                leaf.graph = false;
+            }
+            self.persist_workspace();
+            return;
+        }
+        let idx = self.layout.leaf(leaf_id).map(|l| l.active).unwrap_or(0);
+        self.close_tab(leaf_id, idx);
+    }
+
+    /// Ctrl/Cmd+Tab / Ctrl/Cmd+Shift+Tab: cycle tabs in focused leaf.
+    fn cycle_tab(&mut self, delta: i32) {
+        if let Some(leaf) = self.layout.leaf_mut(self.focused_leaf) {
+            let n = leaf.tabs.len();
+            if n > 1 {
+                leaf.active = (leaf.active as i32 + delta).rem_euclid(n as i32) as usize;
+                leaf.graph = false;
+            }
         }
         self.persist_workspace();
     }
 
     fn close_tab(&mut self, leaf_id: u64, index: usize) {
-        let mut emptied = false;
-        if let Some(leaf) = self.layout.leaf_mut(leaf_id) {
-            if index < leaf.tabs.len() && leaf.tabs.len() > 1 {
-                leaf.tabs.remove(index);
-                if leaf.active >= leaf.tabs.len() {
-                    leaf.active = leaf.tabs.len() - 1;
-                }
-            } else if leaf.tabs.len() == 1 {
-                emptied = true;
+        let emptied = match self.layout.leaf_mut(leaf_id) {
+            Some(leaf) => {
+                leaf.close_tab(index);
+                leaf.tabs.is_empty()
             }
-        }
+            None => false,
+        };
         if emptied {
-            // Closing the last tab of a split closes the split (Obsidian
-            // behaviour); the very last leaf keeps its tab.
-            self.set_focus(leaf_id);
-            self.close_focused_split();
-            return;
+            // Closing the last tab of a split closes the split; the
+            // very last leaf stays as an empty state (Obsidian).
+            let mut ids = Vec::new();
+            self.layout.leaf_ids(&mut ids);
+            if ids.len() > 1 && self.layout.close_leaf(leaf_id) {
+                if self.focused_leaf == leaf_id {
+                    self.focused_leaf = self.layout.first_leaf_id();
+                }
+            }
         }
         self.persist_workspace();
     }
 
     fn split_focused(&mut self, dir: SplitDir, tab: Option<String>) {
         let tab = tab.or_else(|| self.active_rel());
+        let mode = self.mode_of(self.focused_leaf);
         let mut next = self.next_id;
         if let Some(new_leaf) = self
             .layout
             .split_leaf(self.focused_leaf, dir, tab, &mut next)
         {
             self.next_id = next;
+            // New leaf inherits the source leaf's mode, not the default.
+            self.leaf_modes.insert(new_leaf, mode);
             self.focused_leaf = new_leaf;
             self.persist_workspace();
         }
@@ -1596,29 +2462,8 @@ impl AppView {
                 self.persist_workspace();
             }
             CommandAction::NewNote => {
-                let folder = self.settings.new_note_folder.trim().trim_matches('/');
-                let prefix = if folder.is_empty() {
-                    String::new()
-                } else {
-                    format!("{folder}/")
-                };
-                let mut n = 1;
-                let mut rel = format!("{prefix}未命名.md");
-                while self.index.entries.contains_key(&rel) {
-                    n += 1;
-                    rel = format!("{prefix}未命名 {n}.md");
-                }
-                let title = index::title_of(&rel);
-                let content = format!("# {title}\n\n");
-                match vaultfs::atomic_write(&self.index.root, &rel, content.as_bytes()) {
-                    Ok(()) => {
-                        self.record_self_write(&rel, &content);
-                        self.index.upsert_content(&rel, &content);
-                        self.open_note(&rel);
-                        self.status_msg = format!("已新建 {rel}");
-                    }
-                    Err(err) => self.status_msg = err,
-                }
+                let folder = self.settings.new_note_folder.trim().trim_matches('/').to_string();
+                self.create_note_in(&folder);
             }
             CommandAction::OpenDailyNote => {
                 if let Some(rel) = self
@@ -1637,10 +2482,7 @@ impl AppView {
             CommandAction::ToggleRightSidebar => { self.right_visible = !self.right_visible; self.persist_workspace(); }
             CommandAction::ToggleEditMode => self.toggle_edit(),
             CommandAction::OpenQuickSwitcher => {
-                self.palette_open = true;
-                self.palette_mode = PaletteMode::Notes;
-                self.palette_query.clear();
-                self.palette_index = 0;
+                self.open_palette(PaletteMode::Notes);
             }
             CommandAction::SplitRight => self.split_focused(SplitDir::Vertical, None),
             CommandAction::SplitDown => self.split_focused(SplitDir::Horizontal, None),
@@ -1698,10 +2540,10 @@ impl AppView {
 
     fn mode_of(&self, leaf_id: u64) -> EditorMode {
         self.leaf_modes.get(&leaf_id).copied().unwrap_or(
-            if self.settings.default_mode == DefaultMode::Editing {
-                EditorMode::LivePreview
-            } else {
-                EditorMode::Reading
+            match self.settings.default_mode {
+                DefaultMode::Reading => EditorMode::Reading,
+                DefaultMode::LivePreview => EditorMode::LivePreview,
+                DefaultMode::Source => EditorMode::Source,
             },
         )
     }
@@ -1745,6 +2587,9 @@ impl AppView {
 
     fn focused_editor(&mut self) -> Option<(&mut EditorState, String)> {
         let rel = self.active_rel()?;
+        if is_empty_tab(&rel) || rel.starts_with("plugin:") {
+            return None;
+        }
         let leaf = self.focused_leaf;
         self.ensure_editor(leaf, &rel);
         let ed = self.editors.get_mut(&(leaf, rel.clone()))?;
@@ -1758,6 +2603,7 @@ impl AppView {
     fn after_edit(&mut self, cx: &mut Context<Self>) {
         let Some(rel) = self.active_rel() else { return };
         let leaf = self.focused_leaf;
+        self.caret_follow.insert(leaf);
         let Some(ed) = self.editors.get(&(leaf, rel.clone())) else { return };
         let text = ed.text.clone();
         let composing = ed.is_composing();
@@ -1825,6 +2671,9 @@ impl AppView {
     }
 
     fn save_rel(&mut self, rel: &str) {
+        if is_empty_tab(rel) || rel.starts_with("plugin:") {
+            return;
+        }
         // A pending external-change conflict (or external deletion)
         // blocks autosave: the banner choice decides what lands on
         // disk, never a silent overwrite/recreate.
@@ -2003,6 +2852,8 @@ impl AppView {
             Some(TextField::ThemeImportPath) => {
                 self.market.theme_import_path.push_str(ch)
             }
+            Some(TextField::WelcomeNewPath) => self.welcome_new_path.push_str(ch),
+            Some(TextField::WelcomeOpenPath) => self.welcome_open_path.push_str(ch),
             None => {
                 if self.settings_page == SettingsPage::Hotkeys {
                     self.hotkey_query.push_str(ch);
@@ -2054,6 +2905,12 @@ impl AppView {
             }
             Some(TextField::ThemeImportPath) => {
                 self.market.theme_import_path.pop();
+            }
+            Some(TextField::WelcomeNewPath) => {
+                self.welcome_new_path.pop();
+            }
+            Some(TextField::WelcomeOpenPath) => {
+                self.welcome_open_path.pop();
             }
             None => {
                 if self.settings_page == SettingsPage::Hotkeys {
@@ -2126,6 +2983,35 @@ impl AppView {
 
     // ---------- context menus (tab / file tree / editor) ----------
 
+    /// Close the palette and clear rename/merge residue so a later
+    /// open never inherits a stale target.
+    fn close_palette(&mut self) {
+        self.palette_open = false;
+        self.rename_target = None;
+        self.merge_source = None;
+        if self.active_input == ActiveInput::Palette {
+            self.active_input = ActiveInput::None;
+        }
+    }
+
+    fn open_palette(&mut self, mode: PaletteMode) {
+        self.set_active_input(ActiveInput::Palette);
+        self.palette_open = true;
+        self.palette_mode = mode;
+        self.palette_query.clear();
+        self.palette_index = 0;
+        *self.palette_scroll_to.borrow_mut() = Some(0);
+    }
+
+    /// Window blur: transient overlays (menu/palette) close, modals
+    /// (settings/confirm/approval/market/csv) stay.
+    fn close_transient_overlays(&mut self) {
+        self.context_menu = None;
+        if self.palette_open {
+            self.close_palette();
+        }
+    }
+
     fn open_menu(&mut self, x: f32, y: f32, items: Vec<menu::MenuItem>, actions: HashMap<String, MenuAction>) {
         self.context_menu = Some(OpenMenu {
             x,
@@ -2141,9 +3027,12 @@ impl AppView {
     fn tab_context_menu(&mut self, leaf_id: u64, idx: usize, x: f32, y: f32) {
         let Some(leaf) = self.layout.leaf(leaf_id).cloned() else { return };
         let Some(rel) = leaf.tabs.get(idx).cloned() else { return };
-        let is_plugin = parse_plugin_tab(&rel).is_some();
+        let is_plugin = parse_plugin_tab(&rel).is_some() || is_empty_tab(&rel);
+        // .base/.canvas are files but not markdown notes: rename
+        // (would force .md), merge and add-property must not run.
+        let is_md = rel.ends_with(".md");
         let pinned = leaf.is_pinned(&rel);
-        let linked = leaf.linked.is_some();
+        let linked_to = leaf.linked;
         let mode = self.mode_of(leaf_id);
         let bookmarked = self.bookmarks.iter().any(|b| b == &rel);
         let mut a: HashMap<String, MenuAction> = HashMap::new();
@@ -2155,8 +3044,8 @@ impl AppView {
         reg("close-right", MenuAction::TabCloseRight { leaf: leaf_id, idx });
         reg("close-all", MenuAction::TabCloseAll { leaf: leaf_id });
         reg("pin", MenuAction::TabPin { leaf: leaf_id, idx });
-        reg("link", MenuAction::TabLink { leaf: leaf_id });
         reg("reading", MenuAction::TabMode { leaf: leaf_id, mode: EditorMode::Reading });
+        reg("live", MenuAction::TabMode { leaf: leaf_id, mode: EditorMode::LivePreview });
         reg("source", MenuAction::TabMode { leaf: leaf_id, mode: EditorMode::Source });
         reg("find", MenuAction::TabFind { leaf: leaf_id });
         reg("split-right", MenuAction::TabSplit { leaf: leaf_id, idx, dir: SplitDir::Vertical });
@@ -2175,41 +3064,95 @@ impl AppView {
         reg("open-default", MenuAction::OpenDefault { rel: rel.clone() });
         reg("reveal-os", MenuAction::RevealOs { rel: rel.clone() });
         reg("delete", MenuAction::DeleteNote { rel: rel.clone() });
+        // Linked-tab selector: one entry per other leaf (named by
+        // its active note) plus unlink; checked = current target.
+        let mut leaf_ids = Vec::new();
+        self.layout.leaf_ids(&mut leaf_ids);
+        let mut link_items: Vec<menu::MenuItem> = Vec::new();
+        for other in leaf_ids.iter().filter(|id| **id != leaf_id) {
+            let title = self
+                .layout
+                .leaf(*other)
+                .and_then(|l| l.active_tab().map(|t| index::title_of(t)))
+                .unwrap_or_else(|| "空分屏".to_string());
+            let id = format!("link-{other}");
+            reg(&id, MenuAction::TabLinkTo { leaf: leaf_id, target: Some(*other) });
+            link_items.push(
+                menu::MenuItem::new(&id, &format!("关联到分屏：{title}"))
+                    .icon("link")
+                    .checked(linked_to == Some(*other)),
+            );
+        }
+        if link_items.is_empty() {
+            link_items.push(
+                menu::MenuItem::new("link-none", "只有一个分屏，先分屏再关联")
+                    .icon("link")
+                    .disabled(),
+            );
+        }
+        if linked_to.is_some() {
+            reg("link-off", MenuAction::TabLinkTo { leaf: leaf_id, target: None });
+            link_items.push(
+                menu::MenuItem::new("link-off", "取消关联标签页")
+                    .icon("x")
+                    .sep(),
+            );
+        }
         use menu::MenuItem as M;
         let note_only = |item: M| if is_plugin { item.disabled() } else { item };
+        let md_only = |item: M| if is_md { item } else { item.disabled() };
         let items = vec![
-            M::new("close", "关闭").shortcut("⌘W"),
-            M::new("close-others", "关闭其他标签页"),
-            M::new("close-right", "关闭右侧所有标签页"),
-            M::new("close-all", "全部关闭"),
-            M::new("pin", if pinned { "取消锁定" } else { "锁定" }).sep().checked(pinned),
-            note_only(M::new("link", if linked { "取消关联标签页" } else { "关联标签页…" })).checked(linked),
-            note_only(M::new("reading", "阅读")).checked(mode == EditorMode::Reading),
-            note_only(M::new("source", "源码")).checked(mode == EditorMode::Source),
-            note_only(M::new("find", "在笔记中查找")).shortcut("⌘F"),
-            M::new("move-window", "移动至新窗口").sep().disabled(),
-            M::new("split-right", "左右分屏"),
-            M::new("split-down", "上下分屏"),
-            note_only(M::new("rename", "重命名")).sep(),
-            note_only(M::new("bookmark", if bookmarked { "取消收藏" } else { "收藏" })).checked(bookmarked),
-            note_only(M::new("merge", "将该文件合并到…")),
-            note_only(M::new("add-property", "增加笔记属性")),
-            M::new("export-pdf", "导出为 PDF").disabled(),
-            M::new("history", "打开版本历史").sep().disabled(),
-            M::new("copy-path", "复制路径").submenu(vec![
-                M::new("copy-rel", "相对路径"),
-                M::new("copy-abs", "绝对路径"),
-                M::new("copy-wiki", "Wikilink"),
-            ]),
-            note_only(M::new("reveal-tree", "在文件列表中显示当前文件")),
-            M::new("open-views", "打开当前笔记的…").submenu(vec![
-                M::new("open-outline", "大纲"),
-                M::new("open-links", "链接（反链/出链）"),
-                M::new("open-tags", "标签"),
-            ]),
-            note_only(M::new("open-default", "使用默认应用打开")).sep(),
-            note_only(M::new("reveal-os", reveal_os_label())),
-            note_only(M::new("delete", "删除文件")).sep().danger(),
+            M::new("close", "关闭").icon("x").shortcut(&mod_hint("W")),
+            M::new("close-others", "关闭其他标签页").icon("x"),
+            M::new("close-right", "关闭右侧所有标签页").icon("x"),
+            M::new("close-all", "全部关闭").icon("x"),
+            M::new("pin", if pinned { "取消锁定" } else { "锁定" })
+                .icon("pin")
+                .sep()
+                .checked(pinned),
+            note_only(
+                M::new(
+                    "link",
+                    if linked_to.is_some() {
+                        "关联标签页（已关联）"
+                    } else {
+                        "关联标签页…"
+                    },
+                )
+                .icon("link")
+                .checked(linked_to.is_some())
+                .submenu(link_items),
+            ),
+            md_only(M::new("reading", "阅读").icon("book-open")).checked(mode == EditorMode::Reading),
+            md_only(M::new("live", "实时预览").icon("pen").icon("pen")).checked(mode == EditorMode::LivePreview),
+            md_only(M::new("source", "源码").icon("terminal")).checked(mode == EditorMode::Source),
+            md_only(M::new("find", "在笔记中查找").icon("search")).shortcut(&mod_hint("F")),
+            M::new("move-window", "移动至新窗口").icon("external-link").sep().disabled(),
+            M::new("split-right", "左右分屏").icon("columns"),
+            M::new("split-down", "上下分屏").icon("rows"),
+            md_only(M::new("rename", "重命名").icon("pen-line")).sep(),
+            note_only(
+                M::new("bookmark", if bookmarked { "取消收藏" } else { "收藏" }).icon("bookmark"),
+            )
+            .checked(bookmarked),
+            md_only(M::new("merge", "将该文件合并到…").icon("merge")),
+            md_only(M::new("add-property", "增加笔记属性").icon("plus")),
+            M::new("export-pdf", "导出为 PDF").icon("file-output").disabled(),
+            M::new("history", "打开版本历史").icon("history").sep().disabled(),
+            note_only(M::new("copy-path", "复制路径").icon("copy").submenu(vec![
+                M::new("copy-rel", "相对路径").icon("copy"),
+                M::new("copy-abs", "绝对路径").icon("copy"),
+                M::new("copy-wiki", "Wikilink").icon("link"),
+            ])),
+            note_only(M::new("reveal-tree", "在文件列表中显示当前文件").icon("locate-fixed")),
+            note_only(M::new("open-views", "打开当前笔记的…").icon("panel-right").submenu(vec![
+                M::new("open-outline", "大纲").icon("list"),
+                M::new("open-links", "链接（反链/出链）").icon("link"),
+                M::new("open-tags", "标签").icon("tags"),
+            ])),
+            note_only(M::new("open-default", "使用默认应用打开").icon("external-link")).sep(),
+            note_only(M::new("reveal-os", reveal_os_label()).icon("folder-open")),
+            note_only(M::new("delete", "删除文件").icon("trash")).sep().danger(),
         ];
         self.open_menu(x, y, items, a);
     }
@@ -2220,42 +3163,89 @@ impl AppView {
         let items = if is_dir {
             a.insert("new-note".into(), MenuAction::FolderNewNote { dir: rel.clone() });
             a.insert("new-folder".into(), MenuAction::FolderNewFolder { dir: rel.clone() });
+            a.insert("rename".into(), MenuAction::FolderRename { rel: rel.clone() });
             a.insert("copy-rel".into(), MenuAction::CopyPath { rel: rel.clone(), kind: CopyKind::Relative });
             a.insert("copy-abs".into(), MenuAction::CopyPath { rel: rel.clone(), kind: CopyKind::Absolute });
             a.insert("reveal-os".into(), MenuAction::RevealOs { rel: rel.clone() });
+            a.insert("delete".into(), MenuAction::FolderDelete { rel: rel.clone() });
             vec![
-                M::new("new-note", "新建笔记"),
-                M::new("new-folder", "新建文件夹"),
-                M::new("copy-path", "复制路径").sep().submenu(vec![
-                    M::new("copy-rel", "相对路径"),
-                    M::new("copy-abs", "绝对路径"),
+                M::new("new-note", "新建笔记").icon("pen-line"),
+                M::new("new-folder", "新建文件夹").icon("folder-plus"),
+                M::new("rename", "重命名").icon("pen-line").sep(),
+                M::new("copy-path", "复制路径").icon("copy").submenu(vec![
+                    M::new("copy-rel", "相对路径").icon("copy"),
+                    M::new("copy-abs", "绝对路径").icon("copy"),
                 ]),
-                M::new("reveal-os", reveal_os_label()),
+                M::new("reveal-os", reveal_os_label()).icon("folder-open"),
+                M::new("delete", "删除文件夹").icon("trash").sep().danger(),
             ]
         } else {
+            let is_md = rel.ends_with(".md");
             a.insert("open".into(), MenuAction::FileOpen { rel: rel.clone() });
             a.insert("open-new".into(), MenuAction::FileOpenNewTab { rel: rel.clone() });
             a.insert("split-right".into(), MenuAction::FileSplit { rel: rel.clone(), dir: SplitDir::Vertical });
             a.insert("split-down".into(), MenuAction::FileSplit { rel: rel.clone(), dir: SplitDir::Horizontal });
             a.insert("rename".into(), MenuAction::FileRename { rel: rel.clone() });
+            a.insert("bookmark".into(), MenuAction::TabBookmark { idx_rel: rel.clone() });
             a.insert("copy-rel".into(), MenuAction::CopyPath { rel: rel.clone(), kind: CopyKind::Relative });
             a.insert("copy-abs".into(), MenuAction::CopyPath { rel: rel.clone(), kind: CopyKind::Absolute });
             a.insert("copy-wiki".into(), MenuAction::CopyPath { rel: rel.clone(), kind: CopyKind::Wikilink });
+            a.insert("open-default".into(), MenuAction::OpenDefault { rel: rel.clone() });
+            a.insert("reveal-os".into(), MenuAction::RevealOs { rel: rel.clone() });
             a.insert("delete".into(), MenuAction::DeleteNote { rel: rel.clone() });
+            let bookmarked = self.bookmarks.iter().any(|b| b == &rel);
+            let rename_item = M::new("rename", "重命名").icon("pen-line").sep();
             vec![
-                M::new("open", "打开"),
-                M::new("open-new", "在新标签页打开"),
-                M::new("split-right", "左右分屏打开").sep(),
-                M::new("split-down", "上下分屏打开"),
-                M::new("rename", "重命名").sep(),
-                M::new("copy-path", "复制路径").submenu(vec![
-                    M::new("copy-rel", "相对路径"),
-                    M::new("copy-abs", "绝对路径"),
-                    M::new("copy-wiki", "Wikilink"),
+                M::new("open", "打开").icon("file"),
+                M::new("open-new", "在新标签页打开").icon("file-plus"),
+                M::new("split-right", "左右分屏打开").icon("columns").sep(),
+                M::new("split-down", "上下分屏打开").icon("rows"),
+                if is_md { rename_item } else { rename_item.disabled() },
+                M::new("bookmark", if bookmarked { "取消收藏" } else { "收藏" })
+                    .icon("bookmark")
+                    .checked(bookmarked),
+                M::new("copy-path", "复制路径").icon("copy").submenu(vec![
+                    M::new("copy-rel", "相对路径").icon("copy"),
+                    M::new("copy-abs", "绝对路径").icon("copy"),
+                    M::new("copy-wiki", "Wikilink").icon("link"),
                 ]),
-                M::new("delete", "删除").sep().danger(),
+                M::new("open-default", "使用默认应用打开").icon("external-link").sep(),
+                M::new("reveal-os", reveal_os_label()).icon("folder-open"),
+                M::new("delete", "删除").icon("trash").sep().danger(),
             ]
         };
+        self.open_menu(x, y, items, a);
+    }
+
+    /// Right-click on blank file-tree area.
+    fn tree_blank_menu(&mut self, x: f32, y: f32) {
+        use menu::MenuItem as M;
+        let mut a: HashMap<String, MenuAction> = HashMap::new();
+        a.insert("new-note".into(), MenuAction::TreeNewNote);
+        a.insert("new-folder".into(), MenuAction::TreeNewFolder);
+        let items = vec![
+            M::new("new-note", "新建笔记").icon("pen-line"),
+            M::new("new-folder", "新建文件夹").icon("folder-plus"),
+        ];
+        self.open_menu(x, y, items, a);
+    }
+
+    /// Reading-mode right-click: copy / select all (basic selection).
+    fn reading_context_menu(&mut self, x: f32, y: f32) {
+        use menu::MenuItem as M;
+        let mut a: HashMap<String, MenuAction> = HashMap::new();
+        a.insert("copy".into(), MenuAction::ReadingCopy);
+        a.insert("select-all".into(), MenuAction::ReadingSelectAll);
+        let has_sel = self
+            .reading_sel
+            .as_ref()
+            .map(|sel| sel.anchor != sel.head || sel.block == usize::MAX)
+            .unwrap_or(false);
+        let copy = M::new("copy", "复制").icon("copy").icon("copy").shortcut(&mod_hint("C"));
+        let items = vec![
+            if has_sel { copy } else { copy.disabled() },
+            M::new("select-all", "全选").icon("list-checks").icon("list-checks").shortcut(&mod_hint("A")),
+        ];
         self.open_menu(x, y, items, a);
     }
 
@@ -2278,18 +3268,18 @@ impl AppView {
             a.insert(id.to_string(), action);
         }
         let items = vec![
-            M::new("cut", "剪切").shortcut("⌘X"),
-            M::new("copy", "复制").shortcut("⌘C"),
-            M::new("paste", "粘贴").shortcut("⌘V"),
-            M::new("select-all", "全选").sep().shortcut("⌘A"),
-            M::new("bold", "粗体").sep().shortcut("⌘B"),
-            M::new("italic", "斜体").shortcut("⌘I"),
-            M::new("insert-link", "插入链接"),
-            M::new("ai", "AI").sep().submenu(vec![
-                M::new("ai-rewrite", "AI 改写"),
-                M::new("ai-continue", "AI 续写"),
-                M::new("ai-summarize", "AI 总结"),
-                M::new("ai-translate", "AI 翻译"),
+            M::new("cut", "剪切").icon("scissors").shortcut(&mod_hint("X")),
+            M::new("copy", "复制").icon("copy").shortcut(&mod_hint("C")),
+            M::new("paste", "粘贴").icon("clipboard-paste").shortcut(&mod_hint("V")),
+            M::new("select-all", "全选").icon("list-checks").sep().shortcut(&mod_hint("A")),
+            M::new("bold", "粗体").icon("bold").sep().shortcut(&mod_hint("B")),
+            M::new("italic", "斜体").icon("italic").shortcut(&mod_hint("I")),
+            M::new("insert-link", "插入链接").icon("link").shortcut(&mod_hint("K")),
+            M::new("ai", "AI").icon("sparkles").sep().submenu(vec![
+                M::new("ai-rewrite", "AI 改写").icon("pen-line"),
+                M::new("ai-continue", "AI 续写").icon("pen"),
+                M::new("ai-summarize", "AI 总结").icon("list"),
+                M::new("ai-translate", "AI 翻译").icon("type"),
             ]),
         ];
         self.open_menu(x, y, items, a);
@@ -2340,6 +3330,8 @@ impl AppView {
         if let Some(ed) = self.editors.remove(&(leaf_id, rel.clone())) {
             self.editors.insert((new_leaf, rel), ed);
         }
+        let mode = self.mode_of(leaf_id);
+        self.leaf_modes.insert(new_leaf, mode);
         self.focused_leaf = new_leaf;
         self.persist_workspace();
     }
@@ -2357,6 +3349,10 @@ impl AppView {
         match vaultfs::rename(&self.index.root, rel, &target) {
             Ok(()) => {
                 self.index.remove(rel);
+                for hist in self.histories.values_mut() {
+                    hist.remove(rel);
+                }
+                self.recent_notes.retain(|r| r != rel);
                 self.bookmarks.retain(|b| b != rel);
                 self.save_bookmarks();
                 fn strip(node: &mut Node, rel: &str) {
@@ -2468,19 +3464,14 @@ impl AppView {
                 }
                 self.persist_workspace();
             }
-            MenuAction::TabLink { leaf } => {
-                let mut ids = Vec::new();
-                self.layout.leaf_ids(&mut ids);
+            MenuAction::TabLinkTo { leaf, target } => {
                 if let Some(l) = self.layout.leaf_mut(leaf) {
-                    if l.linked.take().is_some() {
-                        self.status_msg = "已取消关联标签页".into();
-                    } else if let Some(other) = ids.iter().find(|id| **id != leaf) {
-                        l.linked = Some(*other);
-                        self.status_msg = "已关联标签页：在另一分屏打开的笔记会同步到此分屏".into();
-                    } else {
-                        self.status_msg = "只有一个分屏，先左右分屏再关联".into();
-                    }
+                    l.linked = target;
                 }
+                self.status_msg = match target {
+                    Some(_) => "已关联标签页：在目标分屏打开的笔记会同步到此分屏".into(),
+                    None => "已取消关联标签页".into(),
+                };
                 self.persist_workspace();
             }
             MenuAction::TabMode { leaf, mode } => {
@@ -2492,7 +3483,8 @@ impl AppView {
                 if self.mode_of(leaf) == EditorMode::Reading {
                     self.set_mode(leaf, EditorMode::LivePreview);
                 }
-                self.find = Some(FindState { leaf, query: String::new(), current: 0 });
+                self.find = Some(FindState { leaf, query: String::new(), current: 0, focused: true });
+                self.set_active_input(ActiveInput::Find);
             }
             MenuAction::TabSplit { leaf, idx, dir } => self.split_tab(leaf, idx, dir),
             MenuAction::TabRename { leaf, idx } => {
@@ -2536,19 +3528,12 @@ impl AppView {
                 self.status_msg = "已复制到剪贴板".into();
             }
             MenuAction::RevealInTree { rel } => {
+                // Reveal only: never switch/open a tab (Obsidian).
                 self.left_visible = true;
                 self.left_view = LeftView::Files;
-                let mut parts: Vec<&str> = rel.split('/').collect();
-                parts.pop();
-                let mut acc = String::new();
-                for part in parts {
-                    if !acc.is_empty() {
-                        acc.push('/');
-                    }
-                    acc.push_str(part);
-                    self.collapsed_dirs.remove(&acc);
-                }
-                self.open_note(&rel);
+                self.expand_tree_ancestors(&rel);
+                *self.tree_locate.borrow_mut() = true;
+                *self.tree_locate_rel.borrow_mut() = Some(rel);
                 self.persist_workspace();
             }
             MenuAction::OpenRightView { view } => {
@@ -2559,12 +3544,18 @@ impl AppView {
             }
             MenuAction::OpenDefault { rel } => {
                 let path = self.index.root.join(&rel);
-                let _ = open_with_system(&path, false);
-                self.status_msg = format!("已用默认应用打开 {rel}");
+                match open_with_system(&path, false) {
+                    Ok(()) => self.status_msg = format!("已用默认应用打开 {rel}"),
+                    Err(e) => {
+                        self.status_msg = format!("用默认应用打开 {rel} 失败：{e}")
+                    }
+                }
             }
             MenuAction::RevealOs { rel } => {
                 let path = self.index.root.join(&rel);
-                let _ = open_with_system(&path, true);
+                if let Err(e) = open_with_system(&path, true) {
+                    self.status_msg = format!("在文件管理器中显示 {rel} 失败：{e}");
+                }
             }
             MenuAction::DeleteNote { rel } => {
                 self.confirm = Some(ConfirmState {
@@ -2575,62 +3566,49 @@ impl AppView {
                 });
             }
             MenuAction::FileOpen { rel } => self.open_note(&rel),
-            MenuAction::FileOpenNewTab { rel } => {
-                // Force a fresh tab even if already open elsewhere.
-                let leaf_id = self.focused_leaf;
-                if let Some(l) = self.layout.leaf_mut(leaf_id) {
-                    if let Some(pos) = l.tabs.iter().position(|t| t == &rel) {
-                        l.active = pos;
-                    } else {
-                        l.tabs.push(rel);
-                        l.active = l.tabs.len() - 1;
-                    }
-                    l.graph = false;
-                }
-                self.persist_workspace();
-            }
+            MenuAction::FileOpenNewTab { rel } => self.open_note_new_tab(&rel),
             MenuAction::FileSplit { rel, dir } => {
                 self.split_focused(dir, Some(rel));
             }
-            MenuAction::FileRename { rel } => {
-                self.rename_target = Some(rel.clone());
-                self.palette_mode = PaletteMode::Rename;
-                self.palette_query = index::title_of(&rel);
-                self.palette_index = 0;
-                self.palette_open = true;
+            MenuAction::FileRename { rel } => self.start_tree_rename(rel, false),
+            MenuAction::FolderNewNote { dir } => self.create_note_in(&dir),
+            MenuAction::FolderNewFolder { dir } => self.create_folder_in(&dir),
+            MenuAction::TreeNewNote => {
+                let folder = self
+                    .settings
+                    .new_note_folder
+                    .trim()
+                    .trim_matches('/')
+                    .to_string();
+                self.create_note_in(&folder);
             }
-            MenuAction::FolderNewNote { dir } => {
-                let mut n = 1;
-                let mut rel = format!("{dir}/未命名.md");
-                while self.index.entries.contains_key(&rel) {
-                    n += 1;
-                    rel = format!("{dir}/未命名 {n}.md");
-                }
-                let content = format!("# {}\n\n", index::title_of(&rel));
-                match vaultfs::atomic_write(&self.index.root, &rel, content.as_bytes()) {
-                    Ok(()) => {
-                        self.record_self_write(&rel, &content);
-                        self.index.upsert_content(&rel, &content);
-                        self.open_note(&rel);
+            MenuAction::TreeNewFolder => self.create_folder_in(""),
+            MenuAction::FolderRename { rel } => self.start_tree_rename(rel, true),
+            MenuAction::FolderDelete { rel } => {
+                let count = self
+                    .index
+                    .entries
+                    .keys()
+                    .filter(|k| k.starts_with(&format!("{rel}/")))
+                    .count();
+                self.confirm = Some(ConfirmState {
+                    title: "删除文件夹？".into(),
+                    body: format!(
+                        "文件夹「{rel}」及其中 {count} 篇笔记将移入 Vault 的 .trash，可手动恢复。"
+                    ),
+                    confirm_label: "移入 .trash".into(),
+                    action: ConfirmAction::DeleteFolder(rel),
+                });
+            }
+            MenuAction::ReadingCopy => {
+                if let Some(text) = self.reading_selected_text() {
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        self.status_msg = "已复制".into();
                     }
-                    Err(err) => self.status_msg = err,
                 }
             }
-            MenuAction::FolderNewFolder { dir } => {
-                let mut n = 1;
-                let mut rel = format!("{dir}/未命名文件夹");
-                while self.index.root.join(&rel).exists() {
-                    n += 1;
-                    rel = format!("{dir}/未命名文件夹 {n}");
-                }
-                match vaultfs::create_dir(&self.index.root, &rel) {
-                    Ok(()) => {
-                        self.index.add_dir(&rel);
-                        self.status_msg = format!("已新建文件夹 {rel}");
-                    }
-                    Err(err) => self.status_msg = err,
-                }
-            }
+            MenuAction::ReadingSelectAll => self.reading_select_all(),
             MenuAction::EditorCut => {
                 if let Some((ed, _)) = self.focused_editor() {
                     let text = ed.selected_text().to_string();
@@ -2742,6 +3720,7 @@ impl AppView {
         if let Some(confirm) = self.confirm.take() {
             match confirm.action {
                 ConfirmAction::DeleteNote(rel) => self.delete_note(&rel),
+                ConfirmAction::DeleteFolder(rel) => self.delete_folder(&rel),
                 ConfirmAction::DeleteAsset(rel) => self.delete_asset(&rel),
                 ConfirmAction::Merge { source, target } => self.merge_notes(&source, &target),
             }
@@ -2774,6 +3753,7 @@ impl AppView {
             ed.anchor = range.start;
             ed.head = range.end;
         }
+        self.caret_follow.insert(leaf);
         self.blink_on = true;
     }
 
@@ -2979,6 +3959,8 @@ impl AppView {
                         }
                         self.after_tabs_changed(drag.leaf);
                     }
+                    let mode = self.mode_of(drag.leaf);
+                    self.leaf_modes.insert(new_leaf, mode);
                     self.focused_leaf = new_leaf;
                 }
             }
@@ -3070,8 +4052,10 @@ impl AppView {
         } else {
             format!("{} / {}", find.current + 1, total)
         };
+        let find_focused = find.focused;
         Some(
             div()
+                .id(SharedString::from(format!("find-bar-{leaf_id}")))
                 .flex()
                 .items_center()
                 .gap(px(6.))
@@ -3079,6 +4063,14 @@ impl AppView {
                 .py(px(6.))
                 .flex_none()
                 .bg(c(t.bg_secondary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.set_active_input(ActiveInput::Find);
+                        cx.notify();
+                    }),
+                )
                 .border_b_1()
                 .border_color(c(t.border))
                 .child(icon("search", 14., c(t.text_faint)))
@@ -3091,7 +4083,8 @@ impl AppView {
                         .rounded(px(6.))
                         .bg(c(t.bg_primary))
                         .border_1()
-                        .border_color(c(t.accent))
+                        .border_color(c(if find_focused { t.accent } else { t.border }))
+                        .cursor(CursorStyle::IBeam)
                         .text_size(px(13.))
                         .text_color(c(if find.query.is_empty() { t.text_faint } else { t.text }))
                         .child(if find.query.is_empty() {
@@ -3108,7 +4101,7 @@ impl AppView {
                         .child(label),
                 )
                 .child(
-                    icon_button(&t, "find-prev", "chevron-up", false).on_click(cx.listener(
+                    icon_button(&t, "find-prev", "chevron-up", false, "上一个匹配 (Shift+Enter)").on_click(cx.listener(
                         |this, _, _, cx| {
                             this.find_jump(-1);
                             cx.notify();
@@ -3116,7 +4109,7 @@ impl AppView {
                     )),
                 )
                 .child(
-                    icon_button(&t, "find-next", "chevron-down", false).on_click(cx.listener(
+                    icon_button(&t, "find-next", "chevron-down", false, "下一个匹配 (Enter)").on_click(cx.listener(
                         |this, _, _, cx| {
                             this.find_jump(1);
                             cx.notify();
@@ -3124,9 +4117,10 @@ impl AppView {
                     )),
                 )
                 .child(
-                    icon_button(&t, "find-close", "x", false).on_click(cx.listener(
+                    icon_button(&t, "find-close", "x", false, "关闭查找 (Esc)").on_click(cx.listener(
                         |this, _, _, cx| {
                             this.find = None;
+                            this.clear_active_input();
                             cx.notify();
                         },
                     )),
@@ -3136,21 +4130,32 @@ impl AppView {
     }
 
     fn palette_items(&self) -> Vec<(String, String, PalettePick)> {
-        let q = self.palette_query.to_lowercase();
+        let q = self.palette_query.trim().to_lowercase();
         match self.palette_mode {
-            PaletteMode::Commands => self
-                .registry
-                .commands
-                .iter()
-                .filter(|c| q.is_empty() || c.title.to_lowercase().contains(&q))
-                .map(|c| {
-                    (
-                        c.title.clone(),
-                        c.hint.clone(),
-                        PalettePick::Action(c.action.clone()),
-                    )
-                })
-                .collect(),
+            PaletteMode::Commands => {
+                let mut scored: Vec<(i32, String, String, PalettePick)> = self
+                    .registry
+                    .commands
+                    .iter()
+                    .filter_map(|c| {
+                        fuzzy_score(&q, &c.title).map(|score| {
+                            (
+                                score,
+                                c.title.clone(),
+                                c.hint.clone(),
+                                PalettePick::Action(c.action.clone()),
+                            )
+                        })
+                    })
+                    .collect();
+                if !q.is_empty() {
+                    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                }
+                scored
+                    .into_iter()
+                    .map(|(_, title, hint, pick)| (title, hint, pick))
+                    .collect()
+            }
             PaletteMode::Rename => Vec::new(),
             PaletteMode::Merge => self
                 .index
@@ -3166,71 +4171,208 @@ impl AppView {
                     )
                 })
                 .collect(),
-            PaletteMode::Notes => self
-                .index
-                .entries
-                .values()
-                .filter(|n| q.is_empty() || n.title.to_lowercase().contains(&q))
-                .map(|n| {
-                    (
-                        n.title.clone(),
-                        n.rel_path.clone(),
-                        PalettePick::Note(n.rel_path.clone()),
-                    )
-                })
-                .collect(),
+            PaletteMode::Notes => {
+                // Fuzzy match over title / aliases / path; empty
+                // query lists recently opened notes first, then the
+                // rest by modification time (Obsidian quick switcher).
+                let recent_rank = |rel: &str| {
+                    self.recent_notes
+                        .iter()
+                        .position(|r| r == rel)
+                        .map(|i| i as i32)
+                };
+                let mut scored: Vec<(i32, i64, String, String, PalettePick)> = Vec::new();
+                for note in self.index.entries.values() {
+                    let alias_hit = note
+                        .aliases
+                        .iter()
+                        .filter_map(|a| fuzzy_score(&q, a))
+                        .max();
+                    let score = [
+                        fuzzy_score(&q, &note.title),
+                        alias_hit,
+                        fuzzy_score(&q, &note.rel_path).map(|v| v - 20),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .max();
+                    let Some(mut score) = score else { continue };
+                    if q.is_empty() {
+                        score = match recent_rank(&note.rel_path) {
+                            Some(rank) => 10_000 - rank * 10,
+                            None => 0,
+                        };
+                    } else if recent_rank(&note.rel_path).is_some() {
+                        score += 5;
+                    }
+                    let mtime = note
+                        .mtime
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let hint = if !note.aliases.is_empty() {
+                        format!("{} · 别名 {}", note.rel_path, note.aliases.join("、"))
+                    } else {
+                        note.rel_path.clone()
+                    };
+                    scored.push((
+                        score,
+                        mtime,
+                        note.title.clone(),
+                        hint,
+                        PalettePick::Note(note.rel_path.clone()),
+                    ));
+                }
+                scored.sort_by(|a, b| {
+                    b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2))
+                });
+                let mut items: Vec<(String, String, PalettePick)> = scored
+                    .into_iter()
+                    .take(100)
+                    .map(|(_, _, title, hint, pick)| (title, hint, pick))
+                    .collect();
+                // No exact title match: offer creating the note.
+                let query_title = self.palette_query.trim();
+                if !query_title.is_empty()
+                    && !self
+                        .index
+                        .entries
+                        .values()
+                        .any(|n| n.title.eq_ignore_ascii_case(query_title))
+                {
+                    items.push((
+                        format!("创建新笔记「{query_title}」"),
+                        "Enter 创建并打开".to_string(),
+                        PalettePick::CreateNote(query_title.to_string()),
+                    ));
+                }
+                items
+            }
         }
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
-        let secondary = ks.modifiers.control || ks.modifiers.platform;
-        if secondary && ks.key == "p" {
-            self.palette_open = !self.palette_open;
-            self.palette_mode = PaletteMode::Commands;
-            self.palette_query.clear();
-            self.palette_index = 0;
-            cx.notify();
-            return;
-        }
-        if secondary && ks.key == "\\" {
-            self.left_visible = !self.left_visible;
-            cx.notify();
-            return;
-        }
-        if secondary && ks.key == "o" {
-            self.run_action(CommandAction::OpenQuickSwitcher, cx);
-            return;
-        }
-        if secondary && ks.modifiers.shift && ks.key == "a" {
-            self.open_ai_sidebar(None);
-            cx.notify();
-            return;
-        }
-        if secondary && ks.key == "," {
-            self.settings_open = !self.settings_open;
-            self.editing_field = None;
-            cx.notify();
-            return;
-        }
-        if secondary && ks.modifiers.alt {
-            match ks.key.as_str() {
-                "\\" => {
-                    self.split_focused(SplitDir::Vertical, None);
+        // Platform modifier: Cmd on macOS, Ctrl elsewhere (Obsidian).
+        // The other modifier must not trigger app shortcuts.
+        let secondary = if cfg!(target_os = "macos") {
+            ks.modifiers.platform
+        } else {
+            ks.modifiers.control
+        };
+        let shift = ks.modifiers.shift;
+        let alt = ks.modifiers.alt;
+        let modal_open = self.settings_open
+            || self.confirm.is_some()
+            || self.approval_pending.is_some()
+            || self.market.open
+            || self.market.pending.is_some()
+            || self.csv.is_some();
+
+        // Global shortcuts (pure routing in `global_shortcut`).
+        // Suppressed under modals/menus except the palette/settings
+        // toggles, which close their own overlay.
+        if self.context_menu.is_none() {
+            if let Some(action) = global_shortcut(&ks.key, secondary, shift, alt) {
+                let allowed = match action {
+                    GlobalShortcut::Palette
+                    | GlobalShortcut::QuickSwitcher
+                    | GlobalShortcut::Settings => {
+                        !self.welcome
+                            && self.confirm.is_none()
+                            && self.approval_pending.is_none()
+                            && self.market.pending.is_none()
+                            && self.csv.is_none()
+                    }
+                    _ => !modal_open && !self.palette_open && !self.welcome,
+                };
+                if allowed {
+                    match action {
+                        GlobalShortcut::Palette => {
+                            if self.palette_open
+                                && self.palette_mode == PaletteMode::Commands
+                            {
+                                self.close_palette();
+                            } else if !self.settings_open {
+                                self.open_palette(PaletteMode::Commands);
+                            }
+                        }
+                        GlobalShortcut::QuickSwitcher => {
+                            if self.palette_open
+                                && self.palette_mode == PaletteMode::Notes
+                            {
+                                self.close_palette();
+                            } else if !self.settings_open {
+                                self.open_palette(PaletteMode::Notes);
+                            }
+                        }
+                        GlobalShortcut::Settings => {
+                            self.settings_open = !self.settings_open;
+                            self.editing_field = None;
+                            if !self.settings_open {
+                                self.persist_settings();
+                            }
+                        }
+                        GlobalShortcut::ToggleLeft => {
+                            self.left_visible = !self.left_visible;
+                            self.persist_workspace();
+                        }
+                        GlobalShortcut::AiSidebar => self.open_ai_sidebar(None),
+                        GlobalShortcut::SplitRight => {
+                            self.split_focused(SplitDir::Vertical, None)
+                        }
+                        GlobalShortcut::SplitDown => {
+                            self.split_focused(SplitDir::Horizontal, None)
+                        }
+                        GlobalShortcut::CloseSplit => self.close_focused_split(),
+                        GlobalShortcut::NewNote => {
+                            self.run_action(CommandAction::NewNote, cx);
+                            return;
+                        }
+                        GlobalShortcut::NewTab => self.new_empty_tab(),
+                        GlobalShortcut::CloseTab => self.close_active_tab(),
+                        GlobalShortcut::CycleTab(delta) => self.cycle_tab(delta),
+                        GlobalShortcut::Graph => {
+                            self.run_action(CommandAction::OpenGraph, cx);
+                            return;
+                        }
+                        GlobalShortcut::ToggleEdit => self.toggle_edit(),
+                        GlobalShortcut::Find => {
+                            let leaf = self.focused_leaf;
+                            self.run_menu_action(MenuAction::TabFind { leaf }, cx);
+                            return;
+                        }
+                        GlobalShortcut::GlobalSearch => {
+                            self.left_visible = true;
+                            self.left_view = LeftView::Search;
+                            self.search_index = 0;
+                            self.set_active_input(ActiveInput::Search);
+                            self.persist_workspace();
+                        }
+                        GlobalShortcut::HistoryBack => {
+                            let leaf = self.focused_leaf;
+                            self.navigate_history(leaf, true);
+                        }
+                        GlobalShortcut::HistoryForward => {
+                            let leaf = self.focused_leaf;
+                            self.navigate_history(leaf, false);
+                        }
+                        GlobalShortcut::InsertLink => {
+                            if self.mode_of(self.focused_leaf)
+                                == EditorMode::Reading
+                            {
+                                self.set_mode(
+                                    self.focused_leaf,
+                                    EditorMode::LivePreview,
+                                );
+                            }
+                            self.run_menu_action(MenuAction::EditorInsertLink, cx);
+                            return;
+                        }
+                    }
                     cx.notify();
                     return;
                 }
-                "-" => {
-                    self.split_focused(SplitDir::Horizontal, None);
-                    cx.notify();
-                    return;
-                }
-                "w" => {
-                    self.close_focused_split();
-                    cx.notify();
-                    return;
-                }
-                _ => {}
             }
         }
         if self.context_menu.is_some() {
@@ -3249,6 +4391,29 @@ impl AppView {
             cx.notify();
             return;
         }
+        // Esc closes the topmost modal layer first.
+        if ks.key == "escape" {
+            if self.market.pending.is_some() {
+                self.market.pending = None;
+                cx.notify();
+                return;
+            }
+            if self.market.open {
+                self.market.open = false;
+                cx.notify();
+                return;
+            }
+            if self.csv.is_some() {
+                self.csv = None;
+                cx.notify();
+                return;
+            }
+            if self.approval_pending.is_some() {
+                self.approval_pending = None;
+                cx.notify();
+                return;
+            }
+        }
         // AI chat input owns the keyboard while focused (text itself
         // arrives via EntityInputHandler for IME; control keys here).
         if self.ai.input_focused
@@ -3259,7 +4424,7 @@ impl AppView {
             && !self.ai.input.is_composing()
         {
             match ks.key.as_str() {
-                "escape" => self.ai.input_focused = false,
+                "escape" => self.clear_active_input(),
                 "enter" if ks.modifiers.shift => {
                     self.ai.input.insert_text("\n");
                 }
@@ -3296,17 +4461,22 @@ impl AppView {
             cx.notify();
             return;
         }
-        if secondary && ks.key == "f" {
-            let leaf = self.focused_leaf;
-            self.run_menu_action(MenuAction::TabFind { leaf }, cx);
-            return;
-        }
         if !self.palette_open && !self.settings_open && self.data_key(ks, cx) {
             return;
         }
-        if self.find.is_some() && !self.palette_open && !self.settings_open {
+        if self
+            .find
+            .as_ref()
+            .map(|f| f.focused)
+            .unwrap_or(false)
+            && !self.palette_open
+            && !self.settings_open
+        {
             match ks.key.as_str() {
-                "escape" => self.find = None,
+                "escape" => {
+                    self.find = None;
+                    self.clear_active_input();
+                }
                 "enter" => self.find_jump(if ks.modifiers.shift { -1 } else { 1 }),
                 "backspace" => {
                     if let Some(find) = &mut self.find {
@@ -3337,6 +4507,7 @@ impl AppView {
                 "escape" => {
                     self.plugin_input.focused_event = None;
                     self.plugin_input_target = None;
+                    self.clear_active_input();
                 }
                 "backspace" => {
                     self.plugin_input.buffer.pop();
@@ -3367,8 +4538,22 @@ impl AppView {
             cx.notify();
             return;
         }
-        if self.approval_pending.is_some() && ks.key == "escape" {
-            self.approval_pending = None;
+        if self.welcome {
+            match ks.key.as_str() {
+                "backspace" => self.settings_backspace(),
+                "enter" => match self.editing_field {
+                    Some(TextField::WelcomeNewPath) => self.welcome_create(cx),
+                    Some(TextField::WelcomeOpenPath) => self.welcome_open_existing(cx),
+                    _ => {}
+                },
+                _ => {
+                    if let Some(ch) = &ks.key_char {
+                        if !secondary {
+                            self.settings_type(ch);
+                        }
+                    }
+                }
+            }
             cx.notify();
             return;
         }
@@ -3398,17 +4583,21 @@ impl AppView {
         }
         if self.palette_open {
             match ks.key.as_str() {
-                "escape" => self.palette_open = false,
+                "escape" => self.close_palette(),
                 "down" => {
                     let len = self.palette_items().len();
                     if len > 0 {
                         self.palette_index = (self.palette_index + 1) % len;
+                        *self.palette_scroll_to.borrow_mut() =
+                            Some(self.palette_index);
                     }
                 }
                 "up" => {
                     let len = self.palette_items().len();
                     if len > 0 {
                         self.palette_index = (self.palette_index + len - 1) % len;
+                        *self.palette_scroll_to.borrow_mut() =
+                            Some(self.palette_index);
                     }
                 }
                 "enter" => {
@@ -3424,9 +4613,36 @@ impl AppView {
                     let items = self.palette_items();
                     if let Some((_, _, pick)) = items.get(self.palette_index).cloned() {
                         self.palette_open = false;
+                        self.rename_target = None;
                         match pick {
                             PalettePick::Action(a) => self.run_action(a, cx),
                             PalettePick::Note(rel) => self.open_note(&rel),
+                            PalettePick::CreateNote(title) => {
+                                let folder = self
+                                    .settings
+                                    .new_note_folder
+                                    .trim()
+                                    .trim_matches('/')
+                                    .to_string();
+                                let rel = if folder.is_empty() {
+                                    format!("{title}.md")
+                                } else {
+                                    format!("{folder}/{title}.md")
+                                };
+                                match vaultfs::atomic_write(
+                                    &self.index.root,
+                                    &rel,
+                                    b"",
+                                ) {
+                                    Ok(()) => {
+                                        self.record_self_write(&rel, "");
+                                        self.index.upsert_content(&rel, "");
+                                        self.open_note(&rel);
+                                        self.status_msg = format!("已创建 {rel}");
+                                    }
+                                    Err(e) => self.status_msg = e,
+                                }
+                            }
                             PalettePick::MergeTarget(target) => {
                                 if let Some(source) = self.merge_source.take() {
                                     self.confirm = Some(ConfirmState {
@@ -3447,18 +4663,126 @@ impl AppView {
                 "backspace" => {
                     self.palette_query.pop();
                     self.palette_index = 0;
+                    *self.palette_scroll_to.borrow_mut() = Some(0);
                 }
                 _ => {
                     if let Some(ch) = &ks.key_char {
                         if !secondary {
                             self.palette_query.push_str(ch);
                             self.palette_index = 0;
+                            *self.palette_scroll_to.borrow_mut() = Some(0);
                         }
                     }
                 }
             }
             cx.notify();
             return;
+        }
+        // Inline tree rename owns typing.
+        if self.active_input == ActiveInput::TreeRename && self.tree_rename.is_some() {
+            match ks.key.as_str() {
+                "escape" => {
+                    self.tree_rename = None;
+                    self.active_input = ActiveInput::None;
+                }
+                "enter" => self.commit_tree_rename(),
+                "backspace" => {
+                    if let Some(rename) = &mut self.tree_rename {
+                        rename.buffer.pop();
+                    }
+                }
+                _ => {
+                    if let Some(ch) = &ks.key_char {
+                        if !secondary && !alt {
+                            if let Some(rename) = &mut self.tree_rename {
+                                rename.buffer.push_str(ch);
+                            }
+                        }
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+        // F2 renames the active note inline in the tree (Obsidian).
+        if ks.key == "f2" && !secondary && !alt {
+            if let Some(rel) = self.active_rel() {
+                if rel.ends_with(".md") {
+                    self.start_tree_rename(rel, false);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        // Global search input owns plain typing while focused, in
+        // every editor mode (it must not leak into the note).
+        if self.search_focused && self.left_visible && self.left_view == LeftView::Search {
+            match ks.key.as_str() {
+                "escape" => self.clear_active_input(),
+                "backspace" => {
+                    self.search_query.pop();
+                    self.search_index = 0;
+                }
+                "down" | "up" => {
+                    let hits = self.index.search(&self.search_query, 100);
+                    if !hits.is_empty() {
+                        let delta = if ks.key == "down" { 1 } else { -1 };
+                        self.search_index = (self.search_index as i32 + delta)
+                            .rem_euclid(hits.len() as i32)
+                            as usize;
+                        self.search_scroll.scroll_to_item(self.search_index);
+                    }
+                }
+                "enter" => {
+                    if !self.search_query.trim().is_empty() {
+                        let hits = self.index.search(&self.search_query, 100);
+                        if let Some(hit) = hits.get(self.search_index).or(hits.first()) {
+                            let rel = hit.rel_path.clone();
+                            let query = self.search_query.clone();
+                            self.open_search_hit(&rel, &query, secondary);
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(ch) = &ks.key_char {
+                        if !secondary && !alt {
+                            self.search_query.push_str(ch);
+                            self.search_index = 0;
+                        }
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+        // Reading mode: copy / select-all / Esc clears selection.
+        if self.mode_of(self.focused_leaf) == EditorMode::Reading
+            && !self.graph_open()
+            && self.active_input == ActiveInput::None
+        {
+            match ks.key.as_str() {
+                "c" if secondary => {
+                    if let Some(text) = self.reading_selected_text() {
+                        if !text.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            self.status_msg = "已复制".into();
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+                "a" if secondary => {
+                    self.reading_select_all();
+                    cx.notify();
+                    return;
+                }
+                "escape" if self.reading_sel.is_some() => {
+                    self.reading_sel = None;
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
         }
         // Editor keyboard handling. Text insertion itself arrives via
         // EntityInputHandler (platform IME / key_char), never here, so
@@ -3478,8 +4802,14 @@ impl AppView {
             let mut edited = false;
             let mut moved = false;
             match ks.key.as_str() {
-                "escape" => {
-                    self.set_mode(self.focused_leaf, EditorMode::Reading);
+                // Esc never leaves editing mode (Obsidian); overlays
+                // above already consumed it when open.
+                "escape" => {}
+                "enter" if secondary => {
+                    if let Some((ed, _)) = self.focused_editor() {
+                        ed.toggle_task();
+                        edited = true;
+                    }
                 }
                 "s" if secondary => {
                     self.save_all_dirty();
@@ -3629,20 +4959,10 @@ impl AppView {
             } else {
                 if moved {
                     self.blink_on = true;
+                    self.caret_follow.insert(self.focused_leaf);
                 }
                 cx.notify();
             }
-            return;
-        }
-        if self.left_view == LeftView::Search && self.left_visible {
-            if ks.key == "backspace" {
-                self.search_query.pop();
-            } else if let Some(ch) = &ks.key_char {
-                if !secondary {
-                    self.search_query.push_str(ch);
-                }
-            }
-            cx.notify();
         }
     }
 }
@@ -3652,6 +4972,8 @@ enum PalettePick {
     Action(CommandAction),
     Note(String),
     MergeTarget(String),
+    /// Quick switcher: create a note with this title.
+    CreateNote(String),
 }
 
 fn c(hex: u32) -> Hsla {
@@ -3691,18 +5013,98 @@ fn sort_tree(nodes: &[TreeNode], by_mtime: bool, index: &VaultIndex) -> Vec<Tree
     out
 }
 
-fn icon_button(t: &Theme, id: impl Into<SharedString>, name: &str, active: bool) -> Stateful<Div> {
+/// Obsidian-style tooltip bubble (dark pill, 12px, slight shadow),
+/// shown by GPUI's tooltip machinery after a ~500ms hover delay.
+struct TooltipView {
+    text: String,
+    bg: u32,
+    fg: u32,
+    border: u32,
+}
+
+impl Render for TooltipView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(c(self.bg))
+            .border_1()
+            .border_color(c(self.border))
+            .shadow_md()
+            .text_size(px(12.))
+            .text_color(c(self.fg))
+            .child(self.text.clone())
+    }
+}
+
+/// Attach an Obsidian-style tooltip (500ms delay) to any element.
+fn with_tooltip(el: Stateful<Div>, t: &Theme, text: impl Into<String>) -> Stateful<Div> {
+    let text = text.into();
+    if text.is_empty() {
+        return el;
+    }
+    let (bg, fg, border) = (t.modal_bg, t.text, t.modal_border);
+    el.tooltip(move |_, cx| {
+        cx.new(|_| TooltipView {
+            text: text.clone(),
+            bg,
+            fg,
+            border,
+        })
+        .into()
+    })
+    .tooltip_show_delay(Duration::from_millis(500))
+}
+
+fn icon_button(
+    t: &Theme,
+    id: impl Into<SharedString>,
+    name: &str,
+    active: bool,
+    tooltip: &str,
+) -> Stateful<Div> {
+    // Icon buttons use the arrow cursor (Obsidian), not the hand.
+    with_tooltip(
+        div()
+            .id(id.into())
+            .size(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .when(active, |d| d.bg(c(t.bg_active)))
+            .hover(|s| s.bg(c(t.bg_hover)))
+            .child(icon(name, 18., c(if active { t.text } else { t.text_muted }))),
+        t,
+        tooltip.to_string(),
+    )
+}
+
+/// Unified overlay layering (menus, palette, settings, confirms,
+/// approval, market, CSV): the scrim occludes the underlay so clicks
+/// cannot leak through, and clicking it dismisses (confirm = cancel);
+/// the panel occludes and stops mouse-down propagation so item
+/// clicks dispatch to items, never to the scrim's close handler.
+fn overlay_scrim(id: impl Into<SharedString>) -> Stateful<Div> {
+    div().id(id.into()).absolute().inset_0().occlude()
+}
+
+fn overlay_panel(cx: &mut Context<AppView>) -> Div {
     div()
-        .id(id.into())
-        .size(px(28.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.))
-        .cursor_pointer()
-        .when(active, |d| d.bg(c(t.bg_active)))
-        .hover(|s| s.bg(c(t.bg_hover)))
-        .child(icon(name, 18., c(if active { t.text } else { t.text_muted })))
+        .occlude()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+            }),
+        )
 }
 
 /// Render inline spans as one flowing StyledText with highlight ranges.
@@ -3748,6 +5150,20 @@ fn styled_spans(spans: &[Span], t: &Theme) -> StyledText {
     StyledText::new(text).with_highlights(highlights)
 }
 
+/// Text with search-keyword highlights (case-insensitive).
+fn highlighted_text(text: &str, query: &str, t: &Theme) -> StyledText {
+    let q = query.trim().trim_start_matches('#');
+    if q.is_empty() {
+        return StyledText::new(text.to_string());
+    }
+    let mut style = HighlightStyle::default();
+    style.background_color = Some(rgb(0xd97706).opacity(0.45).into());
+    style.color = Some(c(t.text));
+    let highlights: Vec<(Range<usize>, HighlightStyle)> =
+        find_matches(text, q).into_iter().map(|r| (r, style)).collect();
+    StyledText::new(text.to_string()).with_highlights(highlights)
+}
+
 impl AppView {
     fn render_ribbon(&self, cx: &mut Context<Self>) -> Div {
         let mut ribbon = div()
@@ -3762,24 +5178,34 @@ impl AppView {
             .border_r_1()
             .border_color(c(self.theme().border));
 
-        let core_items: [(&str, &str, CommandAction); 2] = [
-            ("ribbon-switcher", "search", CommandAction::OpenQuickSwitcher),
-            ("ribbon-palette", "command", CommandAction::OpenQuickSwitcher),
+        let core_items: [(&str, &str, String); 2] = [
+            (
+                "ribbon-switcher",
+                "file-search",
+                format!("快速切换 {}", mod_hint("O")),
+            ),
+            (
+                "ribbon-palette",
+                "terminal",
+                format!("命令面板 {}", mod_hint("P")),
+            ),
         ];
-        for (id, name, action) in core_items {
+        for (id, name, tip) in core_items {
             let is_palette = id == "ribbon-palette";
             ribbon = ribbon.child(
-                icon_button(&self.theme(), id, name, self.graph_open() && name == "graph").on_click(
+                icon_button(&self.theme(), id, name, self.graph_open() && name == "graph", &tip).on_click(
                     cx.listener(move |this, _, _, cx| {
-                        if is_palette {
-                            this.palette_open = true;
-                            this.palette_mode = PaletteMode::Commands;
-                            this.palette_query.clear();
-                            this.palette_index = 0;
-                            cx.notify();
+                        let mode = if is_palette {
+                            PaletteMode::Commands
                         } else {
-                            this.run_action(action.clone(), cx);
+                            PaletteMode::Notes
+                        };
+                        if this.palette_open && this.palette_mode == mode {
+                            this.close_palette();
+                        } else {
+                            this.open_palette(mode);
                         }
+                        cx.notify();
                     }),
                 ),
             );
@@ -3798,6 +5224,8 @@ impl AppView {
                     format!("ribbon-{}-{}", item.plugin_id, item.tooltip),
                     &item.icon,
                     active,
+                    // Plugin-contributed tooltip, shown for real.
+                    &item.tooltip,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.run_action(action.clone(), cx)
@@ -3809,7 +5237,7 @@ impl AppView {
         ribbon
             .child(div().flex_1())
             .child(
-                icon_button(&self.theme(), "ribbon-settings", "settings", self.settings_open)
+                icon_button(&self.theme(), "ribbon-settings", "settings", self.settings_open, &format!("设置 {}", mod_hint(",")))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.settings_open = true;
                         this.editing_field = None;
@@ -3831,6 +5259,11 @@ impl AppView {
             if node.is_dir {
                 let collapsed = self.collapsed_dirs.contains(&node.rel_path);
                 let rel = node.rel_path.clone();
+                let renaming = self
+                    .tree_rename
+                    .as_ref()
+                    .filter(|r| r.rel == node.rel_path && r.is_dir)
+                    .map(|r| r.buffer.clone());
                 out.push(
                     div()
                         .id(SharedString::from(format!("dir-{}", node.rel_path)))
@@ -3841,7 +5274,6 @@ impl AppView {
                         .pr(px(8.))
                         .py(px(3.))
                         .rounded(px(4.))
-                        .cursor_pointer()
                         .hover(|s| s.bg(c(self.theme().bg_hover)))
                         .child(icon(
                             if collapsed {
@@ -3852,18 +5284,30 @@ impl AppView {
                             14.,
                             c(self.theme().text_faint),
                         ))
-                        .child(
-                            div()
+                        .child(match &renaming {
+                            Some(buffer) => div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .px(px(4.))
+                                .rounded(px(3.))
+                                .bg(c(self.theme().bg_primary))
+                                .border_1()
+                                .border_color(c(self.theme().accent))
+                                .text_size(px(13.))
+                                .text_color(c(self.theme().text))
+                                .child(format!("{buffer}▏")),
+                            None => div()
                                 .text_size(px(13.))
                                 .text_color(c(self.theme().text_muted))
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(node.name.clone()),
-                        )
+                        })
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener({
                                 let rel = rel.clone();
                                 move |this, event: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
                                     this.file_context_menu(
                                         rel.clone(),
                                         true,
@@ -3875,6 +5319,15 @@ impl AppView {
                             }),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if this
+                                .tree_rename
+                                .as_ref()
+                                .map(|r| r.rel == rel)
+                                .unwrap_or(false)
+                            {
+                                return;
+                            }
+                            this.clear_active_input();
                             if !this.collapsed_dirs.remove(&rel) {
                                 this.collapsed_dirs.insert(rel.clone());
                             }
@@ -3882,6 +5335,20 @@ impl AppView {
                         })),
                 );
                 if !collapsed {
+                    if node.children.is_empty() {
+                        out.push(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "dir-empty-{}",
+                                    node.rel_path
+                                )))
+                                .ml(px(indent + 20.))
+                                .py(px(2.))
+                                .text_size(px(12.))
+                                .text_color(c(self.theme().text_faint))
+                                .child("空文件夹（右键新建笔记）"),
+                        );
+                    }
                     out.extend(self.render_tree_nodes(&node.children, depth + 1, cx));
                 }
             } else {
@@ -3892,6 +5359,11 @@ impl AppView {
                 }
                 let is_active =
                     active.as_deref() == Some(node.rel_path.as_str()) && !self.graph_open();
+                let renaming = self
+                    .tree_rename
+                    .as_ref()
+                    .filter(|r| r.rel == node.rel_path && !r.is_dir)
+                    .map(|r| r.buffer.clone());
                 let rel = node.rel_path.clone();
                 let title = if is_note {
                     node.name.trim_end_matches(".md").to_string()
@@ -3911,13 +5383,12 @@ impl AppView {
                         .px(px(6.))
                         .py(px(3.))
                         .rounded(px(4.))
-                        .cursor_pointer()
                         .when(is_active, |d| d.bg(c(self.theme().bg_active)))
                         .hover(|s| s.bg(c(self.theme().bg_hover)))
                         .when(!is_note, |d| {
                             d.child(icon(
                                 if is_base {
-                                    "table"
+                                    "database"
                                 } else {
                                     match assets::AssetKind::from_path(&node.rel_path) {
                                         assets::AssetKind::Image => "image",
@@ -3931,17 +5402,33 @@ impl AppView {
                                 c(self.theme().text_faint),
                             ))
                         })
-                        .child(
-                            div()
+                        .child(match &renaming {
+                            Some(buffer) => div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .px(px(4.))
+                                .rounded(px(3.))
+                                .bg(c(self.theme().bg_primary))
+                                .border_1()
+                                .border_color(c(self.theme().accent))
                                 .text_size(px(13.))
-                                .text_color(c(if is_active { self.theme().text } else { self.theme().text_muted }))
+                                .text_color(c(self.theme().text))
+                                .child(format!("{buffer}▏")),
+                            None => div()
+                                .text_size(px(13.))
+                                .text_color(c(if is_active {
+                                    self.theme().text
+                                } else {
+                                    self.theme().text_muted
+                                }))
                                 .child(title),
-                        )
+                        })
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener({
                                 let rel = rel.clone();
                                 move |this, event: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
                                     this.file_context_menu(
                                         rel.clone(),
                                         false,
@@ -3952,8 +5439,30 @@ impl AppView {
                                 }
                             }),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_note(&rel);
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener({
+                                let rel = rel.clone();
+                                move |this, _: &MouseDownEvent, _, cx| {
+                                    this.open_note_new_tab(&rel);
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                            if this
+                                .tree_rename
+                                .as_ref()
+                                .map(|r| r.rel == rel)
+                                .unwrap_or(false)
+                            {
+                                return;
+                            }
+                            let mods = event.modifiers();
+                            this.open_note_click(
+                                &rel,
+                                mods.control || mods.platform,
+                            );
                             cx.notify();
                         })),
                 );
@@ -3962,17 +5471,280 @@ impl AppView {
         out
     }
 
-    fn new_folder(&mut self) {
-        let mut n = 1;
-        let mut name = "未命名文件夹".to_string();
-        while self.index.root.join(&name).exists() {
-            n += 1;
-            name = format!("未命名文件夹 {n}");
+    fn all_dirs_collapsed(&self) -> bool {
+        let mut dirs = Vec::new();
+        collect_dirs(&self.index.tree, &mut dirs);
+        !dirs.is_empty() && dirs.iter().all(|d| self.collapsed_dirs.contains(d))
+    }
+
+    /// Expand ancestors of the active file and scroll it into view
+    /// (Obsidian "Reveal current file in navigation").
+    fn reveal_active_in_tree(&mut self) {
+        self.left_visible = true;
+        self.left_view = LeftView::Files;
+        if let Some(rel) = self.active_rel() {
+            let mut parts: Vec<&str> = rel.split('/').collect();
+            parts.pop();
+            let mut acc = String::new();
+            for part in parts {
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(part);
+                self.collapsed_dirs.remove(&acc);
+            }
         }
-        match vaultfs::create_dir(&self.index.root, &name) {
+        *self.tree_locate.borrow_mut() = true;
+        *self.tree_locate_rel.borrow_mut() = self.active_rel();
+    }
+
+    /// Row index of the active file in the flattened visible tree,
+    /// mirroring render_tree_nodes order/filtering.
+    fn tree_row_index_of_active(&self) -> Option<usize> {
+        let active = self
+            .tree_locate_rel
+            .borrow()
+            .clone()
+            .or_else(|| self.active_rel())?;
+        fn walk(
+            nodes: &[TreeNode],
+            collapsed: &HashSet<String>,
+            show_attachments: bool,
+            active: &str,
+            counter: &mut usize,
+        ) -> Option<usize> {
+            for node in nodes {
+                if node.is_dir {
+                    *counter += 1;
+                    if !collapsed.contains(&node.rel_path) {
+                        if let Some(i) =
+                            walk(&node.children, collapsed, show_attachments, active, counter)
+                        {
+                            return Some(i);
+                        }
+                    }
+                } else {
+                    let is_note = node.rel_path.ends_with(".md");
+                    let is_base = node.rel_path.ends_with(".base");
+                    if !is_note && !is_base && !show_attachments {
+                        continue;
+                    }
+                    if node.rel_path == active {
+                        return Some(*counter);
+                    }
+                    *counter += 1;
+                }
+            }
+            None
+        }
+        let sorted = sort_tree(&self.index.tree, self.sort_by_mtime, &self.index);
+        walk(
+            &sorted,
+            &self.collapsed_dirs,
+            self.settings.show_attachments,
+            &active,
+            &mut 0,
+        )
+    }
+
+    fn new_folder(&mut self) {
+        self.create_folder_in("");
+    }
+
+    /// Create an empty note in `dir` ("" = vault root), open it, and
+    /// start inline rename in the tree (Obsidian: new note = empty
+    /// body + name editable immediately).
+    fn create_note_in(&mut self, dir: &str) {
+        let prefix = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
+        let mut n = 1;
+        let mut rel = format!("{prefix}未命名.md");
+        while self.index.entries.contains_key(&rel) || self.index.root.join(&rel).exists() {
+            n += 1;
+            rel = format!("{prefix}未命名 {n}.md");
+        }
+        match vaultfs::atomic_write(&self.index.root, &rel, b"") {
             Ok(()) => {
-                self.index.add_dir(&name);
-                self.status_msg = format!("已新建文件夹 {name}");
+                self.record_self_write(&rel, "");
+                self.index.upsert_content(&rel, "");
+                self.open_note(&rel);
+                self.start_tree_rename(rel.clone(), false);
+                self.status_msg = format!("已新建 {rel}，输入名称后回车");
+            }
+            Err(err) => self.status_msg = err,
+        }
+    }
+
+    fn create_folder_in(&mut self, dir: &str) {
+        let prefix = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
+        let mut n = 1;
+        let mut rel = format!("{prefix}未命名文件夹");
+        while self.index.root.join(&rel).exists() {
+            n += 1;
+            rel = format!("{prefix}未命名文件夹 {n}");
+        }
+        match vaultfs::create_dir(&self.index.root, &rel) {
+            Ok(()) => {
+                self.index.add_dir(&rel);
+                self.expand_tree_ancestors(&format!("{rel}/x"));
+                self.start_tree_rename(rel.clone(), true);
+                self.status_msg = format!("已新建文件夹 {rel}，输入名称后回车");
+            }
+            Err(err) => self.status_msg = err,
+        }
+    }
+
+    fn start_tree_rename(&mut self, rel: String, is_dir: bool) {
+        self.left_visible = true;
+        self.left_view = LeftView::Files;
+        self.expand_tree_ancestors(&rel);
+        let buffer = if is_dir {
+            rel.rsplit('/').next().unwrap_or(&rel).to_string()
+        } else {
+            index::title_of(&rel)
+        };
+        // Commit any previous inline rename, then take ownership.
+        self.set_active_input(ActiveInput::TreeRename);
+        self.tree_rename = Some(TreeRename { rel, buffer, is_dir });
+    }
+
+    fn commit_tree_rename(&mut self) {
+        let Some(rename) = self.tree_rename.take() else {
+            return;
+        };
+        if self.active_input == ActiveInput::TreeRename {
+            self.active_input = ActiveInput::None;
+        }
+        let name = rename.buffer.trim().to_string();
+        if name.is_empty() || name.contains('/') || name.contains('\\') {
+            return;
+        }
+        if rename.is_dir {
+            self.rename_folder(&rename.rel, &name);
+        } else if name != index::title_of(&rename.rel) {
+            self.rename_note(&rename.rel, &name);
+        }
+    }
+
+    fn rename_folder(&mut self, old_rel: &str, new_name: &str) {
+        let new_rel = match old_rel.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/{new_name}"),
+            None => new_name.to_string(),
+        };
+        if new_rel == old_rel {
+            return;
+        }
+        if self.index.root.join(&new_rel).exists() {
+            self.status_msg = format!("已存在同名文件夹：{new_rel}");
+            return;
+        }
+        // Flush unsaved edits inside the folder first.
+        let inside: Vec<String> = self
+            .index
+            .entries
+            .keys()
+            .filter(|k| k.starts_with(&format!("{old_rel}/")))
+            .cloned()
+            .collect();
+        for rel in &inside {
+            self.save_rel(rel);
+        }
+        if let Err(err) = vaultfs::rename(&self.index.root, old_rel, &new_rel) {
+            self.status_msg = err;
+            return;
+        }
+        let pairs = self.index.rename_prefix(old_rel, &new_rel);
+        for (old, new) in &pairs {
+            self.rename_open_refs(old, new);
+            for hist in self.histories.values_mut() {
+                hist.rename(old, new);
+            }
+            for b in self.bookmarks.iter_mut() {
+                if b == old {
+                    *b = new.clone();
+                }
+            }
+            self.recent_notes.iter_mut().for_each(|r| {
+                if r == old {
+                    *r = new.clone();
+                }
+            });
+        }
+        self.collapsed_dirs = self
+            .collapsed_dirs
+            .iter()
+            .map(|d| {
+                if d == old_rel {
+                    new_rel.clone()
+                } else if let Some(rest) = d.strip_prefix(&format!("{old_rel}/")) {
+                    format!("{new_rel}/{rest}")
+                } else {
+                    d.clone()
+                }
+            })
+            .collect();
+        self.save_bookmarks();
+        self.status_msg = format!("已重命名文件夹为 {new_name}");
+        self.persist_workspace();
+    }
+
+    /// Move a whole folder to vault .trash (recoverable).
+    fn delete_folder(&mut self, rel: &str) {
+        let inside: Vec<String> = self
+            .index
+            .entries
+            .keys()
+            .filter(|k| k.starts_with(&format!("{rel}/")))
+            .cloned()
+            .collect();
+        for note in &inside {
+            self.save_rel(note);
+        }
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        let mut target = format!(".trash/{name}");
+        let mut n = 1;
+        while self.index.root.join(&target).exists() {
+            n += 1;
+            target = format!(".trash/{name}.{n}");
+        }
+        // .trash may not exist yet for a folder move.
+        let _ = vaultfs::create_dir(&self.index.root, ".trash");
+        match vaultfs::rename(&self.index.root, rel, &target) {
+            Ok(()) => {
+                let removed = self.index.remove_prefix(rel);
+                for note in &removed {
+                    self.bookmarks.retain(|b| b != note);
+                    for hist in self.histories.values_mut() {
+                        hist.remove(note);
+                    }
+                    self.editors.retain(|(_, r), _| r != note);
+                    fn strip(node: &mut Node, rel: &str) {
+                        match node {
+                            Node::Leaf(l) => {
+                                l.tabs.retain(|t| t != rel);
+                                l.pinned.retain(|t| t != rel);
+                                if l.active >= l.tabs.len() {
+                                    l.active = l.tabs.len().saturating_sub(1);
+                                }
+                            }
+                            Node::Split { a, b, .. } => {
+                                strip(a, rel);
+                                strip(b, rel);
+                            }
+                        }
+                    }
+                    strip(&mut self.layout, note);
+                }
+                self.save_bookmarks();
+                self.status_msg = format!("已将文件夹 {rel} 移入 .trash");
+                self.persist_workspace();
             }
             Err(err) => self.status_msg = err,
         }
@@ -3991,12 +5763,12 @@ impl AppView {
             .pb(px(2.))
             .flex_none()
             .child(
-                icon_button(&t, "tool-new-note", "square-pen", false).on_click(
+                icon_button(&t, "tool-new-note", "pen-line", false, &format!("新建笔记 {}", mod_hint("N"))).on_click(
                     cx.listener(|this, _, _, cx| this.run_action(CommandAction::NewNote, cx)),
                 ),
             )
             .child(
-                icon_button(&t, "tool-new-folder", "folder-plus", false).on_click(
+                icon_button(&t, "tool-new-folder", "folder-plus", false, "新建文件夹").on_click(
                     cx.listener(|this, _, _, cx| {
                         this.new_folder();
                         cx.notify();
@@ -4004,7 +5776,7 @@ impl AppView {
                 ),
             )
             .child(
-                icon_button(&t, "tool-sort", "arrow-down-up", self.sort_by_mtime).on_click(
+                icon_button(&t, "tool-sort", "arrow-up-narrow-wide", self.sort_by_mtime, "排序（名称/修改时间）").on_click(
                     cx.listener(|this, _, _, cx| {
                         this.sort_by_mtime = !this.sort_by_mtime;
                         this.status_msg = if this.sort_by_mtime {
@@ -4017,67 +5789,120 @@ impl AppView {
                 ),
             )
             .child(
-                icon_button(&t, "tool-collapse", "fold", false).on_click(cx.listener(
+                icon_button(
+                    &t,
+                    "tool-collapse",
+                    if self.all_dirs_collapsed() {
+                        "chevrons-up-down"
+                    } else {
+                        "chevrons-down-up"
+                    },
+                    false,
+                    if self.all_dirs_collapsed() {
+                        "展开全部文件夹"
+                    } else {
+                        "折叠全部文件夹"
+                    },
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let mut dirs = Vec::new();
+                    collect_dirs(&this.index.tree, &mut dirs);
+                    if dirs.iter().all(|d| this.collapsed_dirs.contains(d)) {
+                        this.collapsed_dirs.clear();
+                    } else {
+                        this.collapsed_dirs.extend(dirs);
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                icon_button(&t, "tool-locate", "crosshair", false, "定位当前文件").on_click(cx.listener(
                     |this, _, _, cx| {
-                        let mut dirs = Vec::new();
-                        collect_dirs(&this.index.tree, &mut dirs);
-                        if dirs.iter().all(|d| this.collapsed_dirs.contains(d)) {
-                            this.collapsed_dirs.clear();
-                        } else {
-                            this.collapsed_dirs.extend(dirs);
-                        }
+                        this.reveal_active_in_tree();
                         cx.notify();
                     },
                 )),
             );
 
         let body = match self.left_view {
-            LeftView::Files => div()
-                .id("file-tree")
-                .flex_1()
-                .min_h(px(0.))
-                .overflow_y_scroll()
-                .px(px(4.))
-                .pb(px(12.))
-                .children(self.render_tree_nodes(
-                    &sort_tree(&self.index.tree, self.sort_by_mtime, &self.index),
-                    0,
-                    cx,
-                ))
-                .into_any_element(),
-            LeftView::Search => {
-                // Title + full-text search over the resident index
-                // (zero disk reads), with hit snippets.
-                let mut results = Vec::new();
-                if self.search_query.trim().is_empty() {
-                    for note in self.index.entries.values() {
-                        let rel = note.rel_path.clone();
-                        results.push(
-                            div()
-                                .id(SharedString::from(format!("search-{rel}")))
-                                .px(px(10.))
-                                .py(px(6.))
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(c(self.theme().bg_hover)))
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .text_color(c(self.theme().text))
-                                        .child(note.title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(c(self.theme().text_faint))
-                                        .child(note.rel_path.clone()),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_note(&rel);
-                                    cx.notify();
-                                })),
-                        );
+            LeftView::Files => {
+                if *self.tree_locate.borrow() {
+                    *self.tree_locate.borrow_mut() = false;
+                    if let Some(idx) = self.tree_row_index_of_active() {
+                        self.tree_scroll.scroll_to_item(idx);
                     }
+                }
+                let mut tree = div()
+                    .id("file-tree")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.tree_scroll)
+                    .px(px(4.))
+                    .pb(px(12.))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            // Rows stop propagation via their own menu;
+                            // reaching here means blank tree area.
+                            if this.context_menu.is_none() {
+                                this.tree_blank_menu(
+                                    f32::from(event.position.x),
+                                    f32::from(event.position.y),
+                                );
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .children(self.render_tree_nodes(
+                        &sort_tree(&self.index.tree, self.sort_by_mtime, &self.index),
+                        0,
+                        cx,
+                    ));
+                if self.index.tree.is_empty() {
+                    tree = tree.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(16.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(c(self.theme().text_muted))
+                                    .child("这个 Vault 还没有笔记"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(c(self.theme().text_faint))
+                                    .child(format!(
+                                        "按 {} 新建第一篇，或右键空白处新建。",
+                                        mod_hint("N")
+                                    )),
+                            ),
+                    );
+                }
+                tree.into_any_element()
+            }
+            LeftView::Search => {
+                // Title + full-text search over the resident index.
+                // Empty query shows a hint, never the whole vault.
+                let mut results: Vec<Stateful<Div>> = Vec::new();
+                if self.search_query.trim().is_empty() {
+                    results.push(
+                        div()
+                            .id("search-hint")
+                            .px(px(10.))
+                            .py(px(6.))
+                            .text_size(px(13.))
+                            .text_color(c(self.theme().text_faint))
+                            .child(format!(
+                                "输入关键词搜索全库（{}），#标签 按标签筛选，↑↓ 选择、回车打开。",
+                                mod_hint("Shift+F")
+                            )),
+                    );
                 } else {
                     let hits = {
                         let mut cache = self.search_cache.borrow_mut();
@@ -4096,8 +5921,10 @@ impl AppView {
                         }
                         cache.as_ref().unwrap().2.clone()
                     };
-                    for hit in hits {
+                    for (i, hit) in hits.iter().enumerate() {
                         let rel = hit.rel_path.clone();
+                        let query = self.search_query.clone();
+                        let selected = i == self.search_index;
                         let meta = if hit.hits > 0 {
                             format!("{} · {} 处匹配", hit.rel_path, hit.hits)
                         } else {
@@ -4109,13 +5936,17 @@ impl AppView {
                                 .px(px(10.))
                                 .py(px(6.))
                                 .rounded(px(4.))
-                                .cursor_pointer()
+                                .when(selected, |d| d.bg(c(self.theme().bg_active)))
                                 .hover(|s| s.bg(c(self.theme().bg_hover)))
                                 .child(
                                     div()
                                         .text_size(px(13.))
                                         .text_color(c(self.theme().text))
-                                        .child(hit.title.clone()),
+                                        .child(highlighted_text(
+                                            &hit.title,
+                                            &self.search_query,
+                                            &self.theme(),
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -4129,13 +5960,43 @@ impl AppView {
                                             .mt(px(2.))
                                             .text_size(px(12.))
                                             .text_color(c(self.theme().text_muted))
-                                            .child(hit.snippet.clone()),
+                                            .child(highlighted_text(
+                                                &hit.snippet,
+                                                &self.search_query,
+                                                &self.theme(),
+                                            )),
                                     )
                                 })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_note(&rel);
-                                    cx.notify();
-                                })),
+                                .on_mouse_move(cx.listener(
+                                    move |this, _: &MouseMoveEvent, _, cx| {
+                                        if this.search_index != i {
+                                            this.search_index = i;
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                                .on_mouse_down(
+                                    MouseButton::Middle,
+                                    cx.listener({
+                                        let rel = rel.clone();
+                                        let query = query.clone();
+                                        move |this, _: &MouseDownEvent, _, cx| {
+                                            this.open_search_hit(&rel, &query, true);
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, event: &ClickEvent, _, cx| {
+                                        let mods = event.modifiers();
+                                        this.open_search_hit(
+                                            &rel,
+                                            &query,
+                                            mods.control || mods.platform,
+                                        );
+                                        cx.notify();
+                                    },
+                                )),
                         );
                     }
                     if results.is_empty() {
@@ -4161,6 +6022,7 @@ impl AppView {
                     .flex_col()
                     .child(
                         div()
+                            .id("global-search-input")
                             .mx(px(10.))
                             .mb(px(8.))
                             .px(px(10.))
@@ -4168,7 +6030,12 @@ impl AppView {
                             .rounded(px(6.))
                             .bg(c(self.theme().bg_primary))
                             .border_1()
-                            .border_color(c(self.theme().border))
+                            .border_color(c(if self.search_focused {
+                                self.theme().accent
+                            } else {
+                                self.theme().border
+                            }))
+                            .cursor(CursorStyle::IBeam)
                             .text_size(px(13.))
                             .text_color(c(if self.search_query.is_empty() {
                                 self.theme().text_faint
@@ -4176,10 +6043,20 @@ impl AppView {
                                 self.theme().text
                             }))
                             .child(if self.search_query.is_empty() {
-                                "搜索…（直接打字）".to_string()
+                                "搜索…".to_string()
+                            } else if self.search_focused {
+                                format!("{}▏", self.search_query)
                             } else {
                                 self.search_query.clone()
-                            }),
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_active_input(ActiveInput::Search);
+                                    cx.notify();
+                                }),
+                            ),
                     )
                     .child(
                         div()
@@ -4187,6 +6064,7 @@ impl AppView {
                             .flex_1()
                             .min_h(px(0.))
                             .overflow_y_scroll()
+                            .track_scroll(&self.search_scroll)
                             .px(px(4.))
                             .children(results),
                     )
@@ -4223,7 +6101,6 @@ impl AppView {
                             .px(px(10.))
                             .py(px(6.))
                             .rounded(px(4.))
-                            .cursor_pointer()
                             .hover(|s| s.bg(c(self.theme().bg_hover)))
                             .child(icon("bookmark", 14., c(self.theme().accent)))
                             .child(
@@ -4235,8 +6112,19 @@ impl AppView {
                                     .text_color(c(self.theme().text))
                                     .child(title),
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_note(&rel2);
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener({
+                                    let rel2 = rel2.clone();
+                                    move |this, _: &MouseDownEvent, _, cx| {
+                                        this.open_note_new_tab(&rel2);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                let mods = event.modifiers();
+                                this.open_note_click(&rel2, mods.control || mods.platform);
                                 cx.notify();
                             })),
                     );
@@ -4283,15 +6171,7 @@ impl AppView {
                             .font_weight(FontWeight::MEDIUM)
                             .child(self.index.name.clone()),
                     )
-                    .child(div().flex_1())
-                    .child(
-                        icon_button(&self.theme(), "left-settings", "settings", self.settings_open)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings_open = true;
-                                this.editing_field = None;
-                                cx.notify();
-                            })),
-                    ),
+                    .child(div().flex_1()),
             )
     }
 
@@ -4318,7 +6198,9 @@ impl AppView {
         let tab_w = if n == 0 {
             120.
         } else {
-            (avail / n as f32).clamp(44., 200.)
+            // Tabs shrink below the old 44px floor; the wrap below
+            // clips any remainder so "+" and chevron never clip.
+            ((avail - 2. * n as f32) / n as f32).clamp(28., 200.)
         };
         self.tab_bar_rects
             .borrow_mut()
@@ -4337,7 +6219,6 @@ impl AppView {
             .flex()
             .items_end()
             .gap(px(2.))
-            .pl(px(6.))
             .pr(px(4.))
             .h(px(32.))
             .flex_none()
@@ -4363,8 +6244,21 @@ impl AppView {
                 )
             });
 
+        // Tabs live in a clipping flex-1 wrap; "+" and the chevron
+        // sit outside it and stay reachable at any tab count.
+        let mut tabs_wrap = div()
+            .relative()
+            .flex()
+            .items_end()
+            .gap(px(2.))
+            .pl(px(6.))
+            .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden();
         for (i, rel) in leaf.tabs.iter().enumerate() {
-            let (title, tab_icon) = if let Some((pid, vid)) = parse_plugin_tab(rel) {
+            let (title, tab_icon) = if is_empty_tab(rel) {
+                ("新标签页".to_string(), "file-plus".to_string())
+            } else if let Some((pid, vid)) = parse_plugin_tab(rel) {
                 (
                     self.registry
                         .view(&pid, &vid)
@@ -4389,9 +6283,9 @@ impl AppView {
                         .map(|n| n.title.clone())
                         .unwrap_or_else(|| index::title_of(rel)),
                     if rel.ends_with(".base") {
-                        "table".to_string()
+                        "database".to_string()
                     } else if rel.ends_with(".canvas") {
-                        "graph".to_string()
+                        "layout-dashboard".to_string()
                     } else {
                         "file".to_string()
                     },
@@ -4406,7 +6300,7 @@ impl AppView {
                 .unwrap_or(false);
             // Faint separator before inactive tabs not adjacent to active.
             if i > 0 && !is_active && active_idx != Some(i - 1) {
-                bar = bar.child(
+                tabs_wrap = tabs_wrap.child(
                     div()
                         .flex_none()
                         .w(px(1.))
@@ -4430,7 +6324,6 @@ impl AppView {
                 .flex_none()
                 .pl(px(9.))
                 .pr(px(4.))
-                .cursor_pointer()
                 .when(dragging_this, |d| d.opacity(0.35));
             if is_active {
                 tab = tab
@@ -4468,7 +6361,7 @@ impl AppView {
                         .child(title),
                 )
                 .when(pinned, |d| {
-                    d.child(icon("lock", 11., c(t.text_faint)))
+                    d.child(icon("pin", 11., c(t.text_faint)))
                 })
                 .child(
                     div()
@@ -4483,7 +6376,15 @@ impl AppView {
                         .group_hover(group, |s| s.opacity(1.))
                         .hover(|s| s.bg(c(t.bg_active)))
                         .child(icon("x", 12., c(t.text_muted)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                                // Don't start a tab drag / activate.
+                                cx.stop_propagation();
+                            }),
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
                             this.set_focus(leaf_id);
                             this.close_tab(leaf_id, i);
                             cx.notify();
@@ -4538,18 +6439,31 @@ impl AppView {
                         return;
                     }
                     this.set_focus(leaf_id);
+                    let prev = this
+                        .layout
+                        .leaf(leaf_id)
+                        .and_then(|l| l.active_tab().map(|s| s.to_string()));
+                    let target = this
+                        .layout
+                        .leaf(leaf_id)
+                        .and_then(|l| l.tabs.get(i).cloned());
                     if let Some(l) = this.layout.leaf_mut(leaf_id) {
                         l.active = i;
                         l.graph = false;
                     }
+                    if let Some(target) = target {
+                        this.record_history(leaf_id, prev, &target);
+                        this.touch_recent(&target);
+                    }
                     this.context_menu = None;
+                    this.clear_active_input();
                     this.persist_workspace();
                     cx.notify();
                 }));
-            bar = bar.child(tab);
+            tabs_wrap = tabs_wrap.child(tab);
         }
         if leaf.graph {
-            bar = bar.child(
+            tabs_wrap = tabs_wrap.child(
                 div()
                     .id(SharedString::from(format!("tab-{leaf_id}-graph")))
                     .flex()
@@ -4599,24 +6513,7 @@ impl AppView {
             }
         }
         bar.child(
-            div()
-                .id(SharedString::from(format!("tab-new-{leaf_id}")))
-                .size(px(24.))
-                .flex_none()
-                .mb(px(4.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(6.))
-                .cursor_pointer()
-                .hover(|s| s.bg(c(t.bg_hover)))
-                .child(icon("plus", 16., c(t.text_muted)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_focus(leaf_id);
-                    this.run_action(CommandAction::NewNote, cx);
-                })),
-        )
-        .child(
+            tabs_wrap.child(
             // Blank tab-bar area: double-click creates a note (Obsidian).
             div()
                 .id(SharedString::from(format!("tab-bar-blank-{leaf_id}")))
@@ -4632,8 +6529,29 @@ impl AppView {
                         }
                     }),
                 ),
+            ),
         )
-        .child(
+        .child(with_tooltip(
+            div()
+                .id(SharedString::from(format!("tab-new-{leaf_id}")))
+                .size(px(24.))
+                .flex_none()
+                .mb(px(4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .hover(|s| s.bg(c(t.bg_hover)))
+                .child(icon("plus", 16., c(t.text_muted)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_focus(leaf_id);
+                    this.new_empty_tab();
+                    cx.notify();
+                })),
+            &t,
+            format!("新标签页 {}", mod_hint("T")),
+        ))
+        .child(with_tooltip(
             div()
                 .id(SharedString::from(format!("tab-list-{leaf_id}")))
                 .size(px(24.))
@@ -4643,8 +6561,6 @@ impl AppView {
                 .items_center()
                 .justify_center()
                 .rounded(px(6.))
-                .cursor_pointer()
-
                 .hover(|s| s.bg(c(t.bg_hover)))
                 .child(icon("chevron-down", 16., c(t.text_muted)))
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
@@ -4652,11 +6568,12 @@ impl AppView {
                     this.tab_list_menu(leaf_id, f32::from(pos.x), f32::from(pos.y));
                     cx.notify();
                 })),
-        )
+            &t,
+            "标签页列表".to_string(),
+        ))
     }
-
     /// Second header row inside a leaf (Obsidian view header):
-    /// back/forward (disabled, no history yet), breadcrumb title,
+    /// back/forward (per-leaf history), breadcrumb title,
     /// reading/editing toggle and the "…" menu.
     fn render_view_header(&self, leaf: &Leaf, cx: &mut Context<Self>) -> Div {
         let t = self.theme();
@@ -4671,6 +6588,8 @@ impl AppView {
                 .view(&pid, &vid)
                 .map(|v| v.title.clone())
                 .unwrap_or(vid)
+        } else if leaf.active_tab().map(|r| is_empty_tab(r)).unwrap_or(false) {
+            "新标签页".to_string()
         } else if let Some(rel) = leaf.active_tab() {
             let title = self
                 .index
@@ -4685,15 +6604,37 @@ impl AppView {
         } else {
             String::new()
         };
-        let nav_btn = |id: &'static str, name: &'static str| {
-            div()
-                .id(id)
-                .size(px(28.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(6.))
-                .child(icon(name, 16., c(t.text_faint)))
+        let can_back = self.can_go_back(leaf_id);
+        let can_forward = self.can_go_forward(leaf_id);
+        let nav_btn = |id: String,
+                       name: &'static str,
+                       enabled: bool,
+                       tip: String,
+                       back: bool,
+                       cx: &mut Context<Self>| {
+            with_tooltip(
+                div()
+                    .id(SharedString::from(id))
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .when(enabled, |d| d.hover(|s| s.bg(c(t.bg_hover))))
+                    .child(icon(
+                        name,
+                        16.,
+                        c(if enabled { t.text_muted } else { t.text_faint }),
+                    )),
+                &t,
+                tip,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if enabled {
+                    this.navigate_history(leaf_id, back);
+                    cx.notify();
+                }
+            }))
         };
         div()
             .flex()
@@ -4702,8 +6643,22 @@ impl AppView {
             .px(px(10.))
             .h(px(40.))
             .flex_none()
-            .child(nav_btn("nav-back", "arrow-left"))
-            .child(nav_btn("nav-forward", "arrow-right"))
+            .child(nav_btn(
+                format!("nav-back-{leaf_id}"),
+                "arrow-left",
+                can_back,
+                format!("后退 {}Alt+←", mod_hint("")),
+                true,
+                cx,
+            ))
+            .child(nav_btn(
+                format!("nav-forward-{leaf_id}"),
+                "arrow-right",
+                can_forward,
+                format!("前进 {}Alt+→", mod_hint("")),
+                false,
+                cx,
+            ))
             .child(
                 div()
                     .ml(px(6.))
@@ -4718,12 +6673,21 @@ impl AppView {
                 icon_button(
                     &t,
                     format!("view-mode-{leaf_id}"),
+                    // Icon shows the mode you switch TO (Obsidian).
                     match self.mode_of(leaf_id) {
-                        EditorMode::Reading => "book-open",
-                        EditorMode::LivePreview => "pen",
-                        EditorMode::Source => "type",
+                        EditorMode::Reading => "pen",
+                        EditorMode::LivePreview | EditorMode::Source => "book-open",
                     },
                     self.mode_of(leaf_id) != EditorMode::Reading,
+                    &format!(
+                        "{} {}",
+                        if self.mode_of(leaf_id) == EditorMode::Reading {
+                            "编辑"
+                        } else {
+                            "阅读"
+                        },
+                        mod_hint("E")
+                    ),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.set_focus(leaf_id);
@@ -4732,7 +6696,7 @@ impl AppView {
                 })),
             )
             .child(
-                icon_button(&t, format!("view-more-{leaf_id}"), "ellipsis", false)
+                icon_button(&t, format!("view-more-{leaf_id}"), "ellipsis", false, "更多选项")
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                         let pos = event.position();
                         this.set_focus(leaf_id);
@@ -4742,7 +6706,236 @@ impl AppView {
             )
     }
 
-    fn render_block(&self, block: &Block, cx: &mut Context<Self>) -> Div {
+
+    /// Reading-mode inline text: wikilinks / external links / tags
+    /// are clickable (plain = follow, Ctrl/Cmd or middle = new tab),
+    /// hover shows hand + underline, drag selects text for copying.
+    fn interactive_spans(
+        &self,
+        spans: &[Span],
+        leaf_id: u64,
+        rel: &str,
+        block_idx: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme();
+        let mut text = String::new();
+        let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+        let mut click_ranges: Vec<Range<usize>> = Vec::new();
+        let mut targets: Vec<(String, bool, bool)> = Vec::new(); // (target, external, is_tag)
+        let hover_range = self
+            .reading_hover_link
+            .as_ref()
+            .filter(|(leaf, block, _)| *leaf == leaf_id && *block == block_idx)
+            .map(|(_, _, r)| r.clone());
+        let sel_range = self.reading_sel.as_ref().and_then(|sel| {
+            if sel.leaf == leaf_id && sel.rel == rel && sel.block == block_idx {
+                Some(sel.anchor.min(sel.head)..sel.anchor.max(sel.head))
+            } else if sel.block == usize::MAX && sel.leaf == leaf_id && sel.rel == rel {
+                Some(0..usize::MAX)
+            } else {
+                None
+            }
+        });
+        for span in spans {
+            let start = text.len();
+            text.push_str(&span.text);
+            let end = text.len();
+            if end == start {
+                continue;
+            }
+            let mut style = HighlightStyle::default();
+            let mut styled = false;
+            if span.bold {
+                style.font_weight = Some(FontWeight::BOLD);
+                styled = true;
+            }
+            if span.italic {
+                style.font_style = Some(FontStyle::Italic);
+                styled = true;
+            }
+            if span.link.is_some() {
+                style.color = Some(c(t.accent));
+                styled = true;
+                click_ranges.push(start..end);
+                targets.push((
+                    span.link.clone().unwrap(),
+                    span.external,
+                    false,
+                ));
+                if hover_range.as_ref() == Some(&(start..end)) {
+                    style.underline = Some(UnderlineStyle {
+                        color: Some(c(t.accent)),
+                        thickness: px(1.),
+                        wavy: false,
+                    });
+                }
+            }
+            if span.tag {
+                style.color = Some(c(t.accent));
+                style.background_color = Some(rgb(t.accent_deep).opacity(0.18).into());
+                styled = true;
+                click_ranges.push(start..end);
+                targets.push((
+                    span.text.trim_start_matches('#').to_string(),
+                    false,
+                    true,
+                ));
+                if hover_range.as_ref() == Some(&(start..end)) {
+                    style.underline = Some(UnderlineStyle {
+                        color: Some(c(t.accent)),
+                        thickness: px(1.),
+                        wavy: false,
+                    });
+                }
+            }
+            if span.code {
+                style.color = Some(c(t.inline_code_fg));
+                style.background_color = Some(c(t.inline_code_bg));
+                styled = true;
+            }
+            if span.highlight {
+                style.background_color = Some(rgb(0x8a6d00).opacity(0.45).into());
+                styled = true;
+            }
+            if let Some(sel) = &sel_range {
+                if start < sel.end && end > sel.start {
+                    style.background_color = Some(rgb(t.accent_deep).opacity(0.45).into());
+                    styled = true;
+                }
+            }
+            if styled {
+                highlights.push((start..end, style));
+            }
+        }
+        let plain = text.clone();
+        let entity = cx.entity();
+        let click_entity = entity.clone();
+        let hover_entity = entity.clone();
+        let hover_ranges = click_ranges.clone();
+        let rel_hover = rel.to_string();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hasher::write(&mut hasher, text.as_bytes());
+        let text_hash = std::hash::Hasher::finish(&hasher);
+        let interactive = InteractiveText::new(
+            SharedString::from(format!("reading-{leaf_id}-{block_idx}-{text_hash:x}")),
+            StyledText::new(text).with_highlights(highlights),
+        )
+        .on_click(click_ranges, move |ix, _window, app| {
+            let Some((target, external, is_tag)) = targets.get(ix).cloned() else {
+                return;
+            };
+            click_entity.update(app, |this, cx| {
+                // A drag-selection ending on a link must not follow it.
+                let dragged = this
+                    .reading_sel
+                    .as_ref()
+                    .map(|sel| sel.anchor != sel.head)
+                    .unwrap_or(false);
+                if dragged {
+                    return;
+                }
+                let new_tab = this.pending_link_new_tab;
+                this.pending_link_new_tab = false;
+                if is_tag {
+                    this.search_for_tag(&target);
+                } else {
+                    this.follow_link(&target, external, new_tab);
+                }
+                cx.notify();
+            });
+        })
+        .on_hover(move |index, event, _window, app| {
+            hover_entity.update(app, |this, cx| {
+                let mut changed = false;
+                // Hover link underline state.
+                let new_hover = index.and_then(|ix| {
+                    hover_ranges
+                        .iter()
+                        .find(|r| r.contains(&ix))
+                        .map(|r| (leaf_id, block_idx, r.clone()))
+                });
+                if this.reading_hover_link != new_hover {
+                    this.reading_hover_link = new_hover;
+                    changed = true;
+                }
+                // Drag selection.
+                if event.pressed_button == Some(MouseButton::Left) {
+                    if let Some(ix) = index {
+                        let ix = ix.min(plain.len());
+                        match &mut this.reading_sel {
+                            Some(sel)
+                                if sel.leaf == leaf_id
+                                    && sel.rel == rel_hover
+                                    && sel.block == block_idx =>
+                            {
+                                if sel.head != ix {
+                                    sel.head = ix;
+                                    changed = true;
+                                }
+                            }
+                            _ => {
+                                this.reading_sel = Some(ReadingSel {
+                                    leaf: leaf_id,
+                                    rel: rel_hover.clone(),
+                                    block: block_idx,
+                                    anchor: ix,
+                                    head: ix,
+                                    text: plain.clone(),
+                                });
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
+        });
+        div()
+            .id(SharedString::from(format!(
+                "reading-wrap-{leaf_id}-{block_idx}-{text_hash:x}"
+            )))
+            .cursor(CursorStyle::IBeam)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.pending_link_new_tab =
+                        event.modifiers.control || event.modifiers.platform;
+                    if !event.modifiers.shift {
+                        // Fresh click clears any old selection; a drag
+                        // re-creates it via on_hover.
+                        if this
+                            .reading_sel
+                            .as_ref()
+                            .map(|sel| sel.anchor != sel.head)
+                            .unwrap_or(false)
+                        {
+                            this.reading_sel = None;
+                            cx.notify();
+                        }
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _: &MouseDownEvent, _, _| {
+                    this.pending_link_new_tab = true;
+                }),
+            )
+            .child(interactive)
+            .into_any_element()
+    }
+
+    fn render_block(
+        &self,
+        block: &Block,
+        leaf_id: u64,
+        rel: &str,
+        block_idx: usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let fs = self.settings.editor_font_size;
         match block {
             Block::Properties(props) => {
@@ -4785,7 +6978,7 @@ impl AppView {
                     .border_color(c(self.theme().border))
                     .children(rows)
             }
-            Block::Heading { level, spans } => {
+            Block::Heading { level, spans, .. } => {
                 let scale = fs / 16.;
                 let (size, mt, mb) = match level {
                     1 => (28. * scale, 6., 14.),
@@ -4800,22 +6993,28 @@ impl AppView {
                     .line_height(px(size * 1.35))
                     .font_weight(FontWeight::BOLD)
                     .text_color(c(self.theme().text))
-                    .child(styled_spans(spans, &self.theme()))
+                    .child(self.interactive_spans(spans, leaf_id, rel, block_idx, cx))
             }
             Block::Paragraph(spans) => div()
                 .mb(px(14.))
                 .text_size(px(fs))
                 .line_height(px(fs * 1.625))
                 .text_color(c(self.theme().text))
-                .child(styled_spans(spans, &self.theme())),
+                .child(self.interactive_spans(spans, leaf_id, rel, block_idx, cx)),
             Block::ListItem {
                 indent,
                 ordered,
                 checked,
                 spans,
+                line,
             } => {
+                let task_line = *line;
+                let task_rel = rel.to_string();
                 let marker = match (checked, ordered) {
                     (Some(true), _) => div()
+                        .id(SharedString::from(format!(
+                            "task-{leaf_id}-{block_idx}"
+                        )))
                         .size(px(16.))
                         .flex_none()
                         .mt(px(4.))
@@ -4824,27 +7023,43 @@ impl AppView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon("check", 11., c(0xffffff))),
+                        .cursor_pointer()
+                        .child(icon("check", 11., c(0xffffff)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_task_at_line(&task_rel, task_line, cx);
+                        }))
+                        .into_any_element(),
                     (Some(false), _) => div()
+                        .id(SharedString::from(format!(
+                            "task-{leaf_id}-{block_idx}"
+                        )))
                         .size(px(16.))
                         .flex_none()
                         .mt(px(4.))
                         .rounded(px(4.))
                         .border_1()
-                        .border_color(c(self.theme().text_faint)),
+                        .border_color(c(self.theme().text_faint))
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(c(self.theme().accent)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_task_at_line(&task_rel, task_line, cx);
+                        }))
+                        .into_any_element(),
                     (None, Some(num)) => div()
                         .flex_none()
                         .w(px(20.))
                         .text_size(px(15.))
                         .text_color(c(self.theme().text_muted))
-                        .child(num.clone()),
+                        .child(num.clone())
+                        .into_any_element(),
                     (None, None) => div()
                         .flex_none()
                         .w(px(20.))
                         .flex()
                         .justify_center()
                         .pt(px(10.))
-                        .child(div().size(px(5.)).rounded_full().bg(c(self.theme().text_muted))),
+                        .child(div().size(px(5.)).rounded_full().bg(c(self.theme().text_muted)))
+                        .into_any_element(),
                 };
                 div()
                     .flex()
@@ -4863,7 +7078,7 @@ impl AppView {
                             } else {
                                 self.theme().text
                             }))
-                            .child(styled_spans(spans, &self.theme())),
+                            .child(self.interactive_spans(spans, leaf_id, rel, block_idx, cx)),
                     )
             }
             Block::Quote(spans) => div()
@@ -4877,19 +7092,31 @@ impl AppView {
                         .text_size(px(fs - 1.))
                         .line_height(px(fs * 1.56))
                         .text_color(c(self.theme().text_muted))
-                        .child(styled_spans(spans, &self.theme())),
+                        .child(self.interactive_spans(spans, leaf_id, rel, block_idx, cx)),
                 ),
             Block::Callout { kind, title, body } => {
-                let accent = match kind.as_str() {
-                    "warning" | "caution" => 0xe8a13a,
-                    "quote" => self.theme().accent,
-                    _ => 0x4aa8e0,
+                // Obsidian callout kinds each carry their own icon/color.
+                let (callout_icon, accent) = match kind.as_str() {
+                    "note" => ("pen-line", 0x4aa8e0),
+                    "abstract" | "summary" | "tldr" => ("clipboard-list", 0x4ac8e0),
+                    "info" => ("info", 0x4aa8e0),
+                    "todo" => ("circle-check", 0x4aa8e0),
+                    "tip" | "hint" | "important" => ("flame", 0x2fb8a6),
+                    "success" | "check" | "done" => ("check", 0x4caf7d),
+                    "question" | "help" | "faq" => ("circle-help", 0xe8a13a),
+                    "warning" | "caution" | "attention" => ("triangle-alert", 0xe8a13a),
+                    "failure" | "fail" | "missing" => ("circle-x", 0xe5534b),
+                    "danger" | "error" => ("zap", 0xe5534b),
+                    "bug" => ("bug", 0xe5534b),
+                    "example" => ("list", self.theme().accent),
+                    "quote" | "cite" => ("quote", self.theme().accent),
+                    _ => ("info", 0x4aa8e0),
                 };
                 let mut inner = vec![div()
                     .flex()
                     .items_center()
                     .gap(px(7.))
-                    .child(icon("sparkles", 15., c(accent)))
+                    .child(icon(callout_icon, 15., c(accent)))
                     .child(
                         div()
                             .text_size(px(14.))
@@ -4903,7 +7130,7 @@ impl AppView {
                             .text_size(px(15.))
                             .line_height(px(24.))
                             .text_color(c(self.theme().text))
-                            .child(styled_spans(line, &self.theme())),
+                            .child(self.interactive_spans(line, leaf_id, rel, block_idx, cx)),
                     );
                 }
                 div()
@@ -5275,6 +7502,22 @@ impl AppView {
                     bounds.push(fd.start);
                     bounds.push(fd.end);
                 }
+                let hover_disp = self.editor_hover_link.as_ref().and_then(
+                    |(leaf, line, range)| {
+                        if *leaf == leaf_id && *line == idx {
+                            Some(
+                                to_display(range.start.max(src_start))
+                                    ..to_display(range.end.min(src_end)),
+                            )
+                        } else {
+                            None
+                        }
+                    },
+                );
+                if let Some(hd) = &hover_disp {
+                    bounds.push(hd.start);
+                    bounds.push(hd.end);
+                }
                 bounds.sort_unstable();
                 bounds.dedup();
                 let base_highlights = std::mem::take(&mut highlights);
@@ -5305,6 +7548,16 @@ impl AppView {
                                     .opacity(if *is_current { 0.65 } else { 0.40 })
                                     .into(),
                             );
+                            styled = true;
+                        }
+                    }
+                    if let Some(hd) = &hover_disp {
+                        if a >= hd.start && b <= hd.end && hd.start < hd.end {
+                            style.underline = Some(UnderlineStyle {
+                                color: Some(c(t.accent)),
+                                thickness: px(1.),
+                                wavy: false,
+                            });
                             styled = true;
                         }
                     }
@@ -5368,9 +7621,7 @@ impl AppView {
                 .line_height(px(lh_line))
                 .font_family(font_family)
                 .text_color(c(t.text));
-            if idx == caret_line && focused {
-                line_el = line_el.bg(rgb(t.bg_hover).opacity(0.45));
-            }
+            // Obsidian default: no current-line highlight.
             if !display.text.is_empty() {
                 line_el = line_el.child(
                     StyledText::new(display.text.clone()).with_highlights(highlights),
@@ -5385,10 +7636,9 @@ impl AppView {
                             .absolute()
                             .left(px(f32::from(pos.x)))
                             .top(px(f32::from(pos.y) + 2.))
-                            .w(px(2.))
+                            .w(px(1.5))
                             .h(px(lh_line - 4.))
-                            .rounded(px(1.))
-                            .bg(c(t.accent)),
+                            .bg(c(t.text)),
                     );
                 }
             }
@@ -5415,13 +7665,15 @@ impl AppView {
             },
         );
 
-        // Keep the caret in view.
+        // Keep the caret in view only after caret movement / edits.
+        // Plain re-renders (blink, wheel scroll) must not yank the
+        // viewport back to the caret.
         let handle = self
             .editor_scrolls
             .entry(leaf_id)
             .or_insert_with(ScrollHandle::new)
             .clone();
-        if focused {
+        if focused && self.caret_follow.remove(&leaf_id) {
             if let Some((_, cy, lh)) = self.caret_point(leaf_id, head) {
                 let view_top = content_y;
                 let view_bottom = rect.1 + rect.3 - 8.;
@@ -5436,6 +7688,11 @@ impl AppView {
 
         let entity = cx.entity();
         let focus = self.focus.clone();
+        let hovering_link = self
+            .editor_hover_link
+            .as_ref()
+            .map(|(leaf, _, _)| *leaf == leaf_id)
+            .unwrap_or(false);
         div()
             .id(SharedString::from(format!("editor-{leaf_id}")))
             .relative()
@@ -5443,7 +7700,11 @@ impl AppView {
             .min_h(px(0.))
             .overflow_y_scroll()
             .track_scroll(&handle)
-            .cursor(CursorStyle::IBeam)
+            .cursor(if hovering_link {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::IBeam
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -5456,12 +7717,60 @@ impl AppView {
                 }),
             )
             .on_mouse_down(
-                MouseButton::Left,
+                MouseButton::Middle,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     this.set_focus(leaf_id);
                     let x = f32::from(event.position.x);
                     let y = f32::from(event.position.y);
                     if let Some(offset) = this.offset_for_point(leaf_id, x, y) {
+                        if let Some(EditorHit::Link { target, external, .. }) =
+                            this.editor_hit(leaf_id, offset)
+                        {
+                            this.follow_link(&target, external, true);
+                        }
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.set_focus(leaf_id);
+                    this.clear_active_input();
+                    this.caret_follow.insert(leaf_id);
+                    let x = f32::from(event.position.x);
+                    let y = f32::from(event.position.y);
+                    if let Some(offset) = this.offset_for_point(leaf_id, x, y) {
+                        // Link / task / tag clicks (single click only;
+                        // double/triple still select word/line).
+                        if event.click_count == 1 && !event.modifiers.shift {
+                            let mode = this.mode_of(leaf_id);
+                            let secondary =
+                                event.modifiers.control || event.modifiers.platform;
+                            match this.editor_hit(leaf_id, offset) {
+                                Some(EditorHit::Task { rel, line })
+                                    if mode == EditorMode::LivePreview =>
+                                {
+                                    this.toggle_task_at_line(&rel, line, cx);
+                                    return;
+                                }
+                                Some(EditorHit::Link { target, external, .. })
+                                    if mode == EditorMode::LivePreview || secondary =>
+                                {
+                                    this.follow_link(&target, external, secondary);
+                                    cx.notify();
+                                    return;
+                                }
+                                Some(EditorHit::Tag(tag))
+                                    if mode == EditorMode::LivePreview =>
+                                {
+                                    this.search_for_tag(&tag);
+                                    cx.notify();
+                                    return;
+                                }
+                                _ => {}
+                            }
+                        }
                         let rel = this.active_rel().unwrap_or_default();
                         this.ensure_editor(leaf_id, &rel);
                         if let Some(ed) = this.editors.get_mut(&(leaf_id, rel)) {
@@ -5479,6 +7788,27 @@ impl AppView {
                 }),
             )
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if event.pressed_button.is_none() {
+                    // Hover: hand cursor + underline over links (LP).
+                    let x = f32::from(event.position.x);
+                    let y = f32::from(event.position.y);
+                    let new_hover = if this.mode_of(leaf_id) == EditorMode::LivePreview {
+                        this.offset_for_point(leaf_id, x, y).and_then(|offset| {
+                            match this.editor_hit(leaf_id, offset) {
+                                Some(EditorHit::Link { range, line, .. }) => {
+                                    Some((leaf_id, line, range))
+                                }
+                                _ => None,
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    if this.editor_hover_link != new_hover {
+                        this.editor_hover_link = new_hover;
+                        cx.notify();
+                    }
+                }
                 if this.editor_drag == Some(leaf_id) && event.pressed_button == Some(MouseButton::Left) {
                     let x = f32::from(event.position.x);
                     let y = f32::from(event.position.y);
@@ -5519,6 +7849,90 @@ impl AppView {
             .into_any_element()
     }
 
+    /// Empty leaf / new-tab page: Obsidian-style actions with hints.
+    fn render_empty_state(&self, leaf_id: u64, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme();
+        let action = |id: &'static str,
+                      icon_name: &'static str,
+                      label: String,
+                      hint: String,
+                      cx: &mut Context<Self>,
+                      f: fn(&mut Self, &mut Context<Self>)| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .w(px(300.))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(8.))
+                .hover(|s| s.bg(c(t.bg_hover)))
+                .child(icon(icon_name, 16., c(t.accent)))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(14.))
+                        .text_color(c(t.text))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(c(t.text_faint))
+                        .child(hint),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_focus(leaf_id);
+                    f(this, cx);
+                    cx.notify();
+                }))
+        };
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .child(icon("file-plus", 40., c(t.text_faint)))
+            .child(
+                div()
+                    .mt(px(8.))
+                    .mb(px(14.))
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(t.text))
+                    .child("新标签页"),
+            )
+            .child(action(
+                "empty-new-note",
+                "pen-line",
+                "新建笔记".into(),
+                mod_hint("N"),
+                cx,
+                |this, cx| this.run_action(CommandAction::NewNote, cx),
+            ))
+            .child(action(
+                "empty-quick-switch",
+                "file-search",
+                "快速切换到笔记…".into(),
+                mod_hint("O"),
+                cx,
+                |this, _cx| this.open_palette(PaletteMode::Notes),
+            ))
+            .child(action(
+                "empty-commands",
+                "terminal",
+                "打开命令面板…".into(),
+                mod_hint("P"),
+                cx,
+                |this, _cx| this.open_palette(PaletteMode::Commands),
+            ))
+            .into_any_element()
+    }
+
     /// Render one leaf (tab group + content). `rect` is its window-space
     /// rectangle, used to position split-divider drags precisely.
     fn render_leaf(&mut self, leaf: &Leaf, rect: (f32, f32, f32, f32), top: bool, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -5528,6 +7942,12 @@ impl AppView {
         let plugin_tab = leaf.active_tab().and_then(|rel| parse_plugin_tab(rel));
         let content = if leaf.graph {
             self.render_graph(cx).into_any_element()
+        } else if leaf
+            .active_tab()
+            .map(|r| is_empty_tab(r))
+            .unwrap_or(leaf.tabs.is_empty())
+        {
+            self.render_empty_state(leaf_id, cx)
         } else if let Some((pid, vid)) = plugin_tab {
             let schema = self
                 .plugin_view_cache
@@ -5644,7 +8064,16 @@ impl AppView {
                                 .into_any_element(),
                         );
                     }
-                    other => rendered.push(self.render_block(other, cx).into_any_element()),
+                    other => rendered.push(
+                            self.render_block(
+                                other,
+                                leaf_id,
+                                active_rel.as_deref().unwrap_or(""),
+                                rendered.len(),
+                                cx,
+                            )
+                            .into_any_element(),
+                        ),
                 }
             }
             // Notes without frontmatter still get the add-property entry.
@@ -5656,11 +8085,41 @@ impl AppView {
                     );
                 }
             }
+            if text.trim().is_empty() {
+                rendered.push(
+                    div()
+                        .py(px(24.))
+                        .text_size(px(14.))
+                        .text_color(c(self.theme().text_faint))
+                        .child(format!(
+                            "空笔记。按 {} 切换到编辑，或直接开始输入。",
+                            mod_hint("E")
+                        ))
+                        .into_any_element(),
+                );
+            }
+            let reading_handle = self
+                .reading_scrolls
+                .entry(leaf_id)
+                .or_insert_with(ScrollHandle::new)
+                .clone();
             div()
                 .id(SharedString::from(format!("editor-reading-{leaf_id}")))
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
+                .track_scroll(&reading_handle)
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        this.set_focus(leaf_id);
+                        this.reading_context_menu(
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                        );
+                        cx.notify();
+                    }),
+                )
                 .child(
                     div()
                         .w_full()
@@ -5673,14 +8132,7 @@ impl AppView {
                 )
                 .into_any_element()
         } else {
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(c(self.theme().text_faint))
-                .child("未打开笔记")
-                .into_any_element()
+            self.render_empty_state(leaf_id, cx)
         };
 
         self.leaf_rects.borrow_mut().insert(leaf_id, rect);
@@ -5924,7 +8376,6 @@ impl AppView {
                     .flex_col()
                     .items_center()
                     .gap(px(5.))
-                    .cursor_pointer()
                     .child(
                         div()
                             .size(px(dot))
@@ -5939,8 +8390,19 @@ impl AppView {
                             .text_color(c(self.theme().text_muted))
                             .child(note.title.clone()),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_note(&rel);
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener({
+                            let rel = rel.clone();
+                            move |this, _: &MouseDownEvent, _, cx| {
+                                this.open_note_new_tab(&rel);
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        let mods = event.modifiers();
+                        this.open_note_click(&rel, mods.control || mods.platform);
                         cx.notify();
                     })),
             );
@@ -5995,7 +8457,7 @@ impl AppView {
                                 .child(title),
                         )
                         .child(
-                            icon_button(&t, "plugin-sidebar-close", "x", false).on_click(
+                            icon_button(&t, "plugin-sidebar-close", "x", false, "关闭插件面板").on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.plugin_sidebar = None;
                                     cx.notify();
@@ -6045,18 +8507,79 @@ impl AppView {
             .gap(px(18.));
 
         let mut outline = div().flex().flex_col().gap(px(1.)).child(section_title(&self.theme(), "大纲"));
-        if let Some(note) = self.active_note() {
-            for heading in &note.headings {
+        if let Some(note) = self.active_note().cloned() {
+            if note.headings.is_empty() {
                 outline = outline.child(
                     div()
-                        .pl(px((heading.level.saturating_sub(1)) as f32 * 14. + 6.))
+                        .px(px(6.))
                         .py(px(2.))
-                        .rounded(px(4.))
                         .text_size(px(13.))
-                        .text_color(c(if heading.level == 1 { self.theme().text } else { self.theme().text_muted }))
-                        .child(heading.text.clone()),
+                        .text_color(c(self.theme().text_faint))
+                        .child("当前笔记没有标题（用 # 添加标题后这里会出现大纲）"),
                 );
             }
+            // Current heading: last heading at/before the caret
+            // (editing) or the reading scroll position (reading).
+            let leaf_id = self.focused_leaf;
+            let caret = self
+                .editors
+                .get(&(leaf_id, note.rel_path.clone()))
+                .map(|e| e.head)
+                .unwrap_or(0);
+            let reading_frac = if self.mode_of(leaf_id) == EditorMode::Reading {
+                self.reading_scrolls.get(&leaf_id).map(|h| {
+                    let off = -f32::from(h.offset().y);
+                    let max = f32::from(h.max_offset().y);
+                    if max > 0. { (off / max).clamp(0., 1.) } else { 0. }
+                })
+            } else {
+                None
+            };
+            let content_len = note.content.as_ref().map(|c| c.len()).unwrap_or(0);
+            let probe = match reading_frac {
+                Some(frac) => (frac * content_len as f32) as usize,
+                None => caret,
+            };
+            let current_idx = note
+                .headings
+                .iter()
+                .rposition(|h| h.offset <= probe);
+            for (i, heading) in note.headings.iter().enumerate() {
+                let rel = note.rel_path.clone();
+                let offset = heading.offset;
+                let is_current = current_idx == Some(i);
+                outline = outline.child(
+                    div()
+                        .id(SharedString::from(format!("outline-{i}")))
+                        .pl(px((heading.level.saturating_sub(1)) as f32 * 14. + 6.))
+                        .pr(px(6.))
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .when(is_current, |d| d.bg(c(self.theme().bg_active)))
+                        .hover(|s| s.bg(c(self.theme().bg_hover)))
+                        .text_size(px(13.))
+                        .text_color(c(if is_current || heading.level == 1 {
+                            self.theme().text
+                        } else {
+                            self.theme().text_muted
+                        }))
+                        .when(is_current, |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .child(heading.text.clone())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.jump_to_offset(&rel, offset);
+                            cx.notify();
+                        })),
+                );
+            }
+        } else {
+            outline = outline.child(
+                div()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .text_size(px(13.))
+                    .text_color(c(self.theme().text_faint))
+                    .child("打开一篇笔记后显示大纲"),
+            );
         }
         if self.right_view == RightView::Outline {
             scroll = scroll.child(outline);
@@ -6089,7 +8612,6 @@ impl AppView {
                         .px(px(6.))
                         .py(px(4.))
                         .rounded(px(4.))
-                        .cursor_pointer()
                         .hover(|s| s.bg(c(self.theme().bg_hover)))
                         .child(icon("link", 13., c(self.theme().accent)))
                         .child(
@@ -6098,8 +8620,30 @@ impl AppView {
                                 .text_color(c(self.theme().text_muted))
                                 .child(title),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_note(&rel);
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener({
+                                let rel = rel.clone();
+                                move |this, _: &MouseDownEvent, _, cx| {
+                                    this.open_note_new_tab(&rel);
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                            if this
+                                .tree_rename
+                                .as_ref()
+                                .map(|r| r.rel == rel)
+                                .unwrap_or(false)
+                            {
+                                return;
+                            }
+                            let mods = event.modifiers();
+                            this.open_note_click(
+                                &rel,
+                                mods.control || mods.platform,
+                            );
                             cx.notify();
                         })),
                 );
@@ -6113,17 +8657,39 @@ impl AppView {
                 .gap(px(1.))
                 .child(section_title(&self.theme(), "出链"));
             if let Some(note) = self.active_note() {
-                for (rel, title) in self.index.outgoing(&note.rel_path.clone()) {
+                let out_links = self.index.outgoing(&note.rel_path.clone());
+                if out_links.is_empty() {
+                    outgoing = outgoing.child(
+                        div()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .text_size(px(13.))
+                            .text_color(c(self.theme().text_faint))
+                            .child("暂无出链（用 [[笔记名]] 添加链接）"),
+                    );
+                }
+                for (rel, title) in out_links {
                     outgoing = outgoing.child(
                         div()
                             .id(SharedString::from(format!("outlink-{rel}")))
                             .flex().items_center().gap(px(7.))
-                            .px(px(6.)).py(px(4.)).rounded(px(4.)).cursor_pointer()
+                            .px(px(6.)).py(px(4.)).rounded(px(4.))
                             .hover(|s| s.bg(c(self.theme().bg_hover)))
                             .child(icon("link", 13., c(self.theme().accent)))
                             .child(div().text_size(px(13.)).text_color(c(self.theme().text_muted)).child(title))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_note(&rel);
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener({
+                                    let rel = rel.clone();
+                                    move |this, _: &MouseDownEvent, _, cx| {
+                                        this.open_note_new_tab(&rel);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                let mods = event.modifiers();
+                                this.open_note_click(&rel, mods.control || mods.platform);
                                 cx.notify();
                             })),
                     );
@@ -6133,9 +8699,21 @@ impl AppView {
         }
 
         let mut chips = div().flex().flex_wrap().gap(px(6.));
-        for (tag, count) in self.index.tag_counts().iter() {
+        if self.index.tag_counts().is_empty() {
             chips = chips.child(
                 div()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .text_size(px(13.))
+                    .text_color(c(self.theme().text_faint))
+                    .child("暂无标签（在笔记中写 #标签 后这里会出现）"),
+            );
+        }
+        for (tag, count) in self.index.tag_counts().iter() {
+            let tag_owned = tag.clone();
+            chips = chips.child(
+                div()
+                    .id(SharedString::from(format!("tag-chip-{tag}")))
                     .flex()
                     .items_center()
                     .gap(px(5.))
@@ -6143,6 +8721,7 @@ impl AppView {
                     .py(px(3.))
                     .rounded_full()
                     .bg(rgb(self.theme().accent_deep).opacity(0.16))
+                    .hover(|s| s.bg(rgb(self.theme().accent_deep).opacity(0.30)))
                     .child(
                         div()
                             .text_size(px(12.))
@@ -6154,7 +8733,11 @@ impl AppView {
                             .text_size(px(11.))
                             .text_color(c(self.theme().text_faint))
                             .child(count.to_string()),
-                    ),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.search_for_tag(&tag_owned);
+                        cx.notify();
+                    })),
             );
         }
         if self.right_view == RightView::Tags {
@@ -6235,17 +8818,25 @@ impl AppView {
             .pr(px(6.));
         if self.left_visible {
             left_seg = left_seg.pl(px(ribbon_w.max(traffic_pad) + 4.));
-            let tabs: [(&str, &str, LeftView); 4] = [
-                ("top-left-files", "folder", LeftView::Files),
-                ("top-left-search", "search", LeftView::Search),
-                ("top-left-bookmarks", "bookmark", LeftView::Bookmarks),
-                ("top-left-assets", "paperclip", LeftView::Assets),
+            let tabs: [(&str, &str, LeftView, String); 4] = [
+                ("top-left-files", "folder", LeftView::Files, "文件列表".into()),
+                (
+                    "top-left-search",
+                    "search",
+                    LeftView::Search,
+                    format!("搜索 {}", mod_hint("Shift+F")),
+                ),
+                ("top-left-bookmarks", "bookmark", LeftView::Bookmarks, "书签".into()),
+                ("top-left-assets", "paperclip", LeftView::Assets, "附件".into()),
             ];
-            for (id, name, view) in tabs {
+            for (id, name, view, tip) in tabs {
                 left_seg = left_seg.child(
-                    icon_button(&t, id, name, self.left_view == view).on_click(cx.listener(
+                    icon_button(&t, id, name, self.left_view == view, &tip).on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.left_view = view;
+                            if view == LeftView::Search {
+                                this.set_active_input(ActiveInput::Search);
+                            }
                             cx.notify();
                         },
                     )),
@@ -6256,7 +8847,7 @@ impl AppView {
             left_seg = left_seg.pl(px(traffic_pad + 6.));
         }
         left_seg = left_seg.child(
-            icon_button(&t, "toggle-left", "panel-left", self.left_visible).on_click(
+            icon_button(&t, "toggle-left", "panel-left", self.left_visible, &format!("切换左侧边栏 {}", mod_hint("\\"))).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.left_visible = !this.left_visible;
                     this.persist_workspace();
@@ -6303,16 +8894,16 @@ impl AppView {
             .gap(px(2.))
             .px(px(6.));
         if self.right_visible {
-            let tabs: [(&str, &str, RightView); 5] = [
-                ("top-right-outline", "list", RightView::Outline),
-                ("top-right-links", "link", RightView::Links),
-                ("top-right-tags", "tag", RightView::Tags),
-                ("top-right-ai", "sparkles", RightView::Ai),
-                ("top-right-review", "square-check", RightView::Review),
+            let tabs: [(&str, &str, RightView, &str); 5] = [
+                ("top-right-outline", "list", RightView::Outline, "大纲"),
+                ("top-right-links", "link", RightView::Links, "反向链接"),
+                ("top-right-tags", "tags", RightView::Tags, "标签"),
+                ("top-right-ai", "sparkles", RightView::Ai, "AI 助手"),
+                ("top-right-review", "shield-check", RightView::Review, "审核中心"),
             ];
-            for (id, name, view) in tabs {
+            for (id, name, view, tip) in tabs {
                 right_seg = right_seg.child(
-                    icon_button(&t, id, name, self.right_view == view).on_click(cx.listener(
+                    icon_button(&t, id, name, self.right_view == view, tip).on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.right_view = view;
                             cx.notify();
@@ -6323,7 +8914,7 @@ impl AppView {
             right_seg = right_seg.child(div().flex_1());
         }
         right_seg = right_seg.child(
-            icon_button(&t, "toggle-right", "panel-right", self.right_visible).on_click(
+            icon_button(&t, "toggle-right", "panel-right", self.right_visible, "切换右侧边栏").on_click(
                 cx.listener(|this, _, _, cx| {
                     this.right_visible = !this.right_visible;
                     this.persist_workspace();
@@ -6370,6 +8961,7 @@ impl AppView {
             actions.insert(id.clone(), MenuAction::TabListPick { leaf: leaf_id, idx: i });
             items.push(
                 menu::MenuItem::new(&id, &title)
+                    .icon(if leaf.is_pinned(rel) { "pin" } else { "file" })
                     .checked(i == leaf.active && !leaf.graph),
             );
         }
@@ -6394,15 +8986,15 @@ impl AppView {
         a.insert("settings".into(), MenuAction::MoreSettings);
         let mode = self.mode_of(leaf_id);
         let items = vec![
-            M::new("reading", "阅读模式").checked(mode == EditorMode::Reading),
-            M::new("live", "实时预览").checked(mode == EditorMode::LivePreview),
-            M::new("source", "源码模式").checked(mode == EditorMode::Source),
-            M::new("split-right", "左右分屏").sep(),
-            M::new("split-down", "上下分屏"),
-            M::new("close-split", "关闭当前分屏"),
-            M::new("rename", "重命名笔记…").sep(),
-            M::new("close-tab", "关闭标签页"),
-            M::new("settings", "打开设置").sep(),
+            M::new("reading", "阅读模式").icon("book-open").checked(mode == EditorMode::Reading),
+            M::new("live", "实时预览").icon("pen").checked(mode == EditorMode::LivePreview),
+            M::new("source", "源码模式").icon("terminal").checked(mode == EditorMode::Source),
+            M::new("split-right", "左右分屏").icon("columns").sep(),
+            M::new("split-down", "上下分屏").icon("rows"),
+            M::new("close-split", "关闭当前分屏").icon("x"),
+            M::new("rename", "重命名笔记…").icon("pen-line").sep(),
+            M::new("close-tab", "关闭标签页").icon("x"),
+            M::new("settings", "打开设置").icon("settings").sep(),
         ];
         self.open_menu(x - 220., y + 8., items, a);
     }
@@ -6414,7 +9006,7 @@ impl AppView {
     fn render_menus(&self, win_w: f32, win_h: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         let open = self.context_menu.as_ref()?;
         let t = self.theme();
-        let menu_w = 248.;
+        let menu_w = 264.;
         let menu_h = menu::menu_height(&open.items);
         let (mx, my) = menu::place_menu(open.x, open.y, menu_w, menu_h, win_w, win_h);
 
@@ -6454,7 +9046,6 @@ impl AppView {
                     .px(px(8.))
                     .rounded(px(6.))
                     .when(highlighted && !disabled, |d| d.bg(c(t.bg_hover)))
-                    .when(!disabled, |d| d.cursor_pointer())
                     .child(
                         div()
                             .w(px(16.))
@@ -6465,6 +9056,27 @@ impl AppView {
                             .when(item.checked, |d| {
                                 d.child(icon("check", 14., c(t.text_muted)))
                             }),
+                    )
+                    .child(
+                        div()
+                            .w(px(18.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .children(item.icon.as_ref().map(|name| {
+                                icon(
+                                    name,
+                                    15.,
+                                    c(if disabled {
+                                        t.text_faint
+                                    } else if item.danger {
+                                        0xe5534b
+                                    } else {
+                                        t.text_muted
+                                    }),
+                                )
+                            })),
                     )
                     .child(
                         div()
@@ -6492,6 +9104,13 @@ impl AppView {
                 }
                 if has_sub {
                     row = row.child(icon("chevron-right", 14., c(t.text_faint)));
+                }
+                if disabled {
+                    // Clicking a disabled item does nothing and must
+                    // not close the menu (Obsidian).
+                    row = row.on_click(cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }));
                 }
                 if !disabled {
                     row = row
@@ -6538,10 +9157,7 @@ impl AppView {
             col
         };
 
-        let mut root = div()
-            .id("menu-scrim")
-            .absolute()
-            .inset_0()
+        let mut root = overlay_scrim("menu-scrim")
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
@@ -6557,7 +9173,7 @@ impl AppView {
                 }),
             )
             .child(
-                div()
+                overlay_panel(cx)
                     .absolute()
                     .left(px(mx))
                     .top(px(my))
@@ -6587,14 +9203,14 @@ impl AppView {
                         if i == sub_idx {
                             break;
                         }
-                        item_y += 28.;
+                        item_y += 30.;
                     }
                     let sub_w = 208.;
                     let sub_h = menu::menu_height(&parent.submenu);
                     let (sx, sy) =
                         menu::place_submenu(mx, menu_w, item_y - 6., sub_w, sub_h, win_w, win_h);
                     root = root.child(
-                        div()
+                        overlay_panel(cx)
                             .absolute()
                             .left(px(sx))
                             .top(px(sy))
@@ -6622,16 +9238,21 @@ impl AppView {
         let confirm = self.confirm.as_ref()?;
         let t = self.theme();
         Some(
-            div()
-                .id("confirm-scrim")
-                .absolute()
-                .inset_0()
+            overlay_scrim("confirm-scrim")
                 .flex()
                 .items_center()
                 .justify_center()
                 .bg(rgb(0x000000).opacity(t.scrim))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        // Click outside a confirm = cancel.
+                        this.confirm = None;
+                        cx.notify();
+                    }),
+                )
                 .child(
-                    div()
+                    overlay_panel(cx)
                         .w(px(380.))
                         .p(px(20.))
                         .flex()
@@ -6667,7 +9288,6 @@ impl AppView {
                                         .px(px(14.))
                                         .py(px(6.))
                                         .rounded(px(6.))
-                                        .cursor_pointer()
                                         .bg(c(t.bg_hover))
                                         .text_size(px(13.))
                                         .text_color(c(t.text))
@@ -6683,7 +9303,6 @@ impl AppView {
                                         .px(px(14.))
                                         .py(px(6.))
                                         .rounded(px(6.))
-                                        .cursor_pointer()
                                         .bg(c(0xc93a32))
                                         .text_size(px(13.))
                                         .text_color(c(0xffffff))
@@ -6740,7 +9359,6 @@ impl AppView {
                     .flex()
                     .items_center()
                     .gap(px(5.))
-                    .child(icon("sparkles", 12., c(self.theme().accent)))
                     .child(text),
             );
         }
@@ -6813,7 +9431,6 @@ impl AppView {
             .items_center()
             .px(px(2.))
             .rounded_full()
-            .cursor_pointer()
             .bg(c(if on { t.accent_deep } else { t.bg_active }))
             .hover(|s| s.opacity(0.85))
             .child(
@@ -6850,7 +9467,6 @@ impl AppView {
                     .px(px(14.))
                     .py(px(5.))
                     .rounded(px(6.))
-                    .cursor_pointer()
                     .when(selected, |d| d.bg(c(t.bg_active)))
                     .hover(|s| s.bg(c(t.bg_hover)))
                     .text_size(px(13.))
@@ -6871,8 +9487,11 @@ impl AppView {
                             "mode-reading" => {
                                 this.settings.default_mode = DefaultMode::Reading
                             }
-                            "mode-editing" => {
-                                this.settings.default_mode = DefaultMode::Editing
+                            "mode-live" => {
+                                this.settings.default_mode = DefaultMode::LivePreview
+                            }
+                            "mode-source" => {
+                                this.settings.default_mode = DefaultMode::Source
                             }
                             "link-wiki" => this.settings.link_format = LinkFormat::Wikilink,
                             "link-md" => this.settings.link_format = LinkFormat::Markdown,
@@ -6912,7 +9531,6 @@ impl AppView {
                     .h(px(20.))
                     .flex()
                     .items_center()
-                    .cursor_pointer()
                     .child(
                         div()
                             .relative()
@@ -6984,7 +9602,7 @@ impl AppView {
             .bg(c(t.bg_primary))
             .border_1()
             .border_color(c(if editing { t.accent } else { t.border }))
-            .cursor_pointer()
+            .cursor(CursorStyle::IBeam)
             .text_size(px(13.))
             .text_color(c(if value.is_empty() {
                 t.text_faint
@@ -6999,6 +9617,7 @@ impl AppView {
                 value.to_string()
             })
             .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_active_input(ActiveInput::SettingsField);
                 this.editing_field = Some(field);
                 cx.notify();
             }))
@@ -7082,8 +9701,8 @@ impl AppView {
                     .into_any_element(),
                 ))
                 .child(self.setting_row(
-                    "默认打开模式",
-                    "从文件树或快速切换打开笔记时进入的模式。",
+                    "默认编辑模式",
+                    "新打开的笔记与新分屏进入的模式（已打开的分屏不受影响）。",
                     self.segmented(
                         vec![
                             (
@@ -7092,9 +9711,14 @@ impl AppView {
                                 "mode-reading",
                             ),
                             (
-                                "编辑",
-                                s.default_mode == DefaultMode::Editing,
-                                "mode-editing",
+                                "实时预览",
+                                s.default_mode == DefaultMode::LivePreview,
+                                "mode-live",
+                            ),
+                            (
+                                "源码",
+                                s.default_mode == DefaultMode::Source,
+                                "mode-source",
                             ),
                         ],
                         cx,
@@ -7124,7 +9748,6 @@ impl AppView {
                             .id(SharedString::from(format!("accent-{color:x}")))
                             .size(px(26.))
                             .rounded_full()
-                            .cursor_pointer()
                             .bg(c(color))
                             .when(selected, |d| {
                                 d.border_2().border_color(c(t.text))
@@ -7226,14 +9849,20 @@ impl AppView {
             ),
             SettingsPage::Hotkeys => {
                 let q = self.hotkey_query.to_lowercase();
-                let shortcut = |action: &CommandAction| match action {
-                    CommandAction::OpenQuickSwitcher => "Ctrl/Cmd+O",
-                    CommandAction::ToggleLeftSidebar => "Ctrl/Cmd+\\",
-                    CommandAction::SplitRight => "Ctrl/Cmd+Alt+\\",
-                    CommandAction::SplitDown => "Ctrl/Cmd+Alt+-",
-                    CommandAction::CloseSplit => "Ctrl/Cmd+Alt+W",
-                    CommandAction::OpenSettings => "Ctrl/Cmd+,",
-                    _ => "—",
+                let m = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
+                let shortcut = |action: &CommandAction| -> String {
+                    match action {
+                        CommandAction::OpenQuickSwitcher => format!("{m}O"),
+                        CommandAction::NewNote => format!("{m}N"),
+                        CommandAction::ToggleEditMode => format!("{m}E"),
+                        CommandAction::OpenGraph => format!("{m}G"),
+                        CommandAction::ToggleLeftSidebar => format!("{m}\\"),
+                        CommandAction::SplitRight => format!("{m}Alt+\\"),
+                        CommandAction::SplitDown => format!("{m}Alt+-"),
+                        CommandAction::CloseSplit => format!("{m}Alt+W"),
+                        CommandAction::OpenSettings => format!("{m},"),
+                        _ => "—".to_string(),
+                    }
                 };
                 let mut list = div().flex().flex_col().child(
                     div()
@@ -7246,10 +9875,19 @@ impl AppView {
                         )),
                 );
                 // Command palette itself is a fixed binding.
-                let mut rows: Vec<(String, String)> =
-                    vec![("打开命令面板".into(), "Ctrl/Cmd+P".into())];
+                let mut rows: Vec<(String, String)> = vec![
+                    ("打开命令面板".into(), format!("{m}P")),
+                    ("新建标签页".into(), format!("{m}T")),
+                    ("关闭标签页".into(), format!("{m}W")),
+                    ("切换标签页".into(), format!("{m}Tab / {m}Shift+Tab")),
+                    ("在笔记中查找".into(), format!("{m}F")),
+                    ("全局搜索".into(), format!("{m}Shift+F")),
+                    ("插入链接".into(), format!("{m}K")),
+                    ("切换任务状态".into(), format!("{m}Enter")),
+                    ("重命名笔记".into(), "F2".into()),
+                ];
                 for cmd in &self.registry.commands {
-                    rows.push((cmd.title.clone(), shortcut(&cmd.action).to_string()));
+                    rows.push((cmd.title.clone(), shortcut(&cmd.action)));
                 }
                 for (title, keys) in rows {
                     if !q.is_empty() && !title.to_lowercase().contains(&q) {
@@ -7362,6 +10000,48 @@ impl AppView {
                     "配置目录",
                     "设置与布局保存在 Vault 的 .obnote/ 下（settings.json / workspace.json）。",
                     div().into_any_element(),
+                ))
+                .child(self.setting_row(
+                    "检查更新",
+                    "查询 GitHub Releases 最新版本；ObNote 不自动下载或安装更新。",
+                    self.small_button(
+                        "about-check-update".into(),
+                        if self.update_checking { "检查中…" } else { "检查更新" },
+                        false,
+                        cx,
+                        |this, _| this.start_update_check(),
+                    )
+                    .into_any_element(),
+                ))
+                .when_some(self.update_status.clone(), |body, status| {
+                    body.child(
+                        div()
+                            .py(px(8.))
+                            .text_size(px(13.))
+                            .text_color(c(t.accent))
+                            .child(status),
+                    )
+                })
+                .child(self.setting_row(
+                    "诊断信息",
+                    "复制版本 / 系统 / Vault 笔记数 / 崩溃日志尾部（已脱敏，不含笔记内容与密钥），用于反馈问题。",
+                    self.small_button(
+                        "about-copy-diagnostics".into(),
+                        "复制诊断信息",
+                        false,
+                        cx,
+                        |this, cx| {
+                            let text = release::diagnostics(&this.index.root, this.index.len());
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            this.update_status = Some("诊断信息已复制到剪贴板".into());
+                        },
+                    )
+                    .into_any_element(),
+                ))
+                .child(self.setting_row(
+                    "崩溃日志",
+                    &format!("panic 记录追加到 {}（设置页诊断信息包含其尾部）。", release::crash_log_path().display()),
+                    div().into_any_element(),
                 )),
             ),
         }
@@ -7384,7 +10064,6 @@ impl AppView {
             .items_center()
             .px(px(2.))
             .rounded_full()
-            .cursor_pointer()
             .bg(c(if on { t.accent_deep } else { t.bg_active }))
             .hover(|s| s.opacity(0.85))
             .child(
@@ -7414,7 +10093,6 @@ impl AppView {
             .px(px(12.))
             .py(px(5.))
             .rounded(px(6.))
-            .cursor_pointer()
             .text_size(px(13.))
             .when(primary, |d| d.bg(c(t.accent_deep)).text_color(c(0xffffff)))
             .when(!primary, |d| {
@@ -8014,7 +10692,7 @@ impl AppView {
             );
         }
         let pid_approve = pid.clone();
-        let modal = div()
+        let modal = overlay_panel(cx)
             .id("approval-modal")
             .w(px(460.))
             .flex()
@@ -8113,13 +10791,18 @@ impl AppView {
                     )),
             );
         Some(
-            div()
-                .absolute()
-                .inset_0()
+            overlay_scrim("approval-scrim")
                 .flex()
                 .items_center()
                 .justify_center()
                 .bg(rgb(0x000000).opacity(t.scrim))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        this.approval_pending = None;
+                        cx.notify();
+                    }),
+                )
                 .child(modal)
                 .into_any_element(),
         )
@@ -8142,7 +10825,6 @@ impl AppView {
                 .px(px(12.))
                 .py(px(7.))
                 .rounded(px(6.))
-                .cursor_pointer()
                 .when(selected, |d| d.bg(c(t.bg_active)))
                 .hover(|s| s.bg(c(t.bg_hover)))
                 .child(icon(
@@ -8196,7 +10878,7 @@ impl AppView {
             .child(nav_item("外观", "palette", SettingsPage::Appearance, cx))
             .child(nav_item("快捷键", "keyboard", SettingsPage::Hotkeys, cx))
             .child(nav_item("AI", "sparkles", SettingsPage::Ai, cx))
-            .child(nav_item("MCP", "puzzle", SettingsPage::Mcp, cx))
+            .child(nav_item("MCP", "plug", SettingsPage::Mcp, cx))
             .child(nav_header("插件"))
             .child(nav_item("核心插件", "sliders", SettingsPage::CorePlugins, cx))
             .child(nav_item(
@@ -8230,7 +10912,7 @@ impl AppView {
                             .child(title),
                     )
                     .child(
-                        icon_button(&t, "settings-close", "x", false).on_click(cx.listener(
+                        icon_button(&t, "settings-close", "x", false, "关闭设置 (Esc)").on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.settings_open = false;
                                 this.editing_field = None;
@@ -8251,22 +10933,22 @@ impl AppView {
                     .child(content),
             );
 
-        div()
-            .id("settings-scrim")
-            .absolute()
-            .inset_0()
+        overlay_scrim("settings-scrim")
             .flex()
             .items_center()
             .justify_center()
             .bg(rgb(0x000000).opacity(t.scrim))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.settings_open = false;
-                this.editing_field = None;
-                this.persist_settings();
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.settings_open = false;
+                    this.editing_field = None;
+                    this.persist_settings();
+                    cx.notify();
+                }),
+            )
             .child(
-                div()
+                overlay_panel(cx)
                     .id("settings-modal")
                     .w(px(modal_w))
                     .h(px(modal_h))
@@ -8285,15 +10967,25 @@ impl AppView {
             )
     }
 
-    fn render_palette(&self, cx: &mut Context<Self>) -> Div {
+    fn render_palette(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let items = self.palette_items();
+        if let Some(idx) = self.palette_scroll_to.borrow_mut().take() {
+            self.palette_scroll.scroll_to_item(idx.min(items.len().saturating_sub(1)));
+        }
         let placeholder = match self.palette_mode {
             PaletteMode::Commands => "输入命令…",
             PaletteMode::Notes => "输入笔记名…",
             PaletteMode::Rename => "输入新名称，回车确认…",
             PaletteMode::Merge => "选择合并目标笔记…",
         };
-        let mut list = div().flex().flex_col().py(px(6.));
+        let mut list = div()
+            .id("palette-list")
+            .flex()
+            .flex_col()
+            .py(px(6.))
+            .max_h(px(420.))
+            .overflow_y_scroll()
+            .track_scroll(&self.palette_scroll);
         for (i, (title, hint, pick)) in items.iter().enumerate() {
             let selected = i == self.palette_index;
             let pick = pick.clone();
@@ -8307,13 +10999,16 @@ impl AppView {
                     .px(px(12.))
                     .py(px(8.))
                     .rounded(px(6.))
-                    .cursor_pointer()
                     .when(selected, |d| d.bg(rgb(self.theme().accent_deep).opacity(0.30)))
                     .hover(|s| s.bg(c(self.theme().bg_hover)))
                     .child(icon(
-                        match self.palette_mode {
-                            PaletteMode::Commands => "command",
-                            PaletteMode::Notes | PaletteMode::Rename | PaletteMode::Merge => "file",
+                        match &pick {
+                            PalettePick::CreateNote(_) => "file-plus",
+                            _ => match self.palette_mode {
+                                PaletteMode::Commands => "terminal",
+                                PaletteMode::Notes => "file-search",
+                                PaletteMode::Rename | PaletteMode::Merge => "file",
+                            },
                         },
                         15.,
                         c(if selected { self.theme().accent } else { self.theme().text_faint }),
@@ -8331,12 +11026,43 @@ impl AppView {
                             .text_color(c(self.theme().text_faint))
                             .child(hint.clone()),
                     )
+                    .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
+                        if this.palette_index != i {
+                            this.palette_index = i;
+                            cx.notify();
+                        }
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        // Not close_palette(): a merge pick still needs
+                        // merge_source below.
                         this.palette_open = false;
+                        this.rename_target = None;
                         match pick.clone() {
                             PalettePick::Action(a) => this.run_action(a, cx),
                             PalettePick::Note(rel) => {
                                 this.open_note(&rel);
+                                cx.notify();
+                            }
+                            PalettePick::CreateNote(title) => {
+                                let folder = this
+                                    .settings
+                                    .new_note_folder
+                                    .trim()
+                                    .trim_matches('/')
+                                    .to_string();
+                                let rel = if folder.is_empty() {
+                                    format!("{title}.md")
+                                } else {
+                                    format!("{folder}/{title}.md")
+                                };
+                                match vaultfs::atomic_write(&this.index.root, &rel, b"") {
+                                    Ok(()) => {
+                                        this.record_self_write(&rel, "");
+                                        this.index.upsert_content(&rel, "");
+                                        this.open_note(&rel);
+                                    }
+                                    Err(e) => this.status_msg = e,
+                                }
                                 cx.notify();
                             }
                             PalettePick::MergeTarget(target) => {
@@ -8373,15 +11099,20 @@ impl AppView {
             );
         }
 
-        div()
-            .absolute()
-            .inset_0()
+        overlay_scrim("palette-scrim")
             .flex()
             .justify_center()
             .items_start()
             .bg(rgb(0x000000).opacity(self.theme().scrim))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.close_palette();
+                    cx.notify();
+                }),
+            )
             .child(
-                div()
+                overlay_panel(cx)
                     .mt(px(90.))
                     .w(px(560.))
                     .flex()
@@ -8479,6 +11210,11 @@ impl EntityInputHandler for AppView {
             && self.context_menu.is_none()
             && self.confirm.is_none()
             && !self.graph_open()
+            && !self.search_focused
+            && !self
+                .active_rel()
+                .map(|r| is_empty_tab(&r) || r.starts_with("plugin:"))
+                .unwrap_or(true)
             && self.mode_of(self.focused_leaf) != EditorMode::Reading
     }
 
@@ -9280,8 +12016,22 @@ fn parse_plugin_tab(tab: &str) -> Option<(String, String)> {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.activation_sub.is_none() {
+            self.activation_sub = Some(cx.observe_window_activation(
+                window,
+                |this, window, cx| {
+                    if !window.is_window_active() {
+                        this.close_transient_overlays();
+                        cx.notify();
+                    }
+                },
+            ));
+        }
         if !self.focus.is_focused(window) {
             window.focus(&self.focus, cx);
+        }
+        if self.welcome {
+            return self.render_welcome(cx);
         }
         let win = window.bounds().size;
         let win_w = f32::from(win.width);
@@ -9304,6 +12054,22 @@ impl Render for AppView {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.on_key(event, cx);
             }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    // Click-outside blur: any click that did not just
+                    // focus an input releases the keyboard owner
+                    // (committing inline edits). Modal inputs
+                    // (palette/settings) manage their own layers.
+                    if this.active_input != ActiveInput::None
+                        && this.active_input != ActiveInput::Palette
+                        && this.active_input_at.elapsed() > Duration::from_millis(80)
+                    {
+                        this.clear_active_input();
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 if this.tab_drag.is_some() {
                     let x = f32::from(event.position.x);
@@ -9356,6 +12122,27 @@ impl Render for AppView {
                 d.child(self.render_status_bar())
             })
             .children(self.render_menus(win_w, win_h, cx))
+            .when(self.demo_tooltip, |d| {
+                // OBNOTE_DEMO=tooltip: forced tooltip bubble next to
+                // the ribbon command-palette button (screenshot).
+                let t = self.theme();
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(54.))
+                        .top(px(74.))
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .bg(c(t.modal_bg))
+                        .border_1()
+                        .border_color(c(t.modal_border))
+                        .shadow_md()
+                        .text_size(px(12.))
+                        .text_color(c(t.text))
+                        .child(format!("命令面板 {}", mod_hint("P"))),
+                )
+            })
             .children(self.render_confirm(cx))
             .children(self.render_tab_drag_ghost())
             .when(self.palette_open, |d| d.child(self.render_palette(cx)))
@@ -9451,17 +12238,35 @@ fn main() {
     if args.get(1).map(|a| a.as_str()) == Some("plugin") {
         std::process::exit(market::run_cli(&args));
     }
-    let vault_path = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let local = PathBuf::from("sample-vault");
-            if local.is_dir() {
-                local
-            } else {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("sample-vault")
-            }
-        });
+    release::install_crash_hook();
+    // Vault resolution (P6 first-run launcher):
+    //   obnote <path>     -> open that vault (remembered as recent)
+    //   obnote --welcome  -> launcher
+    //   obnote            -> most recent vault, else the launcher
+    // OBNOTE_DEMO (screenshot states) keeps the old sample-vault
+    // default so demo scripts are unaffected.
+    let arg_path = args.get(1).filter(|a| !a.starts_with("--")).map(PathBuf::from);
+    let demo_mode = std::env::var("OBNOTE_DEMO").unwrap_or_default();
+    let vault_path = if let Some(path) = arg_path {
+        if path.is_dir() {
+            release::remember_vault(&path);
+            path
+        } else {
+            eprintln!("obnote: vault 不存在：{}，打开启动器", path.display());
+            std::env::set_var("OBNOTE_WELCOME", "1");
+            release::sample_vault_path().unwrap_or_else(|| PathBuf::from("."))
+        }
+    } else if args.iter().any(|a| a == "--welcome") || demo_mode == "welcome" {
+        std::env::set_var("OBNOTE_WELCOME", "1");
+        release::sample_vault_path().unwrap_or_else(|| PathBuf::from("."))
+    } else if !demo_mode.is_empty() {
+        release::sample_vault_path().unwrap_or_else(|| PathBuf::from("sample-vault"))
+    } else if let Some(recent) = release::recent_vaults().into_iter().next() {
+        recent
+    } else {
+        std::env::set_var("OBNOTE_WELCOME", "1");
+        release::sample_vault_path().unwrap_or_else(|| PathBuf::from("."))
+    };
     // Path-only scan for instant first paint; full index builds on a
     // background thread inside AppView.
     let index = VaultIndex::scan_paths(&vault_path);
@@ -9514,6 +12319,140 @@ mod tab_slice_tests {
         assert_eq!(find_matches(text, "plugin").len(), 1);
         assert!(find_matches(text, "").is_empty());
         assert!(find_matches(text, "不存在").is_empty());
+    }
+
+    #[test]
+    fn global_shortcut_routing_guards_shift_and_alt() {
+        use GlobalShortcut::*;
+        // Plain bindings.
+        assert_eq!(global_shortcut("p", true, false, false), Some(Palette));
+        assert_eq!(global_shortcut("o", true, false, false), Some(QuickSwitcher));
+        assert_eq!(global_shortcut("n", true, false, false), Some(NewNote));
+        assert_eq!(global_shortcut("w", true, false, false), Some(CloseTab));
+        assert_eq!(global_shortcut("t", true, false, false), Some(NewTab));
+        assert_eq!(global_shortcut("g", true, false, false), Some(Graph));
+        assert_eq!(global_shortcut("e", true, false, false), Some(ToggleEdit));
+        assert_eq!(global_shortcut("k", true, false, false), Some(InsertLink));
+        assert_eq!(global_shortcut("f", true, false, false), Some(Find));
+        assert_eq!(global_shortcut("tab", true, false, false), Some(CycleTab(1)));
+        // Shift variants route distinctly or not at all.
+        assert_eq!(global_shortcut("f", true, true, false), Some(GlobalSearch));
+        assert_eq!(global_shortcut("tab", true, true, false), Some(CycleTab(-1)));
+        assert_eq!(global_shortcut("p", true, true, false), None);
+        assert_eq!(global_shortcut("o", true, true, false), None);
+        assert_eq!(global_shortcut(",", true, true, false), None);
+        assert_eq!(global_shortcut("n", true, true, false), None);
+        // Alt splits; alt+shift and plain keys never trigger.
+        assert_eq!(global_shortcut("\\", true, false, true), Some(SplitRight));
+        assert_eq!(global_shortcut("w", true, false, true), Some(CloseSplit));
+        assert_eq!(global_shortcut("w", true, true, true), None);
+        assert_eq!(global_shortcut("p", false, false, false), None);
+        assert_eq!(global_shortcut("tab", false, false, false), None);
+        // History navigation wins over editor word movement.
+        assert_eq!(
+            global_shortcut("left", true, false, true),
+            Some(HistoryBack)
+        );
+        assert_eq!(
+            global_shortcut("right", true, false, true),
+            Some(HistoryForward)
+        );
+        assert_eq!(global_shortcut("left", true, false, false), None);
+        assert_eq!(global_shortcut("left", true, true, true), None);
+        assert_eq!(global_shortcut("left", false, false, true), None);
+    }
+
+    #[test]
+    fn fuzzy_score_matches_subsequence_and_ranks() {
+        assert!(fuzzy_score("", "任意标题").is_some());
+        assert!(fuzzy_score("笔记", "我的笔记").is_some());
+        assert!(fuzzy_score("xyz", "我的笔记").is_none());
+        // Contiguous + word-start beats scattered.
+        let tight = fuzzy_score("abc", "abc 笔记").unwrap();
+        let loose = fuzzy_score("abc", "a 笔记 b 笔记 c").unwrap();
+        assert!(tight > loose, "{tight} vs {loose}");
+        // Case-insensitive.
+        assert!(fuzzy_score("ABC", "abc").is_some());
+    }
+
+    #[test]
+    fn percent_decode_handles_utf8_and_bad_input() {
+        assert_eq!(percent_decode("a%20b"), "a b");
+        assert_eq!(percent_decode("%E7%AC%94%E8%AE%B0"), "笔记");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz"), "%zz");
+    }
+
+    #[test]
+    fn focus_model_and_tooltip_coverage() {
+        // Structural guard: one keyboard owner (ActiveInput), root
+        // click-outside blur, every icon_button carries a tooltip.
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"),
+        )
+        .unwrap();
+        for needle in [
+            "enum ActiveInput",
+            "fn set_active_input",
+            "fn clear_active_input",
+            "Click-outside blur",
+            "Duration::from_millis(500)",
+            "item.tooltip",
+        ] {
+            assert!(src.contains(needle), "missing {needle}");
+        }
+        // Menu items carry icons in tab/tree/editor menus.
+        for needle in [".icon(\"pin\")", ".icon(\"trash\")", ".icon(\"scissors\")"] {
+            assert!(src.contains(needle), "missing menu icon {needle}");
+        }
+    }
+
+    #[test]
+    fn overlay_scrims_and_panels_occlude() {
+        // Click-dispatch regression guard (GPUI test harness needs
+        // the test-support feature; this pins the structural fix):
+        // every overlay render fn must occlude its scrim and panel
+        // so mouse_down cannot reach the underlay / close handler
+        // before on_click fires on mouse_up.
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"),
+        )
+        .unwrap();
+        for (func, min_occludes) in [
+            ("fn render_menus", 3),       // scrim + menu + submenu
+            ("fn render_confirm", 2),     // scrim + panel
+            ("fn render_palette", 2),     // scrim + panel
+            ("fn render_settings", 2),    // scrim + modal
+            ("fn render_approval_modal", 2),
+        ] {
+            let start = src.find(func).unwrap_or_else(|| panic!("{func} missing"));
+            let body = &src[start..(start + 12000).min(src.len())];
+            let count = body.matches("overlay_scrim(").count()
+                + body.matches("overlay_panel(").count()
+                + body.matches(".occlude()").count();
+            assert!(
+                count >= min_occludes,
+                "{func} has {count} occlude() calls, want >= {min_occludes}"
+            );
+        }
+        for file in ["src/market_ui.rs", "src/data_ui.rs"] {
+            let src = std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),
+            )
+            .unwrap();
+            assert!(
+                src.matches("overlay_scrim(").count()
+                    + src.matches("overlay_panel(").count()
+                    >= 2,
+                "{file} overlays must use the overlay helper (scrim + panel)"
+            );
+        }
+        // Scrim click-outside handlers exist for palette/menu/confirm.
+        for id in ["menu-scrim", "palette-scrim", "confirm-scrim"] {
+            assert!(src.contains(id), "missing {id}");
+        }
+        assert!(src.contains("observe_window_activation"));
+        assert!(src.contains("close_transient_overlays"));
     }
 
     #[test]

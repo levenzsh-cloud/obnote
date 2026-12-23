@@ -72,6 +72,20 @@ impl PropType {
         }
     }
 
+    pub fn icon_name(&self) -> &'static str {
+        match self {
+            PropType::Text => "type",
+            PropType::Number => "sigma",
+            PropType::Checkbox => "square-check",
+            PropType::Date => "calendar-days",
+            PropType::Datetime => "calendar-clock",
+            PropType::Tags => "tags",
+            PropType::Aliases => "link",
+            PropType::List => "list",
+            PropType::Link => "link",
+        }
+    }
+
     pub fn label_cn(&self) -> &'static str {
         match self {
             PropType::Text => "文本",

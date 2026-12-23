@@ -204,7 +204,6 @@ fn render_node(
                     .px(px(12.))
                     .py(px(5.))
                     .rounded(px(6.))
-                    .cursor_pointer()
                     .text_size(px(13.))
                     .when(primary, |d| {
                         d.bg(c(t.accent_deep)).text_color(c(0xffffff))
@@ -245,7 +244,6 @@ fn render_node(
                         .w(px(36.))
                         .h(px(20.))
                         .rounded_full()
-                        .cursor_pointer()
                         .flex()
                         .items_center()
                         .px(px(2.))
@@ -366,7 +364,6 @@ fn render_node(
                         .px(px(10.))
                         .py(px(4.))
                         .rounded(px(6.))
-                        .cursor_pointer()
                         .text_size(px(12.))
                         .when(selected, |d| {
                             d.bg(c(t.accent_deep)).text_color(c(0xffffff))
@@ -428,7 +425,7 @@ fn render_node(
                                 .py(px(5.))
                                 .rounded(px(6.))
                                 .when(clickable, |d| {
-                                    d.cursor_pointer().hover(|st| st.bg(c(t.bg_hover)))
+                                    d.hover(|st| st.bg(c(t.bg_hover)))
                                 })
                                 .child(
                                     div()

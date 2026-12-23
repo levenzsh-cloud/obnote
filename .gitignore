@@ -3,3 +3,6 @@
 .DS_Store
 sample-vault/.obnote/
 examples/plugins/*/main.wasm
+
+# P6 packaging output (icons, bundles, installers)
+/build/

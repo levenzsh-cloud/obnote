@@ -15,6 +15,11 @@ pub struct TreeNode {
 pub struct Heading {
     pub level: usize,
     pub text: String,
+    /// Byte offset of the heading line in the full content
+    /// (frontmatter included) — outline click jumps here.
+    pub offset: usize,
+    /// 0-based line number in the full content.
+    pub line: usize,
 }
 
 /// Split off YAML frontmatter (`---` fences at the top). Returns
@@ -38,9 +43,14 @@ pub fn split_frontmatter(content: &str) -> (Vec<(String, String)>, &str) {
 
 pub fn extract_headings(content: &str) -> Vec<Heading> {
     let (_, body) = split_frontmatter(content);
+    let body_offset = content.len() - body.len();
+    let first_line = content[..body_offset].matches('\n').count();
     let mut in_code = false;
     let mut out = Vec::new();
-    for line in body.lines() {
+    let mut pos = 0usize;
+    for (i, line) in body.lines().enumerate() {
+        let line_offset = body_offset + pos;
+        pos += line.len() + 1;
         if line.trim_start().starts_with("```") {
             in_code = !in_code;
             continue;
@@ -54,6 +64,8 @@ pub fn extract_headings(content: &str) -> Vec<Heading> {
             out.push(Heading {
                 level,
                 text: trimmed[level..].trim().to_string(),
+                offset: line_offset,
+                line: first_line + i,
             });
         }
     }
@@ -137,6 +149,10 @@ mod tests {
         let headings = extract_headings(md);
         assert_eq!(headings.len(), 2);
         assert_eq!(headings[0].text, "标题");
+        assert_eq!(&md[headings[0].offset..headings[0].offset + 2], "# ");
+        assert_eq!(headings[0].line, 4);
+        assert_eq!(headings[1].text, "小节");
+        assert!(headings[1].offset > headings[0].offset);
         let tags = extract_tags(md);
         assert!(tags.contains(&"入门".to_string()));
         assert!(tags.contains(&"工作流".to_string()));

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=ObNote
+GenericName=Notes
+Comment=Local-first, AI-native notes and data workspace
+Exec=obnote %F
+Icon=obnote
+Terminal=false
+Categories=Office;TextEditor;Utility;
+MimeType=text/markdown;text/plain;
+Keywords=notes;markdown;vault;knowledge;
+StartupWMClass=obnote

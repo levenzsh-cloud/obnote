@@ -126,7 +126,6 @@ fn small_button(
         .px(px(10.))
         .py(px(4.))
         .rounded(px(6.))
-        .cursor_pointer()
         .border_1()
         .border_color(c(if primary { t.accent_deep } else { t.border }))
         .when(primary, |d| d.bg(c(t.accent_deep)))
@@ -805,7 +804,6 @@ impl AppView {
             .items_center()
             .px(px(2.))
             .rounded_full()
-            .cursor_pointer()
             .bg(c(if on { t.accent_deep } else { t.bg_active }))
             .hover(|s| s.opacity(0.85))
             .child(
@@ -865,7 +863,7 @@ impl AppView {
                             .child(format!("审核中心（{} 待审核）", pending.len())),
                     )
                     .child(
-                        icon_button(&t, "review-refresh", "arrow-up-down", false).on_click(
+                        icon_button(&t, "review-refresh", "refresh-cw", false, "刷新").on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.refresh_review();
                                 cx.notify();
@@ -1180,7 +1178,7 @@ impl AppView {
                         }),
                 )
                 .child(
-                    icon_button(&t, "gen-close", "x", false).on_click(cx.listener(
+                    icon_button(&t, "gen-close", "x", false, "关闭 (Esc)").on_click(cx.listener(
                         |this, _, _, cx| {
                             this.mcp.generate_open = false;
                             cx.notify();

@@ -10,6 +10,9 @@ pub struct MenuItem {
     pub id: String,
     pub label: String,
     pub shortcut: Option<String>,
+    /// Lucide-style icon name rendered in the icon column (Obsidian
+    /// menus carry an icon per item); None keeps the column empty.
+    pub icon: Option<String>,
     pub checked: bool,
     pub disabled: bool,
     pub danger: bool,
@@ -23,12 +26,17 @@ impl MenuItem {
             id: id.to_string(),
             label: label.to_string(),
             shortcut: None,
+            icon: None,
             checked: false,
             disabled: false,
             danger: false,
             separator_before: false,
             submenu: Vec::new(),
         }
+    }
+    pub fn icon(mut self, name: &str) -> Self {
+        self.icon = Some(name.to_string());
+        self
     }
     pub fn shortcut(mut self, s: &str) -> Self {
         self.shortcut = Some(s.to_string());

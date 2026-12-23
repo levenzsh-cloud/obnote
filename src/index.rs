@@ -483,6 +483,74 @@ impl VaultIndex {
         report
     }
 
+    /// Rename a folder prefix in the index (entries, dirs,
+    /// attachments, bases). Returns (old, new) note rel pairs so the
+    /// UI can retarget tabs/editors/history.
+    pub fn rename_prefix(&mut self, old: &str, new: &str) -> Vec<(String, String)> {
+        let prefix = format!("{old}/");
+        let remap = |rel: &str| -> Option<String> {
+            if rel == old {
+                Some(new.to_string())
+            } else {
+                rel.strip_prefix(&prefix).map(|rest| format!("{new}/{rest}"))
+            }
+        };
+        let mut pairs = Vec::new();
+        let keys: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(mut entry) = self.entries.remove(&key) {
+                let new_rel = remap(&key).unwrap();
+                entry.rel_path = new_rel.clone();
+                pairs.push((key, new_rel.clone()));
+                self.entries.insert(new_rel, entry);
+            }
+        }
+        self.dirs = self
+            .dirs
+            .iter()
+            .map(|d| remap(d).unwrap_or_else(|| d.clone()))
+            .collect();
+        for att in self.attachments.iter_mut() {
+            if let Some(n) = remap(&att.rel_path) {
+                att.rel_path = n;
+            }
+        }
+        self.bases = self
+            .bases
+            .iter()
+            .map(|b| remap(b).unwrap_or_else(|| b.clone()))
+            .collect();
+        self.rebuild_tree();
+        self.rebuild_derived();
+        pairs
+    }
+
+    /// Drop everything under a folder prefix (folder moved to
+    /// .trash). Returns removed note rels.
+    pub fn remove_prefix(&mut self, old: &str) -> Vec<String> {
+        let prefix = format!("{old}/");
+        let removed: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for rel in &removed {
+            self.entries.remove(rel);
+        }
+        self.dirs.retain(|d| d != old && !d.starts_with(&prefix));
+        self.attachments.retain(|a| !a.rel_path.starts_with(&prefix));
+        self.bases.retain(|b| !b.starts_with(&prefix));
+        self.rebuild_tree();
+        self.rebuild_derived();
+        removed
+    }
+
     /// Register a folder created in-app (file tree shows empty folders).
     pub fn add_dir(&mut self, rel: &str) {
         if self.dirs.insert(rel.to_string()) {
@@ -623,9 +691,21 @@ impl VaultIndex {
             return Vec::new();
         }
         let mut hits = Vec::new();
+        // `#tag` queries filter by tag (exact or sub-tag), Obsidian-style.
+        let tag_query = q
+            .strip_prefix('#')
+            .filter(|t| !t.is_empty() && !t.contains(char::is_whitespace))
+            .map(|t| t.to_string());
         for entry in self.entries.values() {
+            let tag_hit = tag_query.as_ref().map(|t| {
+                entry
+                    .tags
+                    .iter()
+                    .any(|tag| tag.to_lowercase() == *t || tag.to_lowercase().starts_with(&format!("{t}/")))
+            }).unwrap_or(false);
             let title_hit = entry.title.to_lowercase().contains(&q)
-                || entry.rel_path.to_lowercase().contains(&q);
+                || entry.rel_path.to_lowercase().contains(&q)
+                || tag_hit;
             let (count, snippet) = match &entry.content {
                 Some(content) => {
                     if q.is_ascii() {

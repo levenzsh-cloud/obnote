@@ -1,13 +1,33 @@
-# obnote
+# ObNote
 
-纯 Rust + GPUI 的桌面笔记应用，界面框架与布局对齐 Obsidian（Ribbon / 双侧边栏 /
+纯 Rust + GPUI 的桌面笔记应用，界面框架与交互对齐 Obsidian（Ribbon / 双侧边栏 /
 标签页工作区 / 状态栏 / 命令面板），数据是普通 Markdown 文件，Vault 就是一个文件夹。
+在此之上是它自己的方向：**AI 原生 + 可完善的插件系统 + 数据库/本地资料管理**。
 
-当前为 **P2 切片**（数据层：Properties / 数据库视图 / 附件 / CSV 导入）+ P1 插件平台 v1 + P0 地基：真编辑器（光标/选区/撤销/剪贴板/列表续行）+ 中文 IME
-+ 常驻内存索引与文件监听对账（外部改动自动同步、冲突横幅、重命名更新双链）
-（EntityInputHandler 组字下划线）+ Live Preview 起步（非光标行隐藏标记），
-以及分屏工作区、侧边栏拖拽改宽、Obsidian 式设置页与统一顶栏（32px，
-macOS 透明标题栏红绿灯嵌顶栏）。
+## 功能总览
+
+- **编辑器**：真编辑器内核（光标/选区/撤销/剪贴板/列表续行/自动保存）、中文 IME、
+  阅读 / Live Preview / 源码三模式、分屏工作区、Tab 拖拽与全套右键菜单
+- **索引与同步**：常驻内存索引、文件监听对账（外部改动自动同步、冲突横幅、
+  重命名更新双链）、全文搜索/反链/标签/图谱
+- **数据层**：typed Properties（保守 YAML）、Bases 式 `.base` 数据库视图
+  （表格/看板/公式）、附件管理、CSV 导入
+- **插件系统**：WASM 沙箱插件（wasmtime、能力权限审批、受限模式）+
+  声明式插件（动作 DSL）+ 声明式 Schema UI；插件市场与 Ed25519 签名信任模型
+- **AI 原生**：AI 侧边栏 Ask/Edit/Agent（带引用 RAG、ChangeSet diff 审核）、
+  行内 AI、AI 生成插件/数据库视图；OpenAI 兼容 Provider + Ollama + Mock
+- **MCP 双向**：MCP Server（typed intents，写操作待审核）+ MCP Client
+  （外部工具进 Agent，逐次确认）
+- **主题**：token 主题包（深/浅/暖纸/墨绿/极简蓝）、Snippets、
+  Obsidian theme.css 变量子集导入
+
+## 下载与构建
+
+尚未正式发布（0.1.0 开发中，license 与首发平台待定，见
+[docs/release.md](docs/release.md)）。三端打包脚本已备好：
+macOS `scripts/package-macos.sh --dmg`、Windows
+`scripts/package-windows.ps1`、Linux `scripts/package-linux.sh --deb`。
+从源码运行见下节。变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 技术栈
 
@@ -26,25 +46,36 @@ macOS 透明标题栏红绿灯嵌顶栏）。
 #    （Debian/Ubuntu: sudo apt install libxkbcommon-x11-dev libwayland-dev libfontconfig-dev）
 git clone https://github.com/levenzsh-cloud/obnote.git
 cd obnote
-cargo run              # 默认打开 ./sample-vault
+cargo run              # 打开最近 Vault；首次运行进启动器（新建/打开/示例）
 cargo run -- /path/to/your/vault   # 打开自己的 Vault
+cargo run -- --welcome             # 强制打开启动器
 cargo test             # 单元测试（Vault 扫描 / Markdown 解析 / 插件注册表）
 ```
 
 更新后重新运行：`git pull && cargo run`（依赖变化时 Cargo 会自动重编）。
 
-快捷键：`Ctrl/Cmd+P` 命令面板，`Ctrl/Cmd+O` 快速切换，`Ctrl/Cmd+\` 切换左侧栏，
-`Ctrl/Cmd+,` 打开设置，`Ctrl/Cmd+Alt+\` 向右分屏，`Ctrl/Cmd+Alt+-` 向下分屏，
-`Ctrl/Cmd+Alt+W` 关闭当前分屏，`Esc` 关闭浮层/回阅读模式。
+快捷键（macOS 用 Cmd，Windows/Linux 用 Ctrl）：`Ctrl/Cmd+P` 命令面板（toggle），
+`Ctrl/Cmd+O` 快速切换（toggle），`Ctrl/Cmd+N` 新建笔记，`Ctrl/Cmd+T` 新建标签页，
+`Ctrl/Cmd+W` 关闭标签页，`Ctrl/Cmd+Tab`/`Ctrl/Cmd+Shift+Tab` 切换标签页，
+`Ctrl/Cmd+E` 切换阅读/编辑，`Ctrl/Cmd+G` 图谱，`Ctrl/Cmd+F` 文内查找，
+`Ctrl/Cmd+Shift+F` 全局搜索，`Ctrl/Cmd+K` 插入链接，`Ctrl/Cmd+Enter` 切换任务状态，
+`F2` 重命名，`Ctrl/Cmd+\` 切换左侧栏，`Ctrl/Cmd+,` 打开设置，
+`Ctrl/Cmd+Alt+\` 向右分屏，`Ctrl/Cmd+Alt+-` 向下分屏，
+`Ctrl/Cmd+Alt+W` 关闭当前分屏，`Ctrl/Cmd+Alt+←/→` 历史后退/前进，
+`Esc` 关闭最上层浮层（不退出编辑模式）。单击文件复用当前未锁定标签页，
+`Ctrl/Cmd+单击`/中键新标签页打开，已打开则聚焦已有标签页；阅读/LP 中
+链接单击跟随、`Ctrl/Cmd+单击`新标签页，任务复选框可直接勾选写回。
+默认编辑模式为实时预览（设置 → 编辑器 → 默认编辑模式可改阅读/实时预览/源码；
+旧版落盘的默认阅读会在升级后一次性迁移为实时预览，之后显式选择不再被覆盖）。
 编辑器：方向键/视觉行上下、Home/End、PageUp/Down、`Ctrl/Cmd+←/→` 按词跳、
 Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重做、
 `Ctrl/Cmd+B/I` 粗斜体包裹、`Ctrl/Cmd+C/X/V` 剪贴板、Tab/Shift+Tab 缩进、
 回车续列表/任务/引用；停打 800ms 自动保存（`Ctrl/Cmd+S` 立即保存）。
-视图头图标切换阅读/实时预览，「…」菜单可切源码模式。
+视图头图标显示目标模式（阅读时显示笔、编辑时显示书），「…」/Tab 菜单可切阅读/实时预览/源码。
 
 配置保存在 Vault 的 `.obnote/` 目录：`settings.json`（设置）与
 `workspace.json`（侧边栏宽度/可见性、分屏树与焦点），重启自动恢复。
-截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow|topbar-open-light|topbar-closed-light|topbar-open-dark|topbar-split|editor-source|editor-livepreview|editor-ime|index-search|plugin-settings|plugin-approval|plugin-view|tab-light|tab-menu|tab-drag|p2-properties|p2-base-table|p2-base-board|p2-assets|p3-ai-ask|p3-ai-edit|p3-ai-settings`（plugin-* 需配合 `OBNOTE_CONFIG_DIR` 指向隔离目录）
+截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow|topbar-open-light|topbar-closed-light|topbar-open-dark|topbar-split|editor-source|editor-livepreview|editor-ime|index-search|plugin-settings|plugin-approval|plugin-view|tab-light|tab-menu|tab-drag|p2-properties|p2-base-table|p2-base-board|p2-assets|p3-ai-ask|p3-ai-edit|p3-ai-settings|tooltip`（plugin-* 需配合 `OBNOTE_CONFIG_DIR` 指向隔离目录）
 以对应界面状态启动。
 
 ## 已实现
@@ -109,7 +140,7 @@ Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重
 - **供应链纪律**：直接依赖全部 `=` 钉版，`deny.toml`（cargo-deny 许可证白名单
   + 未知 registry/git deny）
 - **设置页**：Obsidian 式弹窗（左导航分组 + 右内容滚动），编辑器（正文字号/
-  可读行宽/行宽/默认模式/属性区）、外观（深/浅主题、强调色、界面字号、
+  可读行宽/行宽/默认编辑模式（阅读/实时预览/源码）/属性区）、外观（深/浅主题、强调色、界面字号、
   Ribbon/状态栏开关）、文件与链接（新建位置/附件文件夹/链接格式）、
   快捷键（可搜索的只读列表）、核心插件开关（关掉示例插件后 Ribbon/命令/
   状态栏项真实消失）、第三方插件空状态、关于；全部即时生效并落盘
@@ -168,7 +199,7 @@ sample-vault/    示例笔记库
 
 - 激活 Tab 与编辑区连通：编辑区底色、顶部圆角、左右细边框，**底部无边框线**，顶栏底边框在激活 Tab 处断开（深/浅主题一致）；非激活 Tab 以 faint 竖线分隔，关闭 × 仅激活/hover 显示，Tab 宽随数量压缩（44–200px）溢出靠 chevron 列表；分屏各 Leaf 同规则，非焦点 Leaf 激活 Tab 弱化但仍连通。
 - 通用右键菜单组件 `src/menu.rs`：圆角深阴影、分隔线、hover、子菜单、危险项红色、快捷键提示、点外/Esc 关闭、边缘翻转、键盘上下/左右/回车。Tab / 文件树 / 编辑器 / 视图头「…」/ chevron 列表共用。
-- Tab 右键菜单全项：关闭/关闭其他/关闭右侧/全部关闭（锁定 Tab 保留）、锁定（pin，不被新打开替换）、关联标签页（与另一 Leaf 联动跟随打开）、阅读/源码打勾切换、在笔记中查找（Ctrl/Cmd+F，计数+上下跳转+高亮；阅读模式自动切 Live Preview；查找框暂不支持中文 IME 组词）、左右/上下分屏（当前 Tab 移入新分屏）、重命名、收藏（`.obnote/bookmarks.json`，左栏书签视图）、将该文件合并到…（二次确认，源文件移入 Vault `.trash`）、增加笔记属性、复制路径子菜单（相对/绝对/Wikilink）、在文件列表中显示当前文件、打开当前笔记的…子菜单（反链/大纲/标签）、使用默认应用打开、在访达/文件管理器中显示、删除文件（二次确认，移入 Vault `.trash`，不进系统回收站）。禁用标注：移动至新窗口、导出为 PDF、打开版本历史。
+- Tab 右键菜单全项：关闭/关闭其他/关闭右侧/全部关闭（锁定 Tab 保留）、锁定（pin，不被新打开替换）、关联标签页（与另一 Leaf 联动跟随打开）、阅读/实时预览/源码三态打勾切换、在笔记中查找（Ctrl/Cmd+F，计数+上下跳转+高亮；阅读模式自动切 Live Preview；查找框暂不支持中文 IME 组词）、左右/上下分屏（当前 Tab 移入新分屏）、重命名、收藏（`.obnote/bookmarks.json`，左栏书签视图）、将该文件合并到…（二次确认，源文件移入 Vault `.trash`）、增加笔记属性、复制路径子菜单（相对/绝对/Wikilink）、在文件列表中显示当前文件、打开当前笔记的…子菜单（反链/大纲/标签）、使用默认应用打开、在访达/文件管理器中显示、删除文件（二次确认，移入 Vault `.trash`，不进系统回收站）。禁用标注：移动至新窗口、导出为 PDF、打开版本历史。
 - Tab 拖拽：同 Leaf 排序、跨 Leaf 移动、拖到 Leaf 边缘四分之一区域分屏打开（紫色落点高亮+跟随影子，Tab 栏内显示插入线）；中键关闭 Tab；双击 Tab 栏空白新建笔记。
 - 文件树右键：打开/新标签页/左右/上下分屏打开/重命名/复制路径/删除，文件夹上新建笔记/文件夹。编辑器右键：剪切/复制/粘贴/全选/粗体/斜体/插入链接。
 

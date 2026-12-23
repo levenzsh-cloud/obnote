@@ -56,6 +56,27 @@ impl Leaf {
         self.graph = false;
     }
 
+    /// Close tab `index`, keeping the active tab identity stable:
+    /// closing a tab before the active one shifts `active` down,
+    /// closing the active tab activates its right neighbour (or the
+    /// new last tab). Closing the only tab leaves an empty leaf
+    /// (Obsidian empty state). Returns the removed rel, if any.
+    pub fn close_tab(&mut self, index: usize) -> Option<String> {
+        if index >= self.tabs.len() {
+            return None;
+        }
+        let removed = self.tabs.remove(index);
+        self.pinned.retain(|t| t != &removed);
+        if self.tabs.is_empty() {
+            self.active = 0;
+        } else if index < self.active {
+            self.active -= 1;
+        } else if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+        Some(removed)
+    }
+
     pub fn is_pinned(&self, rel: &str) -> bool {
         self.pinned.iter().any(|p| p == rel)
     }
@@ -146,6 +167,120 @@ impl Leaf {
         self.tabs.insert(to, tab);
         self.fix_active(active_rel);
         true
+    }
+}
+
+/// How a note opens (Obsidian): plain click reuses the current tab,
+/// Ctrl/Cmd+click / middle-click opens a new tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenMode {
+    Current,
+    NewTab,
+}
+
+/// What opening `rel` in one leaf should do (pure policy, unit-tested).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenOutcome {
+    /// Already a tab here: just activate it.
+    Focus(usize),
+    /// Replace the active tab in place (unpinned current tab).
+    Replace(usize),
+    /// Append a fresh tab (pinned active, new-tab mode, empty leaf).
+    Append,
+}
+
+pub fn open_policy(leaf: &Leaf, rel: &str, mode: OpenMode) -> OpenOutcome {
+    if let Some(pos) = leaf.tabs.iter().position(|t| t == rel) {
+        return OpenOutcome::Focus(pos);
+    }
+    match mode {
+        OpenMode::NewTab => OpenOutcome::Append,
+        OpenMode::Current => match leaf.active_tab() {
+            Some(active) if !leaf.is_pinned(active) => OpenOutcome::Replace(leaf.active),
+            _ => OpenOutcome::Append,
+        },
+    }
+}
+
+impl Leaf {
+    /// Apply `open_policy`. Returns the previous active rel when it
+    /// changed (for history recording).
+    pub fn open_with(&mut self, rel: &str, mode: OpenMode) -> Option<String> {
+        let prev = self.active_tab().map(|s| s.to_string());
+        match open_policy(self, rel, mode) {
+            OpenOutcome::Focus(pos) => self.active = pos,
+            OpenOutcome::Replace(pos) => {
+                let old = std::mem::replace(&mut self.tabs[pos], rel.to_string());
+                self.pinned.retain(|t| t != &old);
+                self.active = pos;
+            }
+            OpenOutcome::Append => {
+                self.tabs.push(rel.to_string());
+                self.active = self.tabs.len() - 1;
+            }
+        }
+        self.graph = false;
+        prev.filter(|p| p != rel)
+    }
+}
+
+/// Per-leaf navigation history (Obsidian back/forward). `back` /
+/// `forward` hold rel paths, most recent last.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NavHistory {
+    pub back: Vec<String>,
+    pub forward: Vec<String>,
+}
+
+impl NavHistory {
+    /// Record a fresh navigation from `from` to `to`: pushes `from`
+    /// on the back stack and clears forward (browser semantics).
+    pub fn record(&mut self, from: &str, to: &str) {
+        if from == to || from.is_empty() {
+            return;
+        }
+        if self.back.last().map(|s| s.as_str()) != Some(from) {
+            self.back.push(from.to_string());
+        }
+        if self.back.len() > 100 {
+            self.back.remove(0);
+        }
+        self.forward.clear();
+    }
+    pub fn can_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+    pub fn can_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+    /// Pop the back target; `current` moves onto the forward stack.
+    pub fn go_back(&mut self, current: &str) -> Option<String> {
+        let target = self.back.pop()?;
+        if !current.is_empty() && current != target {
+            self.forward.push(current.to_string());
+        }
+        Some(target)
+    }
+    pub fn go_forward(&mut self, current: &str) -> Option<String> {
+        let target = self.forward.pop()?;
+        if !current.is_empty() && current != target {
+            self.back.push(current.to_string());
+        }
+        Some(target)
+    }
+    /// Rename/delete maintenance.
+    pub fn rename(&mut self, old: &str, new: &str) {
+        for stack in [&mut self.back, &mut self.forward] {
+            for entry in stack.iter_mut() {
+                if entry == old {
+                    *entry = new.to_string();
+                }
+            }
+        }
+    }
+    pub fn remove(&mut self, rel: &str) {
+        self.back.retain(|r| r != rel);
+        self.forward.retain(|r| r != rel);
     }
 }
 
@@ -454,6 +589,33 @@ mod tests {
     }
 
     #[test]
+    fn close_tab_keeps_active_identity_and_allows_empty() {
+        // Closing before active: same note stays active.
+        let mut leaf = Leaf::new(1, vec!["a.md".into(), "b.md".into(), "c.md".into()]);
+        leaf.active = 2;
+        assert_eq!(leaf.close_tab(0).as_deref(), Some("a.md"));
+        assert_eq!(leaf.active_tab(), Some("c.md"));
+        // Closing active middle: right neighbour activates.
+        let mut leaf = Leaf::new(1, vec!["a.md".into(), "b.md".into(), "c.md".into()]);
+        leaf.active = 1;
+        leaf.close_tab(1);
+        assert_eq!(leaf.active_tab(), Some("c.md"));
+        // Closing active last: new last activates, no out-of-range.
+        let mut leaf = Leaf::new(1, vec!["a.md".into(), "b.md".into()]);
+        leaf.active = 1;
+        leaf.close_tab(1);
+        assert_eq!(leaf.active_tab(), Some("a.md"));
+        // Closing the only tab: empty leaf, active clamped.
+        let mut leaf = Leaf::new(1, vec!["a.md".into()]);
+        leaf.toggle_pin("a.md");
+        assert_eq!(leaf.close_tab(0).as_deref(), Some("a.md"));
+        assert!(leaf.tabs.is_empty() && leaf.pinned.is_empty());
+        assert_eq!(leaf.active, 0);
+        assert_eq!(leaf.active_tab(), None);
+        assert_eq!(leaf.close_tab(0), None);
+    }
+
+    #[test]
     fn split_leaf_side_before_puts_new_leaf_first() {
         let mut tree = root();
         let mut next = 2;
@@ -462,5 +624,60 @@ mod tests {
             .unwrap();
         assert_eq!(tree.first_leaf_id(), new_id);
         assert_eq!(tree.leaf(new_id).unwrap().active_tab(), Some("b.md"));
+    }
+    #[test]
+    fn open_policy_replaces_unpinned_focuses_existing() {
+        let mut leaf = Leaf::new(1, vec!["a.md".into(), "b.md".into()]);
+        leaf.active = 0;
+        // Plain click replaces the current (unpinned) tab.
+        assert_eq!(open_policy(&leaf, "c.md", OpenMode::Current), OpenOutcome::Replace(0));
+        assert_eq!(leaf.open_with("c.md", OpenMode::Current).as_deref(), Some("a.md"));
+        assert_eq!(leaf.tabs, vec!["c.md".to_string(), "b.md".to_string()]);
+        assert_eq!(leaf.active_tab(), Some("c.md"));
+        // Already open here: focus, never duplicate (both modes).
+        assert_eq!(open_policy(&leaf, "b.md", OpenMode::Current), OpenOutcome::Focus(1));
+        assert_eq!(open_policy(&leaf, "b.md", OpenMode::NewTab), OpenOutcome::Focus(1));
+        leaf.open_with("b.md", OpenMode::NewTab);
+        assert_eq!(leaf.tabs.len(), 2);
+        assert_eq!(leaf.active_tab(), Some("b.md"));
+        // Ctrl/middle click appends.
+        assert_eq!(open_policy(&leaf, "d.md", OpenMode::NewTab), OpenOutcome::Append);
+        leaf.open_with("d.md", OpenMode::NewTab);
+        assert_eq!(leaf.tabs.len(), 3);
+        // Pinned active tab is never replaced.
+        leaf.toggle_pin("d.md");
+        assert_eq!(open_policy(&leaf, "e.md", OpenMode::Current), OpenOutcome::Append);
+        leaf.open_with("e.md", OpenMode::Current);
+        assert_eq!(leaf.active_tab(), Some("e.md"));
+        assert!(leaf.tabs.contains(&"d.md".to_string()));
+        // Empty leaf appends.
+        let mut empty = Leaf::new(2, vec![]);
+        assert_eq!(open_policy(&empty, "x.md", OpenMode::Current), OpenOutcome::Append);
+        empty.open_with("x.md", OpenMode::Current);
+        assert_eq!(empty.active_tab(), Some("x.md"));
+    }
+
+    #[test]
+    fn nav_history_back_forward_and_branch() {
+        let mut h = NavHistory::default();
+        assert!(!h.can_back() && !h.can_forward());
+        h.record("a.md", "b.md");
+        h.record("b.md", "c.md");
+        assert!(h.can_back());
+        assert_eq!(h.go_back("c.md").as_deref(), Some("b.md"));
+        assert_eq!(h.go_back("b.md").as_deref(), Some("a.md"));
+        assert_eq!(h.go_back("a.md"), None);
+        assert!(h.can_forward());
+        assert_eq!(h.go_forward("a.md").as_deref(), Some("b.md"));
+        // Fresh navigation clears the forward stack.
+        h.record("b.md", "z.md");
+        assert!(!h.can_forward());
+        assert_eq!(h.go_back("z.md").as_deref(), Some("b.md"));
+        // Same-note record is a no-op; rename/remove maintain stacks.
+        h.record("b.md", "b.md");
+        h.rename("b.md", "b2.md");
+        assert_eq!(h.back.last().map(|s| s.as_str()), Some("a.md"));
+        h.remove("a.md");
+        assert!(h.back.is_empty());
     }
 }

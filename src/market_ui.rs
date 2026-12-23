@@ -14,7 +14,7 @@ use crate::icons::icon;
 use crate::market::{self, CatalogEntry, TrustLevel, VerifiedPackage};
 use crate::settings::ThemeKind;
 use crate::theme::{self, ThemePack};
-use crate::{c, AppView, TextField};
+use crate::{c, overlay_panel, overlay_scrim, AppView, TextField};
 
 pub enum MarketEvent {
     Registry(Result<market::Registry, String>),
@@ -466,7 +466,6 @@ impl AppView {
                     .gap(px(6.))
                     .p(px(10.))
                     .rounded(px(resolved.radius.max(6.)))
-                    .cursor_pointer()
                     .bg(c(resolved.bg_secondary))
                     .border_1()
                     .border_color(c(if selected {
@@ -573,7 +572,6 @@ impl AppView {
                     .px(px(10.))
                     .py(px(4.))
                     .rounded_full()
-                    .cursor_pointer()
                     .text_size(px(12.))
                     .when(enabled, |d| {
                         d.bg(rgb(t.accent_deep).opacity(0.18))
@@ -757,7 +755,6 @@ impl AppView {
                     .px(px(9.))
                     .py(px(3.))
                     .rounded_full()
-                    .cursor_pointer()
                     .text_size(px(11.))
                     .bg(c(if all_selected { t.bg_active } else { t.bg_hover }))
                     .text_color(c(t.text))
@@ -776,7 +773,6 @@ impl AppView {
                         .px(px(9.))
                         .py(px(3.))
                         .rounded_full()
-                        .cursor_pointer()
                         .text_size(px(11.))
                         .bg(c(if selected { t.bg_active } else { t.bg_hover }))
                         .text_color(c(t.text))
@@ -888,7 +884,7 @@ impl AppView {
             body = body.child(grid);
         }
 
-        let modal = div()
+        let modal = overlay_panel(cx)
             .id("market-modal")
             .w(px(880.))
             .max_h(px(640.))
@@ -946,7 +942,6 @@ impl AppView {
                             .items_center()
                             .justify_center()
                             .rounded(px(6.))
-                            .cursor_pointer()
                             .hover(|s| s.bg(c(t.bg_hover)))
                             .child(icon("x", 15., c(t.text_muted)))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -981,13 +976,18 @@ impl AppView {
                     .child(body),
             );
         Some(
-            div()
-                .absolute()
-                .inset_0()
+            overlay_scrim("market-scrim")
                 .flex()
                 .items_center()
                 .justify_center()
                 .bg(rgb(0x000000).opacity(t.scrim))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                        this.market.open = false;
+                        cx.notify();
+                    }),
+                )
                 .child(modal)
                 .into_any_element(),
         )
@@ -1300,7 +1300,7 @@ impl AppView {
                     ),
             );
         }
-        let modal = div()
+        let modal = overlay_panel(cx)
             .id("install-confirm-modal")
             .w(px(480.))
             .flex()
@@ -1389,13 +1389,19 @@ impl AppView {
                     )),
             );
         Some(
-            div()
-                .absolute()
-                .inset_0()
+            overlay_scrim("install-confirm-scrim")
                 .flex()
                 .items_center()
                 .justify_center()
                 .bg(rgb(0x000000).opacity(t.scrim))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                        // Click outside an install confirm = cancel.
+                        this.market.pending = None;
+                        cx.notify();
+                    }),
+                )
                 .child(modal)
                 .into_any_element(),
         )

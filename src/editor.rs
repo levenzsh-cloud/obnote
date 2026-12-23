@@ -176,6 +176,51 @@ impl EditorState {
         }
     }
 
+    /// Ctrl/Cmd+Enter (Obsidian "Toggle checkbox status"): flip the
+    /// task checkbox on the caret line, add one to a plain list item,
+    /// or turn a plain line into an unchecked task. Caret stays put
+    /// (shifted by any inserted prefix).
+    pub fn toggle_task(&mut self) {
+        let (line_start, line_end) = self.line_bounds(self.head);
+        let line = self.text[line_start..line_end].to_string();
+        let indent_len = line.len() - line.trim_start().len();
+        let rest = &line[indent_len..];
+        let (range, replacement): (Range<usize>, &str) =
+            if let Some(marker_len) = ["- ", "* ", "+ "]
+                .iter()
+                .find(|m| rest.starts_with(**m))
+                .map(|m| m.len())
+            {
+                let after = &rest[marker_len..];
+                if after.starts_with("[ ] ") || after.starts_with("[ ]\t") {
+                    let at = line_start + indent_len + marker_len + 1;
+                    (at..at + 1, "x")
+                } else if after.starts_with("[x] ") || after.starts_with("[X] ") {
+                    let at = line_start + indent_len + marker_len + 1;
+                    (at..at + 1, " ")
+                } else {
+                    let at = line_start + indent_len + marker_len;
+                    (at..at, "[ ] ")
+                }
+            } else {
+                let at = line_start + indent_len;
+                (at..at, "- [ ] ")
+            };
+        let (anchor, head) = (self.anchor, self.head);
+        let delta = replacement.len() as i64 - (range.end - range.start) as i64;
+        let range_end = range.end;
+        let shift = |pos: usize| -> usize {
+            if pos >= range_end {
+                (pos as i64 + delta).max(0) as usize
+            } else {
+                pos
+            }
+        };
+        self.replace(range, replacement, EditKind::Other);
+        self.anchor = shift(anchor);
+        self.head = shift(head);
+    }
+
     pub fn backspace(&mut self) {
         let sel = self.selection();
         if sel.start != sel.end {
@@ -1111,6 +1156,178 @@ fn inline_spans(
     flush_plain(b, text.len(), plain_start);
 }
 
+// ---- link / task hit-testing (reading + Live Preview clicks) -------------
+
+/// A clickable inline target found on one source line.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InlineTarget {
+    /// `[[target]]` / `[[target|alias]]` / `[[target#heading]]`.
+    Wiki { target: String, anchor: Option<String> },
+    /// `[label](url)` or a bare URL. `external` = http(s)/mailto.
+    Url { url: String, external: bool },
+    /// `#tag`.
+    Tag { tag: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InlineHit {
+    /// Byte range within the line that is clickable (label only in
+    /// Live Preview display terms; source range here).
+    pub range: Range<usize>,
+    pub target: InlineTarget,
+}
+
+/// Find the clickable link/tag covering byte offset `col` in `line`.
+/// Returns None on plain text, inside code spans, or on markers that
+/// are not part of the label… except the full `[[…]]` source range is
+/// clickable in source/caret-line display (Obsidian follows there too
+/// with Ctrl; plain-click follow is decided by the caller/mode).
+pub fn link_at(line: &str, col: usize) -> Option<InlineHit> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < line.len() {
+        let rest = &line[i..];
+        // Code span: skip contents.
+        if rest.starts_with('`') && !rest.starts_with("```") {
+            if let Some(end) = rest[1..].find('`') {
+                i += end + 2;
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("[[") {
+            if let Some(end) = after.find("]]") {
+                let inner = &after[..end];
+                let (target_part, _label) = match inner.split_once('|') {
+                    Some((t, l)) => (t, Some(l)),
+                    None => (inner, None),
+                };
+                let (target, anchor) = match target_part.split_once('#') {
+                    Some((t, a)) => (t.trim().to_string(), Some(a.trim().to_string())),
+                    None => (target_part.trim().to_string(), None),
+                };
+                let range = i..i + end + 4;
+                if range.contains(&col) && !target.is_empty() {
+                    return Some(InlineHit {
+                        range,
+                        target: InlineTarget::Wiki { target, anchor },
+                    });
+                }
+                i = range.end;
+                continue;
+            }
+        }
+        if rest.starts_with('[') && !rest.starts_with("[[") {
+            if let Some(close) = rest.find("](") {
+                if close > 1 {
+                    if let Some(end) = rest[close + 2..].find(')') {
+                        let url = rest[close + 2..close + 2 + end]
+                            .trim()
+                            .trim_matches(|c| c == '<' || c == '>')
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        let range = i..i + close + 2 + end + 1;
+                        if range.contains(&col) && !url.is_empty() {
+                            let external = crate::markdown::is_external_url(&url);
+                            return Some(InlineHit {
+                                range,
+                                target: InlineTarget::Url { url, external },
+                            });
+                        }
+                        i = range.end;
+                        continue;
+                    }
+                }
+            }
+        }
+        if (rest.starts_with("https://") || rest.starts_with("http://"))
+            && (i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'(')
+        {
+            let raw: String = rest
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '<' && *c != '>')
+                .collect();
+            let url = raw
+                .trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ')' | '。' | '，'))
+                .to_string();
+            let range = i..i + url.len();
+            if range.contains(&col) && url.len() > 8 {
+                return Some(InlineHit {
+                    range,
+                    target: InlineTarget::Url { url, external: true },
+                });
+            }
+            i = range.end.max(i + 1);
+            continue;
+        }
+        if rest.starts_with('#')
+            && (i == 0 || bytes[i - 1] == b' ')
+            && rest[1..]
+                .chars()
+                .next()
+                .map(|c| c.is_alphanumeric() || c == '_')
+                .unwrap_or(false)
+        {
+            let len: usize = rest
+                .chars()
+                .take_while(|c| {
+                    *c == '#' || c.is_alphanumeric() || *c == '_' || *c == '/' || *c == '-'
+                })
+                .map(|c| c.len_utf8())
+                .sum();
+            let range = i..i + len;
+            // A heading marker (`# 标题`) has a space after #, excluded
+            // above; a lone tag at line start is still a tag.
+            if range.contains(&col) {
+                return Some(InlineHit {
+                    range: range.clone(),
+                    target: InlineTarget::Tag {
+                        tag: line[range.start + 1..range.end].to_string(),
+                    },
+                });
+            }
+            i = range.end;
+            continue;
+        }
+        i += rest.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    None
+}
+
+/// Byte range of the `[ ]`/`[x]` checkbox on a task line, if any.
+pub fn task_checkbox_range(line: &str) -> Option<Range<usize>> {
+    let indent = line.len() - line.trim_start().len();
+    let rest = &line[indent..];
+    for bullet in ["- ", "* ", "+ "] {
+        if let Some(after) = rest.strip_prefix(bullet) {
+            if after.starts_with("[ ] ") || after.starts_with("[x] ") || after.starts_with("[X] ") {
+                let start = indent + bullet.len();
+                return Some(start..start + 3);
+            }
+        }
+    }
+    None
+}
+
+/// Flip the task checkbox on 0-based `line_no` of `text`.
+/// Returns the new text, or None when that line is not a task.
+pub fn toggle_task_line(text: &str, line_no: usize) -> Option<String> {
+    let mut offset = 0usize;
+    for (i, line) in text.split('\n').enumerate() {
+        if i == line_no {
+            let range = task_checkbox_range(line)?;
+            let mut out = text.to_string();
+            let at = offset + range.start + 1;
+            let cur = out.as_bytes()[at];
+            out.replace_range(at..at + 1, if cur == b' ' { "x" } else { " " });
+            return Some(out);
+        }
+        offset += line.len() + 1;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1299,11 +1516,61 @@ mod tests {
     }
 
     #[test]
+    fn toggle_task_flips_adds_and_preserves_caret() {
+        let mut e = ed("- [ ] 写代码", 6);
+        e.toggle_task();
+        assert_eq!(e.text, "- [x] 写代码");
+        assert_eq!(e.head, 6);
+        e.toggle_task();
+        assert_eq!(e.text, "- [ ] 写代码");
+        let mut e = ed("  - 普通列表", 4);
+        e.toggle_task();
+        assert_eq!(e.text, "  - [ ] 普通列表");
+        assert_eq!(e.head, 8); // shifted past inserted "[ ] "
+        let mut e = ed("普通段落", 0);
+        e.toggle_task();
+        assert_eq!(e.text, "- [ ] 普通段落");
+        e.undo();
+        assert_eq!(e.text, "普通段落");
+    }
+
+    #[test]
     fn home_toggles_indent() {
         let mut e = ed("    缩进文本", 10);
         e.move_line_start(false);
         assert_eq!(e.head, 4);
         e.move_line_start(false);
         assert_eq!(e.head, 0);
+    }
+    #[test]
+    fn link_at_resolves_wiki_url_tag() {
+        let line = "见 [[双链与图谱|别名]] 和 [[项目/计划#切片]] 与 [官网](https://example.com) #工作流 尾";
+        let hit = link_at(line, line.find("别名").unwrap()).unwrap();
+        assert_eq!(hit.target, InlineTarget::Wiki { target: "双链与图谱".into(), anchor: None });
+        let hit = link_at(line, line.find("切片").unwrap()).unwrap();
+        assert_eq!(hit.target, InlineTarget::Wiki { target: "项目/计划".into(), anchor: Some("切片".into()) });
+        let hit = link_at(line, line.find("官网").unwrap()).unwrap();
+        assert_eq!(hit.target, InlineTarget::Url { url: "https://example.com".into(), external: true });
+        let hit = link_at(line, line.find("工作流").unwrap()).unwrap();
+        assert_eq!(hit.target, InlineTarget::Tag { tag: "工作流".into() });
+        assert!(link_at(line, 0).is_none());
+        assert!(link_at("`[[不是链接]]`", 3).is_none());
+        assert!(link_at("# 标题", 2).is_none());
+        let bare = "看 https://a.b/c。";
+        assert_eq!(
+            link_at(bare, 8).unwrap().target,
+            InlineTarget::Url { url: "https://a.b/c".into(), external: true }
+        );
+    }
+
+    #[test]
+    fn toggle_task_line_flips_only_task_lines() {
+        let text = "# T\n\n- [ ] 甲\n- 普通\n  - [x] 乙\n";
+        assert_eq!(toggle_task_line(text, 2).unwrap(), "# T\n\n- [x] 甲\n- 普通\n  - [x] 乙\n");
+        assert_eq!(toggle_task_line(text, 4).unwrap(), "# T\n\n- [ ] 甲\n- 普通\n  - [ ] 乙\n");
+        assert_eq!(toggle_task_line(text, 3), None);
+        assert_eq!(toggle_task_line(text, 99), None);
+        assert_eq!(task_checkbox_range("- [ ] x"), Some(2..5));
+        assert_eq!(task_checkbox_range("- x"), None);
     }
 }

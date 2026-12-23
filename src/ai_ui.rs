@@ -19,7 +19,9 @@ use crate::ai::{
 use crate::editor::EditorState;
 use crate::icons::icon;
 use crate::markdown::Block;
-use crate::{c, icon_button, styled_spans, AppView, RightView, SettingsPage, TextField};
+use crate::{
+    c, icon_button, styled_spans, ActiveInput, AppView, RightView, SettingsPage, TextField,
+};
 
 pub struct AiState {
     pub config: AiConfig,
@@ -132,7 +134,7 @@ impl AppView {
         if let Some(mode) = mode {
             self.ai.mode = mode;
         }
-        self.ai.input_focused = true;
+        self.set_active_input(ActiveInput::Ai);
         self.persist_workspace();
     }
 
@@ -1034,14 +1036,14 @@ impl AppView {
                         ),
                 )
                 .child(
-                    icon_button(&t, "ai-sessions", "list", self.ai.show_sessions).on_click(
+                    icon_button(&t, "ai-sessions", "list", self.ai.show_sessions, "会话列表").on_click(
                         cx.listener(|this, _, _, cx| {
                             this.ai.show_sessions = !this.ai.show_sessions;
                             cx.notify();
                         }),
                     ),
                 )
-                .child(icon_button(&t, "ai-new", "plus", false).on_click(cx.listener(
+                .child(icon_button(&t, "ai-new", "plus", false, "新建会话").on_click(cx.listener(
                     |this, _, _, cx| {
                         this.ai_new_session();
                         cx.notify();
@@ -1067,7 +1069,6 @@ impl AppView {
                     .flex_1()
                     .py(px(4.))
                     .rounded(px(6.))
-                    .cursor_pointer()
                     .flex()
                     .justify_center()
                     .when(selected, |d| d.bg(c(t.bg_active)))
@@ -1097,7 +1098,6 @@ impl AppView {
                         .flex_1()
                         .py(px(5.))
                         .rounded(px(6.))
-                        .cursor_pointer()
                         .border_1()
                         .border_color(c(t.border))
                         .hover(|s| s.bg(c(t.bg_hover)))
@@ -1117,7 +1117,6 @@ impl AppView {
                         .flex_1()
                         .py(px(5.))
                         .rounded(px(6.))
-                        .cursor_pointer()
                         .border_1()
                         .border_color(c(t.border))
                         .hover(|s| s.bg(c(t.bg_hover)))
@@ -1177,7 +1176,6 @@ impl AppView {
                                     .px(px(12.))
                                     .py(px(5.))
                                     .rounded(px(6.))
-                                    .cursor_pointer()
                                     .border_1()
                                     .border_color(c(t.border))
                                     .text_size(px(12.))
@@ -1194,7 +1192,6 @@ impl AppView {
                                     .px(px(12.))
                                     .py(px(5.))
                                     .rounded(px(6.))
-                                    .cursor_pointer()
                                     .bg(c(t.accent_deep))
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -1324,7 +1321,6 @@ impl AppView {
                         .px(px(12.))
                         .py(px(6.))
                         .rounded(px(6.))
-                        .cursor_pointer()
                         .bg(c(t.accent_deep))
                         .text_size(px(12.))
                         .text_color(c(0xffffff))
@@ -1342,7 +1338,6 @@ impl AppView {
                             .px(px(12.))
                             .py(px(6.))
                             .rounded(px(6.))
-                            .cursor_pointer()
                             .bg(c(t.bg_hover))
                             .text_size(px(12.))
                             .text_color(c(t.text))
@@ -1394,7 +1389,6 @@ impl AppView {
                     .px(px(8.))
                     .py(px(5.))
                     .rounded(px(5.))
-                    .cursor_pointer()
                     .when(active, |d| d.bg(c(t.bg_active)))
                     .hover(|s| s.bg(c(t.bg_hover)))
                     .child(
@@ -1447,7 +1441,6 @@ impl AppView {
                 .px(px(8.))
                 .py(px(3.))
                 .rounded_full()
-                .cursor_pointer()
                 .border_1()
                 .border_color(c(if on { t.accent } else { t.border }))
                 .when(on, |d| d.bg(rgb(t.accent_deep).opacity(0.18)))
@@ -1570,7 +1563,6 @@ impl AppView {
                                         .px(px(12.))
                                         .py(px(5.))
                                         .rounded(px(6.))
-                                        .cursor_pointer()
                                         .bg(c(0xc93a32))
                                         .text_size(px(12.))
                                         .text_color(c(0xffffff))
@@ -1588,7 +1580,6 @@ impl AppView {
                                         .px(px(12.))
                                         .py(px(5.))
                                         .rounded(px(6.))
-                                        .cursor_pointer()
                                         .bg(c(t.accent_deep))
                                         .hover(|s| s.opacity(0.88))
                                         .text_size(px(12.))
@@ -1605,7 +1596,7 @@ impl AppView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
-                            this.ai.input_focused = true;
+                            this.set_active_input(ActiveInput::Ai);
                             let x = f32::from(event.position.x);
                             let y = f32::from(event.position.y);
                             *this.ai.input_rect.borrow_mut() = (x, y, 240., 60.);
@@ -1679,7 +1670,6 @@ impl AppView {
                         .bg(c(t.bg_primary))
                         .border_1()
                         .border_color(c(t.border))
-                        .cursor_pointer()
                         .hover(|s| s.border_color(c(t.accent)))
                         .child(
                             div()
@@ -1759,7 +1749,7 @@ impl AppView {
         let mut out = div().flex().flex_col().gap(px(4.));
         for block in crate::markdown::parse(text) {
             out = out.child(match block {
-                Block::Heading { level, spans } => div()
+                Block::Heading { level, spans, .. } => div()
                     .mt(px(6.))
                     .text_size(px(if level <= 2 { 15. } else { 13.5 }))
                     .font_weight(FontWeight::BOLD)
@@ -2037,7 +2027,6 @@ impl AppView {
                             .px(px(10.))
                             .py(px(5.))
                             .rounded(px(6.))
-                            .cursor_pointer()
                             .bg(c(t.bg_hover))
                             .text_size(px(12.))
                             .text_color(c(t.text))
@@ -2053,7 +2042,6 @@ impl AppView {
                             .px(px(10.))
                             .py(px(5.))
                             .rounded(px(6.))
-                            .cursor_pointer()
                             .bg(c(t.bg_hover))
                             .text_size(px(12.))
                             .text_color(c(t.text))
@@ -2070,7 +2058,6 @@ impl AppView {
                             .px(px(14.))
                             .py(px(5.))
                             .rounded(px(6.))
-                            .cursor_pointer()
                             .bg(c(t.accent_deep))
                             .hover(|s| s.opacity(0.88))
                             .text_size(px(12.))
@@ -2107,7 +2094,6 @@ impl AppView {
             .px(px(10.))
             .py(px(3.))
             .rounded(px(5.))
-            .cursor_pointer()
             .when(active, |d| {
                 d.bg(rgb(if target == HunkState::Accepted { 0x3fb950 } else { 0xc93a32 })
                     .opacity(0.25))
@@ -2167,7 +2153,6 @@ impl AppView {
                     .px(px(10.))
                     .py(px(5.))
                     .rounded_full()
-                    .cursor_pointer()
                     .border_1()
                     .border_color(c(if selected { t.accent } else { t.border }))
                     .when(selected, |d| d.bg(rgb(t.accent_deep).opacity(0.2)))
@@ -2273,7 +2258,6 @@ impl AppView {
                 .px(px(14.))
                 .py(px(6.))
                 .rounded(px(6.))
-                .cursor_pointer()
                 .bg(c(t.accent_deep))
                 .hover(|s| s.opacity(0.88))
                 .text_size(px(13.))

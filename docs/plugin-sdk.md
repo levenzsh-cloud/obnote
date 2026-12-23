@@ -59,11 +59,7 @@ Vault 不能自行开启。安装不自动启用；启用时逐项审批权限�
 - `id`：小写字母/数字/`-_.`，必须与文件夹名一致。
 - `ribbon[].command`：`commands` 中的 id，或 `view:<viewId>` 打开视图。
 - `views[].placement`：`sidebar`（右侧边栏）或 `center`（中央标签页）。
-- `icon`：宿主图标名（search/graph/calendar/file/folder/bookmark/settings/
-  panel-left/panel-right/square-pen/folder-plus/arrow-down-up/fold/arrow-left/
-  arrow-right/ellipsis/book-open/x/chevron-down/chevron-right/plus/link/list/
-  tag/sparkles/pen/eye/check/arrow-up-right/vault/columns/rows/keyboard/puzzle/
-  info/sliders/type/palette/sun/moon），未知图标渲染为圆圈。
+- `icon`：宿主图标名（search/file-search/graph/git-fork/calendar/calendar-days/calendar-clock/command/terminal/file/file-plus/folder/bookmark/settings/panel-left/panel-right/square-pen/pen-line/folder-plus/arrow-down-up/arrow-up-down/arrow-up-narrow-wide/fold/chevrons-down-up/chevrons-up-down/arrow-left/arrow-right/ellipsis/book-open/x/chevron-down/chevron-up/chevron-right/plus/link/list/tag/tags/sparkles/lightbulb/pen/eye/check/arrow-up-right/vault/columns/rows/keyboard/puzzle/plug/server/info/sliders/type/palette/sun/moon/table/lock/pin/hash/square-check/shield-check/image/paperclip/database/layout-grid/layout-dashboard/square-kanban/trash/filter/arrow-up/arrow-down/sigma/clock/upload/music/video/refresh-cw/crosshair/clipboard-list/circle-check/flame/circle-help/triangle-alert/circle-x/zap/bug/quote），未知图标渲染为圆圈。
 
 ## 权限
 

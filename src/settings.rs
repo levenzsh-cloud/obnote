@@ -24,11 +24,16 @@ pub enum ThemeKind {
     Light,
 }
 
+/// Default view mode for newly opened notes (Obsidian: Editing +
+/// Live Preview out of the box). Legacy `"editing"` still parses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
 pub enum DefaultMode {
+    #[serde(rename = "reading")]
     Reading,
-    Editing,
+    #[serde(rename = "live-preview", alias = "editing", alias = "livepreview")]
+    LivePreview,
+    #[serde(rename = "source")]
+    Source,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +51,12 @@ pub struct Settings {
     pub readable_line_length: bool,
     pub line_width: f32,
     pub default_mode: DefaultMode,
+    /// One-time migration marker: pre-S-batch installs persisted
+    /// `"reading"` as the factory default; on first load after the
+    /// upgrade it flips to Live Preview once, then the user's own
+    /// explicit choice (including Reading) is respected forever.
+    #[serde(default)]
+    pub default_mode_migrated: bool,
     pub show_properties: bool,
     // Appearance
     pub theme: ThemeKind,
@@ -107,7 +118,8 @@ impl Default for Settings {
             editor_font_size: 16.,
             readable_line_length: true,
             line_width: 700.,
-            default_mode: DefaultMode::Reading,
+            default_mode: DefaultMode::LivePreview,
+            default_mode_migrated: true,
             show_properties: true,
             theme: ThemeKind::Dark,
             accent: 0xa882ff,
@@ -177,11 +189,30 @@ fn save_json<T: Serialize>(vault_root: &Path, file_name: &str, value: &T) {
 
 impl Settings {
     pub fn load(vault_root: &Path) -> Settings {
-        let mut s: Settings = load_json(&config_dir(vault_root).join("settings.json"));
+        let path = config_dir(vault_root).join("settings.json");
+        let existed = path.exists();
+        let mut s: Settings = load_json(&path);
         s.editor_font_size = s.editor_font_size.clamp(13., 22.);
         s.line_width = s.line_width.clamp(480., 1000.);
         s.ui_font_size = s.ui_font_size.clamp(12., 15.);
+        if existed && s.migrate_default_mode() {
+            // Persist the marker immediately so a later explicit
+            // Reading choice is never flipped again.
+            s.save(vault_root);
+        }
         s
+    }
+
+    /// Returns true when the migration marker was newly set.
+    pub fn migrate_default_mode(&mut self) -> bool {
+        if self.default_mode_migrated {
+            return false;
+        }
+        if self.default_mode == DefaultMode::Reading {
+            self.default_mode = DefaultMode::LivePreview;
+        }
+        self.default_mode_migrated = true;
+        true
     }
 
     pub fn save(&self, vault_root: &Path) {
@@ -211,6 +242,31 @@ mod tests {
         assert_eq!(clamp_sidebar(100.), SIDEBAR_MIN);
         assert_eq!(clamp_sidebar(999.), SIDEBAR_MAX);
         assert_eq!(clamp_sidebar(300.), 300.);
+    }
+
+    #[test]
+    fn default_mode_is_live_preview_and_migrates_once() {
+        assert_eq!(Settings::default().default_mode, DefaultMode::LivePreview);
+        // Legacy persisted "reading" without marker flips once.
+        let mut s: Settings =
+            serde_json::from_str(r#"{"default_mode":"reading"}"#).unwrap();
+        assert!(s.migrate_default_mode());
+        assert_eq!(s.default_mode, DefaultMode::LivePreview);
+        // User explicitly picks Reading after migration: respected.
+        s.default_mode = DefaultMode::Reading;
+        assert!(!s.migrate_default_mode());
+        assert_eq!(s.default_mode, DefaultMode::Reading);
+        // Legacy "editing" alias parses as Live Preview, untouched.
+        let mut s: Settings =
+            serde_json::from_str(r#"{"default_mode":"editing"}"#).unwrap();
+        assert_eq!(s.default_mode, DefaultMode::LivePreview);
+        assert!(s.migrate_default_mode());
+        assert_eq!(s.default_mode, DefaultMode::LivePreview);
+        // Source survives migration.
+        let mut s: Settings =
+            serde_json::from_str(r#"{"default_mode":"source"}"#).unwrap();
+        assert!(s.migrate_default_mode());
+        assert_eq!(s.default_mode, DefaultMode::Source);
     }
 
     #[test]

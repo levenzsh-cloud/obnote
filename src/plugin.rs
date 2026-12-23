@@ -484,7 +484,7 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
                     cmd("generate-plugin", "AI 生成插件", "Generate plugin with AI"),
                 ],
                 ribbon: vec![RibbonContrib {
-                    icon: "square-check".into(),
+                    icon: "shield-check".into(),
                     tooltip: "审核中心".into(),
                     command: "open-review".into(),
                 }],
@@ -525,7 +525,7 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
                 Contributes {
                     commands: vec![cmd("daily-note", "打开今日日记", "Daily note")],
                     ribbon: vec![RibbonContrib {
-                        icon: "calendar".into(),
+                        icon: "calendar-days".into(),
                         tooltip: "打开今日日记".into(),
                         command: "daily-note".into(),
                     }],
@@ -544,7 +544,7 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
                 Contributes {
                     commands: vec![cmd("insert-inspiration", "插入灵感卡片", "灵感卡片插件")],
                     ribbon: vec![RibbonContrib {
-                        icon: "sparkles".into(),
+                        icon: "lightbulb".into(),
                         tooltip: "插入灵感卡片".into(),
                         command: "insert-inspiration".into(),
                     }],

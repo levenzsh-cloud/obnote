@@ -14,8 +14,12 @@ pub struct Span {
     pub italic: bool,
     pub code: bool,
     pub highlight: bool,
-    /// Wikilink target if this span is a `[[link]]`.
+    /// Wikilink target if this span is a `[[link]]`, or the URL for
+    /// `[label](url)` / bare URLs (see `external`).
     pub link: Option<String>,
+    /// True when `link` is an external URL (http/https/mailto),
+    /// false for wikilinks / vault-relative markdown links.
+    pub external: bool,
     pub tag: bool,
 }
 
@@ -31,13 +35,15 @@ impl Span {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
     Properties(Vec<(String, String)>),
-    Heading { level: usize, spans: Vec<Span> },
+    Heading { level: usize, spans: Vec<Span>, line: usize },
     Paragraph(Vec<Span>),
     ListItem {
         indent: usize,
         ordered: Option<String>,
         checked: Option<bool>,
         spans: Vec<Span>,
+        /// 0-based source line (full content) for task write-back.
+        line: usize,
     },
     Quote(Vec<Span>),
     Callout {
@@ -60,6 +66,7 @@ pub enum Block {
 
 pub fn parse(content: &str) -> Vec<Block> {
     let (props, body) = split_frontmatter(content);
+    let line_base = content[..content.len() - body.len()].matches('\n').count();
     let mut blocks = Vec::new();
     if !props.is_empty() {
         blocks.push(Block::Properties(props));
@@ -102,6 +109,7 @@ pub fn parse(content: &str) -> Vec<Block> {
             blocks.push(Block::Heading {
                 level,
                 spans: parse_inline(trimmed[level..].trim()),
+                line: line_base + i,
             });
             i += 1;
             continue;
@@ -161,7 +169,10 @@ pub fn parse(content: &str) -> Vec<Block> {
             continue;
         }
         // list item
-        if let Some(item) = parse_list_item(line) {
+        if let Some(mut item) = parse_list_item(line) {
+            if let Block::ListItem { line: l, .. } = &mut item {
+                *l = line_base + i;
+            }
             blocks.push(item);
             i += 1;
             continue;
@@ -251,7 +262,15 @@ fn parse_list_item(line: &str) -> Option<Block> {
         ordered,
         checked,
         spans: parse_inline(rest),
+        line: 0,
     })
+}
+
+pub fn is_external_url(url: &str) -> bool {
+    url.starts_with("http://")
+        || url.starts_with("https://")
+        || url.starts_with("mailto:")
+        || url.starts_with("obsidian://")
 }
 
 /// Inline parsing: **bold**, *italic*, `code`, ==highlight==, [[link|alias]],
@@ -261,7 +280,7 @@ pub fn parse_inline(text: &str) -> Vec<Span> {
     let mut buf = String::new();
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
-    let mut flush = |buf: &mut String, spans: &mut Vec<Span>| {
+    let flush = |buf: &mut String, spans: &mut Vec<Span>| {
         if !buf.is_empty() {
             spans.push(Span::plain(std::mem::take(buf)));
         }
@@ -335,6 +354,55 @@ pub fn parse_inline(text: &str) -> Vec<Span> {
                 }
             }
         }
+        // [label](url) markdown link (not image: `![` handled by caller
+        // for standalone lines; inline images degrade to a link span).
+        if chars[i] == '[' && (i == 0 || chars[i - 1] != '[') {
+            if let Some(close) = rest.find("](") {
+                if close > 1 {
+                    if let Some(end) = rest[close + 2..].find(')') {
+                        let label = &rest[1..close];
+                        let url = rest[close + 2..close + 2 + end]
+                            .trim()
+                            .trim_matches(|c| c == '<' || c == '>')
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("");
+                        if !url.is_empty() {
+                            flush(&mut buf, &mut spans);
+                            spans.push(Span {
+                                text: label.to_string(),
+                                link: Some(url.to_string()),
+                                external: is_external_url(url),
+                                ..Default::default()
+                            });
+                            i += rest[..close + 2 + end + 1].chars().count();
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        // Bare URL
+        if (rest.starts_with("https://") || rest.starts_with("http://"))
+            && (i == 0 || chars[i - 1].is_whitespace() || chars[i - 1] == '(')
+        {
+            let url: String = rest
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '<' && *c != '>')
+                .collect();
+            let url = url.trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ')' | '。' | '，'));
+            if url.len() > 8 {
+                flush(&mut buf, &mut spans);
+                spans.push(Span {
+                    text: url.to_string(),
+                    link: Some(url.to_string()),
+                    external: true,
+                    ..Default::default()
+                });
+                i += url.chars().count();
+                continue;
+            }
+        }
         if chars[i] == '#'
             && (i == 0 || chars[i - 1].is_whitespace())
             && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric())
@@ -389,5 +457,12 @@ mod tests {
         assert!(matches!(&blocks[5], Block::Callout { kind, .. } if kind == "tip"));
         assert!(matches!(&blocks[6], Block::Code { lang, .. } if lang == "rust"));
         assert!(matches!(&blocks[7], Block::Table { .. }));
+        // External / markdown links + source lines.
+        let blocks = parse("# T\n\n见 [官网](https://example.com) 与 https://a.b/c。\n\n- [ ] 任务\n");
+        let Block::Paragraph(spans) = &blocks[1] else { panic!() };
+        assert!(spans.iter().any(|s| s.external && s.link.as_deref() == Some("https://example.com") && s.text == "官网"));
+        assert!(spans.iter().any(|s| s.external && s.link.as_deref() == Some("https://a.b/c")));
+        assert!(matches!(&blocks[2], Block::ListItem { checked: Some(false), line: 4, .. }));
+        assert!(matches!(&blocks[0], Block::Heading { line: 0, .. }));
     }
 }

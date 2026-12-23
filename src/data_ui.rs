@@ -84,8 +84,8 @@ pub fn prop_type_icon(ty: PropType) -> &'static str {
         PropType::Number => "hash",
         PropType::Checkbox => "square-check",
         PropType::Date => "calendar",
-        PropType::Datetime => "clock",
-        PropType::Tags => "tag",
+        PropType::Datetime => "calendar-clock",
+        PropType::Tags => "tags",
         PropType::Aliases => "link",
         PropType::List => "list",
         PropType::Link => "link",
@@ -258,11 +258,11 @@ impl AppView {
                         .gap(px(6.))
                         .text_size(px(13.))
                         .text_color(c(t.text_faint))
-                        .cursor_pointer()
                         .hover(|s| s.text_color(c(t.text_muted)))
                         .child(icon("plus", 14., c(t.text_faint)))
                         .child("添加属性")
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_active_input(ActiveInput::Prop);
                             this.prop_edit = Some(PropEdit {
                                 rel: rel_owned.clone(),
                                 key: String::new(),
@@ -289,7 +289,6 @@ impl AppView {
                 .items_center()
                 .gap(px(4.))
                 .py(px(2.))
-                .cursor_pointer()
                 .child(icon(
                     if collapsed { "chevron-right" } else { "chevron-down" },
                     14.,
@@ -343,12 +342,12 @@ impl AppView {
                     .py(px(3.))
                     .text_size(px(13.))
                     .text_color(c(t.text_faint))
-                    .cursor_pointer()
                     .hover(|s| s.text_color(c(t.text_muted)))
                     .child(icon("plus", 14., c(t.text_faint)))
                     .child("添加属性")
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.prop_edit = Some(PropEdit {
+                        this.set_active_input(ActiveInput::Prop);
+                            this.prop_edit = Some(PropEdit {
                             rel: rel_owned.clone(),
                             key: String::new(),
                             buffer: String::new(),
@@ -441,7 +440,6 @@ impl AppView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .cursor_pointer()
                         .when(b, |d| d.bg(c(t.accent_deep)))
                         .when(!b, |d| d.border_1().border_color(c(t.text_faint)))
                         .when(b, |d| d.child(icon("check", 12., c(0xffffff))))
@@ -493,7 +491,6 @@ impl AppView {
                         .id(SharedString::from(format!("prop-link-{rel}-{}", prop.key)))
                         .text_size(px(13.5))
                         .text_color(c(t.accent))
-                        .cursor_pointer()
                         .hover(|s| s.text_color(c(t.accent_deep)))
                         .child(target.clone())
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -546,7 +543,6 @@ impl AppView {
                 div()
                     .id(SharedString::from(format!("prop-type-{rel}-{}", prop.key)))
                     .flex_none()
-                    .cursor_pointer()
                     .child(icon(prop_type_icon(ty), 15., c(t.text_faint)))
                     .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                         let pos = event.position();
@@ -575,11 +571,12 @@ impl AppView {
                     .flex()
                     .items_center()
                     .when(editable && !matches!(prop.value, PropValue::Bool(_)), |d| {
-                        d.cursor_pointer()
+                        d
                     })
                     .child(value_el)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if editable && !matches!(this.prop_edit.as_ref().map(|e| e.key.as_str()), Some(k) if k == key_click) {
+                            this.set_active_input(ActiveInput::Prop);
                             this.prop_edit = Some(PropEdit {
                                 rel: rel_click.clone(),
                                 key: key_click.clone(),
@@ -604,7 +601,6 @@ impl AppView {
                     div()
                         .id(SharedString::from(format!("prop-del-{rel}-{}", prop.key)))
                         .flex_none()
-                        .cursor_pointer()
                         .opacity(0.)
                         .group_hover(group, |s| s.opacity(1.))
                         .child(icon("x", 14., c(t.text_faint)))
@@ -627,7 +623,7 @@ impl AppView {
         let mut actions = std::collections::HashMap::new();
         for ty in PropType::all() {
             let id = format!("type-{}", ty.as_str());
-            items.push(menu::MenuItem::new(&id, ty.label_cn()));
+            items.push(menu::MenuItem::new(&id, ty.label_cn()).icon(ty.icon_name()));
             actions.insert(
                 id,
                 MenuAction::PropSetType {
@@ -636,7 +632,7 @@ impl AppView {
                 },
             );
         }
-        items.push(menu::MenuItem::new("del", "删除属性").danger().sep());
+        items.push(menu::MenuItem::new("del", "删除属性").icon("trash").danger().sep());
         actions.insert("del".into(), MenuAction::PropDelete { rel, key });
         self.context_menu = Some(OpenMenu {
             x,
@@ -765,13 +761,12 @@ impl AppView {
                     .px(px(9.))
                     .py(px(4.))
                     .rounded(px(6.))
-                    .cursor_pointer()
                     .when(active, |d| d.bg(c(t.bg_active)))
                     .hover(|s| s.bg(c(t.bg_hover)))
                     .child(icon(
                         match v.kind {
                             ViewKind::Table => "table",
-                            ViewKind::Board => "layout-grid",
+                            ViewKind::Board => "square-kanban",
                         },
                         14.,
                         c(if active { t.text } else { t.text_muted }),
@@ -809,7 +804,6 @@ impl AppView {
                     .bg(c(t.bg_secondary))
                     .border_1()
                     .border_color(c(if filter_focused { t.accent } else { t.border }))
-                    .cursor_pointer()
                     .child(icon("filter", 13., c(t.text_faint)))
                     .child(
                         div()
@@ -828,6 +822,7 @@ impl AppView {
                             }),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_active_input(ActiveInput::BaseCell);
                         if let Some(s) = this.base_states.get_mut(&rel_filter) {
                             s.filter_focused = true;
                         }
@@ -850,7 +845,6 @@ impl AppView {
                     .py(px(4.))
                     .rounded(px(6.))
                     .bg(c(t.accent_deep))
-                    .cursor_pointer()
                     .hover(|s| s.opacity(0.88))
                     .child(icon("plus", 13., c(0xffffff)))
                     .child(
@@ -1062,7 +1056,6 @@ impl AppView {
                             .flex()
                             .items_center()
                             .gap(px(4.))
-                            .cursor_pointer()
                             .child(icon(
                                 if col.starts_with("formula.") {
                                     "sigma"
@@ -1301,7 +1294,6 @@ impl AppView {
             .py(px(6.))
             .border_r_1()
             .border_color(c(t.border))
-            .cursor_pointer()
             .child(inner)
             .on_click(cx.listener(move |this, _, _, cx| {
                 if column_owned == "file.name" {
@@ -1327,13 +1319,16 @@ impl AppView {
                         ) {
                             this.status_msg = e;
                         }
-                    } else if let Some(s) = this.base_states.get_mut(&base_rel) {
+                    } else {
+                        this.set_active_input(ActiveInput::BaseCell);
+                        if let Some(s) = this.base_states.get_mut(&base_rel) {
                         s.editing = Some(CellEdit {
                             rel: note_rel.clone(),
                             column: column_owned.clone(),
                             buffer: initial.clone(),
                         });
                         s.filter_focused = false;
+                        }
                     }
                 }
                 cx.notify();
@@ -1453,7 +1448,6 @@ impl AppView {
             .bg(c(t.bg_primary))
             .border_1()
             .border_color(c(t.border))
-            .cursor_pointer()
             .when(dragging, |d| d.opacity(0.45))
             .hover(|s| s.border_color(c(t.accent)))
             .child(
@@ -1561,7 +1555,6 @@ impl AppView {
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c(t.text))
-                            .cursor_pointer()
                             .child(index::title_of(rel).trim_end_matches(".base").to_string())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_note(&rel_open);
@@ -1620,7 +1613,6 @@ impl AppView {
                     .px(px(9.))
                     .py(px(3.))
                     .rounded_full()
-                    .cursor_pointer()
                     .when(active, |d| d.bg(c(t.accent_deep)))
                     .when(!active, |d| d.bg(c(t.bg_hover)))
                     .text_size(px(12.))
@@ -1699,7 +1691,6 @@ impl AppView {
                     .gap(px(4.))
                     .p(px(4.))
                     .rounded(px(8.))
-                    .cursor_pointer()
                     .when(selected, |d| {
                         d.bg(c(t.bg_active)).border_1().border_color(c(t.accent))
                     })
@@ -1830,7 +1821,6 @@ impl AppView {
                         .id(SharedString::from(format!("asset-ref-{note_rel}")))
                         .text_size(px(12.5))
                         .text_color(c(t.accent))
-                        .cursor_pointer()
                         .child(index::title_of(&note_rel))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_note(&note_rel);
@@ -1871,6 +1861,7 @@ impl AppView {
                     cx.notify();
                 }))
                 .child(self.data_button("asset-rename", "重命名", false, cx, move |this, cx| {
+                    this.set_active_input(ActiveInput::AssetRename);
                     this.asset_edit = Some((rel_rename.clone(), name_rename.clone()));
                     cx.notify();
                 }))
@@ -1902,7 +1893,6 @@ impl AppView {
             .px(px(10.))
             .py(px(4.))
             .rounded(px(6.))
-            .cursor_pointer()
             .bg(c(t.bg_hover))
             .hover(|s| s.bg(c(t.bg_active)))
             .text_size(px(12.5))
@@ -2178,7 +2168,7 @@ impl AppView {
 
     pub fn render_csv_dialog(
         &self,
-        win_w: f32,
+        _win_w: f32,
         win_h: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -2206,7 +2196,6 @@ impl AppView {
                     .child(
                         div()
                             .id("csv-close")
-                            .cursor_pointer()
                             .child(icon("x", 16., c(t.text_muted)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.csv = None;
@@ -2359,7 +2348,6 @@ impl AppView {
                             .py(px(6.))
                             .rounded(px(6.))
                             .bg(c(t.accent_deep))
-                            .cursor_pointer()
                             .hover(|s| s.opacity(0.88))
                             .text_size(px(13.))
                             .text_color(c(0xffffff))
@@ -2384,18 +2372,20 @@ impl AppView {
             );
         }
         Some(
-            div()
-                .absolute()
-                .left(px(0.))
-                .top(px(0.))
-                .w(px(win_w))
-                .h(px(win_h))
+            overlay_scrim("csv-scrim")
                 .bg(rgb(0x000000).opacity(t.scrim))
                 .flex()
                 .items_center()
                 .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        this.csv = None;
+                        cx.notify();
+                    }),
+                )
                 .child(
-                    div()
+                    overlay_panel(cx)
                         .id("csv-dialog")
                         .w(px(560.))
                         .max_h(px(win_h - 80.))
@@ -2431,7 +2421,6 @@ impl AppView {
             .bg(c(t.bg_secondary))
             .border_1()
             .border_color(c(if focused { t.accent } else { t.border }))
-            .cursor_pointer()
             .text_size(px(13.))
             .text_color(c(if value.is_empty() { t.text_faint } else { t.text }))
             .child(if value.is_empty() {
@@ -2487,7 +2476,6 @@ impl AppView {
                             .id(SharedString::from(format!("embed-note-{note_rel}")))
                             .text_size(px(13.5))
                             .text_color(c(t.accent))
-                            .cursor_pointer()
                             .child(format!("嵌入笔记：{title}"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_note(&note_rel);
@@ -2537,7 +2525,6 @@ impl AppView {
                     .id(SharedString::from(format!("embed-file-{resolved}")))
                     .text_size(px(13.5))
                     .text_color(c(t.accent))
-                    .cursor_pointer()
                     .child(resolved.clone())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_note(&rel_open);
@@ -2728,7 +2715,10 @@ impl AppView {
         // Attachment rename
         if self.asset_edit.is_some() {
             match ks.key.as_str() {
-                "escape" => self.asset_edit = None,
+                "escape" => {
+                    self.asset_edit = None;
+                    self.active_input = ActiveInput::None;
+                }
                 "enter" => {
                     if let Some((rel, buffer)) = self.asset_edit.take() {
                         self.rename_asset(&rel, &buffer);
@@ -2755,7 +2745,10 @@ impl AppView {
         // Property inline edit
         if self.prop_edit.is_some() {
             match ks.key.as_str() {
-                "escape" => self.prop_edit = None,
+                "escape" => {
+                    self.prop_edit = None;
+                    self.active_input = ActiveInput::None;
+                }
                 "enter" => self.commit_prop_edit(),
                 "backspace" => {
                     if let Some(edit) = &mut self.prop_edit {
@@ -2838,7 +2831,7 @@ impl AppView {
         false
     }
 
-    fn commit_prop_edit(&mut self) {
+    pub(crate) fn commit_prop_edit(&mut self) {
         let Some(edit) = self.prop_edit.take() else { return };
         if edit.editing_key {
             let key = edit.key.trim().to_string();
@@ -2885,7 +2878,7 @@ impl AppView {
         }
     }
 
-    fn commit_cell_edit(&mut self, base_rel: &str) {
+    pub(crate) fn commit_cell_edit(&mut self, base_rel: &str) {
         let edit = self
             .base_states
             .get_mut(base_rel)
