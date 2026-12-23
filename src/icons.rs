@@ -1,0 +1,71 @@
+//! Hand-drawn stroke icons (24×24, Lucide-style geometry, drawn for this
+//! project). Rendered through GPUI's `svg()` element and tinted with
+//! `text_color`, so one asset serves every state color.
+
+use gpui::{div, prelude::*, svg, Hsla, IntoElement};
+
+fn icon_svg(paths: &str) -> String {
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{paths}</svg>"##
+    )
+}
+
+pub fn icon(name: &str, size: f32, color: Hsla) -> impl IntoElement {
+    let paths = match name {
+        "search" => r#"<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>"#,
+        "graph" => {
+            r#"<circle cx="6" cy="6" r="3"/><circle cx="18" cy="8" r="3"/><circle cx="9" cy="18" r="3"/><path d="M8.5 7.5 15 8M7.5 8.8 8.5 15M16.5 10.5 11.5 16"/>"#
+        }
+        "calendar" => {
+            r#"<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>"#
+        }
+        "command" => {
+            r#"<path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3"/>"#
+        }
+        "file" => {
+            r#"<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 13h4M10 17h4"/>"#
+        }
+        "folder" => {
+            r#"<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>"#
+        }
+        "bookmark" => r#"<path d="M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/>"#,
+        "settings" => {
+            r#"<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1"/>"#
+        }
+        "panel-left" => r#"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/>"#,
+        "panel-right" => r#"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/>"#,
+        "x" => r#"<path d="M18 6 6 18M6 6l12 12"/>"#,
+        "chevron-down" => r#"<path d="m6 9 6 6 6-6"/>"#,
+        "chevron-right" => r#"<path d="m9 18 6-6-6-6"/>"#,
+        "plus" => r#"<path d="M12 5v14M5 12h14"/>"#,
+        "link" => {
+            r#"<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>"#
+        }
+        "list" => r#"<path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/>"#,
+        "tag" => {
+            r##"<path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5" fill="#ffffff"/>"##
+        }
+        "sparkles" => {
+            r#"<path d="M12 3l1.9 5.8L20 10l-6.1 1.2L12 17l-1.9-5.8L4 10l6.1-1.2z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/>"#
+        }
+        "pen" => {
+            r#"<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/>"#
+        }
+        "eye" => {
+            r#"<path d="M2.06 12.35a1 1 0 0 1 0-.7 10.75 10.75 0 0 1 19.88 0 1 1 0 0 1 0 .7 10.75 10.75 0 0 1-19.88 0"/><circle cx="12" cy="12" r="3"/>"#
+        }
+        "check" => r#"<path d="M20 6 9 17l-5-5"/>"#,
+        "arrow-up-right" => r#"<path d="M7 7h10v10M7 17 17 7"/>"#,
+        "vault" => {
+            r#"<path d="m12 2 9 5-9 5-9-5z"/><path d="m3 12 9 5 9-5"/><path d="m3 17 9 5 9-5"/>"#
+        }
+        _ => r#"<circle cx="12" cy="12" r="9"/>"#,
+    };
+    let data = icon_svg(paths);
+    div().flex_none().child(
+        svg()
+            .data(data.as_bytes())
+            .size(gpui::px(size))
+            .text_color(color),
+    )
+}

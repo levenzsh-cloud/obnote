@@ -1,0 +1,350 @@
+//! A small Markdown block/inline parser producing a render model.
+//!
+//! S0 scope: headings, paragraphs, lists (incl. task items), blockquotes,
+//! Obsidian callouts, fenced code, tables, rules, frontmatter properties,
+//! and inline bold/italic/code/highlight/wikilinks/tags. This is a reading
+//! view model, not yet a Live Preview editor.
+
+use crate::vault::split_frontmatter;
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Span {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
+    pub highlight: bool,
+    /// Wikilink target if this span is a `[[link]]`.
+    pub link: Option<String>,
+    pub tag: bool,
+}
+
+impl Span {
+    fn plain(text: impl Into<String>) -> Self {
+        Span {
+            text: text.into(),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Block {
+    Properties(Vec<(String, String)>),
+    Heading { level: usize, spans: Vec<Span> },
+    Paragraph(Vec<Span>),
+    ListItem {
+        indent: usize,
+        ordered: Option<String>,
+        checked: Option<bool>,
+        spans: Vec<Span>,
+    },
+    Quote(Vec<Span>),
+    Callout {
+        kind: String,
+        title: String,
+        body: Vec<Vec<Span>>,
+    },
+    Code { lang: String, text: String },
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    Rule,
+}
+
+pub fn parse(content: &str) -> Vec<Block> {
+    let (props, body) = split_frontmatter(content);
+    let mut blocks = Vec::new();
+    if !props.is_empty() {
+        blocks.push(Block::Properties(props));
+    }
+    let lines: Vec<&str> = body.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        // fenced code
+        if let Some(lang) = trimmed.strip_prefix("```") {
+            let lang = lang.trim().to_string();
+            let mut text = String::new();
+            i += 1;
+            while i < lines.len() && !lines[i].trim().starts_with("```") {
+                text.push_str(lines[i]);
+                text.push('\n');
+                i += 1;
+            }
+            i += 1; // closing fence
+            blocks.push(Block::Code {
+                lang,
+                text: text.trim_end_matches('\n').to_string(),
+            });
+            continue;
+        }
+        // heading
+        let level = trimmed.chars().take_while(|c| *c == '#').count();
+        if (1..=6).contains(&level) && trimmed[level..].starts_with(' ') {
+            blocks.push(Block::Heading {
+                level,
+                spans: parse_inline(trimmed[level..].trim()),
+            });
+            i += 1;
+            continue;
+        }
+        // rule
+        if trimmed == "---" || trimmed == "***" {
+            blocks.push(Block::Rule);
+            i += 1;
+            continue;
+        }
+        // table: header row followed by | --- | separator
+        if trimmed.starts_with('|')
+            && i + 1 < lines.len()
+            && lines[i + 1].trim().starts_with('|')
+            && lines[i + 1].contains("---")
+        {
+            let headers = split_row(trimmed);
+            let mut rows = Vec::new();
+            i += 2;
+            while i < lines.len() && lines[i].trim().starts_with('|') {
+                rows.push(split_row(lines[i].trim()));
+                i += 1;
+            }
+            blocks.push(Block::Table { headers, rows });
+            continue;
+        }
+        // blockquote / callout
+        if trimmed.starts_with('>') {
+            let mut quote_lines = Vec::new();
+            while i < lines.len() && lines[i].trim().starts_with('>') {
+                quote_lines.push(lines[i].trim().trim_start_matches('>').trim().to_string());
+                i += 1;
+            }
+            if let Some(first) = quote_lines.first() {
+                if let Some(rest) = first.strip_prefix("[!") {
+                    if let Some(close) = rest.find(']') {
+                        let kind = rest[..close].to_lowercase();
+                        let title = rest[close + 1..].trim().to_string();
+                        let body = quote_lines[1..]
+                            .iter()
+                            .map(|l| parse_inline(l))
+                            .collect();
+                        blocks.push(Block::Callout {
+                            kind,
+                            title: if title.is_empty() {
+                                "提示".to_string()
+                            } else {
+                                title
+                            },
+                            body,
+                        });
+                        continue;
+                    }
+                }
+            }
+            blocks.push(Block::Quote(parse_inline(&quote_lines.join(" "))));
+            continue;
+        }
+        // list item
+        if let Some(item) = parse_list_item(line) {
+            blocks.push(item);
+            i += 1;
+            continue;
+        }
+        // paragraph: gather until blank line or block start
+        let mut para = vec![trimmed.to_string()];
+        i += 1;
+        while i < lines.len() {
+            let next = lines[i].trim();
+            if next.is_empty()
+                || next.starts_with('#')
+                || next.starts_with('>')
+                || next.starts_with("```")
+                || parse_list_item(lines[i]).is_some()
+            {
+                break;
+            }
+            para.push(next.to_string());
+            i += 1;
+        }
+        blocks.push(Block::Paragraph(parse_inline(&para.join(""))));
+    }
+    blocks
+}
+
+fn split_row(row: &str) -> Vec<String> {
+    row.trim_matches('|')
+        .split('|')
+        .map(|c| c.trim().to_string())
+        .collect()
+}
+
+fn parse_list_item(line: &str) -> Option<Block> {
+    let indent = line.len() - line.trim_start().len();
+    let trimmed = line.trim_start();
+    let (ordered, rest) = if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+        (None, rest)
+    } else {
+        let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            return None;
+        }
+        let rest = trimmed[digits.len()..].strip_prefix(". ")?;
+        (Some(format!("{digits}.")), rest)
+    };
+    let (checked, rest) = if let Some(r) = rest.strip_prefix("[ ] ") {
+        (Some(false), r)
+    } else if let Some(r) = rest.strip_prefix("[x] ").or_else(|| rest.strip_prefix("[X] ")) {
+        (Some(true), r)
+    } else {
+        (None, rest)
+    };
+    Some(Block::ListItem {
+        indent: indent / 2,
+        ordered,
+        checked,
+        spans: parse_inline(rest),
+    })
+}
+
+/// Inline parsing: **bold**, *italic*, `code`, ==highlight==, [[link|alias]],
+/// #tag. Deliberately small; nested emphasis beyond bold is out of S0 scope.
+pub fn parse_inline(text: &str) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let mut buf = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    let mut flush = |buf: &mut String, spans: &mut Vec<Span>| {
+        if !buf.is_empty() {
+            spans.push(Span::plain(std::mem::take(buf)));
+        }
+    };
+    while i < chars.len() {
+        let rest: String = chars[i..].iter().collect();
+        if let Some(after) = rest.strip_prefix("[[") {
+            if let Some(end) = after.find("]]") {
+                let inner = &after[..end];
+                let (target, label) = match inner.split_once('|') {
+                    Some((t, l)) => (t.trim(), l.trim()),
+                    None => (inner.trim(), inner.trim()),
+                };
+                flush(&mut buf, &mut spans);
+                spans.push(Span {
+                    text: label.to_string(),
+                    link: Some(target.to_string()),
+                    ..Default::default()
+                });
+                i += 2 + after[..end].chars().count() + 2;
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("**") {
+            if let Some(end) = after.find("**") {
+                flush(&mut buf, &mut spans);
+                spans.push(Span {
+                    text: after[..end].to_string(),
+                    bold: true,
+                    ..Default::default()
+                });
+                i += 2 + after[..end].chars().count() + 2;
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("==") {
+            if let Some(end) = after.find("==") {
+                flush(&mut buf, &mut spans);
+                spans.push(Span {
+                    text: after[..end].to_string(),
+                    highlight: true,
+                    ..Default::default()
+                });
+                i += 2 + after[..end].chars().count() + 2;
+                continue;
+            }
+        }
+        if chars[i] == '`' {
+            if let Some(end) = rest[1..].find('`') {
+                flush(&mut buf, &mut spans);
+                spans.push(Span {
+                    text: rest[1..1 + end].to_string(),
+                    code: true,
+                    ..Default::default()
+                });
+                i += 1 + rest[1..1 + end].chars().count() + 1;
+                continue;
+            }
+        }
+        if chars[i] == '*' && !rest.starts_with("**") {
+            if let Some(end) = rest[1..].find('*') {
+                if end > 0 {
+                    flush(&mut buf, &mut spans);
+                    spans.push(Span {
+                        text: rest[1..1 + end].to_string(),
+                        italic: true,
+                        ..Default::default()
+                    });
+                    i += 1 + rest[1..1 + end].chars().count() + 1;
+                    continue;
+                }
+            }
+        }
+        if chars[i] == '#'
+            && (i == 0 || chars[i - 1].is_whitespace())
+            && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric())
+        {
+            let tag: String = chars[i + 1..]
+                .iter()
+                .take_while(|c| c.is_alphanumeric() || **c == '-' || **c == '_' || **c == '/')
+                .collect();
+            if !tag.is_empty() {
+                flush(&mut buf, &mut spans);
+                spans.push(Span {
+                    text: format!("#{tag}"),
+                    tag: true,
+                    ..Default::default()
+                });
+                i += 1 + tag.chars().count();
+                continue;
+            }
+        }
+        buf.push(chars[i]);
+        i += 1;
+    }
+    flush(&mut buf, &mut spans);
+    spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_blocks_and_inline() {
+        let md = "---\ntags: [a]\n---\n# 标题\n\n正文 **粗体** 与 [[双链|别名]] 和 #标签。\n\n- [x] 已完成\n- 普通项\n\n> [!tip] 提示\n> 内容\n\n```rust\nfn main() {}\n```\n\n| 列 | 值 |\n| --- | --- |\n| a | b |\n";
+        let blocks = parse(md);
+        assert!(matches!(blocks[0], Block::Properties(_)));
+        assert!(matches!(blocks[1], Block::Heading { level: 1, .. }));
+        let Block::Paragraph(spans) = &blocks[2] else {
+            panic!("expected paragraph, got {:?}", blocks[2]);
+        };
+        assert!(spans.iter().any(|s| s.bold && s.text == "粗体"));
+        assert!(spans
+            .iter()
+            .any(|s| s.link.as_deref() == Some("双链") && s.text == "别名"));
+        assert!(spans.iter().any(|s| s.tag));
+        assert!(matches!(
+            blocks[3],
+            Block::ListItem {
+                checked: Some(true),
+                ..
+            }
+        ));
+        assert!(matches!(&blocks[5], Block::Callout { kind, .. } if kind == "tip"));
+        assert!(matches!(&blocks[6], Block::Code { lang, .. } if lang == "rust"));
+        assert!(matches!(&blocks[7], Block::Table { .. }));
+    }
+}
