@@ -429,6 +429,254 @@ pub fn parse_inline(text: &str) -> Vec<Span> {
     spans
 }
 
+/// One Live Preview widget block: source lines `start..=end`
+/// render as `block` while the caret is outside, as source while
+/// the caret is inside (Obsidian LP behaviour for tables,
+/// callouts, fenced code and embeds/images).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LpWidget {
+    pub start: usize,
+    pub end: usize,
+    pub block: Block,
+}
+
+/// Detect LP widget blocks in raw source lines. Frontmatter is
+/// skipped (the properties panel owns it). Plugin-handled code
+/// languages are the caller's concern: every fenced block is
+/// reported, the editor prefers the plugin schema when present.
+pub fn lp_widgets(lines: &[&str]) -> Vec<LpWidget> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    // Skip frontmatter.
+    if lines.first().map(|l| l.trim()) == Some("---") {
+        if let Some(close) = lines[1..].iter().position(|l| l.trim() == "---") {
+            i = close + 2;
+        }
+    }
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        // Fenced code.
+        if let Some(lang) = trimmed.strip_prefix("```") {
+            let lang = lang.trim().to_string();
+            let mut j = i + 1;
+            let mut text = String::new();
+            while j < lines.len() && !lines[j].trim().starts_with("```") {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(lines[j]);
+                j += 1;
+            }
+            if j < lines.len() {
+                out.push(LpWidget {
+                    start: i,
+                    end: j,
+                    block: Block::Code { lang, text },
+                });
+                i = j + 1;
+                continue;
+            }
+            break;
+        }
+        // Table: header row + separator row + body rows.
+        if trimmed.starts_with('|')
+            && i + 1 < lines.len()
+            && is_table_separator(lines[i + 1].trim())
+        {
+            let headers = split_table_row(trimmed);
+            let mut rows = Vec::new();
+            let mut j = i + 2;
+            while j < lines.len() && lines[j].trim().starts_with('|') {
+                rows.push(split_table_row(lines[j].trim()));
+                j += 1;
+            }
+            out.push(LpWidget {
+                start: i,
+                end: j - 1,
+                block: Block::Table { headers, rows },
+            });
+            i = j;
+            continue;
+        }
+        // Callout: consecutive `>` lines whose first is `[!kind]`.
+        if trimmed.starts_with('>') {
+            let mut j = i;
+            let mut quote_lines = Vec::new();
+            while j < lines.len() && lines[j].trim().starts_with('>') {
+                quote_lines.push(
+                    lines[j].trim().trim_start_matches('>').trim().to_string(),
+                );
+                j += 1;
+            }
+            if let Some(first) = quote_lines.first() {
+                if let Some(rest) = first.strip_prefix("[!") {
+                    if let Some(close) = rest.find(']') {
+                        let kind = rest[..close].to_lowercase();
+                        let title = rest[close + 1..].trim().to_string();
+                        let body = quote_lines[1..]
+                            .iter()
+                            .map(|l| parse_inline(l))
+                            .collect();
+                        out.push(LpWidget {
+                            start: i,
+                            end: j - 1,
+                            block: Block::Callout {
+                                kind,
+                                title: if title.is_empty() {
+                                    "提示".to_string()
+                                } else {
+                                    title
+                                },
+                                body,
+                            },
+                        });
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            i = j;
+            continue;
+        }
+        // Standalone embed / image line.
+        if let Some(block) = parse_embed_line(trimmed) {
+            out.push(LpWidget { start: i, end: i, block });
+        }
+        i += 1;
+    }
+    out
+}
+
+fn is_table_separator(line: &str) -> bool {
+    line.starts_with('|')
+        && line
+            .trim_matches('|')
+            .split('|')
+            .all(|cell| {
+                let cell = cell.trim().trim_matches(':');
+                cell.len() >= 3 && cell.chars().all(|c| c == '-')
+            })
+}
+
+fn split_table_row(line: &str) -> Vec<String> {
+    line.trim()
+        .trim_start_matches('|')
+        .trim_end_matches('|')
+        .split('|')
+        .map(|c| c.trim().to_string())
+        .collect()
+}
+
+/// Basic syntax-highlight token kinds for fenced code (reading +
+/// LP widget). Deliberately small: keywords, strings, comments,
+/// numbers — enough to read as highlighted code without a full
+/// grammar per language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeToken {
+    Keyword,
+    Str,
+    Comment,
+    Number,
+}
+
+const CODE_KEYWORDS: &[&str] = &[
+    "fn", "let", "mut", "pub", "struct", "enum", "impl", "trait", "for", "in",
+    "if", "else", "match", "return", "const", "static", "use", "mod", "async",
+    "await", "move", "ref", "self", "Self", "true", "false", "None", "Some",
+    "Ok", "Err", "function", "var", "class", "extends", "new", "typeof",
+    "instanceof", "void", "int", "float", "double", "bool", "char", "public",
+    "private", "protected", "final", "def", "import", "from", "as", "pass",
+    "lambda", "with", "try", "except", "raise", "yield", "global", "print",
+    "package", "go", "defer", "chan", "interface", "type", "switch", "case",
+    "break", "continue", "while", "do", "then", "end", "local", "nil",
+];
+
+/// Tokenize `text` into highlight ranges (byte ranges, sorted,
+/// non-overlapping). `lang` only picks the comment syntax family.
+pub fn highlight_code(lang: &str, text: &str) -> Vec<(std::ops::Range<usize>, CodeToken)> {
+    let hash_comments = matches!(
+        lang,
+        "python" | "py" | "sh" | "bash" | "shell" | "zsh" | "ruby" | "rb"
+            | "yaml" | "yml" | "toml" | "perl" | "r"
+    );
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Comments.
+        if (!hash_comments && text[i..].starts_with("//"))
+            || (hash_comments && b == b'#')
+        {
+            let end = text[i..].find('\n').map(|p| i + p).unwrap_or(text.len());
+            out.push((i..end, CodeToken::Comment));
+            i = end;
+            continue;
+        }
+        if !hash_comments && text[i..].starts_with("/*") {
+            let end = text[i + 2..]
+                .find("*/")
+                .map(|p| i + 2 + p + 2)
+                .unwrap_or(text.len());
+            out.push((i..end, CodeToken::Comment));
+            i = end;
+            continue;
+        }
+        // Strings (single/double/backtick, no newline crossing
+        // except backtick template literals).
+        if b == b'"' || b == b'\'' || b == b'`' {
+            let quote = b;
+            let mut j = i + 1;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == quote {
+                    j += 1;
+                    break;
+                }
+                if bytes[j] == b'\n' && quote != b'`' {
+                    break;
+                }
+                j += 1;
+            }
+            out.push((i..j.min(text.len()), CodeToken::Str));
+            i = j;
+            continue;
+        }
+        // Numbers.
+        if b.is_ascii_digit()
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let mut j = i;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'.' || bytes[j] == b'_')
+            {
+                j += 1;
+            }
+            out.push((i..j, CodeToken::Number));
+            i = j;
+            continue;
+        }
+        // Identifiers / keywords.
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let mut j = i;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if CODE_KEYWORDS.contains(&&text[i..j]) {
+                out.push((i..j, CodeToken::Keyword));
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,5 +712,33 @@ mod tests {
         assert!(spans.iter().any(|s| s.external && s.link.as_deref() == Some("https://a.b/c")));
         assert!(matches!(&blocks[2], Block::ListItem { checked: Some(false), line: 4, .. }));
         assert!(matches!(&blocks[0], Block::Heading { line: 0, .. }));
+    }
+    #[test]
+    fn lp_widgets_detect_blocks() {
+        let md = "---\ntags: [a]\n---\n# T\n\n| 列 | 值 |\n| --- | --- |\n| a | b |\n\n> [!warning] 注意\n> 内容\n\n```rust\nfn main() {}\n```\n\n![[架构图.svg|300]]\n\n正文\n";
+        let lines: Vec<&str> = md.split('\n').collect();
+        let widgets = lp_widgets(&lines);
+        assert_eq!(widgets.len(), 4, "{widgets:?}");
+        assert!(matches!(&widgets[0].block, Block::Table { headers, rows } if headers.len() == 2 && rows.len() == 1));
+        assert_eq!((widgets[0].start, widgets[0].end), (5, 7));
+        assert!(matches!(&widgets[1].block, Block::Callout { kind, title, .. } if kind == "warning" && title == "注意"));
+        assert!(matches!(&widgets[2].block, Block::Code { lang, .. } if lang == "rust"));
+        assert!(matches!(&widgets[3].block, Block::Embed { target, width } if target == "架构图.svg" && *width == Some(300.)));
+        // Plain quote and unclosed fence are not widgets.
+        let lines: Vec<&str> = "> 普通引用\n\n```rust\nfn x() {}\n".split('\n').collect();
+        assert!(lp_widgets(&lines).is_empty());
+    }
+
+    #[test]
+    fn highlight_code_tokens() {
+        let code = "fn main() { let s = \"hi // not comment\"; // note\n let n = 42; }";
+        let toks = highlight_code("rust", code);
+        assert!(toks.iter().any(|(r, k)| *k == CodeToken::Keyword && &code[r.clone()] == "fn"));
+        assert!(toks.iter().any(|(r, k)| *k == CodeToken::Str && code[r.clone()].contains("not comment")));
+        assert!(toks.iter().any(|(r, k)| *k == CodeToken::Comment && &code[r.clone()] == "// note"));
+        assert!(toks.iter().any(|(r, k)| *k == CodeToken::Number && &code[r.clone()] == "42"));
+        let py = highlight_code("python", "def f(): # hi\n return 'x'");
+        assert!(py.iter().any(|(_, k)| *k == CodeToken::Comment));
+        assert!(py.iter().any(|(_, k)| *k == CodeToken::Keyword));
     }
 }

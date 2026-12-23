@@ -747,6 +747,20 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             512,
         ),
         builtin_entry(
+            "daily-quote",
+            "每日一句",
+            "1.0.0",
+            "声明式示例：net.fetch 域名白名单取一句（离线降级）+ 事件订阅 + 定时任务 + 编辑器菜单。",
+            vec![
+                Permission::VaultRead,
+                Permission::EditorRead,
+                Permission::EditorWrite,
+                Permission::Network,
+            ],
+            PluginKind::Declarative,
+            96,
+        ),
+        builtin_entry(
             "random-note",
             "随机笔记",
             "1.0.0",
@@ -838,6 +852,26 @@ pub fn builtin_package_files(id: &str) -> Option<Vec<(String, Vec<u8>)>> {
             (
                 "README.md",
                 include_str!("../examples/plugins/tag-cloud/README.md")
+                    .as_bytes()
+                    .to_vec(),
+            ),
+        ],
+        "daily-quote" => vec![
+            (
+                "manifest.json",
+                include_str!("../examples/plugins/daily-quote/manifest.json")
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                "plugin.json",
+                include_str!("../examples/plugins/daily-quote/plugin.json")
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                "README.md",
+                include_str!("../examples/plugins/daily-quote/README.md")
                     .as_bytes()
                     .to_vec(),
             ),

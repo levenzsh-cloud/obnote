@@ -71,6 +71,23 @@
       "downloads": 0,
       "packageUrl": "https://raw.githubusercontent.com/levenzsh-cloud/obnote/main/market/packages/random-note.obnote-plugin",
       "homepage": "https://github.com/levenzsh-cloud/obnote/tree/main/examples/plugins/random-note"
+    },
+    {
+      "id": "daily-quote",
+      "name": "每日一句",
+      "version": "1.0.0",
+      "author": "ObNote 示例",
+      "description": "声明式示例：net.fetch 域名白名单取一句（离线降级）+ 事件订阅 + 定时任务 + 编辑器菜单。",
+      "permissions": [
+        "vault:read",
+        "editor:read",
+        "editor:write",
+        "network"
+      ],
+      "kind": "declarative",
+      "downloads": 0,
+      "packageUrl": "https://raw.githubusercontent.com/levenzsh-cloud/obnote/main/market/packages/daily-quote.obnote-plugin",
+      "homepage": "https://github.com/levenzsh-cloud/obnote/tree/main/examples/plugins/daily-quote"
     }
   ]
 }

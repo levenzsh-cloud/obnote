@@ -187,6 +187,29 @@ pub fn discover(vault_root: &Path) -> Vec<DiscoveredPlugin> {
 // Trust + approvals (stored outside the vault)
 // ---------------------------------------------------------------------------
 
+/// Approved network scope for one plugin: the exact domain list and
+/// local-network flag the user saw in the approval dialog. A manifest
+/// that later expands either requires fresh approval.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkScope {
+    #[serde(default)]
+    pub domains: Vec<String>,
+    #[serde(default)]
+    pub allow_local: bool,
+}
+
+impl NetworkScope {
+    pub fn of(manifest: &Manifest) -> NetworkScope {
+        NetworkScope {
+            domains: crate::plugin_api::validate_network_domains(
+                &manifest.network_domains,
+            )
+            .unwrap_or_else(|_| manifest.network_domains.clone()),
+            allow_local: manifest.allow_local_network,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VaultTrust {
     /// Vault directory creation time (secs); a recreated vault at the
@@ -196,6 +219,10 @@ pub struct VaultTrust {
     /// plugin id -> approved permission set.
     #[serde(default)]
     pub approvals: BTreeMap<String, Vec<Permission>>,
+    /// plugin id -> approved network scope (only meaningful when the
+    /// network permission was approved).
+    #[serde(default)]
+    pub network_scopes: BTreeMap<String, NetworkScope>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -288,6 +315,7 @@ impl TrustStore {
                 created: vault_created_secs(vault_root),
                 trusted: false,
                 approvals: BTreeMap::new(),
+                network_scopes: BTreeMap::new(),
             },
         }
     }
@@ -301,6 +329,29 @@ impl TrustStore {
             record.created = created;
         }
         record.trusted = trusted;
+        self.save();
+    }
+
+    /// Approve the exact permission set + network scope a manifest
+    /// declares (what the approval dialog showed).
+    pub fn approve_manifest(&mut self, vault_root: &Path, manifest: &Manifest) {
+        let key = vault_key(vault_root);
+        let created = vault_created_secs(vault_root);
+        let record = self.file.vaults.entry(key).or_default();
+        if record.created != created {
+            *record = VaultTrust::default();
+            record.created = created;
+        }
+        record
+            .approvals
+            .insert(manifest.id.clone(), manifest.permissions.clone());
+        if manifest.permissions.contains(&Permission::Network) {
+            record
+                .network_scopes
+                .insert(manifest.id.clone(), NetworkScope::of(manifest));
+        } else {
+            record.network_scopes.remove(&manifest.id);
+        }
         self.save();
     }
 
@@ -332,6 +383,24 @@ pub fn unapproved_permissions(
         .collect()
 }
 
+/// True when the manifest needs (re-)approval: unapproved permissions,
+/// or a network scope that differs from the approved one (domain list
+/// expanded/changed, local-network newly requested, or a legacy
+/// approval recorded before scopes existed).
+pub fn needs_approval(manifest: &Manifest, trust: &VaultTrust) -> bool {
+    if !unapproved_permissions(manifest, trust.approvals.get(&manifest.id)).is_empty() {
+        return true;
+    }
+    if manifest.permissions.contains(&Permission::Network) {
+        match trust.network_scopes.get(&manifest.id) {
+            Some(scope) => *scope != NetworkScope::of(manifest),
+            None => true,
+        }
+    } else {
+        false
+    }
+}
+
 /// Gate every load passes through: restricted mode, enablement, approval.
 pub fn can_load(
     trust: &VaultTrust,
@@ -354,6 +423,9 @@ pub fn can_load(
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
+    }
+    if needs_approval(manifest, trust) {
+        return Err("网络范围待审批：域名列表或本地网络访问与已批准范围不一致".into());
     }
     Ok(())
 }
@@ -380,7 +452,16 @@ pub struct ActiveNote {
 /// Snapshot the app hands the host before each plugin entry call. Writes
 /// come back as [`Effect`]s so the app applies them through vaultfs +
 /// index + editor on the UI thread (single-writer discipline).
-#[derive(Debug, Clone, Default)]
+/// One vault.search hit (host fills via the resident index).
+#[derive(Debug, Clone)]
+pub struct SearchHitLite {
+    pub path: String,
+    pub title: String,
+    pub hits: usize,
+    pub snippet: String,
+}
+
+#[derive(Clone, Default)]
 pub struct HostContext {
     pub notes: Vec<NoteInfo>,
     pub contents: HashMap<String, String>,
@@ -390,6 +471,15 @@ pub struct HostContext {
     /// User AI provider config for `ai.complete` (P3). The key stays in
     /// host memory; plugins only receive completion text.
     pub ai_config: Option<crate::ai::AiConfig>,
+    /// Clipboard text snapshot taken on the UI thread right before a
+    /// command/event entry call. None in render paths: clipboard.read
+    /// is refused there so rendering can never exfiltrate it.
+    pub clipboard: Option<String>,
+    /// Resident-index search closure for `vault.search`
+    /// (query, limit) -> hits. None in trial runs.
+    pub search: Option<
+        std::sync::Arc<dyn Fn(&str, usize) -> Vec<SearchHitLite> + Send + Sync>,
+    >,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -397,15 +487,30 @@ pub enum Effect {
     Notice(String),
     Log(String),
     InsertText(String),
+    ReplaceSelection(String),
+    SetCursor { offset: Option<usize>, line: Option<usize>, column: Option<usize> },
     CreateNote { path: String, content: String },
     UpdateNote { path: String, content: String },
+    /// Move to vault .trash (recoverable), like UI delete.
+    DeleteNote { path: String },
+    /// Rename with link rewriting, like UI rename.
+    RenameNote { from: String, to: String },
     SetStatus(String),
+    OpenNote { path: String, new_tab: bool },
+    OpenView { view_id: String },
+    SetViewTitle { view_id: String, title: String, icon: Option<String> },
+    ClipboardWrite(String),
 }
 
 struct HostState {
     vault_root: PathBuf,
     plugin_dir: PathBuf,
+    plugin_id: String,
     permissions: Vec<Permission>,
+    net_policy: crate::plugin_api::NetPolicy,
+    net_limiter: crate::plugin_api::RateLimiter,
+    clipboard_limiter: crate::plugin_api::RateLimiter,
+    usage: Vec<crate::plugin_api::UsageEntry>,
     ctx: HostContext,
     effects: Vec<Effect>,
     limits: StoreLimits,
@@ -428,7 +533,7 @@ impl HostSession {
     pub fn new(
         vault_root: &Path,
         plugin_dir: &Path,
-        permissions: Vec<Permission>,
+        manifest: &Manifest,
         ctx: HostContext,
         dry_run: bool,
     ) -> HostSession {
@@ -436,7 +541,12 @@ impl HostSession {
             state: HostState {
                 vault_root: vault_root.to_path_buf(),
                 plugin_dir: plugin_dir.to_path_buf(),
-                permissions,
+                plugin_id: manifest.id.clone(),
+                permissions: manifest.permissions.clone(),
+                net_policy: net_policy_of(manifest),
+                net_limiter: crate::plugin_api::RateLimiter::new(60),
+                clipboard_limiter: crate::plugin_api::RateLimiter::new(30),
+                usage: Vec::new(),
                 ctx,
                 effects: Vec::new(),
                 limits: StoreLimitsBuilder::new().build(),
@@ -457,6 +567,57 @@ impl HostSession {
     pub fn take_effects(&mut self) -> Vec<Effect> {
         std::mem::take(&mut self.state.effects)
     }
+
+    pub fn take_usage(&mut self) -> Vec<crate::plugin_api::UsageEntry> {
+        std::mem::take(&mut self.state.usage)
+    }
+
+    /// Declarative plugins create a session per entry call; the
+    /// rate limiters live on the plugin so windows persist.
+    pub fn set_limiters(
+        &mut self,
+        net: crate::plugin_api::RateLimiter,
+        clipboard: crate::plugin_api::RateLimiter,
+    ) {
+        self.state.net_limiter = net;
+        self.state.clipboard_limiter = clipboard;
+    }
+
+    pub fn take_limiters(
+        &mut self,
+    ) -> (
+        crate::plugin_api::RateLimiter,
+        crate::plugin_api::RateLimiter,
+    ) {
+        (
+            std::mem::replace(
+                &mut self.state.net_limiter,
+                crate::plugin_api::RateLimiter::new(60),
+            ),
+            std::mem::replace(
+                &mut self.state.clipboard_limiter,
+                crate::plugin_api::RateLimiter::new(30),
+            ),
+        )
+    }
+}
+
+/// Network policy from the (approved) manifest declaration.
+pub fn net_policy_of(manifest: &Manifest) -> crate::plugin_api::NetPolicy {
+    crate::plugin_api::NetPolicy {
+        allowed_domains: crate::plugin_api::validate_network_domains(
+            &manifest.network_domains,
+        )
+        .unwrap_or_default(),
+        allow_local: manifest.allow_local_network,
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn err_response(code: &str, message: impl Into<String>) -> Value {
@@ -465,15 +626,15 @@ fn err_response(code: &str, message: impl Into<String>) -> Value {
 
 pub fn required_permission(method: &str) -> Option<Permission> {
     match method {
-        "vault.listNotes" | "vault.readNote" | "data.query" | "data.getProperties" => {
-            Some(Permission::VaultRead)
-        }
-        "vault.createNote" | "vault.updateNote" | "data.setProperty" => {
-            Some(Permission::VaultWrite)
-        }
+        "vault.listNotes" | "vault.readNote" | "vault.search" | "data.query"
+        | "data.getProperties" => Some(Permission::VaultRead),
+        "vault.createNote" | "vault.updateNote" | "vault.deleteNote"
+        | "vault.renameNote" | "data.setProperty" => Some(Permission::VaultWrite),
         "editor.getActiveNote" | "editor.getSelection" => Some(Permission::EditorRead),
-        "editor.insertText" => Some(Permission::EditorWrite),
-        "network.fetch" => Some(Permission::Network),
+        "editor.insertText" | "editor.replaceSelection" | "editor.setCursor" => {
+            Some(Permission::EditorWrite)
+        }
+        "net.fetch" | "network.fetch" => Some(Permission::Network),
         "clipboard.read" | "clipboard.write" => Some(Permission::Clipboard),
         "ai.invoke" | "ai.complete" => Some(Permission::AiInvoke),
         _ => None,
@@ -493,7 +654,107 @@ pub fn checked_note_path(raw: &str) -> Result<String, String> {
     Ok(rel)
 }
 
+/// Methods recorded in the permission-usage log (settings page).
+/// Details never contain bodies, clipboard text, or credentials.
+fn usage_detail(method: &str, params: &Value, response: &Value) -> Option<String> {
+    let ok = response.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let err = response
+        .pointer("/error/message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let detail = match method {
+        "net.fetch" | "network.fetch" => {
+            let url = params.get("url").and_then(|u| u.as_str()).unwrap_or("");
+            let host = crate::plugin_api::validate_fetch_url(
+                url,
+                &crate::plugin_api::NetPolicy {
+                    allowed_domains: Vec::new(),
+                    allow_local: true,
+                },
+            )
+            .map(|u| u.host)
+            .unwrap_or_else(|_| "(非法 URL)".into());
+            let verb = params
+                .get("method")
+                .and_then(|m| m.as_str())
+                .unwrap_or("GET")
+                .to_uppercase();
+            if ok {
+                let status = response
+                    .pointer("/result/status")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                format!("{verb} {host} → {status}")
+            } else {
+                format!("{verb} {host} 拒绝/失败：{err}")
+            }
+        }
+        "clipboard.read" => {
+            if ok {
+                let len = response
+                    .pointer("/result/text")
+                    .and_then(|v| v.as_str())
+                    .map(|t| t.len())
+                    .unwrap_or(0);
+                format!("读取剪贴板（{len} 字节）")
+            } else {
+                format!("读取剪贴板拒绝：{err}")
+            }
+        }
+        "clipboard.write" => {
+            let len = params
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(|t| t.len())
+                .unwrap_or(0);
+            if ok {
+                format!("写入剪贴板（{len} 字节）")
+            } else {
+                format!("写入剪贴板拒绝：{err}")
+            }
+        }
+        "ai.complete" | "ai.invoke" => {
+            if ok { "AI 补全成功".into() } else { format!("AI 补全失败：{err}") }
+        }
+        "vault.deleteNote" | "vault.renameNote" => {
+            let path = params
+                .get("path")
+                .or_else(|| params.get("from"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if ok {
+                format!("{method} {path}")
+            } else {
+                format!("{method} {path} 拒绝：{err}")
+            }
+        }
+        _ => return None,
+    };
+    Some(detail)
+}
+
 fn dispatch(state: &mut HostState, request: &Value) -> Value {
+    let method = request
+        .get("method")
+        .and_then(|m| m.as_str())
+        .unwrap_or("")
+        .to_string();
+    let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+    let response = dispatch_inner(state, request);
+    if let Some(detail) = usage_detail(&method, &params, &response) {
+        let ok = response.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        state.usage.push(crate::plugin_api::UsageEntry {
+            plugin: state.plugin_id.clone(),
+            method,
+            ok,
+            detail,
+            unix_secs: unix_now(),
+        });
+    }
+    response
+}
+
+fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
     let method = request.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
     if let Some(needed) = required_permission(method) {
@@ -591,11 +852,43 @@ fn dispatch(state: &mut HostState, request: &Value) -> Value {
                 .and_then(|l| l.as_u64())
                 .unwrap_or(100)
                 .min(1000) as usize;
-            let notes: Vec<Value> = state
+            let offset = params
+                .get("offset")
+                .and_then(|l| l.as_u64())
+                .unwrap_or(0)
+                .min(100_000) as usize;
+            // sort: "title" | "path" | "mtime" | "ctime" | "size" |
+            // a property name; order: "asc" (default) | "desc".
+            let sort_key = params
+                .get("sort")
+                .and_then(|v| v.as_str())
+                .unwrap_or("path")
+                .to_string();
+            let desc = params.get("order").and_then(|v| v.as_str()) == Some("desc");
+            let mut matched: Vec<&NoteData> = state
                 .ctx
                 .data_notes
                 .iter()
                 .filter(|n| base::matches(&def, n))
+                .collect();
+            let total = matched.len();
+            matched.sort_by(|a, b| {
+                let ord = match sort_key.as_str() {
+                    "title" => a.title.cmp(&b.title),
+                    "path" => a.rel_path.cmp(&b.rel_path),
+                    "mtime" => a.mtime.cmp(&b.mtime),
+                    "ctime" => a.ctime.cmp(&b.ctime),
+                    "size" => a.size.cmp(&b.size),
+                    prop => prop_sort_key(a.props.get(prop))
+                        .partial_cmp(&prop_sort_key(b.props.get(prop)))
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                };
+                let ord = ord.then_with(|| a.rel_path.cmp(&b.rel_path));
+                if desc { ord.reverse() } else { ord }
+            });
+            let notes: Vec<Value> = matched
+                .into_iter()
+                .skip(offset)
                 .take(limit)
                 .map(|n| {
                     json!({
@@ -606,7 +899,7 @@ fn dispatch(state: &mut HostState, request: &Value) -> Value {
                     })
                 })
                 .collect();
-            ok(json!({"notes": notes}))
+            ok(json!({"notes": notes, "total": total}))
         }
         "data.getProperties" => {
             let raw = params.get("path").and_then(|p| p.as_str()).unwrap_or("");
@@ -788,22 +1081,425 @@ fn dispatch(state: &mut HostState, request: &Value) -> Value {
             }
             messages.push(crate::ai::ChatMessage::new("user", prompt));
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            match crate::ai::complete(&config, &messages, &cancel) {
+            // stream:true collects provider chunks; the synchronous
+            // host_call ABI cannot push callbacks mid-call, so chunks
+            // return as an array the plugin can replay/animate.
+            let want_stream = params
+                .get("stream")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut chunks: Vec<String> = Vec::new();
+            let result = crate::ai::stream_chat(
+                &config,
+                &messages,
+                None,
+                &cancel,
+                &mut |event| {
+                    if want_stream {
+                        if let crate::ai::StreamEvent::Text(delta) = event {
+                            if chunks.len() < 512 {
+                                chunks.push(delta);
+                            }
+                        }
+                    }
+                },
+            );
+            match result {
                 Ok(outcome) => ok(json!({
                     "text": outcome.text.chars().take(20000).collect::<String>(),
+                    "chunks": chunks,
                     "model": config.model,
                     "provider": config.provider.label(),
                 })),
                 Err(err) => err_response("ai_error", err.describe()),
             }
         }
-        "network.fetch" | "clipboard.read" | "clipboard.write" => {
-            err_response("not_implemented", format!("{method} 在 v1 尚未开放"))
+"vault.deleteNote" => {
+            let raw = params.get("path").and_then(|p| p.as_str()).unwrap_or("");
+            match checked_note_path(raw) {
+                Err(e) => err_response("invalid_path", e),
+                Ok(rel) => {
+                    if state.dry_run {
+                        return ok(json!({"path": rel, "queued": true, "dryRun": true}));
+                    }
+                    state.effects.push(Effect::DeleteNote { path: rel.clone() });
+                    ok(json!({"path": rel, "queued": true, "trash": true}))
+                }
+            }
         }
+        "vault.renameNote" => {
+            let from_raw = params
+                .get("from")
+                .or_else(|| params.get("path"))
+                .and_then(|p| p.as_str())
+                .unwrap_or("");
+            let to_raw = params
+                .get("to")
+                .or_else(|| params.get("newPath"))
+                .and_then(|p| p.as_str())
+                .unwrap_or("");
+            match (checked_note_path(from_raw), checked_note_path(to_raw)) {
+                (Err(e), _) | (_, Err(e)) => err_response("invalid_path", e),
+                (Ok(from), Ok(to)) => {
+                    if from == to {
+                        return err_response("invalid_path", "新旧路径相同");
+                    }
+                    if state.dry_run {
+                        return ok(json!({"from": from, "to": to, "queued": true, "dryRun": true}));
+                    }
+                    state.effects.push(Effect::RenameNote {
+                        from: from.clone(),
+                        to: to.clone(),
+                    });
+                    ok(json!({"from": from, "to": to, "queued": true}))
+                }
+            }
+        }
+        "vault.search" => {
+            let query = params
+                .get("query")
+                .and_then(|q| q.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if query.is_empty() {
+                return err_response("invalid_params", "query 不能为空");
+            }
+            if query.chars().count() > 200 {
+                return err_response("too_large", "query 超过 200 字符上限");
+            }
+            let limit = params
+                .get("limit")
+                .and_then(|l| l.as_u64())
+                .unwrap_or(20)
+                .min(100) as usize;
+            match &state.ctx.search {
+                Some(search) => {
+                    let hits: Vec<Value> = search(&query, limit)
+                        .iter()
+                        .map(|h| {
+                            json!({
+                                "path": h.path, "title": h.title,
+                                "hits": h.hits, "snippet": h.snippet,
+                            })
+                        })
+                        .collect();
+                    ok(json!({"hits": hits}))
+                }
+                None => {
+                    // Trial runs / no index: title+tag substring over
+                    // the snapshot so the method still answers.
+                    let q = query.to_lowercase();
+                    let hits: Vec<Value> = state
+                        .ctx
+                        .notes
+                        .iter()
+                        .filter(|n| {
+                            n.title.to_lowercase().contains(&q)
+                                || n.path.to_lowercase().contains(&q)
+                                || n.tags.iter().any(|t| t.to_lowercase().contains(&q))
+                        })
+                        .take(limit)
+                        .map(|n| {
+                            json!({"path": n.path, "title": n.title, "hits": 0, "snippet": ""})
+                        })
+                        .collect();
+                    ok(json!({"hits": hits}))
+                }
+            }
+        }
+        "editor.replaceSelection" => {
+            let text = params
+                .get("text")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .to_string();
+            if text.chars().count() > 100_000 {
+                return err_response("too_large", "text 超过 100000 字符上限");
+            }
+            state.effects.push(Effect::ReplaceSelection(text));
+            ok(json!({"queued": true}))
+        }
+        "editor.setCursor" => {
+            // {offset} byte offset, or {line, column} 1-based.
+            let offset = params.get("offset").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let line = params.get("line").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let column = params
+                .get("column")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
+            if offset.is_none() && line.is_none() {
+                return err_response("invalid_params", "需要 offset 或 line/column");
+            }
+            state.effects.push(Effect::SetCursor { offset, line, column });
+            ok(json!({"queued": true}))
+        }
+        "ui.openNote" => {
+            let raw = params.get("path").and_then(|p| p.as_str()).unwrap_or("");
+            match checked_note_path(raw) {
+                Err(e) => err_response("invalid_path", e),
+                Ok(rel) => {
+                    let new_tab = params
+                        .get("newTab")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    state.effects.push(Effect::OpenNote {
+                        path: rel.clone(),
+                        new_tab,
+                    });
+                    ok(json!({"path": rel, "queued": true}))
+                }
+            }
+        }
+        "ui.openView" => {
+            let view_id = params
+                .get("viewId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if view_id.is_empty() || view_id.len() > 128 {
+                return err_response("invalid_params", "viewId 不合法");
+            }
+            state.effects.push(Effect::OpenView { view_id });
+            ok(json!({"queued": true}))
+        }
+        "ui.setViewTitle" => {
+            let view_id = params
+                .get("viewId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let title = params
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(80)
+                .collect::<String>();
+            let icon = params
+                .get("icon")
+                .and_then(|v| v.as_str())
+                .map(|s| s.chars().take(64).collect::<String>());
+            if view_id.is_empty() || title.is_empty() {
+                return err_response("invalid_params", "需要 viewId 与 title");
+            }
+            state.effects.push(Effect::SetViewTitle { view_id, title, icon });
+            ok(json!({"queued": true}))
+        }
+        "clipboard.read" => {
+            if !state
+                .clipboard_limiter
+                .allow(std::time::Instant::now())
+            {
+                return err_response("rate_limited", "clipboard 超过 30 次/分钟上限");
+            }
+            if state.dry_run {
+                return ok(json!({"text": "", "dryRun": true}));
+            }
+            match &state.ctx.clipboard {
+                Some(text) => match crate::plugin_api::validate_clipboard_read(text) {
+                    Ok(()) => ok(json!({"text": text})),
+                    Err(e) => err_response("too_large", e),
+                },
+                None => err_response(
+                    "unavailable",
+                    "剪贴板读取仅在命令/事件入口可用（渲染期间不可读）",
+                ),
+            }
+        }
+        "clipboard.write" => {
+            if !state
+                .clipboard_limiter
+                .allow(std::time::Instant::now())
+            {
+                return err_response("rate_limited", "clipboard 超过 30 次/分钟上限");
+            }
+            let text = params
+                .get("text")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .to_string();
+            match crate::plugin_api::validate_clipboard_write(&text) {
+                Err(e) => err_response("too_large", e),
+                Ok(()) => {
+                    if state.dry_run {
+                        return ok(json!({"queued": true, "dryRun": true}));
+                    }
+                    state.effects.push(Effect::ClipboardWrite(text));
+                    ok(json!({"queued": true}))
+                }
+            }
+        }
+        "net.fetch" | "network.fetch" => net_fetch(state, &params),
         _ => err_response("unknown_method", format!("未知 host 方法 {method}")),
     }
 }
 
+
+/// Sort key for data.query property sorting: numbers numerically,
+/// everything else by display text; missing sorts first (asc).
+fn prop_sort_key(value: Option<&PropValue>) -> (u8, f64, String) {
+    match value {
+        None | Some(PropValue::Null) => (0, 0.0, String::new()),
+        Some(PropValue::Number(n)) => (1, *n, String::new()),
+        Some(PropValue::Bool(b)) => (1, if *b { 1.0 } else { 0.0 }, String::new()),
+        Some(PropValue::Text(t))
+        | Some(PropValue::Date(t))
+        | Some(PropValue::DateTime(t))
+        | Some(PropValue::Link(t)) => (2, 0.0, t.clone()),
+        Some(PropValue::List(items)) => (2, 0.0, items.join(", ")),
+    }
+}
+
+/// net.fetch: host-proxied HTTPS with the plugin_api fence (domain
+/// allowlist from the approved manifest, no intranet unless the
+/// approved scope allows local, redirect revalidation, size/time/
+/// rate caps). Params: {url, method?, headers?, body? | json?}.
+fn net_fetch(state: &mut HostState, params: &Value) -> Value {
+    let url = params.get("url").and_then(|u| u.as_str()).unwrap_or("");
+    let method = params
+        .get("method")
+        .and_then(|m| m.as_str())
+        .unwrap_or("GET");
+    let mut headers: Vec<(String, String)> = Vec::new();
+    if let Some(map) = params.get("headers").and_then(|h| h.as_object()) {
+        for (k, v) in map {
+            match v.as_str() {
+                Some(v) => headers.push((k.clone(), v.to_string())),
+                None => {
+                    return err_response("invalid_params", "headers 值必须是字符串");
+                }
+            }
+        }
+    }
+    let body: Option<Vec<u8>> = if let Some(json_body) = params.get("json") {
+        if !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
+            headers.push(("content-type".into(), "application/json".into()));
+        }
+        Some(json_body.to_string().into_bytes())
+    } else {
+        params
+            .get("body")
+            .and_then(|b| b.as_str())
+            .map(|b| b.as_bytes().to_vec())
+    };
+    let request = match crate::plugin_api::validate_fetch_request(
+        method,
+        url,
+        &headers,
+        body.as_deref(),
+        &state.net_policy,
+    ) {
+        Ok(r) => r,
+        Err(e) => return err_response("network_denied", e),
+    };
+    if !state.net_limiter.allow(std::time::Instant::now()) {
+        return err_response("rate_limited", "net.fetch 超过 60 次/分钟上限");
+    }
+    if state.dry_run {
+        return json!({"ok": true, "result": {
+            "status": 200, "headers": {}, "body": "", "json": null,
+            "finalUrl": request.url.url, "redirects": 0, "dryRun": true,
+        }});
+    }
+    let policy = state.net_policy.clone();
+    let mut transport = ureq_transport;
+    match crate::plugin_api::execute_fetch(&mut transport, &request, &policy) {
+        Ok(resp) => {
+            let body_text = String::from_utf8_lossy(&resp.body).into_owned();
+            let parsed_json: Value =
+                serde_json::from_str(&body_text).unwrap_or(Value::Null);
+            let mut header_map = serde_json::Map::new();
+            for (k, v) in &resp.headers {
+                // Never hand cookies back to plugins.
+                if k.eq_ignore_ascii_case("set-cookie") {
+                    continue;
+                }
+                header_map.insert(k.to_lowercase(), json!(v));
+            }
+            json!({"ok": true, "result": {
+                "status": resp.status,
+                "headers": Value::Object(header_map),
+                "body": body_text,
+                "json": parsed_json,
+                "finalUrl": resp.final_url.url,
+                "redirects": resp.redirects,
+            }})
+        }
+        Err(e) => err_response("network_error", e),
+    }
+}
+
+/// ureq transport for execute_fetch: no auto-redirects (the fence
+/// revalidates every hop), status passthrough, global timeout,
+/// body read capped at max+1 so oversize is detectable.
+fn ureq_transport(
+    req: &crate::plugin_api::TransportRequest,
+) -> Result<crate::plugin_api::TransportResponse, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_global(Some(req.timeout))
+        .build()
+        .into();
+    // ureq builders are typed by body presence; branch accordingly.
+    macro_rules! with_headers {
+        ($builder:expr) => {{
+            let mut b = $builder;
+            for (k, v) in &req.headers {
+                b = b.header(k, v);
+            }
+            b
+        }};
+    }
+    let mut resp = match (&req.body, req.method.as_str()) {
+        (Some(body), "POST") => with_headers!(agent.post(&req.url))
+            .send(body.as_slice()),
+        (Some(body), "PUT") => with_headers!(agent.put(&req.url))
+            .send(body.as_slice()),
+        (Some(body), "PATCH") => with_headers!(agent.patch(&req.url))
+            .send(body.as_slice()),
+        (Some(body), "DELETE") => with_headers!(agent.delete(&req.url))
+            .force_send_body()
+            .send(body.as_slice()),
+        (Some(_), other) => return Err(format!("{other} 不允许带 body")),
+        (None, "GET") => with_headers!(agent.get(&req.url)).call(),
+        (None, "HEAD") => with_headers!(agent.head(&req.url)).call(),
+        (None, "DELETE") => with_headers!(agent.delete(&req.url)).call(),
+        (None, "POST") => with_headers!(agent.post(&req.url)).send_empty(),
+        (None, "PUT") => with_headers!(agent.put(&req.url)).send_empty(),
+        (None, "PATCH") => with_headers!(agent.patch(&req.url)).send_empty(),
+        (None, other) => return Err(format!("不支持的方法 {other}")),
+    }
+    .map_err(|e| format!("网络请求失败：{e}"))?;
+    let status = resp.status().as_u16();
+    let headers: Vec<(String, String)> = resp
+        .headers()
+        .iter()
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|v| (k.as_str().to_lowercase(), v.to_string()))
+        })
+        .collect();
+    let body = resp
+        .body_mut()
+        .with_config()
+        .limit(req.max_response_bytes as u64 + 1)
+        .read_to_vec()
+        .map_err(|e| format!("读取响应失败：{e}"))?;
+    Ok(crate::plugin_api::TransportResponse {
+        status,
+        headers,
+        body,
+    })
+}
 
 fn prop_to_json(value: &PropValue) -> Value {
     match value {
@@ -913,7 +1609,12 @@ impl PluginHost {
         let state = HostState {
             vault_root: vault_root.to_path_buf(),
             plugin_dir: discovered.dir.clone(),
+            plugin_id: manifest.id.clone(),
             permissions: manifest.permissions.clone(),
+            net_policy: net_policy_of(&manifest),
+            net_limiter: crate::plugin_api::RateLimiter::new(60),
+            clipboard_limiter: crate::plugin_api::RateLimiter::new(30),
+            usage: Vec::new(),
             ctx: HostContext::default(),
             effects: Vec::new(),
             limits,
@@ -1040,6 +1741,10 @@ impl LoadedPlugin {
         Ok(())
     }
 
+    pub fn take_usage(&mut self) -> Vec<crate::plugin_api::UsageEntry> {
+        std::mem::take(&mut self.store.data_mut().usage)
+    }
+
     pub fn unload(&mut self) {
         if self
             .instance
@@ -1142,6 +1847,12 @@ impl PluginRuntime {
     pub fn unload(&mut self) {
         if let PluginRuntime::Wasm(p) = self {
             p.unload();
+        }
+    }
+    pub fn take_usage(&mut self) -> Vec<crate::plugin_api::UsageEntry> {
+        match self {
+            PluginRuntime::Wasm(p) => p.take_usage(),
+            PluginRuntime::Declarative(p) => p.take_usage(),
         }
     }
 }
@@ -1456,13 +2167,20 @@ mod tests {
             HostState {
                 vault_root: vault.clone(),
                 plugin_dir: vault.clone(),
+                plugin_id: "test".into(),
                 permissions,
+                net_policy: crate::plugin_api::NetPolicy::new(Vec::new()),
+                net_limiter: crate::plugin_api::RateLimiter::new(60),
+                clipboard_limiter: crate::plugin_api::RateLimiter::new(30),
+                usage: Vec::new(),
                 ctx: HostContext {
                     notes: Vec::new(),
                     contents,
                     active: None,
                     data_notes: vec![note.clone()],
                     ai_config: Some(crate::ai::AiConfig::default()),
+                    clipboard: None,
+                    search: None,
                 },
                 effects: Vec::new(),
                 limits: StoreLimitsBuilder::new().build(),
@@ -1587,6 +2305,8 @@ mod tests {
             ],
             contents: HashMap::new(),
             data_notes: Vec::new(),
+            clipboard: None,
+            search: None,
             ai_config: None,
             active: Some(ActiveNote {
                 path: "a.md".into(),
@@ -1648,6 +2368,167 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("超时"), "{err}");
+        let _ = std::fs::remove_dir_all(&vault);
+    }
+    fn session_manifest(perms: Vec<Permission>) -> Manifest {
+        let mut m: Manifest = serde_json::from_str(
+            r#"{"id":"test.api","name":"API 测试","version":"0.1.0","kind":"declarative","permissions":[],"networkDomains":["api.example.com"],"contributes":{}}"#,
+        )
+        .unwrap();
+        m.permissions = perms;
+        m
+    }
+
+    #[test]
+    fn net_fetch_fence_and_clipboard_gate() {
+        let vault = temp_dir("api-fence");
+        let manifest = session_manifest(vec![
+            Permission::Network,
+            Permission::Clipboard,
+            Permission::VaultWrite,
+            Permission::VaultRead,
+        ]);
+        let mut ctx = HostContext::default();
+        ctx.clipboard = Some("剪贴板内容".into());
+        let mut session = HostSession::new(&vault, &vault, &manifest, ctx, false);
+        // Domain outside the approved allowlist: denied, logged.
+        let r = session.call(
+            "net.fetch",
+            json!({"url": "https://evil.example.com/x"}),
+        );
+        assert_eq!(r["ok"], json!(false), "{r}");
+        // Intranet / http / localhost all denied without local scope.
+        for url in [
+            "https://127.0.0.1/admin",
+            "http://api.example.com/x",
+            "https://localhost:8080/x",
+            "https://10.0.0.5/x",
+        ] {
+            let r = session.call("net.fetch", json!({"url": url}));
+            assert_eq!(r["ok"], json!(false), "{url} -> {r}");
+        }
+        // Clipboard read works with permission + snapshot, logged.
+        let r = session.call("clipboard.read", json!({}));
+        assert_eq!(r["result"]["text"], json!("剪贴板内容"));
+        let usage = session.take_usage();
+        assert!(usage.iter().any(|u| u.method == "net.fetch" && !u.ok));
+        assert!(usage.iter().any(|u| u.method == "clipboard.read" && u.ok));
+
+        // Without the clipboard permission the call is refused.
+        let manifest2 = session_manifest(vec![Permission::Network]);
+        let mut ctx2 = HostContext::default();
+        ctx2.clipboard = Some("secret".into());
+        let mut session2 =
+            HostSession::new(&vault, &vault, &manifest2, ctx2, false);
+        let r = session2.call("clipboard.read", json!({}));
+        assert_eq!(r["ok"], json!(false), "{r}");
+        // Render path (no snapshot) refuses even with permission.
+        let mut session3 = HostSession::new(
+            &vault,
+            &vault,
+            &manifest,
+            HostContext::default(),
+            false,
+        );
+        let r = session3.call("clipboard.read", json!({}));
+        assert_eq!(r["ok"], json!(false), "{r}");
+        let _ = std::fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn net_fetch_local_mock_server() {
+        // Local mock HTTP server; only reachable with the explicit
+        // allowLocalNetwork scope (the approval-bound fence).
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"quote":"本地 mock"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+        let vault = temp_dir("api-mock");
+        let mut manifest = session_manifest(vec![Permission::Network]);
+        manifest.allow_local_network = true;
+        manifest.network_domains = Vec::new();
+        let mut session = HostSession::new(
+            &vault,
+            &vault,
+            &manifest,
+            HostContext::default(),
+            false,
+        );
+        let r = session.call(
+            "net.fetch",
+            json!({"url": format!("http://127.0.0.1:{port}/quote")}),
+        );
+        assert_eq!(r["ok"], json!(true), "{r}");
+        assert_eq!(r["result"]["status"], json!(200));
+        assert_eq!(r["result"]["json"]["quote"], json!("本地 mock"));
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn delete_rename_search_and_data_sort_effects() {
+        let vault = temp_dir("api-effects");
+        let manifest = session_manifest(vec![
+            Permission::VaultWrite,
+            Permission::VaultRead,
+        ]);
+        let mut session = HostSession::new(
+            &vault,
+            &vault,
+            &manifest,
+            HostContext::default(),
+            false,
+        );
+        let r = session.call("vault.deleteNote", json!({"path": "旧.md"}));
+        assert_eq!(r["ok"], json!(true), "{r}");
+        let r = session.call(
+            "vault.renameNote",
+            json!({"from": "a.md", "to": "文件夹/b.md"}),
+        );
+        assert_eq!(r["ok"], json!(true), "{r}");
+        // Path escape refused.
+        let r = session.call(
+            "vault.deleteNote",
+            json!({"path": "../outside.md"}),
+        );
+        assert_eq!(r["ok"], json!(false), "{r}");
+        let effects = session.take_effects();
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::DeleteNote { .. })));
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::RenameNote { .. })));
+        let _ = std::fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn network_scope_expansion_needs_reapproval() {
+        let vault = temp_dir("api-scope");
+        let mut manifest = session_manifest(vec![Permission::Network]);
+        let mut store = TrustStore::load_from(vault.join("trust.json"));
+        store.set_trusted(&vault, true);
+        store.approve_manifest(&vault, &manifest);
+        let trust = store.trust_for(&vault);
+        assert!(!needs_approval(&manifest, &trust));
+        // Widening the domain list invalidates the approval.
+        manifest.network_domains.push("other.example.com".into());
+        assert!(needs_approval(&manifest, &trust));
+        // Asking for local network too.
+        manifest.network_domains = vec!["api.example.com".into()];
+        manifest.allow_local_network = true;
+        assert!(needs_approval(&manifest, &trust));
         let _ = std::fs::remove_dir_all(&vault);
     }
 }

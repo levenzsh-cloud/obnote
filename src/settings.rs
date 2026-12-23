@@ -93,6 +93,8 @@ pub struct Settings {
     // Plugins
     pub inspiration_enabled: bool,
     pub core_graph_enabled: bool,
+    #[serde(default = "default_true")]
+    pub core_canvas_enabled: bool,
     pub core_daily_enabled: bool,
     /// Core Templates plugin (L3).
     #[serde(default = "default_true")]
@@ -110,6 +112,9 @@ pub struct Settings {
     /// vault trust + permission approval (outside the vault) gate loads.
     #[serde(default)]
     pub enabled_plugins: Vec<String>,
+    /// Paused plugin schedules, "plugin-id:schedule-id".
+    #[serde(default)]
+    pub paused_schedules: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -153,12 +158,14 @@ impl Default for Settings {
             plugin_dev_hot_reload: false,
             inspiration_enabled: true,
             core_graph_enabled: true,
+            core_canvas_enabled: true,
             core_daily_enabled: true,
             core_templates_enabled: true,
             template_folder: default_template_folder(),
             template_on_new_note: false,
             default_template: String::new(),
             enabled_plugins: Vec::new(),
+            paused_schedules: Vec::new(),
         }
     }
 }

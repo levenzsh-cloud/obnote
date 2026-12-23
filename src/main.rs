@@ -19,7 +19,13 @@ mod data_ui;
 mod editor;
 mod find_replace;
 mod hotkeys;
+#[allow(dead_code)] // format API surface (tests + future plugin API)
+mod canvas;
+mod canvas_ui;
 mod fold;
+#[allow(dead_code)] // graph API surface (tests + future plugin API)
+mod graph;
+mod graph_ui;
 mod icons;
 mod index;
 mod markdown;
@@ -30,6 +36,7 @@ mod mcp_server;
 mod mcp_ui;
 mod menu;
 mod plugin;
+mod plugin_api;
 mod plugin_host;
 mod properties;
 mod reading;
@@ -363,6 +370,25 @@ enum MenuAction {
     PropSetType { key: String, ty: properties::PropType },
     PropDelete { rel: String, key: String },
     AiInline { action: String },
+    GraphLocal { rel: String },
+    GraphResetView,
+    GraphToggleLocal,
+    CanvasAddText,
+    CanvasAddFile,
+    CanvasAddLink,
+    CanvasAddGroup,
+    CanvasDuplicate,
+    CanvasDelete,
+    CanvasColor { color: Option<String> },
+    CanvasBringFront,
+    CanvasSendBack,
+    CanvasZoomFit,
+    CanvasZoomReset,
+    PluginMenu {
+        plugin_id: String,
+        command_id: String,
+        context: serde_json::Value,
+    },
 }
 
 struct OpenMenu {
@@ -383,6 +409,9 @@ enum ConfirmAction {
     DeleteTreeItems(Vec<(String, bool)>),
     DeleteAsset(String),
     Merge { source: String, target: String },
+    /// Canvas link card: open this (already scheme-validated) URL in
+    /// the system browser after confirmation.
+    OpenExternalUrl(String),
 }
 
 struct ConfirmState {
@@ -736,6 +765,21 @@ struct AppView {
     /// (plugin, view) owning the focused schema input.
     plugin_input_target: Option<(String, String)>,
     plugin_status: HashMap<String, String>,
+    /// Permission-usage log (net/clipboard/ai/delete/rename calls).
+    plugin_usage: plugin_api::UsageLog,
+    /// Dynamic view title/icon overrides via ui.setViewTitle.
+    plugin_view_titles: HashMap<(String, String), (String, Option<String>)>,
+    /// Queued plugin events (name, payload), drained on the poll
+    /// tick with per-plugin throttling/coalescing.
+    pending_plugin_events: Vec<(String, serde_json::Value)>,
+    event_throttle: plugin_api::EventThrottle,
+    /// "plugin:schedule" -> next due unix secs.
+    schedule_next: HashMap<String, i64>,
+    schedule_last_check: Instant,
+    /// Clipboard write queued from a no-cx path, flushed on poll.
+    pending_clipboard_write: Option<String>,
+    /// Last active note seen by poll (activeNoteChanged source).
+    last_active_rel: Option<String>,
     // --- P2 data layer state ---
     prop_types: std::collections::BTreeMap<String, properties::PropType>,
     props_collapsed: HashSet<String>,
@@ -757,6 +801,10 @@ struct AppView {
     plugin_mtimes: HashMap<String, u64>,
     last_hot_reload_check: Instant,
     // --- P6 release state ---
+    /// Graph view state (global/local, filters, physics cache).
+    graph_state: graph_ui::GraphState,
+    /// Canvas documents by rel path (loaded lazily per tab).
+    canvas_states: HashMap<String, canvas_ui::CanvasState>,
     welcome: bool,
     welcome_new_path: String,
     welcome_open_path: String,
@@ -893,6 +941,8 @@ fn hotkey_id_for_action(action: &CommandAction) -> Option<&'static str> {
         CommandAction::CloseSplit => Some("close-split"),
         CommandAction::OpenSettings => Some("settings"),
         CommandAction::OpenGraph => Some("graph"),
+        CommandAction::OpenLocalGraph => Some("local-graph"),
+        CommandAction::NewCanvas => Some("new-canvas"),
         CommandAction::OpenAi => Some("ai-sidebar"),
         CommandAction::InsertTemplate => Some("insert-template"),
         _ => None,
@@ -975,12 +1025,14 @@ fn open_with_system(path: &std::path::Path, reveal: bool) -> std::io::Result<()>
 
 /// Open an external URL in the system browser.
 fn open_with_system_url(url: &str) -> std::io::Result<()> {
+    // Windows: `explorer <url>` opens the default browser without a
+    // shell. The old `cmd /C start "" <url>` let `&`/`%VAR%` in an
+    // untrusted URL (e.g. from someone else's .canvas link card) be
+    // parsed by cmd.exe.
     let mut cmd = if cfg!(target_os = "macos") {
         std::process::Command::new("open")
     } else if cfg!(target_os = "windows") {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", ""]);
-        c
+        std::process::Command::new("explorer")
     } else {
         std::process::Command::new("xdg-open")
     };
@@ -1069,6 +1121,7 @@ impl AppView {
             PluginOptions {
                 inspiration: settings.inspiration_enabled,
                 graph: settings.core_graph_enabled,
+                canvas: settings.core_canvas_enabled,
                 daily: settings.core_daily_enabled,
                 templates: settings.core_templates_enabled,
             },
@@ -1123,6 +1176,7 @@ impl AppView {
             })
             .collect();
         let folds = load_folds(&index.root);
+        let vault_root = index.root.clone();
         let mut view = AppView {
             index,
             registry,
@@ -1240,6 +1294,14 @@ impl AppView {
             plugin_input: schema_ui::SchemaInputState::default(),
             plugin_input_target: None,
             plugin_status: HashMap::new(),
+            plugin_usage: plugin_api::UsageLog::new(),
+            plugin_view_titles: HashMap::new(),
+            pending_plugin_events: Vec::new(),
+            event_throttle: plugin_api::EventThrottle::new(),
+            schedule_next: HashMap::new(),
+            schedule_last_check: Instant::now(),
+            pending_clipboard_write: None,
+            last_active_rel: None,
             prop_types: std::collections::BTreeMap::new(),
             props_collapsed: HashSet::new(),
             prop_edit: None,
@@ -1258,6 +1320,8 @@ impl AppView {
             custom_snippets,
             plugin_mtimes: HashMap::new(),
             last_hot_reload_check: Instant::now(),
+            graph_state: graph_ui::GraphState::load(&vault_root, &demo),
+            canvas_states: HashMap::new(),
             welcome: demo == "welcome" || std::env::var("OBNOTE_WELCOME").is_ok(),
             welcome_new_path: release::default_new_vault_path()
                 .to_string_lossy()
@@ -1334,6 +1398,30 @@ impl AppView {
             view.tree_sel.cursor = Some("项目/插件系统设计.md".to_string());
             view.tree_focused = true;
         }
+        if demo == "graph" || demo == "graph-local" {
+            // Screenshot state: force the graph tab open in the
+            // focused leaf (global, or local around the welcome note).
+            view.left_visible = true;
+            view.right_visible = true;
+            if let Some(leaf) = view.layout.leaf_mut(view.focused_leaf) {
+                leaf.graph = true;
+            }
+            if demo == "graph-local" {
+                view.graph_state.local = true;
+                view.graph_state.center = Some("欢迎使用 obnote.md".to_string());
+                view.graph_state.depth = 2;
+            }
+        }
+        if demo == "canvas" {
+            view.left_visible = true;
+            view.right_visible = true;
+            view.layout = Node::Leaf(Leaf::new(
+                1,
+                vec!["项目/ObNote 路线图.canvas".to_string()],
+            ));
+            view.focused_leaf = 1;
+            view.next_id = 2;
+        }
         if demo.starts_with("divider") {
             view.left_visible = true;
             view.right_visible = true;
@@ -1399,6 +1487,7 @@ impl AppView {
         // so trust/approval here never touches the user's real store.
         if demo.starts_with("plugin-") {
             view.install_example_plugin();
+            view.install_builtin_plugin("daily-quote");
             view.reload_plugins();
             if demo == "plugin-settings" {
                 view.settings_open = true;
@@ -1406,7 +1495,47 @@ impl AppView {
             } else if demo == "plugin-approval" {
                 view.settings_open = true;
                 view.settings_page = SettingsPage::CommunityPlugins;
-                view.approval_pending = Some("word-stats".to_string());
+                view.approval_pending = Some("daily-quote".to_string());
+            } else if demo == "plugin-log" {
+                let root = view.index.root.clone();
+                view.trust_store.set_trusted(&root, true);
+                if let Some(manifest) = view
+                    .discovered_plugins
+                    .iter()
+                    .find(|d| d.id() == "daily-quote")
+                    .and_then(|d| d.manifest.clone())
+                {
+                    view.trust_store.approve_manifest(&root, &manifest);
+                }
+                if !view
+                    .settings
+                    .enabled_plugins
+                    .iter()
+                    .any(|id| id == "daily-quote")
+                {
+                    view.settings
+                        .enabled_plugins
+                        .push("daily-quote".to_string());
+                }
+                view.reload_plugins();
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                for (method, ok, detail, ago) in [
+                    ("vault.deleteNote", true, "旧草稿.md", 3600),
+                    ("ai.complete", true, "完成", 1800),
+                    ("clipboard.read", true, "读取 128 字节", 900),
+                    ("net.fetch", false, "GET evil.example.com → 拒绝：域名不在已批准白名单", 300),
+                    ("net.fetch", true, "GET v1.hitokoto.cn → 200", 42),
+                ] {
+                    view.plugin_usage
+                        .record("daily-quote", method, ok, detail, now - ago);
+                }
+                view.settings_open = true;
+                view.settings_page = SettingsPage::CommunityPlugins;
+                view.settings_scroll
+                    .set_offset(point(px(0.), px(-420.)));
             } else if demo == "plugin-view" {
                 let root = view.index.root.clone();
                 view.trust_store.set_trusted(&root, true);
@@ -1977,6 +2106,142 @@ impl AppView {
 
     /// Drain background build + watcher batches. Returns true if the UI
     /// should repaint.
+
+    /// Plugin runtime tick (on the 120ms poll): flush queued
+    /// clipboard writes, detect active-note changes, deliver
+    /// throttled/coalesced events, run due schedules (app-runtime
+    /// only; missed runs while closed never catch up).
+    fn plugin_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
+        if let Some(text) = self.pending_clipboard_write.take() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        }
+        let active = self
+            .active_rel()
+            .filter(|rel| !rel.starts_with("plugin:"));
+        if active != self.last_active_rel {
+            let first = self.last_active_rel.is_none() && active.is_some();
+            self.last_active_rel = active.clone();
+            if !first {
+                if let Some(rel) = active {
+                    self.emit_plugin_event(
+                        "activeNoteChanged",
+                        serde_json::json!({"path": rel}),
+                    );
+                }
+            }
+        }
+        // Events: deliver to subscribers, 500ms per plugin+event;
+        // throttled ones stay queued and coalesce by count.
+        if !self.pending_plugin_events.is_empty() && !self.loaded_plugins.is_empty() {
+            let now = Instant::now();
+            let queued = std::mem::take(&mut self.pending_plugin_events);
+            let mut deferred: Vec<(String, serde_json::Value)> = Vec::new();
+            for (name, payload) in queued {
+                let subscribers: Vec<String> = self
+                    .loaded_plugins
+                    .iter()
+                    .filter(|(_, p)| {
+                        p.manifest()
+                            .contributes
+                            .events
+                            .iter()
+                            .any(|e| e == &name)
+                    })
+                    .map(|(pid, _)| pid.clone())
+                    .collect();
+                let mut delivered_any = false;
+                for pid in subscribers {
+                    let key = plugin_api::event_key(&pid, &name);
+                    if self.event_throttle.should_deliver(&key, now) {
+                        let coalesced = self.event_throttle.take_coalesced(&key);
+                        let mut body = payload.clone();
+                        if coalesced > 0 {
+                            if let Some(obj) = body.as_object_mut() {
+                                obj.insert(
+                                    "coalesced".into(),
+                                    serde_json::json!(coalesced),
+                                );
+                            }
+                        }
+                        self.call_plugin(
+                            &pid,
+                            "obnote_on_event",
+                            serde_json::json!({
+                                "viewId": "__event",
+                                "eventId": name,
+                                "payload": body,
+                            }),
+                            cx,
+                        );
+                        delivered_any = true;
+                        changed = true;
+                    }
+                }
+                if !delivered_any {
+                    deferred.push((name, payload));
+                }
+            }
+            // Keep deferred (throttled) events for the next tick,
+            // capped so a storm cannot grow unboundedly.
+            deferred.truncate(64);
+            self.pending_plugin_events = deferred;
+            self.event_throttle.prune(now);
+        } else if self.loaded_plugins.is_empty() {
+            self.pending_plugin_events.clear();
+        }
+        // Schedules: check ~1/s.
+        if self.schedule_last_check.elapsed() >= std::time::Duration::from_secs(1)
+        {
+            self.schedule_last_check = Instant::now();
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let tz_offset = local_tz_offset_secs(now_unix);
+            let mut due: Vec<(String, String)> = Vec::new();
+            let schedules = self.registry.schedules.clone();
+            for sched in &schedules {
+                let key = format!("{}:{}", sched.plugin_id, sched.id);
+                if self.settings.paused_schedules.contains(&key) {
+                    continue;
+                }
+                let Ok(spec) = plugin_api::parse_schedule(&sched.spec) else {
+                    continue;
+                };
+                let next = *self.schedule_next.entry(key.clone()).or_insert_with(|| {
+                    spec.next_due(now_unix, tz_offset).unwrap_or(i64::MAX)
+                });
+                if now_unix >= next {
+                    if let CommandAction::PluginCommand { command_id, .. } =
+                        &sched.action
+                    {
+                        due.push((sched.plugin_id.clone(), command_id.clone()));
+                    }
+                    self.schedule_next.insert(
+                        key,
+                        spec.next_due(now_unix, tz_offset).unwrap_or(i64::MAX),
+                    );
+                }
+            }
+            for (pid, command) in due {
+                if self.loaded_plugins.contains_key(&pid) {
+                    let title = self
+                        .registry
+                        .schedules
+                        .iter()
+                        .find(|sc| sc.plugin_id == pid)
+                        .map(|sc| sc.title.clone())
+                        .unwrap_or_default();
+                    self.push_plugin_log(&pid, &format!("定时任务触发：{title}"));
+                    self.run_plugin_command(&pid, &command, cx);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     fn poll_external(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
         if let Some(rx) = &self.index_rx {
@@ -2033,6 +2298,9 @@ impl AppView {
             changed = true;
         }
         if self.hot_reload_check() {
+            changed = true;
+        }
+        if self.plugin_tick(cx) {
             changed = true;
         }
         let batches: Vec<Vec<PathBuf>> = match &self.watcher {
@@ -2368,6 +2636,36 @@ impl AppView {
         let rewritten = self.rewrite_links_for_pairs(&pairs);
         self.status_msg = format!(
             "已重命名为 {new_title}，更新 {rewritten} 篇笔记中的链接"
+        );
+    }
+
+    /// Plugin vault.renameNote: full-path move (cross-folder ok)
+    /// with the same link rewriting as UI rename.
+    fn plugin_rename_note(&mut self, from: &str, to: &str) {
+        if !self.index.entries.contains_key(from) {
+            self.status_msg = format!("插件重命名失败：{from} 不存在");
+            return;
+        }
+        if self.index.entries.contains_key(to) || self.index.root.join(to).exists() {
+            self.status_msg = format!("插件重命名失败：{to} 已存在");
+            return;
+        }
+        self.save_rel(from);
+        if let Err(err) = vaultfs::rename(&self.index.root, from, to) {
+            self.status_msg = format!("插件重命名失败：{err}");
+            return;
+        }
+        self.index.remove(from);
+        self.index.upsert_from_disk(to);
+        let pairs = vec![(from.to_string(), to.to_string())];
+        self.apply_renamed_pairs(&pairs);
+        let rewritten = self.rewrite_links_for_pairs(&pairs);
+        self.status_msg = format!(
+            "插件已重命名 {from} → {to}，更新 {rewritten} 篇笔记中的链接"
+        );
+        self.emit_plugin_event(
+            "noteChanged",
+            serde_json::json!({"path": to, "renamedFrom": from}),
         );
     }
 
@@ -3071,11 +3369,19 @@ impl AppView {
 
     fn run_action(&mut self, action: CommandAction, cx: &mut Context<Self>) {
         match action {
+            CommandAction::OpenLocalGraph => {
+                self.open_local_graph();
+            }
+            CommandAction::NewCanvas => {
+                self.new_canvas();
+            }
             CommandAction::OpenGraph => {
                 if let Some(leaf) = self.layout.leaf_mut(self.focused_leaf) {
                     leaf.graph = true;
                 }
-                self.status_msg = "图谱视图（占位渲染）".into();
+                self.graph_state.local = false;
+                self.graph_state.invalidate();
+                self.status_msg = "图谱视图".into();
                 self.persist_workspace();
             }
             CommandAction::NewNote => {
@@ -3394,6 +3700,10 @@ impl AppView {
                     }
                 }
                 self.status_msg = format!("已保存 {rel}");
+                self.emit_plugin_event(
+                    "noteChanged",
+                    serde_json::json!({"path": rel}),
+                );
             }
             Err(err) => {
                 self.status_msg = format!("保存失败 {rel}：{err}");
@@ -3517,11 +3827,31 @@ impl AppView {
             PluginOptions {
                 inspiration: self.settings.inspiration_enabled,
                 graph: self.settings.core_graph_enabled,
+                canvas: self.settings.core_canvas_enabled,
                 daily: self.settings.core_daily_enabled,
                 templates: self.settings.core_templates_enabled,
             },
             &manifests,
         );
+        // Plugin command hotkey suggestions enter the rebind table;
+        // suggestions colliding with existing bindings are dropped
+        // (a plugin can never steal a key by installing).
+        let dynamic: Vec<hotkeys::DynamicCommand> = manifests
+            .iter()
+            .flat_map(|m| {
+                m.contributes.commands.iter().map(move |cmd| {
+                    hotkeys::DynamicCommand {
+                        id: format!("plugin:{}:{}", m.id, cmd.id),
+                        title: format!("{}：{}", m.name, cmd.title),
+                        default: cmd
+                            .hotkey
+                            .as_deref()
+                            .and_then(hotkeys::parse_binding),
+                    }
+                })
+            })
+            .collect();
+        self.hotkeys.set_dynamic(dynamic);
     }
 
     fn settings_type(&mut self, ch: &str) {
@@ -3894,10 +4224,49 @@ impl AppView {
         self.open_menu(x, y, items, a);
     }
 
+    /// Append plugin-contributed menu items (editorMenu/fileMenu).
+    fn append_plugin_menu_items(
+        &self,
+        defs: &[plugin::MenuItemDef],
+        context: serde_json::Value,
+        items: &mut Vec<menu::MenuItem>,
+        actions: &mut HashMap<String, MenuAction>,
+    ) {
+        use menu::MenuItem as M;
+        for (i, def) in defs.iter().enumerate() {
+            let key = format!("plugin-menu-{}-{}", def.plugin_id, def.id);
+            let command_id = match &def.action {
+                CommandAction::PluginCommand { command_id, .. } => {
+                    command_id.clone()
+                }
+                _ => def.id.clone(),
+            };
+            actions.insert(
+                key.clone(),
+                MenuAction::PluginMenu {
+                    plugin_id: def.plugin_id.clone(),
+                    command_id,
+                    context: context.clone(),
+                },
+            );
+            let mut item = M::new(&key, &def.title).icon(
+                if def.icon.is_empty() {
+                    "puzzle"
+                } else {
+                    &def.icon
+                },
+            );
+            if i == 0 {
+                item = item.sep();
+            }
+            items.push(item);
+        }
+    }
+
     fn file_context_menu(&mut self, rel: String, is_dir: bool, x: f32, y: f32) {
         let mut a: HashMap<String, MenuAction> = HashMap::new();
         use menu::MenuItem as M;
-        let items = if is_dir {
+        let mut items = if is_dir {
             a.insert("new-note".into(), MenuAction::FolderNewNote { dir: rel.clone() });
             a.insert("new-folder".into(), MenuAction::FolderNewFolder { dir: rel.clone() });
             a.insert("rename".into(), MenuAction::FolderRename { rel: rel.clone() });
@@ -3955,6 +4324,13 @@ impl AppView {
                 M::new("delete", "删除").icon("trash").sep().danger(),
             ]
         };
+        let defs = self.registry.file_menu.clone();
+        self.append_plugin_menu_items(
+            &defs,
+            serde_json::json!({"path": rel, "isDir": is_dir}),
+            &mut items,
+            &mut a,
+        );
         self.open_menu(x, y, items, a);
     }
 
@@ -4434,7 +4810,7 @@ impl AppView {
         ] {
             a.insert(id.to_string(), action);
         }
-        let items = vec![
+        let mut items = vec![
             M::new("cut", "剪切").icon("scissors").shortcut(&mod_hint("X")),
             M::new("copy", "复制").icon("copy").shortcut(&mod_hint("C")),
             M::new("paste", "粘贴").icon("clipboard-paste").shortcut(&mod_hint("V")),
@@ -4449,6 +4825,25 @@ impl AppView {
                 M::new("ai-translate", "AI 翻译").icon("type"),
             ]),
         ];
+        let defs = self.registry.editor_menu.clone();
+        let (path, selection) = match self.active_rel() {
+            Some(rel) => {
+                let leaf = self.focused_leaf;
+                let selection = self
+                    .editors
+                    .get(&(leaf, rel.clone()))
+                    .map(|ed| ed.selected_text().to_string())
+                    .unwrap_or_default();
+                (rel, selection)
+            }
+            None => (String::new(), String::new()),
+        };
+        self.append_plugin_menu_items(
+            &defs,
+            serde_json::json!({"path": path, "selection": selection}),
+            &mut items,
+            &mut a,
+        );
         self.open_menu(x, y, items, a);
     }
 
@@ -4556,6 +4951,10 @@ impl AppView {
                 self.conflicts.remove(rel);
                 self.status_msg = format!("已移入 .trash：{rel}");
                 self.persist_workspace();
+                self.emit_plugin_event(
+                    "noteDeleted",
+                    serde_json::json!({"path": rel}),
+                );
             }
             Err(err) => self.status_msg = err,
         }
@@ -4609,6 +5008,48 @@ impl AppView {
 
     fn run_menu_action(&mut self, action: MenuAction, cx: &mut Context<Self>) {
         match action {
+            MenuAction::GraphLocal { rel } => {
+                self.graph_state.local = true;
+                self.graph_state.center = Some(rel);
+                if let Some(leaf) = self.layout.leaf_mut(self.focused_leaf) {
+                    leaf.graph = true;
+                }
+                self.graph_state.invalidate();
+            }
+            MenuAction::GraphResetView => self.graph_state.reset_view(),
+            MenuAction::GraphToggleLocal => {
+                self.graph_state.local = !self.graph_state.local;
+                if self.graph_state.local && self.graph_state.center.is_none() {
+                    self.graph_state.center = self.active_rel();
+                }
+                self.graph_state.invalidate();
+            }
+            MenuAction::CanvasAddText => self.canvas_add_node("text", cx),
+            MenuAction::CanvasAddFile => self.canvas_add_node("file", cx),
+            MenuAction::CanvasAddLink => self.canvas_add_node("link", cx),
+            MenuAction::CanvasAddGroup => self.canvas_add_node("group", cx),
+            MenuAction::CanvasDuplicate => self.canvas_duplicate_selection(cx),
+            MenuAction::CanvasDelete => self.canvas_delete_selection(cx),
+            MenuAction::CanvasColor { color } => self.canvas_set_color(color, cx),
+            MenuAction::CanvasBringFront => self.canvas_reorder(true, cx),
+            MenuAction::CanvasSendBack => self.canvas_reorder(false, cx),
+            MenuAction::CanvasZoomFit => self.canvas_zoom_fit(),
+            MenuAction::CanvasZoomReset => self.canvas_zoom_reset(),
+            MenuAction::PluginMenu {
+                plugin_id,
+                command_id,
+                context,
+            } => {
+                self.run_plugin_command_payload(
+                    &plugin_id,
+                    &command_id,
+                    serde_json::json!({
+                        "commandId": command_id,
+                        "context": context,
+                    }),
+                    cx,
+                );
+            }
             MenuAction::TabClose { leaf, idx } => {
                 self.set_focus(leaf);
                 self.close_tab(leaf, idx);
@@ -4928,6 +5369,25 @@ impl AppView {
                 }
                 ConfirmAction::DeleteAsset(rel) => self.delete_asset(&rel),
                 ConfirmAction::Merge { source, target } => self.merge_notes(&source, &target),
+                ConfirmAction::OpenExternalUrl(url) => {
+                    // Re-validate at the point of use, not only when
+                    // the confirmation was raised.
+                    if !canvas::is_openable_link_url(&url) {
+                        self.status_msg =
+                            format!("链接卡 URL 不可打开（仅支持 http/https）：{url}");
+                    } else {
+                        match open_with_system_url(&url) {
+                            Ok(()) => {
+                                self.status_msg =
+                                    format!("已在浏览器打开 {url}")
+                            }
+                            Err(e) => {
+                                self.status_msg =
+                                    format!("打开链接失败：{e}")
+                            }
+                        }
+                    }
+                }
             }
         }
         cx.notify();
@@ -6164,9 +6624,17 @@ impl AppView {
                                 score,
                                 c.title.clone(),
                                 c.hint.clone(),
-                                hotkey_id_for_action(&c.action)
-                                    .map(|id| self.hotkey_label(id))
-                                    .unwrap_or_default(),
+                                match &c.action {
+                                    CommandAction::PluginCommand {
+                                        plugin_id,
+                                        command_id,
+                                    } => self.hotkey_label(&format!(
+                                        "plugin:{plugin_id}:{command_id}"
+                                    )),
+                                    action => hotkey_id_for_action(action)
+                                        .map(|id| self.hotkey_label(id))
+                                        .unwrap_or_default(),
+                                },
                                 PalettePick::Action(c.action.clone()),
                             )
                         })
@@ -6279,6 +6747,34 @@ impl AppView {
                         PalettePick::Note(note.rel_path.clone()),
                     ));
                 }
+                for rel in self
+                    .index
+                    .canvases
+                    .iter()
+                    .chain(self.index.bases.iter())
+                {
+                    let title = index::title_of(rel);
+                    let score = [fuzzy_score(&q, &title), fuzzy_score(&q, rel).map(|v| v - 20)]
+                        .into_iter()
+                        .flatten()
+                        .max();
+                    let Some(score) = score else { continue };
+                    let score = if q.is_empty() {
+                        match recent_rank(rel) {
+                            Some(rank) => 10_000 - rank * 10,
+                            None => 0,
+                        }
+                    } else {
+                        score
+                    };
+                    scored.push((
+                        score,
+                        0,
+                        title,
+                        rel.clone(),
+                        PalettePick::Note(rel.clone()),
+                    ));
+                }
                 scored.sort_by(|a, b| {
                     b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2))
                 });
@@ -6357,9 +6853,9 @@ impl AppView {
                         self.hotkey_conflict = Some((
                             id,
                             binding,
-                            hotkeys::command_title(other)
-                                .unwrap_or(other)
-                                .to_string(),
+                            self.hotkeys
+                                .title_of(&other)
+                                .unwrap_or_else(|| other.clone()),
                         ));
                     }
                     None => self.apply_hotkey(&id, Some(binding)),
@@ -6375,7 +6871,7 @@ impl AppView {
         // close their own overlay.
         if self.context_menu.is_none() {
             if let Some(action) = self.hotkeys.route(&ks.key, secondary, shift, alt) {
-                let allowed = match action {
+                let allowed = match action.as_str() {
                     "palette" | "quick-switcher" | "settings" => {
                         !self.welcome
                             && self.confirm.is_none()
@@ -6386,7 +6882,7 @@ impl AppView {
                     _ => !modal_open && !self.palette_open && !self.welcome,
                 };
                 if allowed {
-                    match action {
+                    match action.as_str() {
                         "palette" => {
                             if self.palette_open
                                 && self.palette_mode == PaletteMode::Commands
@@ -6441,6 +6937,14 @@ impl AppView {
                             self.run_action(CommandAction::OpenGraph, cx);
                             return;
                         }
+                        "local-graph" => {
+                            self.run_action(CommandAction::OpenLocalGraph, cx);
+                            return;
+                        }
+                        "new-canvas" => {
+                            self.run_action(CommandAction::NewCanvas, cx);
+                            return;
+                        }
                         "toggle-edit" => self.toggle_edit(),
                         "find" => {
                             let leaf = self.focused_leaf;
@@ -6488,7 +6992,18 @@ impl AppView {
                             self.run_menu_action(MenuAction::EditorInsertLink, cx);
                             return;
                         }
-                        _ => {}
+                        other => {
+                            // Plugin command hotkey:
+                            // plugin:<plugin-id>:<command-id>
+                            if let Some(rest) = other.strip_prefix("plugin:") {
+                                if let Some((pid, cmd)) = rest.rsplit_once(':') {
+                                    let (pid, cmd) =
+                                        (pid.to_string(), cmd.to_string());
+                                    self.run_plugin_command(&pid, &cmd, cx);
+                                    return;
+                                }
+                            }
+                        }
                     }
                     cx.notify();
                     return;
@@ -6588,6 +7103,13 @@ impl AppView {
             return;
         }
         if !self.palette_open && !self.settings_open && self.data_key(ks, cx) {
+            return;
+        }
+        if !self.palette_open
+            && !self.settings_open
+            && (self.canvas_key(ks, secondary, shift, cx)
+                || self.graph_key(ks, secondary, cx))
+        {
             return;
         }
         if self
@@ -7414,6 +7936,7 @@ impl AppView {
         }
         for item in self.registry.ribbon.clone() {
             let action = item.action.clone();
+            let context_action = item.context_action.clone();
             let active = (item.icon == "graph" && self.graph_open())
                 || self
                     .plugin_sidebar
@@ -7431,7 +7954,16 @@ impl AppView {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.run_action(action.clone(), cx)
-                })),
+                }))
+                .when_some(context_action, |d, ctx_action| {
+                    d.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.run_action(ctx_action.clone(), cx);
+                        }),
+                    )
+                }),
             );
         }
 
@@ -7622,7 +8154,8 @@ impl AppView {
             } else {
                 let is_note = node.rel_path.ends_with(".md");
                 let is_base = node.rel_path.ends_with(".base");
-                if !is_note && !is_base && !self.settings.show_attachments {
+                let is_canvas = node.rel_path.ends_with(".canvas");
+                if !is_note && !is_base && !is_canvas && !self.settings.show_attachments {
                     continue;
                 }
                 let is_active =
@@ -7638,6 +8171,8 @@ impl AppView {
                     node.name.trim_end_matches(".md").to_string()
                 } else if is_base {
                     node.name.trim_end_matches(".base").to_string()
+                } else if is_canvas {
+                    node.name.trim_end_matches(".canvas").to_string()
                 } else {
                     node.name.clone()
                 };
@@ -7870,6 +8405,10 @@ impl AppView {
                 self.open_note(&rel);
                 self.start_tree_rename(rel.clone(), false);
                 self.status_msg = format!("已新建 {rel}，输入名称后回车");
+                self.emit_plugin_event(
+                    "noteCreated",
+                    serde_json::json!({"path": rel}),
+                );
             }
             Err(err) => self.status_msg = err,
         }
@@ -8467,7 +9006,8 @@ impl AppView {
                                 let mods = event.modifiers();
                                 this.open_note_click(&rel2, mods.control || mods.platform);
                                 cx.notify();
-                            })),
+                            }))
+                            ,
                     );
                 }
                 let handle = self.bookmarks_scroll.clone();
@@ -8607,22 +9147,7 @@ impl AppView {
             let (title, tab_icon) = if is_empty_tab(rel) {
                 ("新标签页".to_string(), "file-plus".to_string())
             } else if let Some((pid, vid)) = parse_plugin_tab(rel) {
-                (
-                    self.registry
-                        .view(&pid, &vid)
-                        .map(|v| v.title.clone())
-                        .unwrap_or_else(|| vid.clone()),
-                    self.registry
-                        .view(&pid, &vid)
-                        .map(|v| {
-                            if v.icon.is_empty() {
-                                "puzzle".to_string()
-                            } else {
-                                v.icon.clone()
-                            }
-                        })
-                        .unwrap_or_else(|| "puzzle".to_string()),
-                )
+                self.plugin_view_title(&pid, &vid)
             } else {
                 (
                     self.index
@@ -9620,31 +10145,101 @@ impl AppView {
                             &handler,
                         ));
                 }
-                div()
-                .mb(px(16.))
-                .rounded(px(8.))
-                .bg(c(self.theme().code_bg))
-                .border_1()
-                .border_color(c(self.theme().border))
-                .child(
+                {
+                    let highlights: Vec<(Range<usize>, HighlightStyle)> =
+                        markdown::highlight_code(lang, text)
+                            .into_iter()
+                            .map(|(range, kind)| {
+                                let mut style = HighlightStyle::default();
+                                style.color = Some(c(match kind {
+                                    markdown::CodeToken::Keyword => 0xc792ea,
+                                    markdown::CodeToken::Str => 0x9ece6a,
+                                    markdown::CodeToken::Comment => {
+                                        self.theme().text_faint
+                                    }
+                                    markdown::CodeToken::Number => 0xe8a13a,
+                                }));
+                                if kind == markdown::CodeToken::Comment {
+                                    style.font_style = Some(FontStyle::Italic);
+                                }
+                                (range, style)
+                            })
+                            .collect();
+                    let code_text = text.clone();
                     div()
-                        .px(px(14.))
-                        .pt(px(8.))
-                        .text_size(px(11.))
-                        .text_color(c(self.theme().text_faint))
-                        .child(lang.clone()),
-                )
-                .child(
-                    div()
-                        .px(px(14.))
-                        .pb(px(12.))
-                        .pt(px(4.))
-                        .font(mono_font())
-                        .text_size(px(self.ui_fs()))
-                        .line_height(px(20.))
-                        .text_color(c(self.theme().code_fg))
-                        .child(text.clone()),
-                )
+                        .group("code-block")
+                        .relative()
+                        .mb(px(16.))
+                        .rounded(px(8.))
+                        .bg(c(self.theme().code_bg))
+                        .border_1()
+                        .border_color(c(self.theme().border))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .px(px(14.))
+                                .pt(px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(px(11.))
+                                        .text_color(c(self.theme().text_faint))
+                                        .child(lang.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "code-copy-{leaf_id}-{block_idx}"
+                                        )))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(5.))
+                                        .cursor_pointer()
+                                        .hover(|st| st.bg(c(self.theme().bg_hover)))
+                                        .child(icon(
+                                            "copy",
+                                            12.,
+                                            c(self.theme().text_muted),
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(c(self.theme().text_muted))
+                                                .child("复制"),
+                                        )
+                                        .on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                cx.write_to_clipboard(
+                                                    ClipboardItem::new_string(
+                                                        code_text.clone(),
+                                                    ),
+                                                );
+                                                this.status_msg =
+                                                    "代码已复制".to_string();
+                                                cx.notify();
+                                            },
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(14.))
+                                .pb(px(12.))
+                                .pt(px(4.))
+                                .font(mono_font())
+                                .text_size(px(self.ui_fs()))
+                                .line_height(px(20.))
+                                .text_color(c(self.theme().code_fg))
+                                .child(
+                                    StyledText::new(text.clone())
+                                        .with_highlights(highlights),
+                                ),
+                        )
+                }
             }
             Block::Table { headers, rows } => {
                 let header_row = div().flex().bg(c(self.theme().bg_secondary)).children(
@@ -9776,38 +10371,19 @@ impl AppView {
             .flat_map(|r| (r.header + 1)..r.end)
             .collect();
         let find_current = self.find.as_ref().map(|f| f.current).unwrap_or(usize::MAX);
-        // Live Preview code-block widgets: fenced blocks whose language a
-        // loaded plugin handles render as Schema when the caret is
-        // outside the block (Obsidian behaviour).
+        // Live Preview widgets: tables, callouts, fenced code and
+        // embeds/images render as blocks while the caret is
+        // outside them, as source while inside (Obsidian LP).
+        // Plugin-handled code languages render their Schema.
         let lines: Vec<&str> = text.split('\n').collect();
-        let mut fence_blocks: HashMap<usize, (usize, String, String)> = HashMap::new();
+        let mut lp_widget_map: HashMap<usize, markdown::LpWidget> = HashMap::new();
         if mode == EditorMode::LivePreview {
             self.fill_code_block_cache(&text);
-            let mut i = 0;
-            while i < lines.len() {
-                let trimmed = lines[i].trim_start();
-                if let Some(rest) = trimmed.strip_prefix("```") {
-                    let lang = rest.trim().to_string();
-                    if self.registry.code_block_plugin(&lang).is_some() {
-                        let mut j = i + 1;
-                        let mut source = String::new();
-                        while j < lines.len() && !lines[j].trim_start().starts_with("```") {
-                            if !source.is_empty() {
-                                source.push('\n');
-                            }
-                            source.push_str(lines[j]);
-                            j += 1;
-                        }
-                        if j < lines.len() {
-                            fence_blocks.insert(i, (j, lang, source));
-                            i = j;
-                        }
-                    }
-                }
-                i += 1;
+            for widget in markdown::lp_widgets(&lines) {
+                lp_widget_map.insert(widget.start, widget);
             }
         }
-        let mut line_els: Vec<Div> = Vec::new();
+        let mut line_els: Vec<AnyElement> = Vec::new();
         let mut infos: Vec<LineLayoutInfo> = Vec::new();
         let mut y = 0f32;
         let mut src_start = 0usize;
@@ -9821,47 +10397,113 @@ impl AppView {
                 idx += 1;
                 continue;
             }
-            if let Some((end_idx, lang, source)) = fence_blocks.get(&idx).cloned() {
+            if let Some(widget) = lp_widget_map.get(&idx).cloned() {
+                let end_idx = widget.end;
                 if !caret_lines.iter().any(|l| *l >= idx && *l <= end_idx) {
-                    if let Some((pid, schema)) = self.code_block_schema(&lang, &source) {
-                        let handler = self
-                            .plugin_event_handler(&pid, &format!("__codeblock:{lang}"), cx);
-                        let lh = fs * 1.45;
-                        let widget_rows = 8usize;
-                        line_els.push(
-                            div()
-                                .w(px(inner_w))
-                                .h(px(widget_rows as f32 * lh))
-                                .overflow_hidden()
-                                .child(schema_ui::render_schema(
+                    let lh = fs * 1.45;
+                    // Estimated widget height in editor rows; the
+                    // element is clipped to it so layout infos and
+                    // pixels agree (see README limits).
+                    let est_px = match &widget.block {
+                        Block::Table { rows, .. } => {
+                            (rows.len() as f32 + 1.) * 34. + 18.
+                        }
+                        Block::Callout { body, .. } => {
+                            52. + body.len() as f32 * 26.
+                        }
+                        Block::Code { text, .. } => {
+                            44. + (text.matches('\n').count() as f32 + 1.) * 20.
+                        }
+                        Block::Embed { target, width } => {
+                            if target.ends_with(".base") {
+                                340.
+                            } else if let Some(w) = width {
+                                (*w * 0.62).clamp(120., 460.)
+                            } else {
+                                300.
+                            }
+                        }
+                        Block::Image { .. } => 300.,
+                        _ => 8. * lh,
+                    };
+                    let widget_rows = ((est_px / lh).ceil() as usize).max(2);
+                    let inner: AnyElement = match &widget.block {
+                        Block::Code { lang, text: code } => {
+                            if let Some((pid, schema)) =
+                                self.code_block_schema(lang, code)
+                            {
+                                let handler = self.plugin_event_handler(
+                                    &pid,
+                                    &format!("__codeblock:{lang}"),
+                                    cx,
+                                );
+                                schema_ui::render_schema(
                                     &schema,
                                     &self.schema_theme(),
                                     &self.plugin_input,
                                     &handler,
-                                )),
-                        );
-                        // Layout infos for every covered source line so
-                        // caret/mouse mapping below the widget stays sane
-                        // (height is an estimate; see README limits).
-                        let mut covered_start = src_start;
-                        for covered in idx..=end_idx {
-                            let covered_len = lines[covered].len();
-                            infos.push(LineLayoutInfo {
-                                src_start: covered_start,
-                                src_end: covered_start + covered_len,
-                                map: (0..=covered_len).collect(),
-                                wrapped: Arc::new(WrappedLine::default()),
-                                y,
-                                rows: if covered == idx { widget_rows } else { 0 },
-                                lh,
-                            });
-                            covered_start += covered_len + 1;
+                                )
+                                .into_any_element()
+                            } else {
+                                self.render_block(&widget.block, leaf_id, &rel, idx, None, cx)
+                                    .into_any_element()
+                            }
                         }
-                        y += widget_rows as f32 * lh;
-                        src_start = covered_start;
-                        idx = end_idx + 1;
-                        continue;
+                        Block::Embed { target, width } => self
+                            .render_embed(target, *width, Some(&rel), cx)
+                            .into_any_element(),
+                        Block::Image { src, .. } => self
+                            .render_embed(src, None, Some(&rel), cx)
+                            .into_any_element(),
+                        _ => self
+                            .render_block(&widget.block, leaf_id, &rel, idx, None, cx)
+                            .into_any_element(),
+                    };
+                    let caret_at = src_start;
+                    let rel_click = rel.clone();
+                    line_els.push(
+                        div()
+                            .id(SharedString::from(format!(
+                                "lp-widget-{leaf_id}-{idx}"
+                            )))
+                            .w(px(inner_w))
+                            .h(px(widget_rows as f32 * lh))
+                            .overflow_hidden()
+                            .child(inner)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                // Clicking a widget puts the caret
+                                // into its source (Obsidian LP).
+                                this.set_focus(leaf_id);
+                                if let Some(ed) =
+                                    this.editors.get_mut(&(leaf_id, rel_click.clone()))
+                                {
+                                    ed.set_caret(caret_at, false);
+                                }
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    );
+                    // Layout infos for every covered source line so
+                    // caret/mouse mapping below the widget stays sane
+                    // (height is an estimate; see README limits).
+                    let mut covered_start = src_start;
+                    for covered in idx..=end_idx {
+                        let covered_len = lines[covered].len();
+                        infos.push(LineLayoutInfo {
+                            src_start: covered_start,
+                            src_end: covered_start + covered_len,
+                            map: (0..=covered_len).collect(),
+                            wrapped: Arc::new(WrappedLine::default()),
+                            y,
+                            rows: if covered == idx { widget_rows } else { 0 },
+                            lh,
+                        });
+                        covered_start += covered_len + 1;
                     }
+                    y += widget_rows as f32 * lh;
+                    src_start = covered_start;
+                    idx = end_idx + 1;
+                    continue;
                 }
             }
             let src_end = src_start + line.len();
@@ -10220,7 +10862,7 @@ impl AppView {
                     }
                 }
             }
-            line_els.push(line_el);
+            line_els.push(line_el.into_any_element());
             infos.push(LineLayoutInfo {
                 src_start,
                 src_end,
@@ -10571,7 +11213,7 @@ impl AppView {
         let mode = self.mode_of(leaf_id);
         let plugin_tab = leaf.active_tab().and_then(|rel| parse_plugin_tab(rel));
         let content = if leaf.graph {
-            self.render_graph(cx).into_any_element()
+            self.render_graph(leaf_id, rect, cx).into_any_element()
         } else if leaf
             .active_tab()
             .map(|r| is_empty_tab(r))
@@ -10622,6 +11264,13 @@ impl AppView {
         {
             let rel = leaf.active_tab().unwrap().to_string();
             self.render_base_view(&rel, cx)
+        } else if leaf
+            .active_tab()
+            .map(|rel| rel.ends_with(".canvas"))
+            .unwrap_or(false)
+        {
+            let rel = leaf.active_tab().unwrap().to_string();
+            self.render_canvas(&rel, leaf_id, rect, cx)
         } else if leaf
             .active_tab()
             .map(|rel| !rel.ends_with(".md") && !rel.starts_with("plugin:"))
@@ -11037,92 +11686,10 @@ impl AppView {
             }))
     }
 
-    fn render_graph(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let count = self.index.len();
-        let n = count.max(1) as f32;
-        let mut canvas = div()
-            .id("graph")
-            .relative()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_hidden()
-            .bg(c(self.theme().bg_primary));
-        // Degree from the lazily built graph adjacency + backlinks.
-        let degrees: HashMap<String, usize> = self
-            .index
-            .graph_adjacency()
-            .iter()
-            .map(|(rel, targets)| (rel.clone(), targets.len()))
-            .collect();
-        for (i, note) in self.index.entries.values().enumerate() {
-            let angle = i as f32 / n * std::f32::consts::TAU;
-            let radius = if i == 0 { 0. } else { 34. };
-            let x = 50. + radius * angle.cos();
-            let y = 50. + radius * 1.15 * angle.sin();
-            let links = degrees.get(&note.rel_path).copied().unwrap_or(0)
-                + self.index.backlinks(&note.rel_path).len();
-            let dot = 10. + links as f32 * 2.5;
-            let rel = note.rel_path.clone();
-            canvas = canvas.child(
-                div()
-                    .id(SharedString::from(format!("graph-node-{rel}")))
-                    .absolute()
-                    .left(gpui::relative(x / 100.))
-                    .top(gpui::relative(y / 100.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(5.))
-                    .child(
-                        div()
-                            .size(px(dot))
-                            .rounded_full()
-                            .bg(c(self.theme().accent))
-                            .border_2()
-                            .border_color(c(self.theme().bg_primary)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(c(self.theme().text_muted))
-                            .child(note.title.clone()),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Middle,
-                        cx.listener({
-                            let rel = rel.clone();
-                            move |this, _: &MouseDownEvent, _, cx| {
-                                this.open_note_new_tab(&rel);
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                        let mods = event.modifiers();
-                        this.open_note_click(&rel, mods.control || mods.platform);
-                        cx.notify();
-                    })),
-            );
-        }
-        canvas.child(
-            div()
-                .absolute()
-                .left(px(16.))
-                .bottom(px(14.))
-                .text_size(px(12.))
-                .text_color(c(self.theme().text_faint))
-                .child(format!("图谱（S0 占位）：{count} 篇笔记，点击节点打开")),
-        )
-    }
-
     fn render_right(&self, cx: &mut Context<Self>) -> Div {
         if let Some((pid, vid)) = self.plugin_sidebar.clone() {
             let t = self.theme();
-            let title = self
-                .registry
-                .view(&pid, &vid)
-                .map(|v| v.title.clone())
-                .unwrap_or_else(|| vid.clone());
+            let (title, view_icon) = self.plugin_view_title(&pid, &vid);
             let schema = self
                 .plugin_view_cache
                 .get(&(pid.clone(), vid.clone()))
@@ -11144,7 +11711,7 @@ impl AppView {
                         .px(px(14.))
                         .pt(px(12.))
                         .pb(px(8.))
-                        .child(icon("puzzle", 14., c(t.accent)))
+                        .child(icon(&view_icon, 14., c(t.accent)))
                         .child(
                             div()
                                 .flex_1()
@@ -12050,7 +12617,7 @@ impl AppView {
         spinner
     }
 
-    fn render_status_bar(&self) -> Div {
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> Div {
         let words = self
             .active_rel()
             .and_then(|rel| {
@@ -12082,19 +12649,27 @@ impl AppView {
             bar = bar.child(div().text_color(c(self.theme().accent)).child(self.status_msg.clone()));
         }
         bar = bar.child(div().flex_1());
-        for item in &self.registry.status {
+        for item in self.registry.status.clone() {
             let text = self
                 .plugin_status
                 .get(&item.plugin_id)
                 .cloned()
                 .unwrap_or_else(|| item.text.clone());
-            bar = bar.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .child(text),
-            );
+            let mut el = div()
+                .id(format!("status-{}", item.plugin_id))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(text);
+            if let Some(action) = item.action.clone() {
+                el = el
+                    .cursor_pointer()
+                    .hover(|d| d.text_color(c(self.theme().text)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_action(action.clone(), cx)
+                    }));
+            }
+            bar = bar.child(el);
         }
         let cursor_count = self
             .active_rel()
@@ -12148,6 +12723,10 @@ impl AppView {
             }
             "graph" => {
                 self.settings.core_graph_enabled = !self.settings.core_graph_enabled;
+                self.rebuild_registry();
+            }
+            "canvas" => {
+                self.settings.core_canvas_enabled = !self.settings.core_canvas_enabled;
                 self.rebuild_registry();
             }
             "daily" => {
@@ -12678,7 +13257,7 @@ impl AppView {
                                                 ),
                                             ) = this.hotkeys.conflict(&id, &binding)
                                             {
-                                                this.hotkeys.set(owner, None);
+                                                this.hotkeys.set(&owner, None);
                                             }
                                             this.apply_hotkey(&id, Some(binding));
                                         }
@@ -12704,7 +13283,18 @@ impl AppView {
                             ),
                     );
                 }
-                for (id, title, _default) in hotkeys::COMMANDS {
+                // Built-in commands + plugin commands (suggested
+                // hotkeys enter the same rebind table).
+                let mut hotkey_rows: Vec<(String, String)> = hotkeys::COMMANDS
+                    .iter()
+                    .map(|(id, title, _)| (id.to_string(), title.to_string()))
+                    .collect();
+                for dyn_cmd in self.hotkeys.dynamic() {
+                    hotkey_rows.push((dyn_cmd.id.clone(), dyn_cmd.title.clone()));
+                }
+                for (id, title) in &hotkey_rows {
+                    let id = id.as_str();
+                    let title = title.as_str();
                     if !q.is_empty() && !title.to_lowercase().contains(&q) {
                         continue;
                     }
@@ -12828,7 +13418,13 @@ impl AppView {
                     .registry
                     .commands
                     .iter()
-                    .filter(|cmd| hotkey_id_for_action(&cmd.action).is_none())
+                    .filter(|cmd| {
+                        hotkey_id_for_action(&cmd.action).is_none()
+                            && !matches!(
+                                cmd.action,
+                                CommandAction::PluginCommand { .. }
+                            )
+                    })
                     .map(|cmd| cmd.title.clone())
                     .filter(|title| q.is_empty() || title.to_lowercase().contains(&q))
                     .collect();
@@ -12916,6 +13512,12 @@ impl AppView {
                     "图谱视图",
                     "Ribbon 图谱入口与「打开图谱」命令。",
                     self.toggle_control("graph", s.core_graph_enabled, cx)
+                        .into_any_element(),
+                ))
+                .child(self.setting_row(
+                    "Canvas 白板",
+                    "Ribbon 白板入口与「新建 Canvas」命令；.canvas 为 JSON Canvas 格式，与 Obsidian 互通。",
+                    self.toggle_control("canvas", s.core_canvas_enabled, cx)
                         .into_any_element(),
                 ))
                 .child(self.setting_row(
@@ -13345,15 +13947,33 @@ impl AppView {
                 None => (entry.folder.clone(), String::new(), String::new(), Vec::new()),
             };
             let unapproved = entry.manifest.as_ref().map(|m| {
-                plugin_host::unapproved_permissions(m, trust.approvals.get(&pid))
+                if plugin_host::needs_approval(m, &trust) {
+                    plugin_host::unapproved_permissions(
+                        m,
+                        trust.approvals.get(&pid),
+                    )
+                } else {
+                    Vec::new()
+                }
             });
+            let scope_pending = entry.manifest.as_ref().map(|m| {
+                plugin_host::needs_approval(m, &trust)
+                    && plugin_host::unapproved_permissions(
+                        m,
+                        trust.approvals.get(&pid),
+                    )
+                    .is_empty()
+            }).unwrap_or(false);
             let status = if broken {
                 ("无法加载", 0xe06a5a)
             } else if loaded {
                 ("运行中", 0x4caf7d)
             } else if !trust.trusted {
                 ("受限模式未运行", 0xe8a13a)
-            } else if enabled && unapproved.as_ref().map(|u| !u.is_empty()).unwrap_or(false) {
+            } else if enabled
+                && (unapproved.as_ref().map(|u| !u.is_empty()).unwrap_or(false)
+                    || scope_pending)
+            {
                 ("待权限审批", 0xe8a13a)
             } else if enabled {
                 ("已启用未加载", 0xe8a13a)
@@ -13479,7 +14099,8 @@ impl AppView {
             let mut actions = div().flex().gap(px(8.)).items_center();
             if enabled
                 && !loaded
-                && unapproved.as_ref().map(|u| !u.is_empty()).unwrap_or(false)
+                && (unapproved.as_ref().map(|u| !u.is_empty()).unwrap_or(false)
+                    || scope_pending)
             {
                 let pid_approve = pid.clone();
                 actions = actions.child(self.small_button(
@@ -13582,6 +14203,130 @@ impl AppView {
                             )),
                     );
                 }
+            }
+
+            // Network scope + schedules + permission usage log.
+            if let Some(m) = &entry.manifest {
+                if m.permissions.contains(&plugin::Permission::Network) {
+                    let scope = if m.network_domains.is_empty() {
+                        "网络范围：任意公网域名（禁内网）".to_string()
+                    } else {
+                        format!("网络范围：仅 {}", m.network_domains.join("、"))
+                    };
+                    let scope = if m.allow_local_network {
+                        format!("{scope} · 含本机网络")
+                    } else {
+                        scope
+                    };
+                    card = card.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(c(t.text_faint))
+                            .child(scope),
+                    );
+                }
+                for sched in &m.contributes.schedules {
+                    let key = format!("{pid}:{}", sched.id);
+                    let paused = self.settings.paused_schedules.contains(&key);
+                    let next_text = if paused {
+                        "已暂停".to_string()
+                    } else if let Some(next) = self.schedule_next.get(&key) {
+                        format!("下次 {}", format_unix_local(*next))
+                    } else {
+                        "等待调度".to_string()
+                    };
+                    let key_toggle = key.clone();
+                    card = card.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon("clock", 13., c(t.text_faint)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(12.))
+                                    .text_color(c(t.text_muted))
+                                    .child(format!(
+                                        "定时「{}」（{}）· {}",
+                                        sched.title, sched.spec, next_text
+                                    )),
+                            )
+                            .child(self.small_button(
+                                format!("sched-toggle-{key}"),
+                                if paused { "恢复" } else { "暂停" },
+                                false,
+                                cx,
+                                move |this, _cx| {
+                                    if this
+                                        .settings
+                                        .paused_schedules
+                                        .contains(&key_toggle)
+                                    {
+                                        this.settings
+                                            .paused_schedules
+                                            .retain(|k| k != &key_toggle);
+                                        this.schedule_next.remove(&key_toggle);
+                                    } else {
+                                        this.settings
+                                            .paused_schedules
+                                            .push(key_toggle.clone());
+                                    }
+                                    this.persist_settings();
+                                },
+                            )),
+                    );
+                }
+            }
+            let usage = self.plugin_usage.recent(&pid, 8);
+            if !usage.is_empty() {
+                let mut log = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .bg(c(t.bg_secondary))
+                    .border_1()
+                    .border_color(c(t.border))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(t.text_faint))
+                            .child("权限使用日志（最近）"),
+                    );
+                for entry_log in usage {
+                    log = log.child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .text_size(px(11.))
+                            .child(
+                                div()
+                                    .text_color(c(t.text_faint))
+                                    .child(format_unix_local(entry_log.unix_secs)),
+                            )
+                            .child(
+                                div()
+                                    .text_color(c(if entry_log.ok {
+                                        0x4caf7d
+                                    } else {
+                                        0xe06a5a
+                                    }))
+                                    .child(if entry_log.ok { "✓" } else { "✗" }),
+                            )
+                            .child(
+                                div()
+                                    .text_color(c(t.text_muted))
+                                    .child(format!(
+                                        "{} · {}",
+                                        entry_log.method, entry_log.detail
+                                    )),
+                            ),
+                    );
+                }
+                card = card.child(log);
             }
             page = page.child(card);
         }
@@ -13713,6 +14458,81 @@ impl AppView {
                                     .text_color(c(t.text_muted))
                                     .child(desc),
                             ),
+                    ),
+            );
+        }
+        // Network scope: exact domains the approval binds to.
+        if manifest
+            .permissions
+            .contains(&plugin::Permission::Network)
+        {
+            let scope_text = if manifest.network_domains.is_empty() {
+                "网络范围：任意公网域名（HTTPS，仍禁止内网/localhost，限 1MB/10s/60 次每分钟）"
+                    .to_string()
+            } else {
+                format!(
+                    "网络范围：仅 {}（HTTPS，禁止内网，限 1MB/10s/60 次每分钟）",
+                    manifest.network_domains.join("、")
+                )
+            };
+            rows = rows.child(
+                div()
+                    .flex()
+                    .gap(px(10.))
+                    .child(icon("globe", 16., c(t.accent)))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .text_color(c(t.text_muted))
+                            .child(scope_text),
+                    ),
+            );
+            if manifest.allow_local_network {
+                rows = rows.child(
+                    div()
+                        .flex()
+                        .gap(px(10.))
+                        .child(icon("triangle-alert", 16., c(0xe06a5a)))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(c(0xe06a5a))
+                                .child(
+                                    "警告：请求访问本机网络（localhost/127.0.0.1 任意端口，含 HTTP）。仅当你信任它连接本地服务时批准。",
+                                ),
+                        ),
+                );
+            }
+        }
+        if !manifest.contributes.events.is_empty()
+            || !manifest.contributes.schedules.is_empty()
+        {
+            let mut parts = Vec::new();
+            if !manifest.contributes.events.is_empty() {
+                parts.push(format!(
+                    "订阅事件：{}",
+                    manifest.contributes.events.join("、")
+                ));
+            }
+            for sched in &manifest.contributes.schedules {
+                parts.push(format!(
+                    "定时任务「{}」（{}，仅应用运行期）",
+                    sched.title, sched.spec
+                ));
+            }
+            rows = rows.child(
+                div()
+                    .flex()
+                    .gap(px(10.))
+                    .child(icon("clock", 16., c(t.accent)))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .text_color(c(t.text_muted))
+                            .child(parts.join("；")),
                     ),
             );
         }
@@ -14271,6 +15091,19 @@ impl EntityInputHandler for AppView {
         if self.ai_input_active() {
             return true;
         }
+        if self.canvas_input_active() {
+            return true;
+        }
+        // A canvas leaf that is not inline-editing a card takes no
+        // text input; falling through would route typing into an
+        // EditorState loaded with the raw .canvas JSON.
+        if self
+            .active_rel()
+            .map(|r| r.ends_with(".canvas"))
+            .unwrap_or(false)
+        {
+            return false;
+        }
         !self.palette_open
             && !self.settings_open
             && self.find.as_ref().map(|f| !f.focused).unwrap_or(true)
@@ -14297,6 +15130,11 @@ impl EntityInputHandler for AppView {
             *adjusted_range = Some(range);
             return Some(text);
         }
+        if self.canvas_input_active() {
+            let text = self.canvas_input_text_for_range(range.clone())?;
+            *adjusted_range = Some(range);
+            return Some(text);
+        }
         let (ed, _) = self.focused_editor()?;
         let text = ed.text_for_utf16_range(range.clone())?;
         *adjusted_range = Some(range);
@@ -14316,6 +15154,10 @@ impl EntityInputHandler for AppView {
                 range: ed.byte_to_utf16(sel.start)..ed.byte_to_utf16(sel.end),
                 reversed: ed.anchor > ed.head,
             });
+        }
+        if self.canvas_input_active() {
+            let (range, reversed) = self.canvas_input_selection()?;
+            return Some(UTF16Selection { range, reversed });
         }
         let (ed, _) = self.focused_editor()?;
         let sel = ed.selection();
@@ -14337,6 +15179,9 @@ impl EntityInputHandler for AppView {
                 .as_ref()
                 .map(|m| ed.byte_to_utf16(m.start)..ed.byte_to_utf16(m.end));
         }
+        if self.canvas_input_active() {
+            return self.canvas_input_marked_range();
+        }
         let rel = self.active_rel()?;
         let ed = self.editors.get(&(self.focused_leaf, rel))?;
         ed.marked
@@ -14347,6 +15192,11 @@ impl EntityInputHandler for AppView {
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.ai_input_active() {
             self.ai.input.unmark();
+            cx.notify();
+            return;
+        }
+        if self.canvas_input_active() {
+            self.canvas_input_unmark();
             cx.notify();
             return;
         }
@@ -14371,6 +15221,11 @@ impl EntityInputHandler for AppView {
                 self.ai.input.utf16_to_byte(r.start)..self.ai.input.utf16_to_byte(r.end)
             });
             self.ai.input.commit_text(byte_range, text);
+            cx.notify();
+            return;
+        }
+        if self.canvas_input_active() {
+            self.canvas_input_commit(range, text);
             cx.notify();
             return;
         }
@@ -14424,6 +15279,13 @@ impl EntityInputHandler for AppView {
             cx.notify();
             return;
         }
+        if self.canvas_input_active() {
+            // Marked text renders underlined in the card; nothing is
+            // written to the document until the edit commits.
+            self.canvas_input_mark(range, new_text, new_selected_range);
+            cx.notify();
+            return;
+        }
         let byte_range = match (range, self.active_rel()) {
             (Some(r), Some(rel)) => self
                 .editors
@@ -14471,6 +15333,15 @@ impl EntityInputHandler for AppView {
                 size: size(px(w.max(2.)), px(h.max(18.))),
             });
         }
+        if self.canvas_input_active() {
+            // Approximate caret rect recorded at render time; the
+            // candidate window anchors below the editing line.
+            let (x, y, w, h) = self.canvas_input_caret_bounds()?;
+            return Some(Bounds {
+                origin: point(px(x), px(y)),
+                size: size(px(w), px(h)),
+            });
+        }
         let rel = self.active_rel()?;
         let ed = self.editors.get(&(self.focused_leaf, rel))?;
         let start = ed.utf16_to_byte(range_utf16.start);
@@ -14491,6 +15362,11 @@ impl EntityInputHandler for AppView {
     ) -> Option<usize> {
         if self.ai_input_active() {
             return Some(self.ai.input.byte_to_utf16(self.ai.input.head));
+        }
+        if self.canvas_input_active() {
+            // No shaped-text hit testing in cards yet; report the
+            // caret (same approximation as the AI input).
+            return self.canvas_input_head_utf16();
         }
         let offset = self.offset_for_point(
             self.focused_leaf,
@@ -14514,6 +15390,11 @@ impl EntityInputHandler for AppView {
             cx.notify();
             return;
         }
+        if self.canvas_input_active() {
+            self.canvas_input_set_selection(range_utf16);
+            cx.notify();
+            return;
+        }
         let byte_range = match self.active_rel() {
             Some(rel) => self
                 .editors
@@ -14531,6 +15412,9 @@ impl EntityInputHandler for AppView {
     fn text_length_utf16(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
         if self.ai_input_active() {
             return Some(self.ai.input.byte_to_utf16(self.ai.input.text.len()));
+        }
+        if self.canvas_input_active() {
+            return self.canvas_input_text_len_utf16();
         }
         let (ed, _) = self.focused_editor()?;
         Some(ed.byte_to_utf16(ed.text.len()))
@@ -14579,6 +15463,20 @@ impl AppView {
 
     /// Install the bundled example plugin into this vault (explicit user
     /// action from settings; never auto-installed, never auto-enabled).
+    fn install_builtin_plugin(&mut self, id: &str) {
+        let Some(files) = market::builtin_package_files(id) else {
+            return;
+        };
+        for (name, bytes) in files {
+            let _ = vaultfs::atomic_write(
+                &self.index.root,
+                &format!(".obnote/plugins/{id}/{name}"),
+                &bytes,
+            );
+        }
+        self.discovered_plugins = plugin_host::discover(&self.index.root);
+    }
+
     fn install_example_plugin(&mut self) {
         let manifest = include_str!("../examples/plugins/word-stats/manifest.json");
         // The example wasm ships as base64 text in the repo; decode to
@@ -14671,12 +15569,7 @@ impl AppView {
                 .find(|d| d.id() == plugin_id)
                 .and_then(|d| d.manifest.clone())
             {
-                if !plugin_host::unapproved_permissions(
-                    &manifest,
-                    trust.approvals.get(plugin_id),
-                )
-                .is_empty()
-                {
+                if plugin_host::needs_approval(&manifest, &trust) {
                     self.approval_pending = Some(plugin_id.to_string());
                 }
             }
@@ -14698,8 +15591,7 @@ impl AppView {
             .and_then(|d| d.manifest.clone())
         {
             let root = self.index.root.clone();
-            self.trust_store
-                .approve(&root, plugin_id, &manifest.permissions);
+            self.trust_store.approve_manifest(&root, &manifest);
         }
         self.approval_pending = None;
         self.reload_plugins();
@@ -14726,6 +15618,17 @@ impl AppView {
     }
 
     fn host_context(&self) -> HostContext {
+        self.host_context_full(None, false)
+    }
+
+    /// Full context for command/event entry points: clipboard
+    /// snapshot (readable only here, never during render) and an
+    /// index-backed vault.search closure.
+    fn host_context_full(
+        &self,
+        clipboard: Option<String>,
+        with_search: bool,
+    ) -> HostContext {
         let notes = self
             .index
             .entries
@@ -14756,12 +15659,71 @@ impl AppView {
                 selection,
             })
         });
+        let search = if with_search {
+            // Snapshot entries so the closure can run the resident
+            // index search without borrowing the app.
+            let snapshot = self.index.snapshot_for_search();
+            Some(std::sync::Arc::new(
+                move |query: &str, limit: usize| {
+                    snapshot
+                        .search(query, limit)
+                        .into_iter()
+                        .map(|h| plugin_host::SearchHitLite {
+                            path: h.rel_path,
+                            title: h.title,
+                            hits: h.hits,
+                            snippet: h.snippet,
+                        })
+                        .collect::<Vec<_>>()
+                },
+            )
+                as std::sync::Arc<
+                    dyn Fn(&str, usize) -> Vec<plugin_host::SearchHitLite>
+                        + Send
+                        + Sync,
+                >)
+        } else {
+            None
+        };
         HostContext {
             notes,
             contents,
             active,
             data_notes: self.note_data_all(),
             ai_config: Some(self.ai.config.clone()),
+            clipboard,
+            search,
+        }
+    }
+
+    fn merge_plugin_usage(&mut self, plugin: &mut plugin_host::PluginRuntime) {
+        for entry in plugin.take_usage() {
+            self.plugin_usage.record(
+                &entry.plugin,
+                &entry.method,
+                entry.ok,
+                &entry.detail,
+                entry.unix_secs,
+            );
+        }
+    }
+
+    /// Queue a plugin event; delivery (throttled/coalesced) happens
+    /// on the poll tick so bursts cannot storm plugin code.
+    fn emit_plugin_event(&mut self, name: &str, payload: serde_json::Value) {
+        if self.loaded_plugins.is_empty() {
+            return;
+        }
+        // Coalesce identical (event,path) already queued.
+        let path = payload.get("path").cloned();
+        if self.pending_plugin_events.iter().any(|(n, p)| {
+            n == name && p.get("path").cloned() == path && path.is_some()
+        }) {
+            return;
+        }
+        if self.pending_plugin_events.len() < 256 {
+            self.pending_plugin_events
+                .push((name.to_string(), payload));
         }
     }
 
@@ -14806,6 +15768,10 @@ impl AppView {
                                 self.record_self_write(&path, &content);
                                 self.index.upsert_content(&path, &content);
                                 self.status_msg = format!("插件已新建 {path}");
+                                self.emit_plugin_event(
+                                    "noteCreated",
+                                    serde_json::json!({"path": path}),
+                                );
                             }
                             Err(err) => self.status_msg = format!("插件新建失败：{err}"),
                         }
@@ -14823,9 +15789,115 @@ impl AppView {
                                 self.conflicts.insert(path.clone(), content);
                             }
                             self.status_msg = format!("插件已更新 {path}");
+                            self.emit_plugin_event(
+                                "noteChanged",
+                                serde_json::json!({"path": path}),
+                            );
                         }
                         Err(err) => self.status_msg = format!("插件更新失败：{err}"),
                     }
+                }
+                Effect::ReplaceSelection(text) => {
+                    if let Some(rel) = self.active_rel() {
+                        if !rel.starts_with("plugin:") {
+                            let leaf = self.focused_leaf;
+                            self.ensure_editor(leaf, &rel);
+                            if let Some(ed) = self.editors.get_mut(&(leaf, rel)) {
+                                ed.insert_text(&text);
+                            }
+                            self.after_edit(cx);
+                        }
+                    }
+                }
+                Effect::SetCursor { offset, line, column } => {
+                    if let Some(rel) = self.active_rel() {
+                        if !rel.starts_with("plugin:") {
+                            let leaf = self.focused_leaf;
+                            self.ensure_editor(leaf, &rel);
+                            if let Some(ed) = self.editors.get_mut(&(leaf, rel)) {
+                                let target = match (offset, line) {
+                                    (Some(off), _) => {
+                                        let mut off = off.min(ed.text.len());
+                                        while off > 0
+                                            && !ed.text.is_char_boundary(off)
+                                        {
+                                            off -= 1;
+                                        }
+                                        off
+                                    }
+                                    (None, Some(line)) => {
+                                        let col = column.unwrap_or(1).max(1);
+                                        let mut pos = 0usize;
+                                        for (i, l) in
+                                            ed.text.split_inclusive('\n').enumerate()
+                                        {
+                                            if i + 1 == line {
+                                                let line_text =
+                                                    l.trim_end_matches('\n');
+                                                let byte_col = line_text
+                                                    .char_indices()
+                                                    .nth(col - 1)
+                                                    .map(|(b, _)| b)
+                                                    .unwrap_or(line_text.len());
+                                                pos += byte_col;
+                                                break;
+                                            }
+                                            pos += l.len();
+                                        }
+                                        pos.min(ed.text.len())
+                                    }
+                                    (None, None) => ed.head,
+                                };
+                                ed.head = target;
+                                ed.anchor = target;
+                                ed.extra.clear();
+                            }
+                            cx.notify();
+                        }
+                    }
+                }
+                Effect::DeleteNote { path } => {
+                    if self.index.entries.contains_key(&path) {
+                        self.delete_note(&path);
+                        self.status_msg =
+                            format!("插件已删除 {path}（移入 .trash）");
+                    } else {
+                        self.status_msg =
+                            format!("插件删除失败：{path} 不存在");
+                    }
+                }
+                Effect::RenameNote { from, to } => {
+                    self.plugin_rename_note(&from, &to);
+                }
+                Effect::OpenNote { path, new_tab } => {
+                    if self.index.entries.contains_key(&path) {
+                        self.open_note_with(
+                            &path,
+                            if new_tab {
+                                OpenMode::NewTab
+                            } else {
+                                OpenMode::Current
+                            },
+                        );
+                        cx.notify();
+                    } else {
+                        self.status_msg =
+                            format!("插件打开失败：{path} 不存在");
+                    }
+                }
+                Effect::OpenView { view_id } => {
+                    self.open_plugin_view(plugin_id, &view_id);
+                    cx.notify();
+                }
+                Effect::SetViewTitle { view_id, title, icon } => {
+                    self.plugin_view_titles.insert(
+                        (plugin_id.to_string(), view_id),
+                        (title, icon),
+                    );
+                    cx.notify();
+                }
+                Effect::ClipboardWrite(text) => {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                 }
             }
         }
@@ -14841,14 +15913,17 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Option<serde_json::Value> {
         let mut plugin = self.loaded_plugins.remove(plugin_id)?;
-        let ctx = self.host_context();
+        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+        let ctx = self.host_context_full(clipboard, true);
         match plugin.call_json(export, &payload, ctx) {
             Ok((value, effects)) => {
+                self.merge_plugin_usage(&mut plugin);
                 self.loaded_plugins.insert(plugin_id.to_string(), plugin);
                 self.apply_plugin_effects(plugin_id, effects, cx);
                 Some(value)
             }
             Err(err) => {
+                self.merge_plugin_usage(&mut plugin);
                 self.plugin_errors.insert(plugin_id.to_string(), err.clone());
                 self.status_msg = format!("插件 {plugin_id} 出错已停用：{err}");
                 self.code_block_cache.borrow_mut().clear();
@@ -14864,6 +15939,21 @@ impl AppView {
         command_id: &str,
         cx: &mut Context<Self>,
     ) {
+        self.run_plugin_command_payload(
+            plugin_id,
+            command_id,
+            serde_json::json!({"commandId": command_id}),
+            cx,
+        );
+    }
+
+    fn run_plugin_command_payload(
+        &mut self,
+        plugin_id: &str,
+        _command_id: &str,
+        payload: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
         if !self.loaded_plugins.contains_key(plugin_id) {
             self.status_msg = format!("插件 {plugin_id} 未加载（受限模式/未启用/待审批）");
             return;
@@ -14871,7 +15961,7 @@ impl AppView {
         if let Some(response) = self.call_plugin(
             plugin_id,
             "obnote_on_command",
-            serde_json::json!({"commandId": command_id}),
+            payload,
             cx,
         ) {
             if let Some(view_id) = response.get("openView").and_then(|v| v.as_str()) {
@@ -14907,6 +15997,7 @@ impl AppView {
         let ctx = self.host_context();
         match plugin.call_json(export, &payload, ctx) {
             Ok((value, effects)) => {
+                self.merge_plugin_usage(&mut plugin);
                 self.loaded_plugins.insert(plugin_id.to_string(), plugin);
                 for effect in effects {
                     match effect {
@@ -14932,10 +16023,44 @@ impl AppView {
                                 self.index.upsert_content(&path, &content);
                             }
                         }
-                        Effect::InsertText(_) => {
+                        Effect::InsertText(_) | Effect::ReplaceSelection(_) => {
                             self.status_msg =
                                 "插件在渲染期间请求插入文本，已忽略".into();
                         }
+                        Effect::DeleteNote { path } => {
+                            if self.index.entries.contains_key(&path) {
+                                self.delete_note(&path);
+                            }
+                        }
+                        Effect::RenameNote { from, to } => {
+                            self.plugin_rename_note(&from, &to);
+                        }
+                        Effect::OpenNote { path, new_tab } => {
+                            if self.index.entries.contains_key(&path) {
+                                self.open_note_with(
+                                    &path,
+                                    if new_tab {
+                                        OpenMode::NewTab
+                                    } else {
+                                        OpenMode::Current
+                                    },
+                                );
+                            }
+                        }
+                        Effect::OpenView { view_id } => {
+                            let pid = plugin_id.to_string();
+                            self.open_plugin_view(&pid, &view_id);
+                        }
+                        Effect::SetViewTitle { view_id, title, icon } => {
+                            self.plugin_view_titles.insert(
+                                (plugin_id.to_string(), view_id),
+                                (title, icon),
+                            );
+                        }
+                        Effect::ClipboardWrite(text) => {
+                            self.pending_clipboard_write = Some(text);
+                        }
+                        Effect::SetCursor { .. } => {}
                     }
                 }
                 Some(value)
@@ -14947,6 +16072,36 @@ impl AppView {
                 None
             }
         }
+    }
+
+    /// Effective view title/icon: ui.setViewTitle override wins
+    /// over the manifest declaration.
+    fn plugin_view_title(&self, plugin_id: &str, view_id: &str) -> (String, String) {
+        let base = self.registry.view(plugin_id, view_id);
+        let mut title = base
+            .map(|v| v.title.clone())
+            .unwrap_or_else(|| view_id.to_string());
+        let mut icon_name = base
+            .map(|v| {
+                if v.icon.is_empty() {
+                    "puzzle".to_string()
+                } else {
+                    v.icon.clone()
+                }
+            })
+            .unwrap_or_else(|| "puzzle".to_string());
+        if let Some((t, icon)) = self
+            .plugin_view_titles
+            .get(&(plugin_id.to_string(), view_id.to_string()))
+        {
+            title = t.clone();
+            if let Some(icon) = icon {
+                if !icon.is_empty() {
+                    icon_name = icon.clone();
+                }
+            }
+        }
+        (title, icon_name)
     }
 
     fn open_plugin_view(&mut self, plugin_id: &str, view_id: &str) {
@@ -15223,7 +16378,7 @@ impl Render for AppView {
                     }),
             )
             .when(self.settings.show_status_bar, |d| {
-                d.child(self.render_status_bar())
+                d.child(self.render_status_bar(cx))
             })
             // Full-height sidebar dividers: over topbar, middle row
             // and status bar alike (below menus/modals).
@@ -15314,6 +16469,57 @@ fn offset_of_line_col(text: &str, line: usize, col: usize) -> usize {
         offset += ch.len_utf8();
     }
     offset.min(start + line_end)
+}
+
+/// Local UTC offset in seconds. Pure std has no tz database; use
+/// the TZ environment when it is a plain POSIX offset form, else
+/// fall back to the system `date +%z` once per call site cache is
+/// overkill — schedules check 1/s, so cache in a static.
+/// "MM-DD HH:MM" in local time (fixed offset, no tz database).
+fn format_unix_local(unix_secs: i64) -> String {
+    let local = unix_secs + local_tz_offset_secs(unix_secs);
+    let days = local.div_euclid(86_400);
+    let secs = local.rem_euclid(86_400);
+    // Civil from days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let _year = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{:02}-{:02} {:02}:{:02}",
+        m,
+        d,
+        secs / 3600,
+        (secs % 3600) / 60
+    )
+}
+
+fn local_tz_offset_secs(_now_unix: i64) -> i64 {
+    use std::sync::OnceLock;
+    static OFFSET: OnceLock<i64> = OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        // `date +%z` prints +HHMM / -HHMM in local time.
+        let out = std::process::Command::new("date")
+            .arg("+%z")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .unwrap_or_default();
+        let out = out.trim();
+        if out.len() == 5 {
+            let sign = if out.starts_with('-') { -1 } else { 1 };
+            let hours: i64 = out[1..3].parse().unwrap_or(0);
+            let mins: i64 = out[3..5].parse().unwrap_or(0);
+            return sign * (hours * 3600 + mins * 60);
+        }
+        0
+    })
 }
 
 fn main() {
@@ -15440,10 +16646,10 @@ mod tab_slice_tests {
         // defaults preserve the old hardcoded behavior exactly
         // (full table asserted in hotkeys::tests).
         let hk = hotkeys::Hotkeys::default();
-        assert_eq!(hk.route("p", true, false, false), Some("palette"));
+        assert_eq!(hk.route("p", true, false, false), Some("palette".to_string()));
         assert_eq!(hk.route("p", true, true, false), None);
-        assert_eq!(hk.route("f", true, true, false), Some("global-search"));
-        assert_eq!(hk.route("left", true, false, true), Some("history-back"));
+        assert_eq!(hk.route("f", true, true, false), Some("global-search".to_string()));
+        assert_eq!(hk.route("left", true, false, true), Some("history-back".to_string()));
         assert_eq!(hk.route("left", false, false, true), None);
         // Every rebindable command id is dispatchable: ids are
         // unique and defaults never collide with each other or

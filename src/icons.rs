@@ -39,11 +39,17 @@ pub const ICON_NAMES: &[&str] = &[
     "text-cursor", "locate-fixed", "panel-bottom", "undo-2", "redo-2",
     "clipboard-list", "circle-check", "flame", "circle-help",
     "triangle-alert", "circle-x", "zap", "bug", "quote",
-    "layout-template", "loader-circle", "rotate-ccw", "replace",
+    "layout-template", "loader-circle", "rotate-ccw", "replace", "minus",
+    "shapes", "maximize", "group", "sticky-note",
 ];
 
 pub fn icon_paths(name: &str) -> Option<&'static str> {
     Some(match name {
+        "minus" => r#"<path d="M5 12h14"/>"#,
+        "shapes" => r#"<path d="M8.3 10a.7.7 0 1 1 0-1.4.7.7 0 0 1 0 1.4Z"/><path d="M12 2.7 19.3 15H4.7Z"/><rect x="3" y="14" width="7" height="7" rx="1"/><circle cx="17.5" cy="17.5" r="3.5"/>"#,
+        "maximize" => r#"<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M16 3h3a2 2 0 0 1 2 2v3"/><path d="M8 21H5a2 2 0 0 1-2-2v-3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>"#,
+        "group" => r#"<path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><rect x="7" y="7" width="10" height="10" rx="1"/>"#,
+        "sticky-note" => r#"<path d="M16 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8Z"/><path d="M15 3v4a2 2 0 0 0 2 2h4"/>"#,
         "search" => r#"<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>"#,
         "replace" => {
             r#"<path d="M14 4c0-1.1.9-2 2-2h2a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2h-2a2 2 0 0 1-2-2Z"/><path d="M10 20c0 1.1-.9 2-2 2H6a2 2 0 0 1-2-2v-2a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2Z"/><path d="m7 17 3-3-3-3"/><path d="m17 7-3 3 3 3"/>"#
@@ -211,6 +217,9 @@ pub fn icon_paths(name: &str) -> Option<&'static str> {
         "sigma" => r#"<path d="M18 5H7l7 7-7 7h11"/>"#,
         "clock" => {
             r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>"#
+        }
+        "globe" => {
+            r#"<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18"/>"#
         }
         "upload" => {
             r#"<path d="M12 16V4M6 10l6-6 6 6"/><path d="M4 20h16"/>"#

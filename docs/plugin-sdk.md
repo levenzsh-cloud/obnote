@@ -9,7 +9,7 @@
   构建后可再生该文件，应用内「安装示例插件」时解码写出真 `main.wasm`。
 - **声明式插件**（`kind: "declarative"`，P4）：无任意代码，`plugin.json`
   动作 DSL 由宿主解释执行，见文末「声明式插件」节。AI 生成插件产出的
-  就是这种形态。示例：`examples/plugins/note-browser/`。
+  就是这种形态。示例：`examples/plugins/note-browser/`、`examples/plugins/daily-quote/`（network+events+schedules+菜单/热键/状态栏点击）。
 
 UI 均走声明式 Schema，宿主用原生组件渲染并跟随主题。
 
@@ -46,18 +46,32 @@ Vault 不能自行开启。安装不自动启用；启用时逐项审批权限�
   "minAppVersion": "0.1.0",
   "permissions": ["vault:read", "editor:read", "editor:write"],
   "contributes": {
-    "commands": [{"id": "insert-stats", "title": "插入字数统计", "hint": "可选"}],
-    "ribbon": [{"icon": "type", "tooltip": "字数统计", "command": "view:stats"}],
-    "statusBar": [{"text": "字数统计已启用"}],
+    "commands": [{"id": "insert-stats", "title": "插入字数统计", "hint": "可选", "hotkey": "mod+shift+j"}],
+    "ribbon": [{"icon": "type", "tooltip": "字数统计", "command": "view:stats", "contextCommand": "refresh"}],
+    "statusBar": [{"text": "字数统计已启用", "command": "view:stats"}],
     "views": [{"id": "stats", "title": "字数统计", "icon": "type", "placement": "sidebar"}],
     "settingsPage": true,
-    "codeBlockProcessors": [{"language": "wordstats"}]
+    "codeBlockProcessors": [{"language": "wordstats"}],
+    "editorMenu": [{"id": "insert", "title": "插入字数", "command": "insert-stats", "icon": "type"}],
+    "fileMenu": [{"id": "count", "title": "统计此文件", "command": "insert-stats"}],
+    "events": ["noteChanged", "activeNoteChanged"],
+    "schedules": [{"id": "morning", "title": "每天 9 点", "spec": "0 9 * * *", "command": "insert-stats"}]
   }
 }
 ```
 
 - `id`：小写字母/数字/`-_.`，必须与文件夹名一致。
-- `ribbon[].command`：`commands` 中的 id，或 `view:<viewId>` 打开视图。
+- `ribbon[].command`：`commands` 中的 id，或 `view:<viewId>` 打开视图；
+  `contextCommand` 为 Ribbon 右键命令。`statusBar[].command` 使状态栏项可点击。
+- `commands[].hotkey`：建议热键（如 `mod+shift+j`，`mod`=⌘/Ctrl）。进入
+  设置 → 快捷键重绑表；与现有绑定冲突的建议会被丢弃（插件不能靠安装抢键），
+  用户可改绑/解绑，改绑按 `plugin:<插件id>:<命令id>` 持久化。
+- `editorMenu`/`fileMenu`：编辑器/文件树右键菜单项，`command` 必须是已声明
+  命令；触发时命令 payload 带 `context`（editor：`{path, selection}`；
+  file：`{path, isDir}`），声明式插件在 `{{args.context.path}}` 读取。
+- `events`：订阅宿主事件，见下「事件与定时任务」。
+- `schedules`：定时任务，见下。
+- `networkDomains` / `allowLocalNetwork`：网络范围声明，见「网络围栏」。
 - `views[].placement`：`sidebar`（右侧边栏）或 `center`（中央标签页）。
 - `icon`：宿主图标名（search/file-search/graph/git-fork/calendar/calendar-days/calendar-clock/command/terminal/file/file-plus/folder/bookmark/settings/panel-left/panel-right/square-pen/pen-line/folder-plus/arrow-down-up/arrow-up-down/arrow-up-narrow-wide/fold/chevrons-down-up/chevrons-up-down/arrow-left/arrow-right/ellipsis/book-open/x/chevron-down/chevron-up/chevron-right/plus/link/list/tag/tags/sparkles/lightbulb/pen/eye/check/arrow-up-right/vault/columns/rows/keyboard/puzzle/plug/server/info/sliders/type/palette/sun/moon/table/lock/pin/hash/square-check/shield-check/image/paperclip/database/layout-grid/layout-dashboard/square-kanban/trash/filter/arrow-up/arrow-down/sigma/clock/upload/music/video/refresh-cw/crosshair/clipboard-list/circle-check/flame/circle-help/triangle-alert/circle-x/zap/bug/quote），未知图标渲染为圆圈。
 
@@ -65,16 +79,22 @@ Vault 不能自行开启。安装不自动启用；启用时逐项审批权限�
 
 | 权限 | 含义 | 对应 host 方法 |
 |---|---|---|
-| `vault:read` | 列出并读取笔记 | `vault.listNotes`、`vault.readNote`、`data.query`、`data.getProperties` |
-| `vault:write` | 新建/修改笔记（安全写通道） | `vault.createNote`、`vault.updateNote`、`data.setProperty` |
-| `editor:read` | 当前笔记与选区 | `editor.getActiveNote`、`editor.getSelection` |
-| `editor:write` | 向当前笔记插入文本 | `editor.insertText` |
-| `network` | 网络（宿主代理，v1 未开放） | `network.fetch` |
-| `clipboard` | 剪贴板（v1 未开放） | `clipboard.read/write` |
+| `vault:read` | 列出/读取/搜索笔记 | `vault.listNotes`、`vault.readNote`、`vault.search`、`data.query`、`data.getProperties`；`noteChanged/noteCreated/noteDeleted` 事件 |
+| `vault:write` | 新建/修改/删除/重命名笔记（安全写通道） | `vault.createNote`、`vault.updateNote`、`vault.deleteNote`、`vault.renameNote`、`data.setProperty` |
+| `editor:read` | 当前笔记与选区 | `editor.getActiveNote`、`editor.getSelection`；`activeNoteChanged` 事件 |
+| `editor:write` | 插入/替换选区/移动光标 | `editor.insertText`、`editor.replaceSelection`、`editor.setCursor` |
+| `network` | 经宿主代理向已批准域名发起 HTTPS 请求 | `net.fetch`（别名 `network.fetch`） |
+| `clipboard` | 读取或写入系统剪贴板（读取记入权限使用日志） | `clipboard.read`、`clipboard.write` |
 | `ai:invoke` | 通过宿主调用用户配置的大模型（拿不到 Key） | `ai.complete` |
 
 未知权限字符串会使 manifest 解析失败并拒绝加载。无权限方法：`ui.notice`、
-`ui.setStatusBar`、`storage.get`、`storage.set`、`log`。
+`ui.setStatusBar`、`ui.openNote`、`ui.openView`、`ui.setViewTitle`、
+`storage.get`、`storage.set`、`log`。
+
+**权限使用日志**：`net.fetch`、`clipboard.read/write`、`ai.complete`、
+`vault.deleteNote/renameNote` 的每次调用（成功/拒绝）记入内存日志
+（方法/时间/结果摘要，绝不记录正文、剪贴板内容或凭据），设置 → 第三方
+插件的插件卡片显示最近 8 条。
 
 ## ABI
 
@@ -91,9 +111,9 @@ Vault 不能自行开启。安装不自动启用；启用时逐项审批权限�
 | 导出 | 入参 JSON | 返回 JSON |
 |---|---|---|
 | `obnote_on_load` / `obnote_on_unload` | `() -> i32` | 0 = 成功 |
-| `obnote_on_command` | `{"commandId": "..."}` | `{"ok": true}`，可带 `{"openView": "<viewId>"}` 让宿主打开视图 |
+| `obnote_on_command` | `{"commandId": "...", "context"?: {...}}`（菜单触发带 context） | `{"ok": true}`，可带 `{"openView": "<viewId>"}` 让宿主打开视图 |
 | `obnote_on_view_render` | `{"viewId": "..."}` | Schema 树；`viewId="__settings"` 为插件设置页 |
-| `obnote_on_event` | `{"viewId": "...", "eventId": "...", "payload": {...}}` | 新的 Schema 树（重渲染） |
+| `obnote_on_event` | `{"viewId": "...", "eventId": "...", "payload": {...}}`；宿主事件时 `viewId="__event"`、`eventId` 为事件名 | 新的 Schema 树（重渲染）；宿主事件可返回任意 JSON |
 | `obnote_on_code_block` | `{"language": "...", "source": "..."}` | Schema 树 |
 
 JSON 进出约定：宿主把入参 JSON 写入 `obnote_alloc` 的内存后调用
@@ -117,21 +137,93 @@ JSON 进出约定：宿主把入参 JSON 写入 `obnote_alloc` 的内存后调�
 | `vault.readNote` | `{"path": "文件夹/笔记.md"}` | `{"path", "content"}` |
 | `vault.createNote` | `{"path", "content"}` | `{"path", "queued": true}`（已存在则宿主报错提示） |
 | `vault.updateNote` | `{"path", "content"}` | 同上；打开中且有未保存修改时走冲突横幅，不静默覆盖 |
+| `vault.deleteNote` | `{"path"}` | `{"path","queued":true,"trash":true}`；移入 Vault `.trash`（可恢复），关闭相关标签/收藏 |
+| `vault.renameNote` | `{"from", "to"}`（别名 `path`/`newPath`） | 跨文件夹移动 + 全库链接重写（同 UI 重命名）；目标已存在则宿主报错 |
+| `vault.search` | `{"query", "limit"?: 20}`（≤100） | `{"hits": [{"path","title","hits","snippet"}]}`；复用常驻索引（标题/标签/全文，`#tag` 按标签） |
 | `editor.getActiveNote` | `{}` | `{"path", "title"}` 或 `null` |
 | `editor.getSelection` | `{}` | `{"text": "..."}` |
 | `editor.insertText` | `{"text": "..."}` | 在光标处插入（入撤销栈、自动保存） |
+| `editor.replaceSelection` | `{"text": "..."}` | 替换选区（无选区即插入） |
+| `editor.setCursor` | `{"offset": 字节偏移}` 或 `{"line": 1, "column": 1}`（1 基） | 移动光标并清除选区/多光标 |
 | `ui.notice` | `{"message": "..."}` | 状态栏提示 |
 | `ui.setStatusBar` | `{"text": "..."}` | 更新本插件状态栏项 |
+| `ui.openNote` | `{"path", "newTab"?: false}` | 打开笔记（复用标签或新标签） |
+| `ui.openView` | `{"viewId"}` | 打开本插件视图（按 placement） |
+| `ui.setViewTitle` | `{"viewId", "title", "icon"?}` | 动态更新视图标题/图标（侧边栏头 + 中央标签） |
+| `net.fetch` | `{"url", "method"?, "headers"?, "body"? \| "json"?}` | `{"status","headers","body","json","finalUrl","redirects"}`；围栏见下 |
+| `clipboard.read` | `{}` | `{"text"}`；仅命令/事件/定时入口可用，渲染期间拒绝（`unavailable`）；≤256KB |
+| `clipboard.write` | `{"text"}` | 写系统剪贴板（≤256KB） |
 | `storage.get` | `{"key": "..."}` | `{"value": ...}`（无则 null） |
 | `storage.set` | `{"key": "...", "value": ...}` | 存入插件目录 `data.json` |
 | `log` | `{"message": "..."}` | 写宿主日志 |
-| `data.query` | `{"filter"?: "status == \"进行中\"", "folder"?: "项目", "tag"?: "x", "limit"?: 100}` | `{"notes": [{"path","title","tags","properties"}]}`（P2；filter 为 .base 表达式语言） |
+| `data.query` | `{"filter"?, "folder"?, "tag"?, "sort"?, "order"?: "asc"\|"desc", "limit"?: 100, "offset"?: 0}` | `{"notes": [...], "total": N}`；sort 可为 `title/path/mtime/ctime/size` 或属性名（数字按数值）；filter 为 .base 表达式语言 |
 | `data.getProperties` | `{"path": "文件夹/笔记.md"}` | `{"path", "properties": {...}}`（P2） |
 | `data.setProperty` | `{"path", "key", "value"}` | `{"path","key","queued": true}`（P2；value 类型决定属性类型，`null` 删除属性；只改该 key 的 frontmatter 行，复杂 YAML 拒绝） |
-| `ai.complete` | `{"prompt", "system"?, "maxTokens"?}` | `{"text", "model", "provider"}`（P3；权限 `ai:invoke` 逐调用复检；走用户配置的 Provider，Key 不出宿主；prompt ≤20000 字符、20 次/分钟限流，超限 `rate_limited`/`too_large`，未配置 `not_configured`） |
+| `ai.complete` | `{"prompt", "system"?, "maxTokens"?, "stream"?: false}` | `{"text", "chunks": [...], "model", "provider"}`；`stream:true` 时 chunks 为 Provider 流式分片数组（同步 ABI 无法中途回调，分片随结果返回）；prompt ≤20000 字符、20 次/分钟 |
 
 路径规则：必须是 Vault 相对 `.md` 路径，`..` 逃逸、绝对路径、配置目录
 （`.obnote/`、`.obsidian/`）一律拒绝。写操作经宿主原子写 + 索引增量更新。
+
+
+## 网络围栏（net.fetch）
+
+插件没有直通网络：请求由宿主代理，逐跳复检。审批对话框展示并绑定
+**网络范围**，范围扩大（域名增删、`allowLocalNetwork` 新开）必须重新审批。
+
+- manifest 声明：`"permissions": ["network"]` +
+  `"networkDomains": ["api.example.com", "*.example.com"]`（精确或
+  `*.` 子域通配，不含 apex；最多 32 条）。留空 = 任意公网域名。
+  未声明 `network` 权限却写 `networkDomains`/`allowLocalNetwork` 会被拒绝加载。
+- 仅 **HTTPS + 443**；禁 userinfo、禁内网/保留 IP 字面量（含
+  `::ffff:127.0.0.1`、`2130706433`、`0x7f000001` 等混淆写法）、
+  禁 localhost。`"allowLocalNetwork": true` 经审批显式批准后，才允许
+  localhost/127.0.0.0/8/::1 任意端口（含 HTTP）；审批 UI 红字警告。
+- 重定向 ≤3 跳，每跳重新过围栏；禁 HTTPS→HTTP 降级、禁公网↔本地跨界；
+  跨源自动摘除 `authorization` 头；303 与 301/302 的 POST 转 GET。
+- 请求头白名单（accept/content-type/authorization 等，`cookie`/`host`/
+  `user-agent` 等拒绝）、≤16 个、值 ≤2048 字符；请求体 ≤256KB；
+  响应 ≤1MB（超限报错）、超时 10s；`set-cookie` 不回传插件。
+- 速率：每插件 60 次/分钟（`rate_limited`）。每次调用记入权限使用日志
+  （方法+主机+状态，不记正文/凭据）。
+- 响应 `json` 为解析后的 JSON（非 JSON 时 null），`body` 为 UTF-8
+  lossy 文本；二进制响应不适合此 API。试运行（dry-run）不发真实请求，
+  返回 `{"status":200,"dryRun":true,...}`。
+- 已知限制：纯逻辑围栏防不了 **DNS rebinding**（公网域名解析到内网 IP）；
+  v1 未做解析后复检，不要把白名单当作内网隔离的唯一防线。
+
+声明式插件同样可用 `net.fetch`；离线降级用 `"optional": true` +
+`{{#if}}` 式条件（见 daily-quote 示例）。
+
+## 剪贴板
+
+`clipboard` 权限审批文案明确「读取或写入系统剪贴板（读取会记入权限
+使用日志）」。`clipboard.read` 只在命令/事件/定时入口提供快照——视图
+渲染期间读取被拒绝，避免插件在后台静默轮询剪贴板。读写各 30 次/分钟、
+单次 ≤256KB；日志只记字节数。
+
+## 事件与定时任务
+
+`contributes.events` 订阅（权限映射见权限表，缺权限拒绝加载）：
+
+| 事件 | payload | 触发 |
+|---|---|---|
+| `noteChanged` | `{"path", "coalesced"?, "renamedFrom"?}` | 保存、插件更新/重命名 |
+| `noteCreated` | `{"path"}` | 新建（UI/插件） |
+| `noteDeleted` | `{"path"}` | 移入 .trash |
+| `activeNoteChanged` | `{"path"}` | 当前笔记切换 |
+
+投递经宿主节流：每插件每事件 500ms 最多一次，风暴期间合并，
+`coalesced` 告知被合并次数。WASM 在 `obnote_on_event`
+（`viewId="__event"`）接收；声明式在 `plugin.json` 的
+`events: {"noteChanged": {"actions": [...]}}` 定义处理器，
+变量 `{{event.path}}`、`{{eventId}}`。
+
+`contributes.schedules` 定时任务：`spec` 支持
+`every:15m`（`s/m/h/d`，最小钳制 60s）或 5 段 cron
+`分 时 日 月 周`（`*`、`*/n`、列表、`a-b`、`a-b/n`，周 0/7=周日，
+日/周都受限时取「或」）。仅应用运行期触发，关机错过的运行不补跑；
+设置页插件卡片显示下次运行并可暂停/恢复（持久化）。时区按本机
+UTC 偏移（固定偏移，不处理夏令时切换瞬间）。
 
 ## 声明式 UI Schema
 
@@ -212,12 +304,16 @@ command/view/codeBlockProcessor/settingsPage 必须在 `plugin.json`
 内置变量 `today`（UTC 日期 `YYYY-MM-DD`）。无 eval、无函数调用。
 
 host 方法白名单（与权限映射同 WASM 插件）：`vault.listNotes/readNote/
-createNote/updateNote`、`data.query/getProperties/setProperty`、
-`editor.getActiveNote/getSelection/insertText`、`ui.notice/setStatusBar`、
-`storage.get/set`、`ai.complete`、`log`。`network`/`clipboard` 未开放。
+createNote/updateNote/deleteNote/renameNote/search`、
+`data.query/getProperties/setProperty`、
+`editor.getActiveNote/getSelection/insertText/replaceSelection/setCursor`、
+`ui.notice/setStatusBar/openNote/openView/setViewTitle`、
+`storage.get/set`、`net.fetch`、`clipboard.read/write`、`ai.complete`、`log`。
+事件处理器写在 `events` 键下（键名即事件名，如 `noteChanged`）；
+菜单/定时触发的命令在 `{{args.context.*}}` 读上下文。
 
 **权限最小化（静态校验）**：manifest `permissions` 必须恰好等于动作
-实际用到的权限集合，多要或少要都拒绝加载并说明。运行时每次 host
+实际用到的权限集合（事件订阅映射的权限计入），多要或少要都拒绝加载并说明。运行时每次 host
 调用仍按批准权限复检。上限：包 ≤512KB、动作步数 ≤500、嵌套深度 ≤8、
 Schema 深度 ≤16、forEach ≤500 项。
 
@@ -281,5 +377,6 @@ Obsidian `theme.css` 导入只支持变量子集映射
 
 设置 → 第三方插件可开「开发者热重载」：监听已启用插件目录变化
 自动重载，改坏保留旧版运行并在插件日志面板报错；`log` host 方法
-汇聚到日志面板（按插件过滤）。JS 社区插件兼容评估见
+汇聚到日志面板（按插件过滤）。插件卡片另显示网络范围、定时任务
+（可暂停）与权限使用日志（最近调用方法/时间/结果）。JS 社区插件兼容评估见
 `docs/js-compat-evaluation.md`（结论：完整兼容不可行，子集 shim 待决策）。

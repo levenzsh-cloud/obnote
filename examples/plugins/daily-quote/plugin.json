@@ -1,0 +1,97 @@
+{
+  "commands": {
+    "open": { "actions": [ { "openView": "main" } ] },
+    "insert-quote": {
+      "actions": [
+        { "call": "net.fetch", "params": { "url": "https://v1.hitokoto.cn/?c=d&c=i&c=k" }, "as": "resp", "optional": true },
+        { "set": "quote", "value": "离线降级：把今天过成值得记录的一天。" },
+        { "if": "resp != null", "then": [ { "set": "quote", "value": "{{resp.json.hitokoto}}" } ] },
+        { "call": "editor.insertText", "params": { "text": "> {{quote}}\n" } },
+        { "call": "ui.notice", "params": { "message": "已插入每日一句" } }
+      ]
+    },
+    "refresh": {
+      "actions": [
+        { "call": "net.fetch", "params": { "url": "https://v1.hitokoto.cn/?c=d&c=i&c=k" }, "as": "resp", "optional": true },
+        { "set": "quote", "value": "离线降级：把今天过成值得记录的一天。" },
+        { "if": "resp != null", "then": [ { "set": "quote", "value": "{{resp.json.hitokoto}}" } ] },
+        { "call": "storage.set", "params": { "key": "lastQuote", "value": "{{quote}}" } },
+        { "call": "ui.setStatusBar", "params": { "text": "每日一句：{{quote}}" } },
+        { "call": "log", "params": { "message": "每日一句已刷新" } }
+      ]
+    }
+  },
+  "views": {
+    "main": {
+      "actions": [
+        { "call": "net.fetch", "params": { "url": "https://v1.hitokoto.cn/?c=d&c=i&c=k" }, "as": "resp", "optional": true },
+        { "set": "quote", "value": "离线降级：把今天过成值得记录的一天。" },
+        { "set": "source", "value": "本地降级（网络不可用或未批准域名）" },
+        { "if": "resp != null", "then": [
+          { "set": "quote", "value": "{{resp.json.hitokoto}}" },
+          { "set": "source", "value": "一言 · {{resp.json.from}}" }
+        ] }
+      ],
+      "schema": {
+        "type": "column",
+        "children": [
+          { "type": "heading", "level": 2, "text": "每日一句" },
+          { "type": "card", "title": "今日", "children": [
+            { "type": "text", "text": "{{quote}}" },
+            { "type": "text", "muted": true, "text": "{{source}}" }
+          ] },
+          { "type": "text", "muted": true, "text": "经宿主 net.fetch 请求 v1.hitokoto.cn（审批时限定域名）；离线自动降级。每天 9 点定时刷新，笔记变更事件会更新状态栏。" },
+          { "type": "row", "children": [
+            { "type": "button", "label": "换一句", "variant": "primary", "event": "again" },
+            { "type": "button", "label": "插入到笔记", "event": "insert" }
+          ] }
+        ]
+      }
+    }
+  },
+  "events": {
+    "again": {
+      "actions": [
+        { "call": "net.fetch", "params": { "url": "https://v1.hitokoto.cn/?c=d&c=i&c=k" }, "as": "resp", "optional": true },
+        { "set": "quote", "value": "离线降级：把今天过成值得记录的一天。" },
+        { "set": "source", "value": "本地降级（网络不可用或未批准域名）" },
+        { "if": "resp != null", "then": [
+          { "set": "quote", "value": "{{resp.json.hitokoto}}" },
+          { "set": "source", "value": "一言 · {{resp.json.from}}" }
+        ] }
+      ],
+      "schema": {
+        "type": "column",
+        "children": [
+          { "type": "heading", "level": 2, "text": "每日一句" },
+          { "type": "card", "title": "今日", "children": [
+            { "type": "text", "text": "{{quote}}" },
+            { "type": "text", "muted": true, "text": "{{source}}" }
+          ] },
+          { "type": "row", "children": [
+            { "type": "button", "label": "换一句", "variant": "primary", "event": "again" },
+            { "type": "button", "label": "插入到笔记", "event": "insert" }
+          ] }
+        ]
+      }
+    },
+    "insert": {
+      "actions": [
+        { "call": "net.fetch", "params": { "url": "https://v1.hitokoto.cn/?c=d&c=i&c=k" }, "as": "resp", "optional": true },
+        { "set": "quote", "value": "离线降级：把今天过成值得记录的一天。" },
+        { "if": "resp != null", "then": [ { "set": "quote", "value": "{{resp.json.hitokoto}}" } ] },
+        { "call": "editor.insertText", "params": { "text": "> {{quote}}\n" } }
+      ]
+    },
+    "noteChanged": {
+      "actions": [
+        { "call": "ui.setStatusBar", "params": { "text": "每日一句 · 笔记已更新" } }
+      ]
+    },
+    "activeNoteChanged": {
+      "actions": [
+        { "call": "log", "params": { "message": "activeNoteChanged 事件收到" } }
+      ]
+    }
+  }
+}

@@ -241,9 +241,9 @@ plugin 字段：commands {id:{actions:[步骤]}}, views {main:{actions:[步骤],
 步骤只能是：{\"call\": host方法, \"params\": {...}, \"as\": \"变量名\"}、{\"set\":\"名\",\"value\":值}、\
 {\"notice\":\"模板\"}、{\"openView\":\"main\"}、{\"if\":\"表达式\",\"then\":[...],\"else\":[...]}、\
 {\"forEach\":\"{{变量}}\",\"as\":\"item\",\"do\":[...],\"collect\":\"rows\",\"value\":模板}、{\"return\":值}。\
-host 方法白名单：vault.listNotes/vault.readNote/vault.createNote/vault.updateNote/data.query/data.getProperties/\
-data.setProperty/editor.getActiveNote/editor.getSelection/editor.insertText/ui.notice/ui.setStatusBar/\
-storage.get/storage.set/ai.complete/log。权限映射：vault.listNotes/readNote/data.query/data.getProperties=vault:read；\
+host 方法白名单：vault.listNotes/vault.readNote/vault.createNote/vault.updateNote/vault.deleteNote/vault.renameNote/vault.search/data.query/data.getProperties/\
+data.setProperty/editor.getActiveNote/editor.getSelection/editor.insertText/editor.replaceSelection/editor.setCursor/ui.notice/ui.setStatusBar/ui.openNote/ui.openView/ui.setViewTitle/\
+storage.get/storage.set/net.fetch/clipboard.read/clipboard.write/ai.complete/log。权限映射：vault.listNotes/readNote/search/data.query/data.getProperties=vault:read；vault.deleteNote/renameNote=vault:write；net.fetch=network（manifest 需 networkDomains 限定域名）；clipboard.read/write=clipboard；\
 vault.createNote/updateNote/data.setProperty=vault:write；editor.getActiveNote/getSelection=editor:read；\
 editor.insertText=editor:write；ai.complete=ai:invoke；ui/storage/log 无需权限。\
 模板 {{变量.字段}}、{{变量.length}}、{{today}}；整串模板保留类型。\
@@ -369,6 +369,20 @@ pub fn trial_run(
                         Effect::InsertText(_) => "  将向编辑器插入文本".into(),
                         Effect::SetStatus(t) => format!("  状态栏：{t}"),
                         Effect::Log(m) => format!("  日志：{m}"),
+                        Effect::DeleteNote { path } => {
+                            format!("  将删除笔记 {path}（移入 .trash，试运行未执行）")
+                        }
+                        Effect::RenameNote { from, to } => {
+                            format!("  将重命名 {from} → {to}（试运行未执行）")
+                        }
+                        Effect::ReplaceSelection(_) => "  将替换选区".into(),
+                        Effect::SetCursor { .. } => "  将移动光标".into(),
+                        Effect::OpenNote { path, .. } => format!("  将打开 {path}"),
+                        Effect::OpenView { view_id } => format!("  将打开视图 {view_id}"),
+                        Effect::SetViewTitle { title, .. } => {
+                            format!("  将设置视图标题「{title}」")
+                        }
+                        Effect::ClipboardWrite(_) => "  将写入剪贴板".into(),
                     });
                 }
                 Some(value)

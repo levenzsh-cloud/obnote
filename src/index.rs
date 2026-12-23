@@ -119,6 +119,8 @@ pub struct VaultIndex {
     pub attachments: Vec<Attachment>,
     /// `.base` database definition files (rel paths).
     pub bases: BTreeSet<String>,
+    /// `.canvas` JSON Canvas files (rel paths).
+    pub canvases: BTreeSet<String>,
     /// All folders (rel paths), including empty ones, for the file tree.
     pub dirs: BTreeSet<String>,
     /// False while the background build is still running (stub entries).
@@ -143,6 +145,7 @@ impl VaultIndex {
             entries: BTreeMap::new(),
             attachments: Vec::new(),
             bases: BTreeSet::new(),
+            canvases: BTreeSet::new(),
             dirs: BTreeSet::new(),
             ready: false,
             generation: 0,
@@ -220,12 +223,14 @@ impl VaultIndex {
     pub fn contains_file(&self, rel: &str) -> bool {
         self.entries.contains_key(rel)
             || self.bases.contains(rel)
+            || self.canvases.contains(rel)
             || self.attachments.iter().any(|a| a.rel_path == rel)
     }
 
     fn set_other_files(&mut self, others: &[String]) {
         self.attachments.clear();
         self.bases.clear();
+        self.canvases.clear();
         for rel in others {
             self.upsert_other_file(rel);
         }
@@ -235,6 +240,11 @@ impl VaultIndex {
     pub fn upsert_other_file(&mut self, rel: &str) {
         if rel.ends_with(".base") {
             self.bases.insert(rel.to_string());
+            self.note_parent_dirs(rel);
+            return;
+        }
+        if rel.ends_with(".canvas") {
+            self.canvases.insert(rel.to_string());
             self.note_parent_dirs(rel);
             return;
         }
@@ -266,7 +276,7 @@ impl VaultIndex {
     pub fn remove_other_file(&mut self, rel: &str) -> bool {
         let before = self.attachments.len();
         self.attachments.retain(|a| a.rel_path != rel);
-        let removed = self.attachments.len() != before || self.bases.remove(rel);
+        let removed = self.attachments.len() != before || self.bases.remove(rel) || self.canvases.remove(rel);
         if removed {
             self.rebuild_tree();
             self.rebuild_derived();
@@ -298,6 +308,7 @@ impl VaultIndex {
             .iter()
             .map(|a| a.rel_path.as_str())
             .chain(self.bases.iter().map(|b| b.as_str()))
+            .chain(self.canvases.iter().map(|b| b.as_str()))
             .filter(|rel| rel.rsplit('/').next() == Some(base))
             .collect();
         cands.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
@@ -434,6 +445,7 @@ impl VaultIndex {
                     self.dirs.retain(|d| !d.starts_with(&prefix));
                     self.attachments.retain(|a| !a.rel_path.starts_with(&prefix));
                     self.bases.retain(|b| !b.starts_with(&prefix));
+                    self.canvases.retain(|b| !b.starts_with(&prefix));
                 }
                 continue;
             }
@@ -530,6 +542,11 @@ impl VaultIndex {
             .iter()
             .map(|b| remap(b).unwrap_or_else(|| b.clone()))
             .collect();
+        self.canvases = self
+            .canvases
+            .iter()
+            .map(|b| remap(b).unwrap_or_else(|| b.clone()))
+            .collect();
         self.rebuild_tree();
         self.rebuild_derived();
         pairs
@@ -551,6 +568,7 @@ impl VaultIndex {
         self.dirs.retain(|d| d != old && !d.starts_with(&prefix));
         self.attachments.retain(|a| !a.rel_path.starts_with(&prefix));
         self.bases.retain(|b| !b.starts_with(&prefix));
+        self.canvases.retain(|b| !b.starts_with(&prefix));
         self.rebuild_tree();
         self.rebuild_derived();
         removed
@@ -675,6 +693,7 @@ impl VaultIndex {
 
     /// Graph adjacency (resolved outlinks per note), built lazily and
     /// invalidated on any index change.
+    #[allow(dead_code)] // kept for plugin/MCP graph queries
     pub fn graph_adjacency(&mut self) -> &BTreeMap<String, Vec<String>> {
         if self.graph.is_none() {
             let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -690,6 +709,15 @@ impl VaultIndex {
 
     /// Title + full-text substring search over the resident index.
     /// Title hits rank first, then by hit count, then path.
+    /// Clone for plugin vault.search: entries + derived maps,
+    /// without the UI tree.
+    pub fn snapshot_for_search(&self) -> VaultIndex {
+        let mut snap = self.clone();
+        snap.tree = Vec::new();
+        snap.attachments = Vec::new();
+        snap
+    }
+
     pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
@@ -823,6 +851,7 @@ impl VaultIndex {
 
     fn rebuild_tree(&mut self) {
         let mut files: Vec<String> = self.bases.iter().cloned().collect();
+        files.extend(self.canvases.iter().cloned());
         files.extend(self.attachments.iter().map(|a| a.rel_path.clone()));
         self.tree = build_tree(&self.dirs, &self.entries, &files);
     }

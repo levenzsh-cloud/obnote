@@ -50,8 +50,8 @@ impl Permission {
             Permission::VaultWrite => ("写入 Vault", "新建或修改 Vault 中的笔记（经安全写通道）"),
             Permission::EditorRead => ("读取编辑器", "读取当前笔记与选区"),
             Permission::EditorWrite => ("修改编辑器", "向当前笔记插入或替换文本"),
-            Permission::Network => ("网络访问", "向外部网络发起请求（宿主代理，v1 暂未开放）"),
-            Permission::Clipboard => ("剪贴板", "读写系统剪贴板（v1 暂未开放）"),
+            Permission::Network => ("网络访问", "经宿主代理向已批准域名发起 HTTPS 请求（禁内网、限大小与速率）"),
+            Permission::Clipboard => ("剪贴板", "读取或写入系统剪贴板（读取会记入权限使用日志）"),
             Permission::AiInvoke => ("调用 AI", "通过宿主调用已配置的大模型（P3 起）"),
         }
     }
@@ -64,6 +64,11 @@ pub struct CommandContrib {
     pub title: String,
     #[serde(default)]
     pub hint: String,
+    /// Suggested hotkey in file form ("mod+shift+j"); enters the
+    /// rebindable table as `plugin:<plugin-id>:<command-id>` when it
+    /// does not collide with a built-in/fixed binding.
+    #[serde(default)]
+    pub hotkey: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -73,12 +78,64 @@ pub struct RibbonContrib {
     pub tooltip: String,
     /// A command id from `commands`, or `view:<viewId>` to open a view.
     pub command: String,
+    /// Optional command run on right-click of the ribbon icon.
+    #[serde(default)]
+    pub context_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct StatusBarContrib {
     pub text: String,
+    /// Optional command run when the status item is clicked.
+    #[serde(default)]
+    pub command: Option<String>,
+}
+
+/// Context-menu contribution (editor / file-tree). `command` is a
+/// command id from `commands`; the host passes the menu context
+/// (active note / clicked file) in the command payload.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MenuContrib {
+    pub id: String,
+    pub title: String,
+    pub command: String,
+    #[serde(default)]
+    pub icon: String,
+}
+
+/// Recurring task: `spec` is `every:15m`/`every:1h`/`every:30s`
+/// (clamped to ≥60s) or a 5-field cron subset. Runs only while the
+/// app is open; visible and pausable in plugin settings.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ScheduleContrib {
+    pub id: String,
+    pub title: String,
+    pub spec: String,
+    pub command: String,
+}
+
+/// Vault events a plugin may subscribe to (contributes.events).
+/// Permission mapping: note* events need vault:read,
+/// activeNoteChanged needs editor:read.
+pub const PLUGIN_EVENTS: &[&str] = &[
+    "noteChanged",
+    "noteCreated",
+    "noteDeleted",
+    "activeNoteChanged",
+];
+
+pub fn event_permission(event: &str) -> Option<Permission> {
+    if !PLUGIN_EVENTS.contains(&event) {
+        return None;
+    }
+    match event {
+        "noteChanged" | "noteCreated" | "noteDeleted" => Some(Permission::VaultRead),
+        "activeNoteChanged" => Some(Permission::EditorRead),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -115,6 +172,14 @@ pub struct Contributes {
     pub views: Vec<ViewContrib>,
     pub settings_page: bool,
     pub code_block_processors: Vec<CodeBlockContrib>,
+    #[serde(default)]
+    pub editor_menu: Vec<MenuContrib>,
+    #[serde(default)]
+    pub file_menu: Vec<MenuContrib>,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub schedules: Vec<ScheduleContrib>,
 }
 
 /// Plugin implementation kind (P4). `wasm` = sandboxed core module
@@ -156,6 +221,15 @@ pub struct Manifest {
     pub kind: PluginKind,
     #[serde(default)]
     pub permissions: Vec<Permission>,
+    /// Domains the plugin may contact via net.fetch (exact host or
+    /// `*.example.com`). Empty = any public host (still no intranet).
+    /// Shown at approval; expanding the list requires re-approval.
+    #[serde(default)]
+    pub network_domains: Vec<String>,
+    /// Explicitly request localhost/private-network access. Shown
+    /// prominently at approval; default false.
+    #[serde(default)]
+    pub allow_local_network: bool,
     #[serde(default)]
     pub contributes: Contributes,
 }
@@ -184,6 +258,62 @@ impl Manifest {
         if self.version.trim().is_empty() {
             return Err("manifest 缺少 version".into());
         }
+        for domain in &self.network_domains {
+            crate::plugin_api::validate_domain_pattern(domain)
+                .map_err(|e| format!("networkDomains 不合法：{e}"))?;
+        }
+        if !self.network_domains.is_empty()
+            && !self.permissions.contains(&Permission::Network)
+        {
+            return Err("声明了 networkDomains 但未声明 network 权限".into());
+        }
+        if self.allow_local_network && !self.permissions.contains(&Permission::Network) {
+            return Err("声明了 allowLocalNetwork 但未声明 network 权限".into());
+        }
+        for event in &self.contributes.events {
+            let Some(needed) = event_permission(event) else {
+                return Err(format!("未知事件订阅：{event}"));
+            };
+            if !self.permissions.contains(&needed) {
+                return Err(format!(
+                    "订阅事件 {event} 需要 {} 权限",
+                    needed.as_str()
+                ));
+            }
+        }
+        for sched in &self.contributes.schedules {
+            crate::plugin_api::parse_schedule(&sched.spec)
+                .map_err(|e| format!("定时任务 {} spec 不合法：{e}", sched.id))?;
+            if !self
+                .contributes
+                .commands
+                .iter()
+                .any(|c| c.id == sched.command)
+            {
+                return Err(format!(
+                    "定时任务 {} 引用了未声明的命令 {}",
+                    sched.id, sched.command
+                ));
+            }
+        }
+        for menu in self
+            .contributes
+            .editor_menu
+            .iter()
+            .chain(self.contributes.file_menu.iter())
+        {
+            if !self
+                .contributes
+                .commands
+                .iter()
+                .any(|c| c.id == menu.command)
+            {
+                return Err(format!(
+                    "菜单贡献 {} 引用了未声明的命令 {}",
+                    menu.id, menu.command
+                ));
+            }
+        }
         if !self.min_app_version.is_empty()
             && version_tuple(&self.min_app_version) > version_tuple(app_version)
         {
@@ -201,6 +331,8 @@ impl Manifest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandAction {
     OpenGraph,
+    OpenLocalGraph,
+    NewCanvas,
     NewNote,
     OpenDailyNote,
     ToggleLeftSidebar,
@@ -230,6 +362,7 @@ pub struct RibbonItem {
     pub icon: String,
     pub tooltip: String,
     pub action: CommandAction,
+    pub context_action: Option<CommandAction>,
 }
 
 #[derive(Debug, Clone)]
@@ -252,6 +385,25 @@ pub struct CommandDef {
 pub struct StatusItem {
     pub plugin_id: String,
     pub text: String,
+    pub action: Option<CommandAction>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MenuItemDef {
+    pub plugin_id: String,
+    pub id: String,
+    pub title: String,
+    pub icon: String,
+    pub action: CommandAction,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScheduleDef {
+    pub plugin_id: String,
+    pub id: String,
+    pub title: String,
+    pub spec: String,
+    pub action: CommandAction,
 }
 
 #[derive(Debug, Clone)]
@@ -277,6 +429,9 @@ pub struct Registry {
     pub status: Vec<StatusItem>,
     pub views: Vec<ViewDef>,
     pub code_blocks: Vec<CodeBlockDef>,
+    pub editor_menu: Vec<MenuItemDef>,
+    pub file_menu: Vec<MenuItemDef>,
+    pub schedules: Vec<ScheduleDef>,
 }
 
 impl Registry {
@@ -315,11 +470,16 @@ impl Registry {
                 action_for(&item.command)
             };
             if let Some(action) = action {
+                let context_action = item
+                    .context_command
+                    .as_deref()
+                    .and_then(|c| action_for(c));
                 self.ribbon.push(RibbonItem {
                     plugin_id: manifest.id.clone(),
                     icon: item.icon.clone(),
                     tooltip: item.tooltip.clone(),
                     action,
+                    context_action,
                 });
             }
         }
@@ -327,7 +487,40 @@ impl Registry {
             self.status.push(StatusItem {
                 plugin_id: manifest.id.clone(),
                 text: item.text.clone(),
+                action: item.command.as_deref().and_then(|c| action_for(c)),
             });
+        }
+        for (menus, target) in [
+            (&manifest.contributes.editor_menu, 0),
+            (&manifest.contributes.file_menu, 1),
+        ] {
+            for menu in menus {
+                if let Some(action) = action_for(&menu.command) {
+                    let def = MenuItemDef {
+                        plugin_id: manifest.id.clone(),
+                        id: menu.id.clone(),
+                        title: menu.title.clone(),
+                        icon: menu.icon.clone(),
+                        action,
+                    };
+                    if target == 0 {
+                        self.editor_menu.push(def);
+                    } else {
+                        self.file_menu.push(def);
+                    }
+                }
+            }
+        }
+        for sched in &manifest.contributes.schedules {
+            if let Some(action) = action_for(&sched.command) {
+                self.schedules.push(ScheduleDef {
+                    plugin_id: manifest.id.clone(),
+                    id: sched.id.clone(),
+                    title: sched.title.clone(),
+                    spec: sched.spec.clone(),
+                    action,
+                });
+            }
         }
         for view in &manifest.contributes.views {
             self.views.push(ViewDef {
@@ -375,6 +568,8 @@ fn core_manifest(
         min_app_version: String::new(),
         kind: PluginKind::Wasm,
         permissions: Vec::new(),
+        network_domains: Vec::new(),
+        allow_local_network: false,
         contributes,
     }
 }
@@ -384,6 +579,7 @@ fn cmd(id: &str, title: &str, hint: &str) -> CommandContrib {
         id: id.into(),
         title: title.into(),
         hint: hint.into(),
+        hotkey: None,
     }
 }
 
@@ -440,11 +636,13 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
                         icon: "database".into(),
                         tooltip: "新建数据库".into(),
                         command: "new-base".into(),
+                        context_command: None,
                     },
                     RibbonContrib {
                         icon: "paperclip".into(),
                         tooltip: "附件面板".into(),
                         command: "open-assets".into(),
+                        context_command: None,
                     },
                 ],
                 ..Default::default()
@@ -467,6 +665,7 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
                     icon: "sparkles".into(),
                     tooltip: "AI 助手".into(),
                     command: "open-ai".into(),
+                        context_command: None,
                 }],
                 ..Default::default()
             },
@@ -488,6 +687,7 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
                     icon: "shield-check".into(),
                     tooltip: "审核中心".into(),
                     command: "open-review".into(),
+                        context_command: None,
                 }],
                 ..Default::default()
             },
@@ -505,16 +705,43 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
                 "图谱视图",
                 "Ribbon 图谱入口与「打开图谱」命令",
                 Contributes {
-                    commands: vec![cmd("open-graph", "打开图谱", "Graph view")],
+                    commands: vec![
+                        cmd("open-graph", "打开图谱", "Graph view"),
+                        cmd("open-local-graph", "打开局部图谱", "Local graph"),
+                    ],
                     ribbon: vec![RibbonContrib {
                         icon: "graph".into(),
                         tooltip: "打开图谱".into(),
                         command: "open-graph".into(),
+                        context_command: None,
                     }],
                     ..Default::default()
                 },
             ),
-            vec![("open-graph", CommandAction::OpenGraph)],
+            vec![
+                ("open-graph", CommandAction::OpenGraph),
+                ("open-local-graph", CommandAction::OpenLocalGraph),
+            ],
+        ));
+    }
+    if opts.canvas {
+        out.push((
+            core_manifest(
+                "core.canvas",
+                "Canvas 白板",
+                "JSON Canvas 格式白板（与 Obsidian 互通）：文本/文件/链接/分组卡片与连线",
+                Contributes {
+                    commands: vec![cmd("new-canvas", "新建 Canvas", "Create new canvas")],
+                    ribbon: vec![RibbonContrib {
+                        icon: "shapes".into(),
+                        tooltip: "新建 Canvas".into(),
+                        command: "new-canvas".into(),
+                        context_command: None,
+                    }],
+                    ..Default::default()
+                },
+            ),
+            vec![("new-canvas", CommandAction::NewCanvas)],
         ));
     }
     if opts.daily {
@@ -529,6 +756,7 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
                         icon: "calendar-days".into(),
                         tooltip: "打开今日日记".into(),
                         command: "daily-note".into(),
+                        context_command: None,
                     }],
                     ..Default::default()
                 },
@@ -548,6 +776,7 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
                         icon: "layout-template".into(),
                         tooltip: "插入模板".into(),
                         command: "insert-template".into(),
+                        context_command: None,
                     }],
                     ..Default::default()
                 },
@@ -567,9 +796,11 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
                         icon: "lightbulb".into(),
                         tooltip: "插入灵感卡片".into(),
                         command: "insert-inspiration".into(),
+                        context_command: None,
                     }],
                     status_bar: vec![StatusBarContrib {
                         text: "灵感插件已启用".into(),
+                        command: Some("insert-inspiration".into()),
                     }],
                     ..Default::default()
                 },
@@ -584,6 +815,7 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
 pub struct PluginOptions {
     pub inspiration: bool,
     pub graph: bool,
+    pub canvas: bool,
     pub daily: bool,
     pub templates: bool,
 }
@@ -593,6 +825,7 @@ impl Default for PluginOptions {
         PluginOptions {
             inspiration: true,
             graph: true,
+            canvas: true,
             daily: true,
             templates: true,
         }
@@ -639,7 +872,7 @@ mod tests {
         assert!(r.commands.len() >= 12);
         // Toggles remove contributions entirely.
         let off = build_registry_with(
-            PluginOptions { inspiration: false, graph: false, daily: false, templates: false },
+            PluginOptions { inspiration: false, graph: false, canvas: false, daily: false, templates: false },
             &[],
         );
         // Toggleable core plugins vanish; core.workspace/core.data stay.

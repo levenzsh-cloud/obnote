@@ -5,6 +5,49 @@ ObNote 的切片式开发记录。版本号以 `Cargo.toml` 为准（当前 0.1.
 
 ## 未发布（0.1.0 开发中）
 
+### 插件 API 补全
+
+- network 权限落地：`net.fetch` 宿主代理（仅 HTTPS、manifest
+  `networkDomains` 白名单审批展示并绑定、范围扩大重新审批、禁内网/
+  localhost 除非 `allowLocalNetwork` 显式批准、重定向 ≤3 逐跳复检、
+  响应 ≤1MB、超时 10s、请求头白名单、60 次/分钟）；声明式 DSL 同步
+- clipboard 权限落地：`clipboard.read/write`，读取仅命令/事件入口
+  （渲染期间拒绝）、记入权限使用日志；设置页插件卡片显示最近调用
+  （方法/时间/结果）与网络范围、定时任务（可暂停）
+- Host API 扩面：`vault.deleteNote`（.trash）/`renameNote`（链接重写）/
+  `search`（复用索引）、`editor.replaceSelection/setCursor`、
+  `ui.openNote/openView/setViewTitle`、`data.query` 排序/分页、
+  `ai.complete` 流式分片；events 订阅（四类事件、500ms 节流合并）与
+  `contributes.schedules` 定时任务（every/cron、仅运行期）
+- 贡献点补全：editorMenu/fileMenu 右键菜单（带 context）、状态栏点击、
+  Ribbon 右键、命令热键建议进重绑表（冲突建议丢弃不抢键）、视图
+  标题/图标动态更新；SDK 文档全量更新，新增示例插件 daily-quote
+  （network+events+定时，离线降级，进内置市场目录）
+- Canvas 顺带修：文件卡摘要剥净 frontmatter；文本编辑 IME 接入；
+  链接卡点击确认后打开浏览器
+
+### 图谱 + Canvas + LP widget
+
+- 图谱完整版：自研力导向物理（斥力/弹簧/向心，>600 节点网格近似
+  降级、收敛自动停帧），节点大小按度数、颜色按文件夹/标签分组、
+  标签随缩放显隐；拖拽节点/平移/滚轮缩放至光标、hover 高亮邻居、
+  单击打开、Cmd/Ctrl+单击新 Tab、右键菜单；过滤面板（搜索/标签
+  chips/孤儿/附件/仅已链接/局部深度 1–5/颜色分组图例）与设置面板
+  （节点大小/连线粗细/斥力/向心力/动画/标签）持久化到
+  `.obnote/graph.json`；局部图谱跟随当前笔记，命令 + Cmd/Ctrl+G
+  全局、Cmd/Ctrl+Shift+G 局部（均可重绑）
+- Canvas：`.canvas` 进文件树/Tab/快速切换，JSON Canvas 格式兼容
+  Obsidian（text/file/link/group、fromSide/toSide、箭头/颜色/标签，
+  未知字段往返保留、解析失败不覆盖原文件）；点阵背景、贝塞尔边 +
+  箭头 + 边标签、平移/滚轮与快捷键缩放、拖拽（分组带成员）、
+  Shift 框选多选、双击新建文本卡/编辑、连接端口拖拽连线、缩放
+  手柄、颜色预设、复制/粘贴/剪切/重复、撤销重做、工具栏与右键
+  菜单、文件卡标题+摘要点击打开、图片卡显示图片；新建 Canvas
+  命令 + Ribbon + 核心插件开关，示例 Vault 附「ObNote 路线图」画布
+- LP widget 补齐：Live Preview 非光标行渲染表格/callout/代码块
+  （基础语法高亮 + 复制按钮）/图片与 `.base` embed，与阅读模式
+  一致；光标进入或点击 widget 显示源码
+
 ### L 批第 3 子批（快捷键重绑 / 侧栏动画 / 模板 / 剩余 P1P2 收尾）
 
 - 快捷键重绑：设置 → 快捷键点击录制组合键（需含平台修饰键或

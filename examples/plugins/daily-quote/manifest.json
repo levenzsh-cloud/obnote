@@ -1,0 +1,34 @@
+{
+  "id": "daily-quote",
+  "name": "每日一句",
+  "version": "1.0.0",
+  "author": "ObNote 示例",
+  "description": "声明式示例：经宿主 net.fetch 从一言 API 取一句（域名白名单限定），离线自动降级为本地句子；演示事件订阅、定时任务、编辑器菜单与命令热键。",
+  "minAppVersion": "0.1.0",
+  "kind": "declarative",
+  "permissions": ["vault:read", "editor:read", "editor:write", "network"],
+  "networkDomains": ["v1.hitokoto.cn"],
+  "contributes": {
+    "commands": [
+      { "id": "open", "title": "打开每日一句", "hint": "每日一句", "hotkey": "mod+shift+j" },
+      { "id": "insert-quote", "title": "插入每日一句", "hint": "每日一句" },
+      { "id": "refresh", "title": "刷新每日一句", "hint": "每日一句" }
+    ],
+    "ribbon": [
+      { "icon": "quote", "tooltip": "每日一句", "command": "open", "contextCommand": "refresh" }
+    ],
+    "statusBar": [
+      { "text": "每日一句", "command": "open" }
+    ],
+    "views": [
+      { "id": "main", "title": "每日一句", "icon": "quote", "placement": "sidebar" }
+    ],
+    "editorMenu": [
+      { "id": "insert-quote", "title": "插入每日一句", "command": "insert-quote", "icon": "quote" }
+    ],
+    "events": ["noteChanged", "activeNoteChanged"],
+    "schedules": [
+      { "id": "morning", "title": "每天 9 点刷新一句", "spec": "0 9 * * *", "command": "refresh" }
+    ]
+  }
+}

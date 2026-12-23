@@ -851,9 +851,23 @@ impl AppView {
                                         crate::plugin_host::Effect::Log(m) => {
                                             eprintln!("obnote: plugin {plugin_id}: {m}");
                                         }
-                                        crate::plugin_host::Effect::InsertText(_) => {
-                                            notes.push("（插入文本请求已忽略：Agent 调用不直接改编辑器）".into());
+                                        crate::plugin_host::Effect::InsertText(_)
+                                        | crate::plugin_host::Effect::ReplaceSelection(_) => {
+                                            notes.push("（编辑器写入请求已忽略：Agent 调用不直接改编辑器）".into());
                                         }
+                                        crate::plugin_host::Effect::DeleteNote { path } => {
+                                            notes.push(format!("（删除 {path} 请求已忽略：Agent 调用不直接删文件）"));
+                                        }
+                                        crate::plugin_host::Effect::RenameNote { from, to } => {
+                                            notes.push(format!("（重命名 {from} → {to} 请求已忽略：Agent 调用不直接改文件）"));
+                                        }
+                                        crate::plugin_host::Effect::ClipboardWrite(_) => {
+                                            notes.push("（剪贴板写入请求已忽略）".into());
+                                        }
+                                        crate::plugin_host::Effect::SetCursor { .. }
+                                        | crate::plugin_host::Effect::OpenNote { .. }
+                                        | crate::plugin_host::Effect::OpenView { .. }
+                                        | crate::plugin_host::Effect::SetViewTitle { .. } => {}
                                     }
                                 }
                                 (

@@ -197,6 +197,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("split-down", "向下分屏", "mod+alt+-"),
     ("close-split", "关闭当前分屏", "mod+alt+w"),
     ("graph", "打开图谱", "mod+g"),
+    ("local-graph", "打开局部图谱", "mod+shift+g"),
+    ("new-canvas", "新建 Canvas", ""),
     ("find", "在笔记中查找", "mod+f"),
     ("replace", "查找和替换", "mod+h"),
     ("global-search", "全局搜索", "mod+shift+f"),
@@ -245,24 +247,87 @@ pub const FIXED: &[(&str, &str)] = &[
 pub enum Conflict {
     /// Another rebindable command currently owns this combination;
     /// the UI offers to steal it (the other command unbinds).
-    Command(&'static str),
+    Command(String),
     /// A fixed editor key; binding is refused.
     Fixed(&'static str),
 }
 
 /// User overrides on top of the defaults. Only deviations are stored
 /// (and persisted), so "reset" is just dropping the override.
+/// A plugin-contributed rebindable command (id is
+/// `plugin:<plugin-id>:<command-id>`; default = manifest suggestion,
+/// already collision-filtered by `set_dynamic`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DynamicCommand {
+    pub id: String,
+    pub title: String,
+    pub default: Option<Binding>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Hotkeys {
     overrides: BTreeMap<String, Option<Binding>>,
+    dynamic: Vec<DynamicCommand>,
 }
 
 impl Hotkeys {
     pub fn effective(&self, id: &str) -> Option<Binding> {
         match self.overrides.get(id) {
             Some(binding) => binding.clone(),
-            None => default_binding(id),
+            None => self
+                .dynamic
+                .iter()
+                .find(|d| d.id == id)
+                .map(|d| d.default.clone())
+                .unwrap_or_else(|| default_binding(id)),
         }
+    }
+
+    /// Register plugin commands with suggested bindings. A suggestion
+    /// colliding with a fixed key, a built-in's effective binding, or
+    /// an earlier plugin suggestion is dropped (command stays
+    /// unbound until the user binds it) — a plugin can never steal
+    /// an existing shortcut by installing.
+    pub fn set_dynamic(&mut self, commands: Vec<DynamicCommand>) {
+        let mut taken: Vec<Binding> = Vec::new();
+        for (cid, _, _) in COMMANDS {
+            if let Some(b) = self.effective(cid) {
+                taken.push(b);
+            }
+        }
+        let mut out = Vec::new();
+        for mut cmd in commands {
+            if let Some(b) = &cmd.default {
+                let fixed = FIXED
+                    .iter()
+                    .any(|(f, _)| parse_binding(f).as_ref() == Some(b));
+                // A user override for this command wins over the
+                // suggestion, so a colliding suggestion is harmless
+                // then; still drop it as the *default*.
+                if fixed || taken.contains(b) {
+                    cmd.default = None;
+                } else {
+                    taken.push(b.clone());
+                }
+            }
+            out.push(cmd);
+        }
+        self.dynamic = out;
+    }
+
+    pub fn dynamic(&self) -> &[DynamicCommand] {
+        &self.dynamic
+    }
+
+    pub fn title_of(&self, id: &str) -> Option<String> {
+        command_title(id)
+            .map(|t| t.to_string())
+            .or_else(|| {
+                self.dynamic
+                    .iter()
+                    .find(|d| d.id == id)
+                    .map(|d| d.title.clone())
+            })
     }
 
     pub fn is_custom(&self, id: &str) -> bool {
@@ -272,7 +337,13 @@ impl Hotkeys {
     /// Set (or clear, with None) a command's binding. Setting it
     /// back to the default drops the override entirely.
     pub fn set(&mut self, id: &str, binding: Option<Binding>) {
-        if binding == default_binding(id) {
+        let default = self
+            .dynamic
+            .iter()
+            .find(|d| d.id == id)
+            .map(|d| d.default.clone())
+            .unwrap_or_else(|| default_binding(id));
+        if binding == default {
             self.overrides.remove(id);
         } else {
             self.overrides.insert(id.to_string(), binding);
@@ -287,6 +358,15 @@ impl Hotkeys {
         self.overrides.clear();
     }
 
+    /// All command ids (built-in + dynamic) for conflict scans.
+    fn all_ids(&self) -> Vec<String> {
+        COMMANDS
+            .iter()
+            .map(|(cid, _, _)| cid.to_string())
+            .chain(self.dynamic.iter().map(|d| d.id.clone()))
+            .collect()
+    }
+
     /// What currently owns `binding` (other than command `id` itself)?
     pub fn conflict(&self, id: &str, binding: &Binding) -> Option<Conflict> {
         for (fixed, label) in FIXED {
@@ -294,8 +374,8 @@ impl Hotkeys {
                 return Some(Conflict::Fixed(label));
             }
         }
-        for (cid, _, _) in COMMANDS {
-            if *cid != id && self.effective(cid).as_ref() == Some(binding) {
+        for cid in self.all_ids() {
+            if cid != id && self.effective(&cid).as_ref() == Some(binding) {
                 return Some(Conflict::Command(cid));
             }
         }
@@ -311,15 +391,16 @@ impl Hotkeys {
         secondary: bool,
         shift: bool,
         alt: bool,
-    ) -> Option<&'static str> {
+    ) -> Option<String> {
         if !secondary && !alt {
             return None;
         }
         let pressed = Binding::new(key, secondary, shift, alt);
-        COMMANDS
-            .iter()
-            .find(|(cid, _, _)| self.effective(cid).as_ref() == Some(&pressed))
-            .map(|(cid, _, _)| *cid)
+        // Built-ins first: a later user rebind of a built-in onto a
+        // plugin suggestion wins over the plugin.
+        self.all_ids()
+            .into_iter()
+            .find(|cid| self.effective(cid).as_ref() == Some(&pressed))
     }
 
     /// Display label for a command's current binding ("" = unbound).
@@ -349,7 +430,7 @@ impl Hotkeys {
             return hotkeys;
         };
         for (id, raw) in bindings {
-            if command_title(id).is_none() {
+            if command_title(id).is_none() && !id.starts_with("plugin:") {
                 continue;
             }
             match raw {
@@ -387,28 +468,28 @@ mod tests {
     #[test]
     fn defaults_route_like_the_old_hardcoded_table() {
         let hk = Hotkeys::default();
-        assert_eq!(hk.route("p", true, false, false), Some("palette"));
-        assert_eq!(hk.route("o", true, false, false), Some("quick-switcher"));
-        assert_eq!(hk.route(",", true, false, false), Some("settings"));
-        assert_eq!(hk.route("\\", true, false, false), Some("toggle-left"));
-        assert_eq!(hk.route("n", true, false, false), Some("new-note"));
-        assert_eq!(hk.route("t", true, false, false), Some("new-tab"));
-        assert_eq!(hk.route("w", true, false, false), Some("close-tab"));
-        assert_eq!(hk.route("tab", true, false, false), Some("cycle-tab"));
-        assert_eq!(hk.route("tab", true, true, false), Some("cycle-tab-back"));
-        assert_eq!(hk.route("g", true, false, false), Some("graph"));
-        assert_eq!(hk.route("e", true, false, false), Some("toggle-edit"));
-        assert_eq!(hk.route("f", true, false, false), Some("find"));
-        assert_eq!(hk.route("h", true, false, false), Some("replace"));
-        assert_eq!(hk.route("f", true, true, false), Some("global-search"));
-        assert_eq!(hk.route("k", true, false, false), Some("insert-link"));
-        assert_eq!(hk.route("a", true, true, false), Some("ai-sidebar"));
-        assert_eq!(hk.route("\\", true, false, true), Some("split-right"));
-        assert_eq!(hk.route("-", true, false, true), Some("split-down"));
-        assert_eq!(hk.route("w", true, false, true), Some("close-split"));
-        assert_eq!(hk.route("left", true, false, true), Some("history-back"));
-        assert_eq!(hk.route("right", true, false, true), Some("history-forward"));
-        assert_eq!(hk.route("e", false, false, true), Some("insert-template"));
+        assert_eq!(hk.route("p", true, false, false), Some("palette".to_string()));
+        assert_eq!(hk.route("o", true, false, false), Some("quick-switcher".to_string()));
+        assert_eq!(hk.route(",", true, false, false), Some("settings".to_string()));
+        assert_eq!(hk.route("\\", true, false, false), Some("toggle-left".to_string()));
+        assert_eq!(hk.route("n", true, false, false), Some("new-note".to_string()));
+        assert_eq!(hk.route("t", true, false, false), Some("new-tab".to_string()));
+        assert_eq!(hk.route("w", true, false, false), Some("close-tab".to_string()));
+        assert_eq!(hk.route("tab", true, false, false), Some("cycle-tab".to_string()));
+        assert_eq!(hk.route("tab", true, true, false), Some("cycle-tab-back".to_string()));
+        assert_eq!(hk.route("g", true, false, false), Some("graph".to_string()));
+        assert_eq!(hk.route("e", true, false, false), Some("toggle-edit".to_string()));
+        assert_eq!(hk.route("f", true, false, false), Some("find".to_string()));
+        assert_eq!(hk.route("h", true, false, false), Some("replace".to_string()));
+        assert_eq!(hk.route("f", true, true, false), Some("global-search".to_string()));
+        assert_eq!(hk.route("k", true, false, false), Some("insert-link".to_string()));
+        assert_eq!(hk.route("a", true, true, false), Some("ai-sidebar".to_string()));
+        assert_eq!(hk.route("\\", true, false, true), Some("split-right".to_string()));
+        assert_eq!(hk.route("-", true, false, true), Some("split-down".to_string()));
+        assert_eq!(hk.route("w", true, false, true), Some("close-split".to_string()));
+        assert_eq!(hk.route("left", true, false, true), Some("history-back".to_string()));
+        assert_eq!(hk.route("right", true, false, true), Some("history-forward".to_string()));
+        assert_eq!(hk.route("e", false, false, true), Some("insert-template".to_string()));
         // Shift/Alt variants do not fall through.
         assert_eq!(hk.route("p", true, true, false), None);
         assert_eq!(hk.route("o", true, true, false), None);
@@ -423,7 +504,7 @@ mod tests {
         let mut hk = Hotkeys::default();
         hk.set("palette", parse_binding("mod+shift+p"));
         assert_eq!(hk.route("p", true, false, false), None);
-        assert_eq!(hk.route("p", true, true, false), Some("palette"));
+        assert_eq!(hk.route("p", true, true, false), Some("palette".to_string()));
         assert!(hk.is_custom("palette"));
         hk.set("graph", None);
         assert_eq!(hk.route("g", true, false, false), None);
@@ -431,7 +512,7 @@ mod tests {
         hk.set("palette", parse_binding("mod+p"));
         assert!(!hk.is_custom("palette"));
         hk.reset("graph");
-        assert_eq!(hk.route("g", true, false, false), Some("graph"));
+        assert_eq!(hk.route("g", true, false, false), Some("graph".to_string()));
         hk.set("graph", None);
         hk.reset_all();
         assert_eq!(hk, Hotkeys::default());
@@ -443,7 +524,7 @@ mod tests {
         // mod+p belongs to the palette.
         assert_eq!(
             hk.conflict("graph", &parse_binding("mod+p").unwrap()),
-            Some(Conflict::Command("palette"))
+            Some(Conflict::Command("palette".to_string()))
         );
         // Own current binding is not a conflict.
         assert_eq!(hk.conflict("palette", &parse_binding("mod+p").unwrap()), None);
@@ -452,8 +533,13 @@ mod tests {
             hk.conflict("graph", &parse_binding("mod+c").unwrap()),
             Some(Conflict::Fixed("复制"))
         );
+        // mod+shift+g belongs to the local graph.
+        assert_eq!(
+            hk.conflict("graph", &parse_binding("mod+shift+g").unwrap()),
+            Some(Conflict::Command("local-graph".to_string()))
+        );
         // Free combination.
-        assert_eq!(hk.conflict("graph", &parse_binding("mod+shift+g").unwrap()), None);
+        assert_eq!(hk.conflict("graph", &parse_binding("mod+shift+j").unwrap()), None);
         // After unbinding the owner the combination frees up.
         let mut hk = hk;
         hk.set("palette", None);
@@ -500,6 +586,51 @@ mod tests {
         hk.save(&dir);
         assert_eq!(Hotkeys::load(&dir), hk);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dynamic_plugin_commands_route_and_never_steal() {
+        let mut hk = Hotkeys::default();
+        hk.set_dynamic(vec![
+            DynamicCommand {
+                id: "plugin:daily-quote:open".into(),
+                title: "每日一句".into(),
+                default: parse_binding("mod+shift+j"),
+            },
+            DynamicCommand {
+                id: "plugin:evil:steal".into(),
+                title: "偷快捷键".into(),
+                default: parse_binding("mod+p"),
+            },
+            DynamicCommand {
+                id: "plugin:evil:fixed".into(),
+                title: "固定键".into(),
+                default: parse_binding("mod+c"),
+            },
+        ]);
+        assert_eq!(
+            hk.route("j", true, true, false),
+            Some("plugin:daily-quote:open".to_string())
+        );
+        // Suggestions colliding with palette / fixed copy are dropped.
+        assert_eq!(hk.effective("plugin:evil:steal"), None);
+        assert_eq!(hk.effective("plugin:evil:fixed"), None);
+        assert_eq!(hk.route("p", true, false, false), Some("palette".to_string()));
+        // User can rebind a plugin command; override persists by id.
+        hk.set("plugin:daily-quote:open", parse_binding("mod+shift+q"));
+        assert_eq!(
+            hk.route("q", true, true, false),
+            Some("plugin:daily-quote:open".to_string())
+        );
+        let json = hk.to_json();
+        let mut back = Hotkeys::from_json(&json);
+        back.set_dynamic(hk.dynamic().to_vec());
+        assert_eq!(back.effective("plugin:daily-quote:open"), parse_binding("mod+shift+q"));
+        // Conflict scan sees dynamic owners.
+        assert_eq!(
+            hk.conflict("graph", &parse_binding("mod+shift+q").unwrap()),
+            Some(Conflict::Command("plugin:daily-quote:open".to_string()))
+        );
     }
 
     #[test]

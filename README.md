@@ -13,11 +13,17 @@
 - **数据层**：typed Properties（保守 YAML）、Bases 式 `.base` 数据库视图
   （表格/看板/公式）、附件管理、CSV 导入
 - **插件系统**：WASM 沙箱插件（wasmtime、能力权限审批、受限模式）+
-  声明式插件（动作 DSL）+ 声明式 Schema UI；插件市场与 Ed25519 签名信任模型
+  声明式插件（动作 DSL）+ 声明式 Schema UI；插件市场与 Ed25519 签名信任模型；
+  Host API 含宿主代理网络（域名白名单审批绑定）、剪贴板、事件订阅、定时任务、
+  右键菜单/状态栏点击/Ribbon 右键/命令热键建议等贡献点
 - **AI 原生**：AI 侧边栏 Ask/Edit/Agent（带引用 RAG、ChangeSet diff 审核）、
   行内 AI、AI 生成插件/数据库视图；OpenAI 兼容 Provider + Ollama + Mock
 - **MCP 双向**：MCP Server（typed intents，写操作待审核）+ MCP Client
   （外部工具进 Agent，逐次确认）
+- **图谱**：全局/局部力导向图谱（自研物理、过滤/设置面板、按文件夹/标签
+  分组着色、局部深度 1–5、Cmd/Ctrl+G 全局、Cmd/Ctrl+Shift+G 局部）
+- **Canvas**：`.canvas` 白板（JSON Canvas 格式与 Obsidian 互通，text/file/
+  link/group 卡片、贝塞尔连线、框选/连线端口/缩放手柄/颜色/撤销重做）
 - **主题**：token 主题包（深/浅/暖纸/墨绿/极简蓝）、Snippets、
   Obsidian theme.css 变量子集导入
 
@@ -101,7 +107,7 @@ Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重
 `workspace.json`（侧边栏宽度/可见性/当前视图、文件夹折叠状态、文件树
 排序、分屏树与焦点、每标签页模式、每 Leaf 历史栈），重启自动恢复；旧版 workspace.json
 缺字段时回退默认。
-截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow|topbar-open-light|topbar-closed-light|topbar-open-dark|topbar-split|editor-source|editor-livepreview|editor-ime|index-search|plugin-settings|plugin-approval|plugin-view|tab-light|tab-menu|tab-drag|p2-properties|p2-base-table|p2-base-board|p2-assets|p3-ai-ask|p3-ai-edit|p3-ai-settings|tooltip|tree-multiselect|settings-hotkeys|folding|replace|divider`（plugin-* 需配合 `OBNOTE_CONFIG_DIR` 指向隔离目录）
+截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow|topbar-open-light|topbar-closed-light|topbar-open-dark|topbar-split|editor-source|editor-livepreview|editor-ime|index-search|plugin-settings|plugin-approval|plugin-view|tab-light|tab-menu|tab-drag|p2-properties|p2-base-table|p2-base-board|p2-assets|p3-ai-ask|p3-ai-edit|p3-ai-settings|tooltip|tree-multiselect|settings-hotkeys|folding|replace|divider|graph|graph-local|canvas`（plugin-* 需配合 `OBNOTE_CONFIG_DIR` 指向隔离目录）
 以对应界面状态启动。
 
 ## 已实现
@@ -287,9 +293,24 @@ sample-vault/    示例笔记库
 
 ### 插件 Host API 扩展
 
-- `data.query`（filter 表达式/folder/tag/limit，权限 `vault:read`）、
-  `data.getProperties`（`vault:read`）、`data.setProperty`
+- `data.query`（filter 表达式/folder/tag/sort/order/limit/offset，权限
+  `vault:read`）、`data.getProperties`（`vault:read`）、`data.setProperty`
   （`vault:write`，null 删除属性；写入走同一安全通道，打开中脏笔记走冲突横幅）。
+- **网络** `net.fetch`（权限 `network`）：宿主代理 HTTPS，manifest
+  `networkDomains` 白名单在审批时展示并绑定（扩大需重新审批），禁内网/
+  localhost（`allowLocalNetwork` 显式批准才开本机），重定向逐跳复检、
+  响应 ≤1MB、超时 10s、60 次/分钟、请求头白名单；声明式 DSL 同步可用。
+- **剪贴板** `clipboard.read/write`（权限 `clipboard`）：读取仅命令/事件
+  入口、记入权限使用日志（设置页插件卡片可见最近调用）。
+- **扩面**：`vault.deleteNote`（走 .trash）/`renameNote`（链接重写）/
+  `search`（复用索引）、`editor.replaceSelection/setCursor`、
+  `ui.openNote/openView/setViewTitle`、`ai.complete` 流式分片。
+- **事件与定时**：`contributes.events`（noteChanged/noteCreated/
+  noteDeleted/activeNoteChanged，500ms 节流合并）与
+  `contributes.schedules`（`every:15m`/cron，仅运行期，设置页可暂停）。
+- **贡献点**：editorMenu/fileMenu 右键菜单、状态栏点击、Ribbon 右键、
+  命令热键建议进重绑表、视图标题/图标动态更新。示例插件
+  `examples/plugins/daily-quote/`（network+events+定时，离线降级）。
   详见 `docs/plugin-sdk.md`。
 
 

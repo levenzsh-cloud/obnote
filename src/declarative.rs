@@ -50,16 +50,27 @@ pub const HOST_METHODS: &[&str] = &[
     "vault.readNote",
     "vault.createNote",
     "vault.updateNote",
+    "vault.deleteNote",
+    "vault.renameNote",
+    "vault.search",
     "data.query",
     "data.getProperties",
     "data.setProperty",
     "editor.getActiveNote",
     "editor.getSelection",
     "editor.insertText",
+    "editor.replaceSelection",
+    "editor.setCursor",
     "ui.notice",
     "ui.setStatusBar",
+    "ui.openNote",
+    "ui.openView",
+    "ui.setViewTitle",
     "storage.get",
     "storage.set",
+    "net.fetch",
+    "clipboard.read",
+    "clipboard.write",
     "ai.complete",
     "log",
 ];
@@ -311,7 +322,17 @@ pub fn validate_package(manifest: &Manifest, plugin_json: &str) -> Result<Plugin
     if manifest.contributes.settings_page && def.settings_page.is_none() {
         return Err("manifest 声明了 settingsPage，但 plugin.json 没有定义".into());
     }
-    let needed = required_permissions(&def)?;
+    let mut needed = required_permissions(&def)?;
+    // Event subscriptions imply their mapped permission even when no
+    // action calls a host method needing it.
+    for event in &manifest.contributes.events {
+        if let Some(p) = crate::plugin::event_permission(event) {
+            if !needed.contains(&p) {
+                needed.push(p);
+            }
+        }
+    }
+    needed.sort();
     let extra: Vec<&str> = manifest
         .permissions
         .iter()
@@ -712,6 +733,11 @@ pub struct DeclarativePlugin {
     pub def: PluginDef,
     vault_root: PathBuf,
     dir: PathBuf,
+    last_usage: Vec<crate::plugin_api::UsageEntry>,
+    /// Rate limiters persist across calls (a fresh HostSession per
+    /// entry call would otherwise reset the window every time).
+    net_limiter: crate::plugin_api::RateLimiter,
+    clipboard_limiter: crate::plugin_api::RateLimiter,
 }
 
 impl DeclarativePlugin {
@@ -734,7 +760,14 @@ impl DeclarativePlugin {
             def,
             vault_root: vault_root.to_path_buf(),
             dir: discovered.dir.clone(),
+            last_usage: Vec::new(),
+            net_limiter: crate::plugin_api::RateLimiter::new(60),
+            clipboard_limiter: crate::plugin_api::RateLimiter::new(30),
         })
+    }
+
+    pub fn take_usage(&mut self) -> Vec<crate::plugin_api::UsageEntry> {
+        std::mem::take(&mut self.last_usage)
     }
 
     /// Construct directly (AI-generation trial runs, tests).
@@ -749,6 +782,9 @@ impl DeclarativePlugin {
             def,
             vault_root: vault_root.to_path_buf(),
             dir: dir.to_path_buf(),
+            last_usage: Vec::new(),
+            net_limiter: crate::plugin_api::RateLimiter::new(60),
+            clipboard_limiter: crate::plugin_api::RateLimiter::new(30),
         }
     }
 
@@ -771,9 +807,19 @@ impl DeclarativePlugin {
         let mut session = HostSession::new(
             &self.vault_root,
             &self.dir,
-            self.manifest.permissions.clone(),
+            &self.manifest,
             ctx,
             dry_run,
+        );
+        session.set_limiters(
+            std::mem::replace(
+                &mut self.net_limiter,
+                crate::plugin_api::RateLimiter::new(60),
+            ),
+            std::mem::replace(
+                &mut self.clipboard_limiter,
+                crate::plugin_api::RateLimiter::new(30),
+            ),
         );
         let mut vars = Vars::new();
         vars.insert("today".into(), json!(today_utc()));
@@ -838,7 +884,12 @@ impl DeclarativePlugin {
             }
             other => return Err(format!("声明式插件不支持入口 {other}")),
         };
-        let value = run_entry(&mut session, &entry, vars)?;
+        let result = run_entry(&mut session, &entry, vars);
+        self.last_usage = session.take_usage();
+        let (net, clip) = session.take_limiters();
+        self.net_limiter = net;
+        self.clipboard_limiter = clip;
+        let value = result?;
         Ok((value, session.take_effects()))
     }
 }
@@ -875,11 +926,14 @@ mod tests {
             version: "0.1.0".into(),
             kind: PluginKind::Declarative,
             permissions: perms,
+            network_domains: Vec::new(),
+            allow_local_network: false,
             contributes: Contributes {
                 commands: vec![CommandContrib {
                     id: "hello".into(),
                     title: "打招呼".into(),
                     hint: String::new(),
+                    hotkey: None,
                 }],
                 views: vec![ViewContrib {
                     id: "main".into(),
@@ -994,4 +1048,52 @@ mod tests {
         );
         assert_eq!(render_template(&vars, &json!("{{n.count}}")), json!(3));
     }
+    #[test]
+    fn daily_quote_example_validates_and_degrades_offline() {
+        let manifest: Manifest = serde_json::from_str(include_str!(
+            "../examples/plugins/daily-quote/manifest.json"
+        ))
+        .unwrap();
+        manifest.validate("0.1.0").unwrap();
+        let def = validate_package(
+            &manifest,
+            include_str!("../examples/plugins/daily-quote/plugin.json"),
+        )
+        .unwrap();
+        let dir = temp_vault("daily-quote");
+        let mut plugin =
+            DeclarativePlugin::from_package(&dir, &dir, manifest, def);
+        // Dry run: net.fetch returns the mock, insert still queues.
+        let (_value, effects) = plugin
+            .call_json_dry(
+                "obnote_on_command",
+                &json!({"commandId": "insert-quote"}),
+                HostContext::default(),
+                true,
+            )
+            .unwrap();
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::InsertText(_))),
+            "{effects:?}"
+        );
+        // Host event handler by name.
+        let (_value, effects) = plugin
+            .call_json(
+                "obnote_on_event",
+                &json!({"viewId": "__event", "eventId": "noteChanged",
+                        "payload": {"path": "a.md"}}),
+                HostContext::default(),
+            )
+            .unwrap();
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::SetStatus(_))),
+            "{effects:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }
