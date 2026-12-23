@@ -49,3 +49,7 @@ allow-git = []
 # P3 AI HTTP: ureq (MIT/Apache-2.0) + rustls/webpki (MIT/Apache/ISC) +
 # webpki-roots (MPL-2.0) + aws-lc-rs (ISC/Apache-2.0) — all within the
 # allowlist above; exact pin in Cargo.toml (ureq =3.6.0, rustls-only TLS).
+
+# P5 plugin signing: ed25519-dalek (BSD-3-Clause) + curve25519-dalek
+# (BSD-3-Clause) + sha2 (MIT/Apache-2.0) + getrandom (MIT/Apache-2.0)
+# — all within the allowlist above; exact pins in Cargo.toml.

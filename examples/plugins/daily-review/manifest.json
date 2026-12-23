@@ -1,0 +1,36 @@
+{
+  "id": "daily-review",
+  "name": "每日回顾",
+  "version": "1.0.0",
+  "author": "ObNote 示例",
+  "description": "声明式插件示例：显示今日日期与笔记总数，每天轮换抽一篇旧笔记回顾。",
+  "minAppVersion": "0.1.0",
+  "kind": "declarative",
+  "permissions": [
+    "vault:read"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "id": "open",
+        "title": "打开每日回顾",
+        "hint": "每日回顾"
+      }
+    ],
+    "ribbon": [
+      {
+        "icon": "calendar",
+        "tooltip": "每日回顾",
+        "command": "open"
+      }
+    ],
+    "views": [
+      {
+        "id": "main",
+        "title": "每日回顾",
+        "icon": "calendar",
+        "placement": "sidebar"
+      }
+    ]
+  }
+}

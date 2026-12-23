@@ -1,0 +1,36 @@
+{
+  "id": "tag-cloud",
+  "name": "标签云",
+  "version": "1.0.0",
+  "author": "ObNote 示例",
+  "description": "声明式插件示例：逐篇列出笔记标签（badge 行），统计有标签篇数与标签总次数。",
+  "minAppVersion": "0.1.0",
+  "kind": "declarative",
+  "permissions": [
+    "vault:read"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "id": "open",
+        "title": "打开标签云",
+        "hint": "标签云"
+      }
+    ],
+    "ribbon": [
+      {
+        "icon": "tag",
+        "tooltip": "标签云",
+        "command": "open"
+      }
+    ],
+    "views": [
+      {
+        "id": "main",
+        "title": "标签云",
+        "icon": "tag",
+        "placement": "sidebar"
+      }
+    ]
+  }
+}

@@ -202,7 +202,7 @@ command/view/codeBlockProcessor/settingsPage 必须在 `plugin.json`
 | 赋值 | `{"set": "x", "value": <模板>}` | |
 | 通知 | `{"notice": "文本 {{x}}"}` | |
 | 打开视图 | `{"openView": "<viewId>"}` | |
-| 条件 | `{"if": "{{n > 0}}", "then": [...], "else": [...]}` | |
+| 条件 | `{"if": "n > 0", "then": [...], "else": [...]}` | |
 | 循环 | `{"forEach": "{{notes}}", "as": "n", "do": [...], "collect": "rows", "value": {...}}` | `index` 变量可用；collect 收集每轮 value |
 | 返回 | `{"return": <模板>}` | 命令返回值 |
 
@@ -226,6 +226,60 @@ Schema 深度 ≤16、forEach ≤500 项。
 `ai.complete` 返回模拟文本；视图 Schema 真实预览。试运行通过也仍需
 用户审核权限、安装后默认不启用。
 
-## 后续（P5）
+## 市场、签名与主题（P5）
 
-插件市场目录与 Ed25519 签名、JS 社区插件兼容层、热重载。
+### 插件包 `.obnote-plugin`
+
+未压缩 ustar tar（选 tar 不选 zip：可审计、无压缩炸弹面），根目录
+白名单文件：`manifest.json` + `main.wasm`/`plugin.json` + 可选
+`README.md` + 可选 `signature.json`。解包严格围栏：普通文件 only、
+无路径穿越/嵌套/重复、单文件 ≤16MB、整包 ≤32MB。
+
+开发者 CLI：
+
+```sh
+obnote plugin keygen [--out 密钥文件]          # Ed25519 密钥（私钥勿入库）
+obnote plugin pack <插件目录> [--key 密钥] [--out 包]
+obnote plugin sign <插件包> --key 密钥 [--out 包]
+obnote plugin verify <插件包>                  # 验签 + 信任等级
+```
+
+签名覆盖规范化文件哈希清单（`path␣sha256` 行）；包内任何文件被
+篡改/增删即验签失败并拒绝安装。
+
+### 信任等级（安装时）
+
+| 等级 | 条件 | 行为 |
+|---|---|---|
+| 已验证（官方） | 内置包或官方公钥签名 | 直接确认安装 |
+| 已信任作者 | 此前确认过的作者公钥（存 Vault 外 `trusted-authors.json`） | 直接确认安装 |
+| 未知签名者 | 签名有效但密钥未知 | 展示指纹（SHA-256 前 8 字节分组），确认后可信任该作者 |
+| 未签名 | 无 `signature.json` | 明确警告，仍可安装 |
+
+任何等级都不跳过 restricted mode 与逐权限审批。市场注册表为远程
+JSON catalog（设置可配 URL，离线用内置示例目录）；更新时旧版备份到
+`.obnote/plugin-backups/` 可回滚，权限扩张需重新审批；卸载可保留/
+删除插件数据。发布流程见 `docs/market-publishing.md`。
+
+### 主题包与 Snippets
+
+主题包 = design tokens JSON（`.obnote/themes/<id>.json`）：
+`{id, name, author, base: "dark"|"light", tokens: {bgPrimary: "#1e1e1e", …}, radius, density, fontFamily}`，
+token 合并在内置深/浅基底之上，只写改动项。Snippet =
+`.obnote/snippets/<id>.json` 的 token 覆盖片段。优先级（高→低）：
+Snippet > 用户强调色覆盖 > 主题包 > 内置基底；切换主题清除强调色
+覆盖，界面字号始终以用户设置为准。插件 Schema UI 从同一套解析后
+token 渲染，自动跟随主题。
+
+Obsidian `theme.css` 导入只支持变量子集映射
+（`--background-primary`→bgPrimary、`--text-normal`→text、
+`--text-accent`→accent、`--interactive-accent`→accentDeep 等，
+完整表见 `src/theme.rs` 的 `CSS_VAR_MAP`；hex/rgb() 颜色），
+选择器/布局/动画规则忽略——ObNote 无 DOM/CSS 引擎。
+
+### 开发体验
+
+设置 → 第三方插件可开「开发者热重载」：监听已启用插件目录变化
+自动重载，改坏保留旧版运行并在插件日志面板报错；`log` host 方法
+汇聚到日志面板（按插件过滤）。JS 社区插件兼容评估见
+`docs/js-compat-evaluation.md`（结论：完整兼容不可行，子集 shim 待决策）。

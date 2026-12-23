@@ -1,0 +1,391 @@
+{
+  "commands": {
+    "pick": {
+      "actions": [
+        {
+          "call": "data.query",
+          "params": {
+            "limit": 200
+          },
+          "as": "pool"
+        },
+        {
+          "call": "storage.get",
+          "params": {
+            "key": "counter"
+          },
+          "as": "savedCounter"
+        },
+        {
+          "if": "savedCounter.value == null",
+          "then": [
+            {
+              "set": "counter",
+              "value": 0
+            }
+          ],
+          "else": [
+            {
+              "set": "counter",
+              "value": "{{savedCounter.value + 1}}"
+            }
+          ]
+        },
+        {
+          "if": "counter >= pool.notes.length",
+          "then": [
+            {
+              "set": "counter",
+              "value": 0
+            }
+          ]
+        },
+        {
+          "call": "storage.set",
+          "params": {
+            "key": "counter",
+            "value": "{{counter}}"
+          }
+        },
+        {
+          "set": "pickedTitle",
+          "value": "（暂无笔记）"
+        },
+        {
+          "set": "pickedPath",
+          "value": ""
+        },
+        {
+          "set": "pickedTagText",
+          "value": ""
+        },
+        {
+          "forEach": "{{pool.notes}}",
+          "as": "n",
+          "do": [
+            {
+              "if": "index == counter",
+              "then": [
+                {
+                  "set": "pickedTitle",
+                  "value": "{{n.title}}"
+                },
+                {
+                  "set": "pickedPath",
+                  "value": "{{n.path}}"
+                },
+                {
+                  "forEach": "{{n.tags}}",
+                  "as": "t",
+                  "do": [
+                    {
+                      "set": "pickedTagText",
+                      "value": "{{pickedTagText}} #{{t}}"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "notice": "随机笔记：《{{pickedTitle}}》（{{pickedPath}}）"
+        },
+        {
+          "openView": "main"
+        }
+      ]
+    },
+    "open": {
+      "actions": [
+        {
+          "openView": "main"
+        }
+      ]
+    }
+  },
+  "views": {
+    "main": {
+      "actions": [
+        {
+          "call": "data.query",
+          "params": {
+            "limit": 200
+          },
+          "as": "pool"
+        },
+        {
+          "call": "storage.get",
+          "params": {
+            "key": "counter"
+          },
+          "as": "savedCounter"
+        },
+        {
+          "set": "counter",
+          "value": "{{savedCounter.value + 0}}"
+        },
+        {
+          "if": "counter >= pool.notes.length",
+          "then": [
+            {
+              "set": "counter",
+              "value": 0
+            }
+          ]
+        },
+        {
+          "set": "pickedTitle",
+          "value": "（暂无笔记）"
+        },
+        {
+          "set": "pickedPath",
+          "value": ""
+        },
+        {
+          "set": "pickedTagText",
+          "value": ""
+        },
+        {
+          "forEach": "{{pool.notes}}",
+          "as": "n",
+          "do": [
+            {
+              "if": "index == counter",
+              "then": [
+                {
+                  "set": "pickedTitle",
+                  "value": "{{n.title}}"
+                },
+                {
+                  "set": "pickedPath",
+                  "value": "{{n.path}}"
+                },
+                {
+                  "forEach": "{{n.tags}}",
+                  "as": "t",
+                  "do": [
+                    {
+                      "set": "pickedTagText",
+                      "value": "{{pickedTagText}} #{{t}}"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "type": "column",
+        "children": [
+          {
+            "type": "heading",
+            "level": 2,
+            "text": "随机笔记"
+          },
+          {
+            "type": "text",
+            "text": "候选池共 {{pool.notes.length}} 篇（上限 200 篇），当前轮换到第 {{counter + 1}} 篇。"
+          },
+          {
+            "type": "divider"
+          },
+          {
+            "type": "card",
+            "title": "当前抽中",
+            "children": [
+              {
+                "type": "heading",
+                "level": 3,
+                "text": "{{pickedTitle}}"
+              },
+              {
+                "type": "text",
+                "muted": true,
+                "text": "{{pickedPath}}"
+              },
+              {
+                "type": "text",
+                "muted": true,
+                "text": "{{pickedTagText}}"
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "muted": true,
+            "text": "声明式 DSL 没有随机函数：用 storage 计数确定性轮换，每次抽取前进一篇，不重复直到绕回开头。"
+          },
+          {
+            "type": "row",
+            "children": [
+              {
+                "type": "button",
+                "label": "换一篇",
+                "variant": "primary",
+                "event": "next"
+              },
+              {
+                "type": "button",
+                "label": "刷新",
+                "event": "refresh"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "events": {
+    "next": {
+      "actions": [
+        {
+          "call": "data.query",
+          "params": {
+            "limit": 200
+          },
+          "as": "pool"
+        },
+        {
+          "call": "storage.get",
+          "params": {
+            "key": "counter"
+          },
+          "as": "savedCounter"
+        },
+        {
+          "if": "savedCounter.value == null",
+          "then": [
+            {
+              "set": "counter",
+              "value": 0
+            }
+          ],
+          "else": [
+            {
+              "set": "counter",
+              "value": "{{savedCounter.value + 1}}"
+            }
+          ]
+        },
+        {
+          "if": "counter >= pool.notes.length",
+          "then": [
+            {
+              "set": "counter",
+              "value": 0
+            }
+          ]
+        },
+        {
+          "call": "storage.set",
+          "params": {
+            "key": "counter",
+            "value": "{{counter}}"
+          }
+        },
+        {
+          "set": "pickedTitle",
+          "value": "（暂无笔记）"
+        },
+        {
+          "set": "pickedPath",
+          "value": ""
+        },
+        {
+          "set": "pickedTagText",
+          "value": ""
+        },
+        {
+          "forEach": "{{pool.notes}}",
+          "as": "n",
+          "do": [
+            {
+              "if": "index == counter",
+              "then": [
+                {
+                  "set": "pickedTitle",
+                  "value": "{{n.title}}"
+                },
+                {
+                  "set": "pickedPath",
+                  "value": "{{n.path}}"
+                },
+                {
+                  "forEach": "{{n.tags}}",
+                  "as": "t",
+                  "do": [
+                    {
+                      "set": "pickedTagText",
+                      "value": "{{pickedTagText}} #{{t}}"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "type": "column",
+        "children": [
+          {
+            "type": "heading",
+            "level": 2,
+            "text": "随机笔记"
+          },
+          {
+            "type": "text",
+            "text": "候选池共 {{pool.notes.length}} 篇（上限 200 篇），当前轮换到第 {{counter + 1}} 篇。"
+          },
+          {
+            "type": "divider"
+          },
+          {
+            "type": "card",
+            "title": "当前抽中",
+            "children": [
+              {
+                "type": "heading",
+                "level": 3,
+                "text": "{{pickedTitle}}"
+              },
+              {
+                "type": "text",
+                "muted": true,
+                "text": "{{pickedPath}}"
+              },
+              {
+                "type": "text",
+                "muted": true,
+                "text": "{{pickedTagText}}"
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "muted": true,
+            "text": "声明式 DSL 没有随机函数：用 storage 计数确定性轮换，每次抽取前进一篇，不重复直到绕回开头。"
+          },
+          {
+            "type": "row",
+            "children": [
+              {
+                "type": "button",
+                "label": "换一篇",
+                "variant": "primary",
+                "event": "next"
+              },
+              {
+                "type": "button",
+                "label": "刷新",
+                "event": "refresh"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

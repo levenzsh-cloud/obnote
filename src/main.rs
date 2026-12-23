@@ -19,6 +19,8 @@ mod editor;
 mod icons;
 mod index;
 mod markdown;
+mod market;
+mod market_ui;
 mod mcp_client;
 mod mcp_server;
 mod mcp_ui;
@@ -28,6 +30,7 @@ mod plugin_host;
 mod properties;
 mod schema_ui;
 mod settings;
+mod theme;
 mod vault;
 mod vaultfs;
 mod watcher;
@@ -84,57 +87,38 @@ struct Theme {
     inline_code_bg: u32,
     inline_code_fg: u32,
     scrim: f32,
+    radius: f32,
+    density: f32,
 }
 
 impl Theme {
-    fn dark(accent: u32) -> Theme {
+    fn from_resolved(r: theme::ResolvedTheme) -> Theme {
         Theme {
-            bg_primary: 0x1e1e1e,
-            bg_primary_alt: 0x1a1a1a,
-            bg_secondary: 0x262626,
-            header_bg: 0x262626,
-            bg_hover: 0x2e2e2e,
-            bg_active: 0x363636,
-            border: 0x333333,
-            text: 0xdadada,
-            text_muted: 0x9a9a9a,
-            text_faint: 0x6e6e6e,
-            accent,
-            accent_deep: 0x7c3aed,
-            modal_bg: 0x2a2a2a,
-            modal_border: 0x404040,
-            code_bg: 0x161616,
-            code_fg: 0xb8e0b0,
-            inline_code_bg: 0x2d2d2d,
-            inline_code_fg: 0xe8b4f0,
-            scrim: 0.45,
-        }
-    }
-
-    fn light(accent: u32) -> Theme {
-        Theme {
-            bg_primary: 0xffffff,
-            bg_primary_alt: 0xf2f2f2,
-            bg_secondary: 0xf6f6f6,
-            header_bg: 0xf2f2f2,
-            bg_hover: 0xececec,
-            bg_active: 0xe2e2e2,
-            border: 0xdedede,
-            text: 0x2e3338,
-            text_muted: 0x6f6f6f,
-            text_faint: 0xa3a3a3,
-            accent,
-            accent_deep: 0x7c3aed,
-            modal_bg: 0xffffff,
-            modal_border: 0xd8d8d8,
-            code_bg: 0xf6f6f6,
-            code_fg: 0x3a7d44,
-            inline_code_bg: 0xf0f0f0,
-            inline_code_fg: 0xb04a8a,
-            scrim: 0.25,
+            bg_primary: r.bg_primary,
+            bg_primary_alt: r.bg_primary_alt,
+            bg_secondary: r.bg_secondary,
+            header_bg: r.header_bg,
+            bg_hover: r.bg_hover,
+            bg_active: r.bg_active,
+            border: r.border,
+            text: r.text,
+            text_muted: r.text_muted,
+            text_faint: r.text_faint,
+            accent: r.accent,
+            accent_deep: r.accent_deep,
+            modal_bg: r.modal_bg,
+            modal_border: r.modal_border,
+            code_bg: r.code_bg,
+            code_fg: r.code_fg,
+            inline_code_bg: r.inline_code_bg,
+            inline_code_fg: r.inline_code_fg,
+            scrim: r.scrim,
+            radius: r.radius,
+            density: r.density,
         }
     }
 }
+
 const FONT: &str = "Noto Sans CJK SC";
 const FONT_MONO: &str = "Noto Sans Mono CJK SC";
 
@@ -193,6 +177,9 @@ enum TextField {
     McpClientArgs,
     McpClientUrl,
     McpClientToken,
+    MarketSearch,
+    RegistryUrl,
+    ThemeImportPath,
 }
 
 /// An in-progress mouse drag: sidebar resize, split divider, or a
@@ -453,6 +440,14 @@ struct AppView {
     csv: Option<data_ui::CsvUi>,
     ai: ai_ui::AiState,
     mcp: mcp_ui::McpUiState,
+    // --- P5 ecosystem state ---
+    market: market_ui::MarketState,
+    author_trust: market::AuthorTrustStore,
+    plugin_logs: Vec<(String, String)>,
+    custom_themes: Vec<theme::ThemePack>,
+    custom_snippets: Vec<theme::Snippet>,
+    plugin_mtimes: HashMap<String, u64>,
+    last_hot_reload_check: Instant,
     focus: FocusHandle,
 }
 
@@ -563,6 +558,8 @@ impl AppView {
 
         let demo = std::env::var("OBNOTE_DEMO").unwrap_or_default();
         let ai_state = ai_ui::AiState::new(&index.root);
+        let custom_themes = theme::load_custom_themes(&index.root);
+        let custom_snippets = theme::load_custom_snippets(&index.root);
         let bookmarks = load_bookmarks(&index.root);
         let mut view = AppView {
             index,
@@ -644,6 +641,13 @@ impl AppView {
             csv: None,
             ai: ai_state,
             mcp: mcp_ui::McpUiState::new(),
+            market: market_ui::MarketState::default(),
+            author_trust: market::AuthorTrustStore::load(),
+            plugin_logs: Vec::new(),
+            custom_themes,
+            custom_snippets,
+            plugin_mtimes: HashMap::new(),
+            last_hot_reload_check: Instant::now(),
             focus: cx.focus_handle(),
         };
         view.load_prop_types();
@@ -940,6 +944,37 @@ impl AppView {
                 }
             }
         }
+        if demo.starts_with("p5-") {
+            // Screenshot states for P5 ecosystem.
+            match demo.as_str() {
+                "p5-theme" => {
+                    view.settings_open = true;
+                    view.settings_page = SettingsPage::Appearance;
+                    if let Some(pack) = view
+                        .all_themes()
+                        .into_iter()
+                        .find(|t| t.id == "warm-paper")
+                    {
+                        view.select_theme(&pack);
+                    }
+                }
+                "p5-plugin-detail" => {
+                    view.settings_open = true;
+                    view.settings_page = SettingsPage::CommunityPlugins;
+                    view.open_market();
+                    view.market.busy = false;
+                    view.market.detail_id = Some("daily-review".into());
+                }
+                _ => {
+                    // p5-market
+                    view.settings_open = true;
+                    view.settings_page = SettingsPage::CommunityPlugins;
+                    view.open_market();
+                    view.market.busy = false;
+                }
+            }
+        }
+        view.snapshot_plugin_mtimes();
         view.start_index_and_watcher(cx);
         // Caret blink loop (only repaints; rendering checks focus/mode).
         cx.spawn(async move |this, cx| loop {
@@ -961,10 +996,28 @@ impl AppView {
     }
 
     fn theme(&self) -> Theme {
-        match self.settings.theme {
-            ThemeKind::Dark => Theme::dark(self.settings.accent),
-            ThemeKind::Light => Theme::light(self.settings.accent),
+        // P5: theme pack tokens > base; user accent override beats
+        // the pack; snippets beat both (see theme.rs precedence).
+        let pack = self.active_theme_pack();
+        let mut snippets = theme::builtin_snippets();
+        for custom in &self.custom_snippets {
+            if !snippets.iter().any(|s| s.id == custom.id) {
+                snippets.push(custom.clone());
+            }
         }
+        let enabled: Vec<theme::Snippet> = snippets
+            .into_iter()
+            .filter(|s| self.settings.enabled_snippets.contains(&s.id))
+            .collect();
+        Theme::from_resolved(theme::resolve(
+            &pack,
+            if self.settings.accent_override {
+                Some(self.settings.accent)
+            } else {
+                None
+            },
+            &enabled,
+        ))
     }
 
     fn persist_settings(&self) {
@@ -1074,6 +1127,12 @@ impl AppView {
             changed = true;
         }
         if self.mcp_poll(cx) {
+            changed = true;
+        }
+        if self.market_poll() {
+            changed = true;
+        }
+        if self.hot_reload_check() {
             changed = true;
         }
         let batches: Vec<Vec<PathBuf>> = match &self.watcher {
@@ -1936,6 +1995,14 @@ impl AppView {
             Some(TextField::McpClientArgs) => self.mcp.draft_args.push_str(ch),
             Some(TextField::McpClientUrl) => self.mcp.draft_url.push_str(ch),
             Some(TextField::McpClientToken) => self.mcp.draft_token.push_str(ch),
+            Some(TextField::MarketSearch) => self.market.query.push_str(ch),
+            Some(TextField::RegistryUrl) => {
+                self.settings.market_registry_url.push_str(ch);
+                self.persist_settings();
+            }
+            Some(TextField::ThemeImportPath) => {
+                self.market.theme_import_path.push_str(ch)
+            }
             None => {
                 if self.settings_page == SettingsPage::Hotkeys {
                     self.hotkey_query.push_str(ch);
@@ -1980,6 +2047,14 @@ impl AppView {
             Some(TextField::McpClientArgs) => { self.mcp.draft_args.pop(); }
             Some(TextField::McpClientUrl) => { self.mcp.draft_url.pop(); }
             Some(TextField::McpClientToken) => { self.mcp.draft_token.pop(); }
+            Some(TextField::MarketSearch) => { self.market.query.pop(); }
+            Some(TextField::RegistryUrl) => {
+                self.settings.market_registry_url.pop();
+                self.persist_settings();
+            }
+            Some(TextField::ThemeImportPath) => {
+                self.market.theme_import_path.pop();
+            }
             None => {
                 if self.settings_page == SettingsPage::Hotkeys {
                     self.hotkey_query.pop();
@@ -6715,6 +6790,13 @@ impl AppView {
                 self.settings.core_daily_enabled = !self.settings.core_daily_enabled;
                 self.rebuild_registry();
             }
+            "hot-reload" => {
+                self.settings.plugin_dev_hot_reload =
+                    !self.settings.plugin_dev_hot_reload;
+                if self.settings.plugin_dev_hot_reload {
+                    self.snapshot_plugin_mtimes();
+                }
+            }
             _ => {}
         }
         self.persist_settings();
@@ -6776,8 +6858,16 @@ impl AppView {
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         match action {
-                            "theme-dark" => this.settings.theme = ThemeKind::Dark,
-                            "theme-light" => this.settings.theme = ThemeKind::Light,
+                            "theme-dark" => {
+                                this.settings.theme = ThemeKind::Dark;
+                                this.settings.theme_id = "dark".into();
+                                this.settings.accent_override = false;
+                            }
+                            "theme-light" => {
+                                this.settings.theme = ThemeKind::Light;
+                                this.settings.theme_id = "light".into();
+                                this.settings.accent_override = false;
+                            }
                             "mode-reading" => {
                                 this.settings.default_mode = DefaultMode::Reading
                             }
@@ -6920,7 +7010,7 @@ impl AppView {
             .flex()
             .items_center()
             .gap(px(24.))
-            .py(px(14.))
+            .py(px(14. * t.density))
             .border_b_1()
             .border_color(c(t.border))
             .child(
@@ -7042,6 +7132,7 @@ impl AppView {
                             .hover(|st| st.opacity(0.85))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.settings.accent = color;
+                                this.settings.accent_override = true;
                                 this.persist_settings();
                                 cx.notify();
                             })),
@@ -7049,21 +7140,10 @@ impl AppView {
                 }
                 (
                     "外观".into(),
-                    body.child(self.setting_row(
-                        "主题",
-                        "深色或浅色界面，立即生效。",
-                        self.segmented(
-                            vec![
-                                ("深色", s.theme == ThemeKind::Dark, "theme-dark"),
-                                ("浅色", s.theme == ThemeKind::Light, "theme-light"),
-                            ],
-                            cx,
-                        )
-                        .into_any_element(),
-                    ))
+                    body.child(self.appearance_theme_section(cx))
                     .child(self.setting_row(
                         "强调色",
-                        "双链、标签、选中态等高亮颜色。",
+                        "双链、标签、选中态等高亮颜色。点选后覆盖主题包的强调色；切换主题时恢复主题色。",
                         swatches.into_any_element(),
                     ))
                     .child(self.setting_row(
@@ -7437,6 +7517,67 @@ impl AppView {
                 )),
         );
 
+        // Market + developer rows (P5).
+        page = page.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .py(px(14.))
+                .border_b_1()
+                .border_color(c(t.border))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .text_color(c(t.text))
+                                .child("插件市场"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(c(t.text_muted))
+                                .child(
+                                    "浏览/搜索/安装插件：下载后验签（Ed25519）与静态校验，安装默认不启用。注册表 URL 可在下方修改，离线时显示内置示例目录。",
+                                ),
+                        ),
+                )
+                .child(self.small_button(
+                    "open-market".into(),
+                    "浏览市场",
+                    true,
+                    cx,
+                    |this, _cx| this.open_market(),
+                )),
+        );
+        page = page.child(self.setting_row(
+            "注册表 URL",
+            "市场 catalog JSON 地址。留空则只用内置示例目录。",
+            self.text_field_control(
+                TextField::RegistryUrl,
+                &self.settings.market_registry_url.clone(),
+                "https://…/registry.json",
+                cx,
+            )
+            .into_any_element(),
+        ));
+        page = page.child(self.setting_row(
+            "开发者热重载",
+            "监听已启用插件目录变化并自动重载；改坏时保留旧版运行并报错。插件日志见本页底部。",
+            self.toggle_control(
+                "hot-reload",
+                self.settings.plugin_dev_hot_reload,
+                cx,
+            )
+            .into_any_element(),
+        ));
+
         if self.discovered_plugins.is_empty() {
             page = page.child(
                 div()
@@ -7473,6 +7614,7 @@ impl AppView {
                         },
                     )),
             );
+            page = page.child(self.plugin_logs_section(cx));
             return page;
         }
 
@@ -7647,21 +7789,49 @@ impl AppView {
                     },
                 ));
             }
+            if market::has_backup(&self.index.root, &pid) {
+                let pid_rollback = pid.clone();
+                actions = actions.child(self.small_button(
+                    format!("plugin-rollback-{pid}"),
+                    "回滚旧版",
+                    false,
+                    cx,
+                    move |this, _cx| {
+                        match market::rollback(&this.index.root, &pid_rollback) {
+                            Ok(version) => {
+                                this.status_msg =
+                                    format!("插件 {pid_rollback} 已回滚到 v{version}");
+                            }
+                            Err(err) => this.status_msg = err,
+                        }
+                        this.reload_plugins();
+                        this.snapshot_plugin_mtimes();
+                    },
+                ));
+            }
             if self.uninstall_pending.as_deref() == Some(pid.as_str()) {
-                let pid_confirm = pid.clone();
+                let pid_keep = pid.clone();
+                let pid_delete = pid.clone();
                 actions = actions
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(c(0xe06a5a))
-                            .child("确认删除插件目录？"),
+                            .child("卸载并如何处理插件数据？"),
                     )
                     .child(self.small_button(
-                        format!("plugin-uninstall-confirm-{pid}"),
-                        "确认卸载",
+                        format!("plugin-uninstall-keep-{pid}"),
+                        "保留数据卸载",
                         true,
                         cx,
-                        move |this, _cx| this.uninstall_plugin(&pid_confirm),
+                        move |this, _cx| this.uninstall_plugin(&pid_keep, true),
+                    ))
+                    .child(self.small_button(
+                        format!("plugin-uninstall-delete-{pid}"),
+                        "删除数据卸载",
+                        false,
+                        cx,
+                        move |this, _cx| this.uninstall_plugin(&pid_delete, false),
                     ))
                     .child(self.small_button(
                         format!("plugin-uninstall-cancel-{pid}"),
@@ -7713,6 +7883,58 @@ impl AppView {
             page = page.child(card);
         }
 
+        if !self.author_trust.authors().is_empty() {
+            let mut authors = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .py(px(14.))
+                .border_t_1()
+                .border_color(c(t.border))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(t.text))
+                        .child("已信任的插件作者"),
+                );
+            for author in self.author_trust.authors().to_vec() {
+                let key = author.public_key.clone();
+                authors = authors.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(12.))
+                                .text_color(c(t.text_muted))
+                                .child(format!(
+                                    "{} · 指纹 {}",
+                                    if author.name.is_empty() {
+                                        "（未命名作者）"
+                                    } else {
+                                        &author.name
+                                    },
+                                    market::fingerprint(&author.public_key)
+                                )),
+                        )
+                        .child(self.small_button(
+                            format!("revoke-author-{}", &key[..8.min(key.len())]),
+                            "撤销信任",
+                            false,
+                            cx,
+                            move |this, _cx| {
+                                this.author_trust.revoke(&key);
+                                this.status_msg = "已撤销该作者信任".into();
+                            },
+                        )),
+                );
+            }
+            page = page.child(authors);
+        }
+        page = page.child(self.plugin_logs_section(cx));
         // Install example affordance when it is not present yet.
         if !self
             .discovered_plugins
@@ -8680,16 +8902,21 @@ impl AppView {
         }
     }
 
-    fn uninstall_plugin(&mut self, plugin_id: &str) {
+    fn uninstall_plugin(&mut self, plugin_id: &str, keep_data: bool) {
         self.settings.enabled_plugins.retain(|id| id != plugin_id);
         self.persist_settings();
-        let dir = plugin_host::plugins_dir(&self.index.root).join(plugin_id);
-        match std::fs::remove_dir_all(&dir) {
-            Ok(()) => self.status_msg = format!("插件 {plugin_id} 已卸载"),
-            Err(err) => self.status_msg = format!("卸载失败：{err}"),
+        match market::uninstall(&self.index.root, plugin_id, keep_data) {
+            Ok(()) => {
+                self.status_msg = format!(
+                    "插件 {plugin_id} 已卸载{}",
+                    if keep_data { "（数据已保留）" } else { "" }
+                )
+            }
+            Err(err) => self.status_msg = err,
         }
         self.uninstall_pending = None;
         self.reload_plugins();
+        self.snapshot_plugin_mtimes();
     }
 
     fn host_context(&self) -> HostContext {
@@ -8743,6 +8970,7 @@ impl AppView {
                 Effect::Notice(message) => self.status_msg = message,
                 Effect::Log(message) => {
                     eprintln!("obnote: plugin {plugin_id}: {message}");
+                    self.push_plugin_log(plugin_id, &message);
                 }
                 Effect::SetStatus(text) => {
                     self.plugin_status.insert(plugin_id.to_string(), text);
@@ -8878,7 +9106,8 @@ impl AppView {
                     match effect {
                         Effect::Notice(message) => self.status_msg = message,
                         Effect::Log(message) => {
-                            eprintln!("obnote: plugin {plugin_id}: {message}")
+                            eprintln!("obnote: plugin {plugin_id}: {message}");
+                            self.push_plugin_log(plugin_id, &message);
                         }
                         Effect::SetStatus(text) => {
                             self.plugin_status.insert(plugin_id.to_string(), text);
@@ -9134,6 +9363,8 @@ impl Render for AppView {
                 d.child(self.render_settings(win_w, win_h, cx))
             })
             .children(self.render_approval_modal(cx))
+            .children(self.render_market_overlay(cx))
+            .children(self.render_install_confirm(cx))
             .children(self.render_csv_dialog(win_w, win_h, cx))
             .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
                 let paths: Vec<PathBuf> = paths.paths().to_vec();
@@ -9215,6 +9446,10 @@ fn main() {
             std::process::exit(2);
         }
         std::process::exit(mcp_server::run_stdio(&vault));
+    }
+    // Developer CLI: `obnote plugin keygen|pack|sign|verify …`.
+    if args.get(1).map(|a| a.as_str()) == Some("plugin") {
+        std::process::exit(market::run_cli(&args));
     }
     let vault_path = std::env::args()
         .nth(1)

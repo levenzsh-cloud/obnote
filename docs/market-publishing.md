@@ -1,0 +1,162 @@
+# 插件市场发布指南（草稿）
+
+> 状态：**已实现（P5）**。`obnote plugin keygen|pack|sign|verify`
+> CLI、市场安装/验签/信任等级均已落地；示例注册表见
+> `market/registry.json`（默认 URL 为占位，正式市场仓库发布后替换），
+> 插件格式见 `docs/plugin-sdk.md`。
+
+## 插件形态回顾
+
+市场接受两种原生形态，同一注册表、同一权限审批与逐调用复检：
+
+- **声明式**（`kind: "declarative"`）：`manifest.json` + `plugin.json`
+  动作 DSL，无任意代码，静态校验 + 权限最小化 + 沙箱试运行。
+- **WASM**（`kind` 缺省或 `"wasm"`）：`manifest.json` + `main.wasm`
+  （wasm32 核心模块，无 WASI），唯一能力面是宿主 `env.host_call`。
+
+JS 兼容层不在市场范围内（评估见 `docs/js-compat-evaluation.md`）。
+
+## 打包：`.obnote-plugin`
+
+插件包是一个 tar 归档，扩展名 `.obnote-plugin`，根目录直接放文件
+（不要多套一层文件夹）：
+
+```
+<id>.obnote-plugin            # tar
+├── manifest.json             # 必需
+├── plugin.json               # 声明式必需（与 main.wasm 二选一）
+├── main.wasm                 # WASM 必需
+├── README.md                 # 强烈建议：市场详情页展示
+├── LICENSE                   # 建议
+└── signature.json            # 签名后由 CLI 写入（见下）
+```
+
+规则：
+
+- `manifest.id` 必须与包文件名 `<id>.obnote-plugin`、安装后的文件夹名
+  三者一致；id 只允许小写字母/数字/`-_.`。
+- 不打包 `data.json`（插件私有 KV，宿主在用户机器上维护）、
+  构建中间产物、源码目录。源码放你的仓库，`homepage` 指向它。
+- 声明式包上限 512 KB（与运行时校验一致）；WASM 包大小上限待定，
+  建议控制在数 MB 量级。
+- `version` 用语义化版本；`minAppVersion` 如实填写，宿主版本不足时
+  插件灰显并说明原因，不会崩溃。
+
+## CLI（规划命令）
+
+```sh
+# 1. 生成签名密钥对（一次性；私钥妥善保管，丢失无法续签同一身份）
+obnote plugin keygen --out ~/.config/obnote/plugin-signing.key
+#    输出公钥指纹；公钥随注册表条目提交（见下）
+
+# 2. 打包：校验 manifest/权限最小化后打 tar
+obnote plugin pack ./my-plugin --out my-plugin.obnote-plugin
+
+# 3. 签名：对包内容哈希做 Ed25519 签名，写入 signature.json 并重打包
+obnote plugin sign my-plugin.obnote-plugin --key ~/.config/obnote/plugin-signing.key
+
+# 4. 验证：任何人可验——签名有效性、manifest 合法性、权限最小化
+obnote plugin verify my-plugin.obnote-plugin
+```
+
+`pack` 与 `verify` 应复用宿主同一套校验（与应用内发现插件时一致）：
+坏 manifest、id 不一致、未知权限、`minAppVersion` 过高、声明式包
+静态校验不过（动作白名单、Schema 白名单、权限最小化）都在打包期
+报错，而不是等用户安装时灰显。
+
+签名内容（设计）：`signature.json` 含算法（Ed25519）、公钥、
+对「包内除 signature.json 外全部文件按路径排序的哈希清单」的签名、
+签名时间。验证时重算哈希清单比对，任一文件被改即验签失败。
+
+## 签名信任等级
+
+签名只证明「包出自持有私钥的人、且未被篡改」，不证明插件安全。
+市场与应用内按三级展示，安装流程的摩擦随等级递减，但**权限审批
+在任何等级都不跳过**：
+
+| 等级 | 条件 | 应用内表现 |
+|---|---|---|
+| 未签名 | 无 `signature.json` 或验签失败 | 可手动安装；明确警告来源不可验证；市场不收录 |
+| 已签名（自签） | 验签通过，公钥未登记 | 显示作者公钥指纹；同一插件后续版本公钥变更时强警告 |
+| 已登记作者 | 公钥与注册表条目登记一致，且版本包哈希与注册表一致 | 显示「已验证作者」；更新可走市场一键升级 |
+
+受限模式不变：每 Vault 默认不运行第三方插件代码，信任开关与权限
+审批记录存在 Vault 之外，插件包与 Vault 内容都不能自行开启。
+
+## 注册表 catalog
+
+市场目录是一个 JSON 文件，示例见仓库 `market/registry.json`：
+
+```json
+{
+  "version": 1,
+  "plugins": [
+    {
+      "id": "daily-review",
+      "name": "每日回顾",
+      "version": "1.0.0",
+      "author": "ObNote 示例",
+      "description": "声明式插件示例：显示今日日期与笔记总数，每天轮换抽一篇旧笔记回顾。",
+      "permissions": ["vault:read"],
+      "kind": "declarative",
+      "downloads": 0,
+      "packageUrl": "https://raw.githubusercontent.com/levenzsh-cloud/obnote/main/market/packages/daily-review.obnote-plugin",
+      "homepage": "https://github.com/levenzsh-cloud/obnote/tree/main/examples/plugins/daily-review"
+    }
+  ]
+}
+```
+
+字段说明：
+
+- `version`（顶层）：catalog 格式版本，现为 `1`。
+- `id` / `name` / `version` / `author` / `description` /
+  `permissions` / `kind`：必须与包内 `manifest.json` 逐项一致，
+  不一致以包内为准并视为条目过期（客户端应拒绝安装并提示）。
+- `downloads`：下载计数，由市场服务维护，提交时填 `0`。
+- `packageUrl`：`.obnote-plugin` 包的 HTTPS 直链。示例注册表中的
+  URL 是占位（`market/packages/` 下暂无真实包）。
+- `homepage`：源码/主页链接。
+- 规划中的扩展字段（v1 示例未含，实现时再定）：作者公钥、
+  包 SHA-256、最低应用版本、截图与分类标签。
+
+## 提交方式（规划）
+
+1. 在你的仓库发布签名后的 `.obnote-plugin`（如 GitHub Release 资产），
+   `packageUrl` 指向该直链；包内容不可变，发新版换新 URL。
+2. 向 ObNote 仓库提 PR，在 `market/registry.json` 的 `plugins`
+   数组追加/更新你的条目，并登记作者公钥（首次提交）。
+3. 审核检查：`obnote plugin verify` 通过、manifest 与条目一致、
+   权限最小化（见下）、README 说明功能与权限用途、包可复现下载。
+4. 合并后客户端拉取 catalog 即可见。更新版本重复 1–3；
+   公钥变更需在 PR 中说明并经人工确认，否则按新作者处理。
+
+自建 catalog：客户端应允许添加第三方 registry URL，格式同上；
+信任等级按上表判定，第三方 catalog 的「已登记」只在其自身范围内有效。
+
+## 权限最小化要求
+
+这是市场审核的硬性项，也是 ObNote 插件模型的核心：
+
+- **只申请实际调用的权限。** 声明式插件由静态校验强制：manifest
+  权限必须恰好等于动作实际用到的集合，多要或少要都拒绝加载。
+  WASM 插件无法静态分析，审核时人工核对；申请了用不到的权限
+  （如只读统计却申请 `editor:write`）会被要求删减。
+- 无权限方法不要误报：`ui.notice`、`ui.setStatusBar`、
+  `storage.get/set`、`log` 不需要任何权限。
+- 权限与 host 方法的映射见 `docs/plugin-sdk.md`「权限」表；
+  `network` / `clipboard` 在 v1 未开放，申请了也调不通，不要申请。
+- 版本更新若扩大权限，用户必须重新审批；请在 README/更新说明中
+  写明新增权限的用途，否则审核不通过。
+- 数据最小化：能用 `data.query` 的 `limit`/过滤就不要全量
+  `vault.listNotes` 后本地筛；能只读就不要申请写权限。
+
+## 发布前自检清单
+
+- [ ] `manifest.json`：id 与文件夹/包名一致、版本与 `minAppVersion` 如实
+- [ ] 声明式：`contributes` 每项在 `plugin.json` 都有定义；权限恰好最小集
+- [ ] WASM：`main.wasm` 为 wasm32 核心模块，导出齐全，fuel/内存不超限
+- [ ] 空 Vault、大 Vault、未批准权限时均不崩溃（灰显/报错有原因）
+- [ ] README：功能、权限及用途、安装/构建说明
+- [ ] 打包不含 `data.json`、密钥、构建中间产物
+- [ ] `obnote plugin verify` 通过（CLI 落地后）；注册表条目与 manifest 一致

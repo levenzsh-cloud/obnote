@@ -1,1 +1,52 @@
-{"author":"ObNote","contributes":{"codeBlockProcessors":[{"language":"wordstats"}],"commands":[{"hint":"字数统计插件","id":"insert-stats","title":"插入字数统计到当前笔记"},{"hint":"字数统计插件","id":"open-stats","title":"打开字数统计视图"}],"ribbon":[{"command":"view:stats","icon":"type","tooltip":"字数统计"}],"settingsPage":true,"statusBar":[{"text":"字数统计已启用"}],"views":[{"icon":"type","id":"stats","placement":"sidebar","title":"字数统计"}]},"description":"示例 WASM 插件：统计 Vault 笔记数、总字数与标签分布，侧边栏视图 + 插入统计命令 + wordstats 代码块。","id":"word-stats","minAppVersion":"0.1.0","name":"字数统计","permissions":["vault:read","editor:read","editor:write"],"version":"0.1.0"}
+{
+  "author": "ObNote",
+  "contributes": {
+    "codeBlockProcessors": [
+      {
+        "language": "wordstats"
+      }
+    ],
+    "commands": [
+      {
+        "hint": "字数统计插件",
+        "id": "insert-stats",
+        "title": "插入字数统计到当前笔记"
+      },
+      {
+        "hint": "字数统计插件",
+        "id": "open-stats",
+        "title": "打开字数统计视图"
+      }
+    ],
+    "ribbon": [
+      {
+        "command": "view:stats",
+        "icon": "type",
+        "tooltip": "字数统计"
+      }
+    ],
+    "settingsPage": true,
+    "statusBar": [
+      {
+        "text": "字数统计已启用"
+      }
+    ],
+    "views": [
+      {
+        "icon": "type",
+        "id": "stats",
+        "placement": "sidebar",
+        "title": "字数统计"
+      }
+    ]
+  },
+  "description": "示例 WASM 插件：统计 Vault 笔记数、总字数与标签分布，侧边栏视图 + 插入统计命令 + wordstats 代码块。",
+  "id": "word-stats",
+  "minAppVersion": "0.1.0",
+  "name": "字数统计",
+  "permissions": [
+    "vault:read",
+    "editor:write"
+  ],
+  "version": "0.1.0"
+}

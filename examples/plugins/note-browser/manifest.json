@@ -1,15 +1,36 @@
 {
-  "id": "acme.note-browser",
+  "id": "note-browser",
   "name": "笔记浏览器（声明式示例）",
   "version": "1.0.0",
   "author": "ObNote 示例",
   "description": "声明式插件示例：无代码，plugin.json 动作 DSL 列出全部笔记。",
   "minAppVersion": "0.1.0",
   "kind": "declarative",
-  "permissions": ["vault:read"],
+  "permissions": [
+    "vault:read"
+  ],
   "contributes": {
-    "commands": [{ "id": "open", "name": "打开笔记浏览器" }],
-    "ribbon": [{ "icon": "list", "tooltip": "笔记浏览器", "command": "open" }],
-    "views": [{ "id": "main", "name": "笔记浏览器", "icon": "list", "location": "right" }]
+    "commands": [
+      {
+        "id": "open",
+        "title": "打开笔记浏览器",
+        "hint": "笔记浏览器"
+      }
+    ],
+    "ribbon": [
+      {
+        "icon": "list",
+        "tooltip": "笔记浏览器",
+        "command": "open"
+      }
+    ],
+    "views": [
+      {
+        "id": "main",
+        "title": "笔记浏览器",
+        "icon": "list",
+        "placement": "sidebar"
+      }
+    ]
   }
 }

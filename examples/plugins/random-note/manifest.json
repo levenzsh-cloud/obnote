@@ -1,0 +1,41 @@
+{
+  "id": "random-note",
+  "name": "随机笔记",
+  "version": "1.0.0",
+  "author": "ObNote 示例",
+  "description": "声明式插件示例：命令抽一篇笔记并通知，侧边栏视图展示当前抽中篇目（计数轮换）。",
+  "minAppVersion": "0.1.0",
+  "kind": "declarative",
+  "permissions": [
+    "vault:read"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "id": "pick",
+        "title": "随机抽一篇笔记",
+        "hint": "随机笔记"
+      },
+      {
+        "id": "open",
+        "title": "打开随机笔记视图",
+        "hint": "随机笔记"
+      }
+    ],
+    "ribbon": [
+      {
+        "icon": "sparkles",
+        "tooltip": "随机笔记",
+        "command": "pick"
+      }
+    ],
+    "views": [
+      {
+        "id": "main",
+        "title": "随机笔记",
+        "icon": "sparkles",
+        "placement": "sidebar"
+      }
+    ]
+  }
+}

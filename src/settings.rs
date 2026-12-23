@@ -62,6 +62,23 @@ pub struct Settings {
     /// Show non-Markdown attachments in the file tree (P2).
     #[serde(default = "default_true")]
     pub show_attachments: bool,
+    /// Active theme pack id (P5): builtin "dark"/"light"/"warm-paper"/
+    /// "ink-green"/"minimal-blue" or a custom pack in .obnote/themes/.
+    #[serde(default = "default_theme_id")]
+    pub theme_id: String,
+    /// True once the user picks an accent: it then overrides the
+    /// theme pack's accent. Choosing a theme clears it.
+    #[serde(default)]
+    pub accent_override: bool,
+    /// Enabled snippet ids (builtin or .obnote/snippets/*.json).
+    #[serde(default)]
+    pub enabled_snippets: Vec<String>,
+    /// Plugin market registry catalog URL (P5).
+    #[serde(default = "default_registry_url")]
+    pub market_registry_url: String,
+    /// Developer mode: hot-reload enabled plugins on file change.
+    #[serde(default)]
+    pub plugin_dev_hot_reload: bool,
     // Plugins
     pub inspiration_enabled: bool,
     pub core_graph_enabled: bool,
@@ -74,6 +91,14 @@ pub struct Settings {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_theme_id() -> String {
+    "dark".to_string()
+}
+
+fn default_registry_url() -> String {
+    crate::market::DEFAULT_REGISTRY_URL.to_string()
 }
 
 impl Default for Settings {
@@ -93,6 +118,11 @@ impl Default for Settings {
             attachment_folder: "附件".to_string(),
             link_format: LinkFormat::Wikilink,
             show_attachments: true,
+            theme_id: default_theme_id(),
+            accent_override: false,
+            enabled_snippets: Vec::new(),
+            market_registry_url: default_registry_url(),
+            plugin_dev_hot_reload: false,
             inspiration_enabled: true,
             core_graph_enabled: true,
             core_daily_enabled: true,

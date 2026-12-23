@@ -1,0 +1,1429 @@
+//! P5 UI surfaces: plugin market (browse/search/detail/install with
+//! trust confirmation), theme picker + snippets + CSS import preview,
+//! plugin log panel, developer hot-reload. Logic lives in market.rs /
+//! theme.rs; this module is presentation + wiring.
+
+use std::collections::HashMap;
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{Instant, SystemTime};
+
+use gpui::prelude::*;
+use gpui::{div, px, rgb, Context, Div, FontWeight, SharedString};
+
+use crate::icons::icon;
+use crate::market::{self, CatalogEntry, TrustLevel, VerifiedPackage};
+use crate::settings::ThemeKind;
+use crate::theme::{self, ThemePack};
+use crate::{c, AppView, TextField};
+
+pub enum MarketEvent {
+    Registry(Result<market::Registry, String>),
+    Package(Result<VerifiedPackage, String>),
+}
+
+pub struct PendingInstall {
+    pub package: VerifiedPackage,
+    pub trust: TrustLevel,
+}
+
+pub struct MarketState {
+    pub open: bool,
+    pub query: String,
+    pub entries: Vec<CatalogEntry>,
+    pub source_note: String,
+    pub detail_id: Option<String>,
+    pub busy: bool,
+    pub rx: Option<Receiver<MarketEvent>>,
+    pub pending: Option<PendingInstall>,
+    pub message: Option<String>,
+    pub show_logs: bool,
+    pub log_filter: Option<String>,
+    pub theme_import_path: String,
+    pub theme_preview: Option<(ThemePack, String)>,
+}
+
+impl Default for MarketState {
+    fn default() -> Self {
+        MarketState {
+            open: false,
+            query: String::new(),
+            entries: Vec::new(),
+            source_note: String::new(),
+            detail_id: None,
+            busy: false,
+            rx: None,
+            pending: None,
+            message: None,
+            show_logs: false,
+            log_filter: None,
+            theme_import_path: String::new(),
+            theme_preview: None,
+        }
+    }
+}
+
+impl AppView {
+    // -----------------------------------------------------------------
+    // Market open / fetch / install
+    // -----------------------------------------------------------------
+
+    pub fn open_market(&mut self) {
+        self.market.open = true;
+        self.market.detail_id = None;
+        self.market.message = None;
+        if self.market.entries.is_empty() {
+            self.market.entries = market::builtin_catalog();
+            self.market.source_note = "内置示例目录（离线可用）".into();
+        }
+        let url = self.settings.market_registry_url.trim().to_string();
+        if !url.is_empty() && !self.market.busy {
+            self.market.busy = true;
+            let (tx, rx) = channel();
+            self.market.rx = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(MarketEvent::Registry(market::fetch_registry(&url)));
+            });
+        }
+    }
+
+    pub fn market_poll(&mut self) -> bool {
+        let mut changed = false;
+        let events: Vec<MarketEvent> = match &self.market.rx {
+            Some(rx) => {
+                let mut out = Vec::new();
+                while let Ok(event) = rx.try_recv() {
+                    out.push(event);
+                }
+                out
+            }
+            None => Vec::new(),
+        };
+        for event in events {
+            changed = true;
+            self.market.busy = false;
+            match event {
+                MarketEvent::Registry(Ok(registry)) => {
+                    // Remote entries merge over the built-in catalog;
+                    // built-in ids keep offline install capability.
+                    let mut entries = market::builtin_catalog();
+                    for remote in registry.plugins {
+                        if let Some(existing) =
+                            entries.iter_mut().find(|e| e.id == remote.id)
+                        {
+                            let builtin = existing.builtin;
+                            *existing = remote;
+                            existing.builtin = builtin;
+                        } else {
+                            entries.push(remote);
+                        }
+                    }
+                    self.market.entries = entries;
+                    self.market.source_note = "远程注册表 + 内置目录".into();
+                }
+                MarketEvent::Registry(Err(err)) => {
+                    eprintln!("obnote: market registry fetch failed: {err}");
+                    self.market.source_note =
+                        "远程注册表不可用，显示内置示例目录（离线）".into();
+                }
+                MarketEvent::Package(Ok(package)) => {
+                    let trust = market::trust_level(
+                        package.signer.as_deref(),
+                        market::OFFICIAL_PUBLIC_KEYS,
+                        &self.author_trust.keys(),
+                    );
+                    self.market.pending = Some(PendingInstall { package, trust });
+                }
+                MarketEvent::Package(Err(err)) => {
+                    self.market.message = Some(format!("下载/校验失败：{err}"));
+                }
+            }
+        }
+        changed
+    }
+
+    fn installed_version(&self, plugin_id: &str) -> Option<String> {
+        self.discovered_plugins
+            .iter()
+            .find(|d| d.id() == plugin_id)
+            .and_then(|d| d.manifest.as_ref().map(|m| m.version.clone()))
+    }
+
+    pub fn market_install(&mut self, entry: CatalogEntry) {
+        self.market.message = None;
+        if entry.builtin {
+            match market::builtin_package_files(&entry.id) {
+                Some(files) => match market::verify_package(&market::tar_write(&files)) {
+                    Ok(package) => {
+                        // Bundled with the app = official trust level.
+                        self.market.pending = Some(PendingInstall {
+                            package,
+                            trust: TrustLevel::Official,
+                        });
+                    }
+                    Err(err) => {
+                        self.market.message = Some(format!("内置包校验失败：{err}"));
+                    }
+                },
+                None => {
+                    self.market.message = Some("内置包文件缺失".into());
+                }
+            }
+            return;
+        }
+        let Some(url) = entry.package_url.clone() else {
+            self.market.message = Some("该条目没有 packageUrl，无法下载".into());
+            return;
+        };
+        self.market.busy = true;
+        let (tx, rx) = channel();
+        self.market.rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = market::download_package(&url)
+                .and_then(|bytes| market::verify_package(&bytes));
+            let _ = tx.send(MarketEvent::Package(result));
+        });
+    }
+
+    /// Confirm a pending install. `trust_author` records the signer
+    /// key (unknown-signer flow) before installing.
+    pub fn market_confirm_install(&mut self, trust_author: bool) {
+        let Some(pending) = self.market.pending.take() else {
+            return;
+        };
+        if trust_author {
+            if let Some(signer) = &pending.package.signer {
+                self.author_trust
+                    .trust(signer, &pending.package.manifest.author);
+            }
+        }
+        match market::install_package(&self.index.root, &pending.package) {
+            Ok(outcome) => {
+                let mut message = format!(
+                    "已{}「{}」v{}（未启用，在第三方插件页启用并审批权限）",
+                    if outcome.is_update { "更新" } else { "安装" },
+                    outcome.manifest.name,
+                    outcome.manifest.version
+                );
+                if !outcome.expanded_permissions.is_empty() {
+                    message.push_str(&format!(
+                        "；新版本扩大权限：{}，启用时需重新审批",
+                        outcome
+                            .expanded_permissions
+                            .iter()
+                            .map(|p| p.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                if let Some(signer) = &outcome.signer {
+                    message.push_str(&format!(
+                        "；签名者指纹 {}",
+                        market::fingerprint(signer)
+                    ));
+                }
+                if outcome.backup.is_some() {
+                    message.push_str("；旧版已备份，可回滚");
+                }
+                self.market.message = Some(message);
+                self.status_msg = format!("插件 {} 已安装（未启用）", outcome.manifest.id);
+                self.reload_plugins();
+                self.snapshot_plugin_mtimes();
+            }
+            Err(err) => {
+                self.market.message = Some(format!("安装失败：{err}"));
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Developer hot reload + plugin logs
+    // -----------------------------------------------------------------
+
+    pub fn snapshot_plugin_mtimes(&mut self) {
+        self.plugin_mtimes = plugin_file_mtimes(&self.index.root);
+    }
+
+    /// Dev mode: poll enabled plugins' files; on change, reload.
+    /// A broken edit keeps the previously loaded runtime and reports
+    /// the error instead of unloading a working plugin.
+    pub fn hot_reload_check(&mut self) -> bool {
+        if !self.settings.plugin_dev_hot_reload {
+            return false;
+        }
+        if self.last_hot_reload_check.elapsed() < std::time::Duration::from_millis(800) {
+            return false;
+        }
+        self.last_hot_reload_check = Instant::now();
+        let current = plugin_file_mtimes(&self.index.root);
+        if current == self.plugin_mtimes {
+            return false;
+        }
+        let changed_ids: Vec<String> = current
+            .iter()
+            .filter(|(id, mtime)| self.plugin_mtimes.get(*id) != Some(mtime))
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.plugin_mtimes = current;
+        let relevant: Vec<String> = changed_ids
+            .into_iter()
+            .filter(|id| self.settings.enabled_plugins.contains(id))
+            .collect();
+        if relevant.is_empty() {
+            return false;
+        }
+        // Validate first: only reload when every changed plugin still
+        // discovers cleanly; otherwise keep the old runtime running.
+        let discovered = crate::plugin_host::discover(&self.index.root);
+        let broken: Vec<String> = relevant
+            .iter()
+            .filter(|id| {
+                discovered
+                    .iter()
+                    .find(|d| d.id() == id.as_str())
+                    .map(|d| d.error.is_some())
+                    .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        if !broken.is_empty() {
+            for id in &broken {
+                let reason = discovered
+                    .iter()
+                    .find(|d| d.id() == id.as_str())
+                    .and_then(|d| d.error.clone())
+                    .unwrap_or_else(|| "插件目录已移除".into());
+                self.plugin_errors
+                    .insert(id.clone(), format!("热重载失败，保留旧版：{reason}"));
+                self.push_plugin_log(id, &format!("热重载失败，保留旧版：{reason}"));
+            }
+            self.status_msg = format!("插件热重载失败（保留旧版）：{}", broken.join(", "));
+            return true;
+        }
+        self.reload_plugins();
+        for id in &relevant {
+            self.push_plugin_log(id, "已热重载");
+        }
+        self.status_msg = format!("插件已热重载：{}", relevant.join(", "));
+        true
+    }
+
+    pub fn push_plugin_log(&mut self, plugin_id: &str, message: &str) {
+        self.plugin_logs
+            .push((plugin_id.to_string(), message.to_string()));
+        if self.plugin_logs.len() > 500 {
+            self.plugin_logs.drain(..100);
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Theme selection / import
+    // -----------------------------------------------------------------
+
+    pub fn all_themes(&self) -> Vec<ThemePack> {
+        let mut themes = theme::builtin_themes();
+        for custom in &self.custom_themes {
+            if let Some(existing) = themes.iter_mut().find(|t| t.id == custom.id) {
+                *existing = custom.clone();
+            } else {
+                themes.push(custom.clone());
+            }
+        }
+        themes
+    }
+
+    pub fn active_theme_pack(&self) -> ThemePack {
+        self.all_themes()
+            .into_iter()
+            .find(|t| t.id == self.settings.theme_id)
+            .unwrap_or_else(|| {
+                theme::builtin_themes()
+                    .into_iter()
+                    .find(|t| {
+                        t.id == match self.settings.theme {
+                            ThemeKind::Dark => "dark",
+                            ThemeKind::Light => "light",
+                        }
+                    })
+                    .unwrap()
+            })
+    }
+
+    pub fn select_theme(&mut self, pack: &ThemePack) {
+        self.settings.theme_id = pack.id.clone();
+        self.settings.theme = pack.base;
+        // The pack's own accent shows until the user picks one.
+        self.settings.accent_override = false;
+        self.persist_settings();
+    }
+
+    fn import_theme_from_path(&mut self) {
+        let path = self.market.theme_import_path.trim().to_string();
+        if path.is_empty() {
+            self.market.message = Some("先填写主题文件路径（.json 主题包或 Obsidian theme.css）".into());
+            return;
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                self.market.message = Some(format!("读取主题文件失败：{err}"));
+                return;
+            }
+        };
+        let file_name = std::path::Path::new(&path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "imported".into());
+        let slug: String = file_name
+            .to_lowercase()
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() {
+                    ch
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let result = if path.ends_with(".css") {
+            theme::import_obsidian_css(&text, &format!("css-{slug}"), &file_name)
+                .map(|(pack, mapped, ignored)| {
+                    (
+                        pack,
+                        format!("CSS 变量导入：映射 {mapped} 个，忽略 {ignored} 个（不支持的变量/规则）"),
+                    )
+                })
+        } else {
+            serde_json::from_str::<ThemePack>(&text)
+                .map_err(|e| format!("主题包 JSON 解析失败：{e}"))
+                .and_then(|pack| pack.validate().map(|_| (pack, "主题包校验通过".into())))
+        };
+        match result {
+            Ok((pack, note)) => {
+                self.market.theme_preview = Some((pack, note));
+                self.market.message = None;
+            }
+            Err(err) => {
+                self.market.message = Some(err);
+            }
+        }
+    }
+
+    fn confirm_theme_import(&mut self) {
+        let Some((pack, _)) = self.market.theme_preview.take() else {
+            return;
+        };
+        let rel = format!(".obnote/themes/{}.json", pack.id);
+        let json = serde_json::to_string_pretty(&pack).unwrap_or_default();
+        match crate::vaultfs::atomic_write(&self.index.root, &rel, json.as_bytes()) {
+            Ok(()) => {
+                self.custom_themes = theme::load_custom_themes(&self.index.root);
+                self.select_theme(&pack);
+                self.market.message = Some(format!("主题「{}」已导入并启用", pack.name));
+            }
+            Err(err) => {
+                self.market.message = Some(format!("保存主题失败：{err}"));
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Rendering: appearance section (theme cards / snippets / import)
+    // -----------------------------------------------------------------
+
+    pub fn appearance_theme_section(&self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme();
+        let mut section = div().flex().flex_col().gap(px(10.)).py(px(14.));
+        section = section.child(
+            div()
+                .flex()
+                .items_baseline()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(t.text))
+                        .child("主题"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(c(t.text_faint))
+                        .child("design tokens 主题包；插件界面跟随主题"),
+                ),
+        );
+        let mut grid = div().flex().flex_wrap().gap(px(10.));
+        for pack in self.all_themes() {
+            let resolved = theme::resolve(&pack, None, &[]);
+            let selected = self.settings.theme_id == pack.id;
+            let pack_click = pack.clone();
+            grid = grid.child(
+                div()
+                    .id(SharedString::from(format!("theme-card-{}", pack.id)))
+                    .w(px(148.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .p(px(10.))
+                    .rounded(px(resolved.radius.max(6.)))
+                    .cursor_pointer()
+                    .bg(c(resolved.bg_secondary))
+                    .border_1()
+                    .border_color(c(if selected {
+                        resolved.accent
+                    } else {
+                        t.border
+                    }))
+                    .when(selected, |d| d.border_2())
+                    .hover(|s| s.opacity(0.9))
+                    .child(
+                        div()
+                            .h(px(44.))
+                            .rounded(px(6.))
+                            .bg(c(resolved.bg_primary))
+                            .border_1()
+                            .border_color(c(resolved.border))
+                            .p(px(7.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .h(px(6.))
+                                    .w(px(64.))
+                                    .rounded_full()
+                                    .bg(c(resolved.text)),
+                            )
+                            .child(
+                                div()
+                                    .h(px(5.))
+                                    .w(px(92.))
+                                    .rounded_full()
+                                    .bg(c(resolved.text_muted)),
+                            )
+                            .child(
+                                div()
+                                    .h(px(5.))
+                                    .w(px(40.))
+                                    .rounded_full()
+                                    .bg(c(resolved.accent)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(resolved.text))
+                                    .child(pack.name.clone()),
+                            )
+                            .when(selected, |d| {
+                                d.child(icon("check", 13., c(t.accent)))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(c(resolved.text_muted))
+                            .child(format!(
+                                "{} · {}",
+                                match pack.base {
+                                    ThemeKind::Dark => "深色",
+                                    ThemeKind::Light => "浅色",
+                                },
+                                if pack.author.is_empty() {
+                                    "自定义"
+                                } else {
+                                    &pack.author
+                                }
+                            )),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_theme(&pack_click);
+                        cx.notify();
+                    })),
+            );
+        }
+        section = section.child(grid);
+
+        // Snippets.
+        let mut snippets = theme::builtin_snippets();
+        for custom in &self.custom_snippets {
+            if !snippets.iter().any(|s| s.id == custom.id) {
+                snippets.push(custom.clone());
+            }
+        }
+        let mut snippet_row = div().flex().flex_wrap().gap(px(8.)).items_center().child(
+            div()
+                .text_size(px(12.))
+                .text_color(c(t.text_muted))
+                .child("Snippets（token 覆盖片段）"),
+        );
+        for snippet in snippets {
+            let enabled = self.settings.enabled_snippets.contains(&snippet.id);
+            let sid = snippet.id.clone();
+            snippet_row = snippet_row.child(
+                div()
+                    .id(SharedString::from(format!("snippet-{sid}")))
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .when(enabled, |d| {
+                        d.bg(rgb(t.accent_deep).opacity(0.18))
+                            .text_color(c(t.accent))
+                            .border_1()
+                            .border_color(c(t.accent))
+                    })
+                    .when(!enabled, |d| {
+                        d.bg(c(t.bg_hover))
+                            .text_color(c(t.text_muted))
+                            .border_1()
+                            .border_color(c(t.border))
+                    })
+                    .hover(|s| s.opacity(0.85))
+                    .child(snippet.name.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.settings.enabled_snippets.contains(&sid) {
+                            this.settings.enabled_snippets.retain(|id| id != &sid);
+                        } else {
+                            this.settings.enabled_snippets.push(sid.clone());
+                        }
+                        this.persist_settings();
+                        cx.notify();
+                    })),
+            );
+        }
+        section = section.child(snippet_row);
+
+        // Import theme file (JSON pack or Obsidian theme.css subset).
+        section = section.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(c(t.text_muted))
+                        .child("导入主题：填写 .json 主题包或 Obsidian theme.css 路径（CSS 只映射变量子集），预览确认后保存到 .obnote/themes/。"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(self.text_field_control(
+                            TextField::ThemeImportPath,
+                            &self.market.theme_import_path.clone(),
+                            "/path/to/theme.css",
+                            cx,
+                        ))
+                        .child(self.small_button(
+                            "theme-import-preview".into(),
+                            "预览导入",
+                            false,
+                            cx,
+                            |this, _cx| this.import_theme_from_path(),
+                        )),
+                ),
+        );
+        if let Some((pack, note)) = &self.market.theme_preview {
+            let resolved = theme::resolve(pack, None, &[]);
+            section = section.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .p(px(12.))
+                    .rounded(px(8.))
+                    .bg(c(resolved.bg_primary))
+                    .border_1()
+                    .border_color(c(resolved.border))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(resolved.text))
+                                    .child(format!("预览：{}", pack.name)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(c(resolved.text_muted))
+                                    .child(note.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(c(resolved.accent))
+                                    .child("强调色 / 链接示例"),
+                            ),
+                    )
+                    .child(div().flex_1())
+                    .child(self.small_button(
+                        "theme-import-cancel".into(),
+                        "取消",
+                        false,
+                        cx,
+                        |this, _cx| this.market.theme_preview = None,
+                    ))
+                    .child(self.small_button(
+                        "theme-import-confirm".into(),
+                        "保存并启用",
+                        true,
+                        cx,
+                        |this, _cx| this.confirm_theme_import(),
+                    )),
+            );
+        }
+        if let Some(message) = &self.market.message {
+            section = section.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(c(t.text_muted))
+                    .child(message.clone()),
+            );
+        }
+        section
+    }
+
+    // -----------------------------------------------------------------
+    // Rendering: plugin logs section (community plugins page)
+    // -----------------------------------------------------------------
+
+    pub fn plugin_logs_section(&self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme();
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .py(px(14.))
+            .border_t_1()
+            .border_color(c(t.border));
+        section = section.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(t.text))
+                        .child("插件日志"),
+                )
+                .child(self.small_button(
+                    "plugin-logs-toggle".into(),
+                    if self.market.show_logs { "收起" } else { "展开" },
+                    false,
+                    cx,
+                    |this, _cx| this.market.show_logs = !this.market.show_logs,
+                ))
+                .child(self.small_button(
+                    "plugin-logs-clear".into(),
+                    "清空",
+                    false,
+                    cx,
+                    |this, _cx| this.plugin_logs.clear(),
+                )),
+        );
+        if self.market.show_logs {
+            // Filter chips: all + plugins that have logged.
+            let mut ids: Vec<String> = Vec::new();
+            for (id, _) in &self.plugin_logs {
+                if !ids.contains(id) {
+                    ids.push(id.clone());
+                }
+            }
+            let mut chips = div().flex().flex_wrap().gap(px(6.));
+            let all_selected = self.market.log_filter.is_none();
+            chips = chips.child(
+                div()
+                    .id("log-filter-all")
+                    .px(px(9.))
+                    .py(px(3.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .bg(c(if all_selected { t.bg_active } else { t.bg_hover }))
+                    .text_color(c(t.text))
+                    .child("全部")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.market.log_filter = None;
+                        cx.notify();
+                    })),
+            );
+            for id in ids {
+                let selected = self.market.log_filter.as_deref() == Some(id.as_str());
+                let id_click = id.clone();
+                chips = chips.child(
+                    div()
+                        .id(SharedString::from(format!("log-filter-{id}")))
+                        .px(px(9.))
+                        .py(px(3.))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .bg(c(if selected { t.bg_active } else { t.bg_hover }))
+                        .text_color(c(t.text))
+                        .child(id)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.market.log_filter = Some(id_click.clone());
+                            cx.notify();
+                        })),
+                );
+            }
+            section = section.child(chips);
+            let lines: Vec<&(String, String)> = self
+                .plugin_logs
+                .iter()
+                .filter(|(id, _)| {
+                    self.market
+                        .log_filter
+                        .as_deref()
+                        .map(|f| f == id)
+                        .unwrap_or(true)
+                })
+                .rev()
+                .take(100)
+                .collect();
+            if lines.is_empty() {
+                section = section.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(c(t.text_faint))
+                        .child("暂无日志。插件调用 log host 方法后会汇聚到这里。"),
+                );
+            } else {
+                let mut list = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .bg(c(t.code_bg))
+                    .border_1()
+                    .border_color(c(t.border));
+                for (id, message) in lines {
+                    list = list.child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .text_size(px(11.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(c(t.accent))
+                                    .child(id.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_color(c(t.code_fg))
+                                    .child(message.clone()),
+                            ),
+                    );
+                }
+                section = section.child(list);
+            }
+        }
+        section
+    }
+
+    // -----------------------------------------------------------------
+    // Rendering: market overlay + install confirmation
+    // -----------------------------------------------------------------
+
+    fn trust_badge(&self, entry: &CatalogEntry) -> (&'static str, u32) {
+        if entry.builtin {
+            ("已验证（官方）", 0x4caf7d)
+        } else {
+            ("社区", self.theme().text_faint)
+        }
+    }
+
+    pub fn render_market_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.market.open {
+            return None;
+        }
+        let t = self.theme();
+        let query = self.market.query.to_lowercase();
+        let mut body = div().flex().flex_col().gap(px(12.));
+
+        if let Some(detail_id) = &self.market.detail_id {
+            if let Some(entry) = self
+                .market
+                .entries
+                .iter()
+                .find(|e| &e.id == detail_id)
+                .cloned()
+            {
+                body = body.child(self.market_detail(&entry, cx));
+            }
+        } else {
+            let mut grid = div().flex().flex_wrap().gap(px(12.));
+            for entry in self.market.entries.iter().filter(|e| {
+                query.is_empty()
+                    || e.name.to_lowercase().contains(&query)
+                    || e.description.to_lowercase().contains(&query)
+                    || e.author.to_lowercase().contains(&query)
+            }) {
+                grid = grid.child(self.market_card(entry, cx));
+            }
+            body = body.child(grid);
+        }
+
+        let modal = div()
+            .id("market-modal")
+            .w(px(880.))
+            .max_h(px(640.))
+            .flex()
+            .flex_col()
+            .rounded(px(t.radius.max(10.)))
+            .bg(c(t.modal_bg))
+            .border_1()
+            .border_color(c(t.modal_border))
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .px(px(24.))
+                    .pt(px(20.))
+                    .pb(px(12.))
+                    .child(icon("puzzle", 20., c(t.accent)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(t.text))
+                                    .child("插件市场"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(c(t.text_faint))
+                                    .child(format!(
+                                        "{}{}",
+                                        self.market.source_note,
+                                        if self.market.busy { " · 加载中…" } else { "" }
+                                    )),
+                            ),
+                    )
+                    .child(div().flex_1())
+                    .child(self.text_field_control(
+                        TextField::MarketSearch,
+                        &self.market.query.clone(),
+                        "搜索插件…",
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("market-close")
+                            .size(px(28.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c(t.bg_hover)))
+                            .child(icon("x", 15., c(t.text_muted)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.market.open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when_some(self.market.message.clone(), |d, message| {
+                d.child(
+                    div()
+                        .mx(px(24.))
+                        .mb(px(4.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(rgb(t.accent_deep).opacity(0.12))
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(c(t.text))
+                        .child(message),
+                )
+            })
+            .child(
+                div()
+                    .id("market-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .px(px(24.))
+                    .pb(px(20.))
+                    .child(body),
+            );
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(0x000000).opacity(t.scrim))
+                .child(modal)
+                .into_any_element(),
+        )
+    }
+
+    fn market_card(&self, entry: &CatalogEntry, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let t = self.theme();
+        let installed = self.installed_version(&entry.id);
+        let has_update = installed
+            .as_ref()
+            .map(|v| market::version_tuple(&entry.version) > market::version_tuple(v))
+            .unwrap_or(false);
+        let (badge, badge_color) = self.trust_badge(entry);
+        let entry_detail = entry.clone();
+        let entry_install = entry.clone();
+        div()
+            .id(SharedString::from(format!("market-card-{}", entry.id)))
+            .w(px(400.))
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .p(px(14.))
+            .rounded(px(t.radius.max(8.)))
+            .bg(c(t.bg_secondary))
+            .border_1()
+            .border_color(c(t.border))
+            .hover(|s| s.border_color(c(t.accent)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(icon("puzzle", 17., c(t.accent)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(t.text))
+                            .child(entry.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .px(px(7.))
+                            .py(px(1.))
+                            .rounded_full()
+                            .bg(rgb(badge_color).opacity(0.16))
+                            .text_size(px(10.))
+                            .text_color(c(badge_color))
+                            .child(badge),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(c(t.text_muted))
+                    .child(entry.description.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.))
+                            .text_color(c(t.text_faint))
+                            .child(format!(
+                                "{} · v{} · {} · ↓ {}",
+                                entry.author,
+                                entry.version,
+                                entry.kind.label(),
+                                entry.downloads
+                            )),
+                    )
+                    .child(self.small_button(
+                        format!("market-detail-{}", entry.id),
+                        "详情",
+                        false,
+                        cx,
+                        move |this, _cx| {
+                            this.market.detail_id = Some(entry_detail.id.clone());
+                        },
+                    ))
+                    .child(if has_update {
+                        self.small_button(
+                            format!("market-update-{}", entry.id),
+                            "更新",
+                            true,
+                            cx,
+                            move |this, _cx| this.market_install(entry_install.clone()),
+                        )
+                    } else if installed.is_some() {
+                        self.small_button(
+                            format!("market-installed-{}", entry.id),
+                            "已安装",
+                            false,
+                            cx,
+                            |_this, _cx| {},
+                        )
+                    } else {
+                        self.small_button(
+                            format!("market-install-{}", entry.id),
+                            "安装",
+                            true,
+                            cx,
+                            move |this, _cx| this.market_install(entry_install.clone()),
+                        )
+                    }),
+            )
+    }
+
+    fn market_detail(&self, entry: &CatalogEntry, cx: &mut Context<Self>) -> Div {
+        let t = self.theme();
+        let installed = self.installed_version(&entry.id);
+        let has_update = installed
+            .as_ref()
+            .map(|v| market::version_tuple(&entry.version) > market::version_tuple(v))
+            .unwrap_or(false);
+        let (badge, badge_color) = self.trust_badge(entry);
+        let entry_install = entry.clone();
+        let mut permissions = div().flex().flex_wrap().gap(px(6.));
+        if entry.permissions.is_empty() {
+            permissions = permissions.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(c(t.text_muted))
+                    .child("不请求任何敏感权限"),
+            );
+        }
+        for perm in &entry.permissions {
+            permissions = permissions.child(
+                div()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded_full()
+                    .bg(c(t.bg_hover))
+                    .border_1()
+                    .border_color(c(t.border))
+                    .text_size(px(11.))
+                    .text_color(c(t.text_muted))
+                    .child(format!("{} · {}", perm.as_str(), perm.describe().0)),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(self.small_button(
+                        "market-back".into(),
+                        "← 返回列表",
+                        false,
+                        cx,
+                        |this, _cx| this.market.detail_id = None,
+                    ))
+                    .child(icon("puzzle", 20., c(t.accent)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(17.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(t.text))
+                            .child(entry.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded_full()
+                            .bg(rgb(badge_color).opacity(0.16))
+                            .text_size(px(11.))
+                            .text_color(c(badge_color))
+                            .child(badge),
+                    )
+                    .child(if has_update {
+                        self.small_button(
+                            format!("market-detail-update-{}", entry.id),
+                            &format!("更新到 v{}", entry.version),
+                            true,
+                            cx,
+                            move |this, _cx| this.market_install(entry_install.clone()),
+                        )
+                    } else if installed.is_some() {
+                        self.small_button(
+                            format!("market-detail-installed-{}", entry.id),
+                            "已安装",
+                            false,
+                            cx,
+                            |_this, _cx| {},
+                        )
+                    } else {
+                        self.small_button(
+                            format!("market-detail-install-{}", entry.id),
+                            "安装",
+                            true,
+                            cx,
+                            move |this, _cx| this.market_install(entry_install.clone()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(c(t.text_faint))
+                    .child(format!(
+                        "{} · {} · v{} · {} · 下载 {}（占位）{}",
+                        entry.id,
+                        entry.author,
+                        entry.version,
+                        entry.kind.label(),
+                        entry.downloads,
+                        installed
+                            .as_ref()
+                            .map(|v| format!(" · 已安装 v{v}"))
+                            .unwrap_or_default()
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .text_color(c(t.text))
+                    .child(entry.description.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(t.text))
+                            .child("权限清单（启用时逐项审批，宿主每次调用复检）"),
+                    )
+                    .child(permissions),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .text_color(c(t.text_muted))
+                    .child(
+                        "安装流程：下载 → 验签（Ed25519，篡改即拒）→ 静态校验 → 安装（默认不启用）→ 你在第三方插件页启用并审批权限。未签名包会明确警告；未知签名者需确认指纹。",
+                    ),
+            )
+    }
+
+    pub fn render_install_confirm(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let pending = self.market.pending.as_ref()?;
+        let t = self.theme();
+        let manifest = &pending.package.manifest;
+        let (banner, banner_color) = match pending.trust {
+            TrustLevel::Official => (
+                "已验证：官方内置/官方签名。安装后仍需启用并审批权限。".to_string(),
+                0x4caf7d,
+            ),
+            TrustLevel::TrustedAuthor => (
+                "已信任作者：签名来自你此前确认过的作者密钥。".to_string(),
+                0x4caf7d,
+            ),
+            TrustLevel::UnknownSigner => (
+                format!(
+                    "未知签名者：请核对指纹 {} 与作者公布的一致，再信任并安装。",
+                    pending
+                        .package
+                        .signer
+                        .as_deref()
+                        .map(market::fingerprint)
+                        .unwrap_or_default()
+                ),
+                0xe8a13a,
+            ),
+            TrustLevel::Unsigned => (
+                "⚠️ 此插件包未签名，无法验证来源与完整性。安装后仍受受限模式与逐权限审批约束，但请确认你信任它的来源。"
+                    .to_string(),
+                0xe06a5a,
+            ),
+        };
+        let mut permissions = div().flex().flex_col().gap(px(6.));
+        if manifest.permissions.is_empty() {
+            permissions = permissions.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(c(t.text_muted))
+                    .child("不请求任何敏感权限。"),
+            );
+        }
+        for perm in &manifest.permissions {
+            let (label, desc) = perm.describe();
+            permissions = permissions.child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(icon("check", 14., c(t.accent)))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(c(t.text))
+                            .child(format!("{label}（{}）— {desc}", perm.as_str())),
+                    ),
+            );
+        }
+        let modal = div()
+            .id("install-confirm-modal")
+            .w(px(480.))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .p(px(24.))
+            .rounded(px(t.radius.max(10.)))
+            .bg(c(t.modal_bg))
+            .border_1()
+            .border_color(c(t.modal_border))
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(icon("puzzle", 20., c(t.accent)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(t.text))
+                                    .child(format!("安装「{}」？", manifest.name)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(c(t.text_faint))
+                                    .child(format!(
+                                        "{} · v{} · {} · {}",
+                                        manifest.id,
+                                        manifest.version,
+                                        manifest.kind.label(),
+                                        pending.trust.label()
+                                    )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(12.))
+                    .py(px(9.))
+                    .rounded(px(8.))
+                    .bg(rgb(banner_color).opacity(0.12))
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(c(banner_color))
+                    .child(banner),
+            )
+            .child(permissions)
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(10.))
+                    .child(self.small_button(
+                        "install-cancel".into(),
+                        "取消",
+                        false,
+                        cx,
+                        |this, _cx| this.market.pending = None,
+                    ))
+                    .when(pending.trust == TrustLevel::UnknownSigner, |d| {
+                        d.child(self.small_button(
+                            "install-trust-author".into(),
+                            "信任此作者并安装",
+                            true,
+                            cx,
+                            |this, _cx| this.market_confirm_install(true),
+                        ))
+                    })
+                    .child(self.small_button(
+                        "install-confirm".into(),
+                        if pending.trust == TrustLevel::Unsigned {
+                            "仍要安装"
+                        } else {
+                            "安装（不启用）"
+                        },
+                        pending.trust != TrustLevel::UnknownSigner,
+                        cx,
+                        |this, _cx| this.market_confirm_install(false),
+                    )),
+            );
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(0x000000).opacity(t.scrim))
+                .child(modal)
+                .into_any_element(),
+        )
+    }
+}
+
+fn plugin_file_mtimes(vault_root: &std::path::Path) -> HashMap<String, u64> {
+    let mut out = HashMap::new();
+    let dir = crate::plugin_host::plugins_dir(vault_root);
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().into_owned();
+            let mut latest = 0u64;
+            for name in ["manifest.json", "main.wasm", "plugin.json"] {
+                if let Ok(meta) = std::fs::metadata(path.join(name)) {
+                    if let Ok(modified) = meta.modified() {
+                        if let Ok(dur) = modified.duration_since(SystemTime::UNIX_EPOCH) {
+                            latest = latest.max(dur.as_millis() as u64);
+                        }
+                    }
+                }
+            }
+            out.insert(id, latest);
+        }
+    }
+    out
+}

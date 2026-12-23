@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "plugins": [
+    {
+      "id": "word-stats",
+      "name": "字数统计",
+      "version": "0.1.0",
+      "author": "ObNote",
+      "description": "示例 WASM 插件：统计 Vault 笔记数、总字数与标签分布，侧边栏视图 + 插入统计命令 + wordstats 代码块。",
+      "permissions": [
+        "vault:read",
+        "editor:write"
+      ],
+      "kind": "wasm",
+      "downloads": 0,
+      "packageUrl": "https://raw.githubusercontent.com/levenzsh-cloud/obnote/main/market/packages/word-stats.obnote-plugin",
+      "homepage": "https://github.com/levenzsh-cloud/obnote/tree/main/examples/plugins/word-stats"
+    },
+    {
+      "id": "note-browser",
+      "name": "笔记浏览器（声明式示例）",
+      "version": "1.0.0",
+      "author": "ObNote 示例",
+      "description": "声明式插件示例：无代码，plugin.json 动作 DSL 列出全部笔记。",
+      "permissions": [
+        "vault:read"
+      ],
+      "kind": "declarative",
+      "downloads": 0,
+      "packageUrl": "https://raw.githubusercontent.com/levenzsh-cloud/obnote/main/market/packages/note-browser.obnote-plugin",
+      "homepage": "https://github.com/levenzsh-cloud/obnote/tree/main/examples/plugins/note-browser"
+    },
+    {
+      "id": "daily-review",
+      "name": "每日回顾",
+      "version": "1.0.0",
+      "author": "ObNote 示例",
+      "description": "声明式插件示例：显示今日日期与笔记总数，每天轮换抽一篇旧笔记回顾。",
+      "permissions": [
+        "vault:read"
+      ],
+      "kind": "declarative",
+      "downloads": 0,
+      "packageUrl": "https://raw.githubusercontent.com/levenzsh-cloud/obnote/main/market/packages/daily-review.obnote-plugin",
+      "homepage": "https://github.com/levenzsh-cloud/obnote/tree/main/examples/plugins/daily-review"
+    },
+    {
+      "id": "tag-cloud",
+      "name": "标签云",
+      "version": "1.0.0",
+      "author": "ObNote 示例",
+      "description": "声明式插件示例：逐篇列出笔记标签（badge 行），统计有标签篇数与标签总次数。",
+      "permissions": [
+        "vault:read"
+      ],
+      "kind": "declarative",
+      "downloads": 0,
+      "packageUrl": "https://raw.githubusercontent.com/levenzsh-cloud/obnote/main/market/packages/tag-cloud.obnote-plugin",
+      "homepage": "https://github.com/levenzsh-cloud/obnote/tree/main/examples/plugins/tag-cloud"
+    },
+    {
+      "id": "random-note",
+      "name": "随机笔记",
+      "version": "1.0.0",
+      "author": "ObNote 示例",
+      "description": "声明式插件示例：命令抽一篇笔记并通知，侧边栏视图展示当前抽中篇目（计数轮换）。",
+      "permissions": [
+        "vault:read"
+      ],
+      "kind": "declarative",
+      "downloads": 0,
+      "packageUrl": "https://raw.githubusercontent.com/levenzsh-cloud/obnote/main/market/packages/random-note.obnote-plugin",
+      "homepage": "https://github.com/levenzsh-cloud/obnote/tree/main/examples/plugins/random-note"
+    }
+  ]
+}

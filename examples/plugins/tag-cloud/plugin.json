@@ -1,0 +1,122 @@
+{
+  "commands": {
+    "open": {
+      "actions": [
+        {
+          "openView": "main"
+        }
+      ]
+    }
+  },
+  "views": {
+    "main": {
+      "actions": [
+        {
+          "call": "data.query",
+          "params": {
+            "limit": 80
+          },
+          "as": "result"
+        },
+        {
+          "set": "taggedCount",
+          "value": 0
+        },
+        {
+          "set": "tagTotal",
+          "value": 0
+        },
+        {
+          "forEach": "{{result.notes}}",
+          "as": "n",
+          "do": [
+            {
+              "forEach": "{{n.tags}}",
+              "as": "t",
+              "do": [],
+              "collect": "badges",
+              "value": {
+                "type": "badge",
+                "text": "#{{t}}"
+              }
+            },
+            {
+              "set": "tagTotal",
+              "value": "{{tagTotal + badges.length}}"
+            },
+            {
+              "if": "n.tags.length > 0",
+              "then": [
+                {
+                  "set": "taggedCount",
+                  "value": "{{taggedCount + 1}}"
+                }
+              ]
+            },
+            {
+              "if": "n.tags.length == 0",
+              "then": [
+                {
+                  "set": "badges",
+                  "value": [
+                    {
+                      "type": "badge",
+                      "text": "无标签"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "collect": "rows",
+          "value": {
+            "type": "card",
+            "title": "{{n.title}}",
+            "children": [
+              {
+                "type": "row",
+                "children": "{{badges}}"
+              }
+            ]
+          }
+        }
+      ],
+      "schema": {
+        "type": "column",
+        "children": [
+          {
+            "type": "heading",
+            "level": 2,
+            "text": "标签云"
+          },
+          {
+            "type": "text",
+            "text": "扫描 {{result.notes.length}} 篇（上限 80 篇），其中 {{taggedCount}} 篇有标签，共 {{tagTotal}} 个标签次。"
+          },
+          {
+            "type": "divider"
+          },
+          {
+            "type": "list",
+            "items": "{{rows}}"
+          },
+          {
+            "type": "text",
+            "muted": true,
+            "text": "DSL 没有 map 计数/去重，无法按标签聚合频次与字号；这里按笔记逐篇展示标签 badge。"
+          },
+          {
+            "type": "row",
+            "children": [
+              {
+                "type": "button",
+                "label": "刷新",
+                "event": "refresh"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

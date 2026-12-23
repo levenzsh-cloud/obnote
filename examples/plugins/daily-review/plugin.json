@@ -1,0 +1,369 @@
+{
+  "commands": {
+    "open": {
+      "actions": [
+        {
+          "openView": "main"
+        }
+      ]
+    }
+  },
+  "views": {
+    "main": {
+      "actions": [
+        {
+          "call": "vault.listNotes",
+          "as": "all"
+        },
+        {
+          "call": "data.query",
+          "params": {
+            "limit": 200
+          },
+          "as": "pool"
+        },
+        {
+          "call": "storage.get",
+          "params": {
+            "key": "counter"
+          },
+          "as": "savedCounter"
+        },
+        {
+          "call": "storage.get",
+          "params": {
+            "key": "lastDate"
+          },
+          "as": "savedDate"
+        },
+        {
+          "if": "savedDate.value != today",
+          "then": [
+            {
+              "if": "savedCounter.value == null",
+              "then": [
+                {
+                  "set": "counter",
+                  "value": 0
+                }
+              ],
+              "else": [
+                {
+                  "set": "counter",
+                  "value": "{{savedCounter.value + 1}}"
+                }
+              ]
+            },
+            {
+              "if": "counter >= pool.notes.length",
+              "then": [
+                {
+                  "set": "counter",
+                  "value": 0
+                }
+              ]
+            },
+            {
+              "call": "storage.set",
+              "params": {
+                "key": "counter",
+                "value": "{{counter}}"
+              }
+            },
+            {
+              "call": "storage.set",
+              "params": {
+                "key": "lastDate",
+                "value": "{{today}}"
+              }
+            }
+          ],
+          "else": [
+            {
+              "set": "counter",
+              "value": "{{savedCounter.value + 0}}"
+            },
+            {
+              "if": "counter >= pool.notes.length",
+              "then": [
+                {
+                  "set": "counter",
+                  "value": 0
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "set": "pickedTitle",
+          "value": "（暂无笔记）"
+        },
+        {
+          "set": "pickedPath",
+          "value": ""
+        },
+        {
+          "set": "pickedTagText",
+          "value": ""
+        },
+        {
+          "forEach": "{{pool.notes}}",
+          "as": "n",
+          "do": [
+            {
+              "if": "index == counter",
+              "then": [
+                {
+                  "set": "pickedTitle",
+                  "value": "{{n.title}}"
+                },
+                {
+                  "set": "pickedPath",
+                  "value": "{{n.path}}"
+                },
+                {
+                  "forEach": "{{n.tags}}",
+                  "as": "t",
+                  "do": [
+                    {
+                      "set": "pickedTagText",
+                      "value": "{{pickedTagText}} #{{t}}"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "type": "column",
+        "children": [
+          {
+            "type": "heading",
+            "level": 2,
+            "text": "每日回顾"
+          },
+          {
+            "type": "text",
+            "text": "今天是 {{today}}，Vault 共 {{all.notes.length}} 篇笔记。"
+          },
+          {
+            "type": "divider"
+          },
+          {
+            "type": "card",
+            "title": "今日抽一篇",
+            "children": [
+              {
+                "type": "heading",
+                "level": 3,
+                "text": "{{pickedTitle}}"
+              },
+              {
+                "type": "text",
+                "muted": true,
+                "text": "{{pickedPath}}"
+              },
+              {
+                "type": "text",
+                "muted": true,
+                "text": "{{pickedTagText}}"
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "muted": true,
+            "text": "同一天内固定展示同一篇；日期变化时自动轮换到下一篇（候选池为前 200 篇）。"
+          },
+          {
+            "type": "row",
+            "children": [
+              {
+                "type": "button",
+                "label": "换一篇",
+                "variant": "primary",
+                "event": "next"
+              },
+              {
+                "type": "button",
+                "label": "刷新",
+                "event": "refresh"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "events": {
+    "next": {
+      "actions": [
+        {
+          "call": "vault.listNotes",
+          "as": "all"
+        },
+        {
+          "call": "data.query",
+          "params": {
+            "limit": 200
+          },
+          "as": "pool"
+        },
+        {
+          "call": "storage.get",
+          "params": {
+            "key": "counter"
+          },
+          "as": "savedCounter"
+        },
+        {
+          "call": "storage.get",
+          "params": {
+            "key": "lastDate"
+          },
+          "as": "savedDate"
+        },
+        {
+          "if": "savedCounter.value == null",
+          "then": [
+            {
+              "set": "counter",
+              "value": 0
+            }
+          ],
+          "else": [
+            {
+              "set": "counter",
+              "value": "{{savedCounter.value + 1}}"
+            }
+          ]
+        },
+        {
+          "if": "counter >= pool.notes.length",
+          "then": [
+            {
+              "set": "counter",
+              "value": 0
+            }
+          ]
+        },
+        {
+          "call": "storage.set",
+          "params": {
+            "key": "counter",
+            "value": "{{counter}}"
+          }
+        },
+        {
+          "call": "storage.set",
+          "params": {
+            "key": "lastDate",
+            "value": "{{today}}"
+          }
+        },
+        {
+          "set": "pickedTitle",
+          "value": "（暂无笔记）"
+        },
+        {
+          "set": "pickedPath",
+          "value": ""
+        },
+        {
+          "set": "pickedTagText",
+          "value": ""
+        },
+        {
+          "forEach": "{{pool.notes}}",
+          "as": "n",
+          "do": [
+            {
+              "if": "index == counter",
+              "then": [
+                {
+                  "set": "pickedTitle",
+                  "value": "{{n.title}}"
+                },
+                {
+                  "set": "pickedPath",
+                  "value": "{{n.path}}"
+                },
+                {
+                  "forEach": "{{n.tags}}",
+                  "as": "t",
+                  "do": [
+                    {
+                      "set": "pickedTagText",
+                      "value": "{{pickedTagText}} #{{t}}"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "type": "column",
+        "children": [
+          {
+            "type": "heading",
+            "level": 2,
+            "text": "每日回顾"
+          },
+          {
+            "type": "text",
+            "text": "今天是 {{today}}，Vault 共 {{all.notes.length}} 篇笔记。"
+          },
+          {
+            "type": "divider"
+          },
+          {
+            "type": "card",
+            "title": "今日抽一篇",
+            "children": [
+              {
+                "type": "heading",
+                "level": 3,
+                "text": "{{pickedTitle}}"
+              },
+              {
+                "type": "text",
+                "muted": true,
+                "text": "{{pickedPath}}"
+              },
+              {
+                "type": "text",
+                "muted": true,
+                "text": "{{pickedTagText}}"
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "muted": true,
+            "text": "同一天内固定展示同一篇；日期变化时自动轮换到下一篇（候选池为前 200 篇）。"
+          },
+          {
+            "type": "row",
+            "children": [
+              {
+                "type": "button",
+                "label": "换一篇",
+                "variant": "primary",
+                "event": "next"
+              },
+              {
+                "type": "button",
+                "label": "刷新",
+                "event": "refresh"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

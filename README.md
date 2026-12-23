@@ -124,11 +124,12 @@ Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重
   在实时预览打「你好世界」看组字下划线与候选窗贴光标；Windows：微软拼音同上；
   Linux：fcitx5/ibus 同上。macOS 另需验证：红绿灯与顶栏 32px 对齐、侧栏关闭时
   左切换钮在红绿灯之后、顶栏拖拽/双击缩放、按钮点击不被拖拽区吞。
-- **插件生态后续**：市场目录与签名、JS 社区插件兼容、热重载、AI 生成插件
-  在 P5；`network`/`clipboard` 权限已声明但 host 方法 v1 未开放，
+- **插件生态**：市场/签名/主题/热重载已在 P5 落地（见下）；JS 社区插件
+  兼容仅完成评估（`docs/js-compat-evaluation.md`），未实现；
+  `network`/`clipboard` 权限已声明但 host 方法 v1 未开放，
   `ai:invoke` 已在 P3 落地（`ai.complete`）。Live Preview 代码块 widget 高度为估算（8 行），
   复杂 Schema 可能裁剪或留白；阅读视图无此限制。
-- Tab 拖拽排序/跨分屏拖拽、右键菜单、主题包/Snippets、快捷键改键：未做。
+- 快捷键改键：未做。
 - 查找替换、多光标、Tab 拖拽/右键菜单：未做（见编辑器限制）。
 - 字体写死 `Noto Sans CJK SC`（Linux 验证环境）；macOS/Windows 需做字体回退表。
 - 三端打包（安装包、签名、自动更新）：未做，仅 `cargo run`。
@@ -157,6 +158,9 @@ src/menu.rs      通用右键菜单模型
 src/ai.rs        AI 层（Provider/流式 SSE/BM25 检索/ChangeSet/会话/Agent 工具）
 src/ai_ui.rs     AI 侧边栏与设置页 UI、流式任务状态机
 src/icons.rs     自绘 SVG 图标
+src/market.rs    插件包/Ed25519 签名/信任等级/市场 catalog/安装回滚
+src/market_ui.rs 市场与主题 UI、插件日志、热重载
+src/theme.rs     主题包 tokens/Snippets/CSS 变量导入
 sample-vault/    示例笔记库
 ```
 
@@ -338,3 +342,25 @@ Schema 真实预览）→ 用户审核权限后安装，默认不启用，启用
 工具表统一：内置工具 + 已加载插件命令（`plugin__<插件>__<命令>`，
 写效果转待审核 ChangeSet，绝不直写）+ 外部 MCP 工具。步数上限
 设置 → AI 可配（1–30，默认 6）；轨迹持久化到会话。
+
+## P5 生态：市场 / 签名 / 主题（`src/market.rs`、`src/theme.rs`）
+
+- **插件包与签名**：`.obnote-plugin` = 未压缩 ustar tar（白名单文件、
+  解包路径围栏、大小上限）；Ed25519 签名覆盖文件哈希清单，篡改即拒。
+  开发者 CLI `obnote plugin keygen|pack|sign|verify`。信任等级：官方
+  内置/官方签名=已验证、已信任作者（公钥存 Vault 外）、未知签名者
+  展示指纹确认、未签名明确警告；任何等级不跳过 restricted mode 与
+  逐权限审批。
+- **市场**：设置 → 第三方插件 → 浏览市场（卡片列表+搜索+详情：
+  描述/权限清单/版本/作者/下载量占位）；注册表远程 JSON catalog
+  （URL 可配，默认占位地址，离线用内置示例目录：字数统计、笔记浏览器、
+  每日回顾、标签云、随机笔记）；安装走下载→验签→静态校验→默认不启用；
+  更新检查+权限扩张重新审批+旧版备份回滚；卸载保留/删除数据可选。
+- **主题系统**：design tokens JSON 主题包（内置深/浅 + 暖纸/墨绿/极简蓝）
+  + Snippets token 覆盖；导入主题文件，Obsidian `theme.css` 变量子集
+  映射导入（预览确认）；优先级 Snippet > 用户强调色 > 主题包 > 内置
+  基底；插件 Schema UI 跟随主题。
+- **开发体验**：开发者热重载（改坏保留旧版+报错）、插件日志面板
+  （按插件过滤）；SDK 文档补市场发布/签名/主题规格；JS 兼容评估
+  `docs/js-compat-evaluation.md`（只评估：完整兼容不可行，子集 shim
+  待决策）。
