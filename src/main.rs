@@ -6,6 +6,7 @@
 //! Set OBNOTE_DEMO=palette to start with the command palette open
 //! (used for screenshot verification).
 
+mod editor;
 mod icons;
 mod markdown;
 mod plugin;
@@ -13,17 +14,23 @@ mod settings;
 mod vault;
 mod workspace;
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
 use std::path::PathBuf;
 
 use gpui::{
-    div, prelude::*, px, rgb, size, AnyElement, App, Bounds, ClickEvent, Context, CursorStyle,
-    Div, FocusHandle, FontStyle, FontWeight, HighlightStyle, Hsla, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, Stateful, StyledText, Window,
-    WindowBounds, WindowOptions,
+    canvas, div, point, prelude::*, px, rgb, size, AnyElement, App, Bounds, ClickEvent,
+    ClipboardItem, Context, CursorStyle, Div, ElementInputHandler, EntityInputHandler,
+    FocusHandle, Font, FontStyle, FontWeight, HighlightStyle, Hsla, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle, SharedString, Stateful,
+    StyledText, TextRun, UTF16Selection, UnderlineStyle, Window, WindowBounds,
+    WindowControlArea, WindowOptions, WrappedLine,
 };
 use gpui_platform::application;
 
+use editor::{display_line, EditorMode, EditorState, SpanKind};
 use icons::icon;
 use markdown::{Block, Span};
 use plugin::{CommandAction, PluginOptions, Registry};
@@ -164,6 +171,24 @@ enum SliderKind {
     UiFontSize,
 }
 
+/// Shaped-line cache for one leaf's editor, rebuilt each render and used
+/// for mouse hit-testing and IME candidate-window bounds.
+struct LineLayoutInfo {
+    src_start: usize,
+    src_end: usize,
+    map: Vec<usize>,
+    wrapped: Arc<WrappedLine>,
+    y: f32,
+    rows: usize,
+    lh: f32,
+}
+
+struct EditorLayout {
+    content_x: f32,
+    content_y: f32,
+    lines: Vec<LineLayoutInfo>,
+}
+
 struct AppView {
     vault: Vault,
     registry: Registry,
@@ -193,10 +218,17 @@ struct AppView {
     hotkey_query: String,
     editing_field: Option<TextField>,
     drag: Option<Drag>,
-    edit_mode: bool,
-    edit_rel: String,
-    edit_buffer: String,
-    edit_dirty: bool,
+    /// Per-(leaf, note) editor state: independent caret/selection per
+    /// leaf, text synced across leaves showing the same note.
+    editors: HashMap<(u64, String), EditorState>,
+    leaf_modes: HashMap<u64, EditorMode>,
+    editor_scrolls: HashMap<u64, ScrollHandle>,
+    editor_layouts: RefCell<HashMap<u64, EditorLayout>>,
+    editor_shape_cache: RefCell<HashMap<u64, Arc<WrappedLine>>>,
+    editor_drag: Option<u64>,
+    blink_on: bool,
+    save_gen: u64,
+    goal_x: Option<f32>,
     status_msg: String,
     focus: FocusHandle,
 }
@@ -269,10 +301,15 @@ impl AppView {
             hotkey_query: String::new(),
             editing_field: None,
             drag: None,
-            edit_mode: false,
-            edit_rel: String::new(),
-            edit_buffer: String::new(),
-            edit_dirty: false,
+            editors: HashMap::new(),
+            leaf_modes: HashMap::new(),
+            editor_scrolls: HashMap::new(),
+            editor_layouts: RefCell::new(HashMap::new()),
+            editor_shape_cache: RefCell::new(HashMap::new()),
+            editor_drag: None,
+            blink_on: true,
+            save_gen: 0,
+            goal_x: None,
             status_msg: String::new(),
             focus: cx.focus_handle(),
         };
@@ -316,6 +353,47 @@ impl AppView {
             view.left_width = 196.;
             view.right_width = 224.;
         }
+        // Screenshot states for the editor slice.
+        if demo.starts_with("editor-") {
+            let mode = if demo == "editor-source" {
+                EditorMode::Source
+            } else {
+                EditorMode::LivePreview
+            };
+            view.leaf_modes.insert(view.focused_leaf, mode);
+            if let Some(rel) = view.active_rel() {
+                let leaf = view.focused_leaf;
+                view.ensure_editor(leaf, &rel);
+                if let Some(ed) = view.editors.get_mut(&(leaf, rel)) {
+                    if demo == "editor-ime" {
+                        let at = ed.text.find("核心概念").unwrap_or(0);
+                        ed.anchor = at;
+                        ed.head = at;
+                        ed.set_marked(None, "shurufa zuzi zhong", None);
+                    } else {
+                        let at = ed.text.find("纯 Rust").unwrap_or(0);
+                        ed.anchor = at;
+                        ed.head = at + "纯 Rust + GPUI".len();
+                    }
+                }
+            }
+        }
+        // Caret blink loop (only repaints; rendering checks focus/mode).
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(530))
+                .await;
+            if this
+                .update(cx, |this, cx| {
+                    this.blink_on = !this.blink_on;
+                    cx.notify();
+                })
+                .is_err()
+            {
+                break;
+            }
+        })
+        .detach();
         view
     }
 
@@ -363,8 +441,6 @@ impl AppView {
     fn set_focus(&mut self, leaf_id: u64) {
         if self.focused_leaf != leaf_id {
             self.focused_leaf = leaf_id;
-            self.edit_mode = false;
-            self.edit_dirty = false;
         }
     }
 
@@ -373,10 +449,8 @@ impl AppView {
         if let Some(leaf) = self.layout.leaf_mut(self.focused_leaf) {
             leaf.open(rel_path);
         }
-        self.edit_mode = false;
-        self.edit_dirty = false;
         if self.settings.default_mode == DefaultMode::Editing {
-            self.enter_edit();
+            self.set_mode(self.focused_leaf, EditorMode::LivePreview);
         }
         self.persist_workspace();
     }
@@ -400,7 +474,6 @@ impl AppView {
             self.close_focused_split();
             return;
         }
-        self.edit_mode = false;
         self.persist_workspace();
     }
 
@@ -413,7 +486,6 @@ impl AppView {
         {
             self.next_id = next;
             self.focused_leaf = new_leaf;
-            self.edit_mode = false;
             self.persist_workspace();
         }
     }
@@ -421,7 +493,6 @@ impl AppView {
     fn close_focused_split(&mut self) {
         if self.layout.close_leaf(self.focused_leaf) {
             self.focused_leaf = self.layout.first_leaf_id();
-            self.edit_mode = false;
             self.persist_workspace();
         } else {
             self.status_msg = "最后一个分屏不能关闭".into();
@@ -434,7 +505,6 @@ impl AppView {
                 if let Some(leaf) = self.layout.leaf_mut(self.focused_leaf) {
                     leaf.graph = true;
                 }
-                self.edit_mode = false;
                 self.status_msg = "图谱视图（占位渲染）".into();
                 self.persist_workspace();
             }
@@ -521,41 +591,240 @@ impl AppView {
         cx.notify();
     }
 
-    fn enter_edit(&mut self) {
-        let note = self
-            .active_note()
-            .map(|n| (n.rel_path.clone(), n.content.clone()));
-        if let Some((rel, content)) = note {
-            self.edit_rel = rel;
-            self.edit_buffer = content;
-            self.edit_dirty = false;
-            self.edit_mode = true;
-            if let Some(leaf) = self.layout.leaf_mut(self.focused_leaf) {
+    fn mode_of(&self, leaf_id: u64) -> EditorMode {
+        self.leaf_modes.get(&leaf_id).copied().unwrap_or(
+            if self.settings.default_mode == DefaultMode::Editing {
+                EditorMode::LivePreview
+            } else {
+                EditorMode::Reading
+            },
+        )
+    }
+
+    fn set_mode(&mut self, leaf_id: u64, mode: EditorMode) {
+        if mode == EditorMode::Reading {
+            self.save_leaf(leaf_id);
+        }
+        self.leaf_modes.insert(leaf_id, mode);
+        if let Some(leaf) = self.layout.leaf_mut(leaf_id) {
+            if mode != EditorMode::Reading {
                 leaf.graph = false;
             }
         }
     }
 
     fn toggle_edit(&mut self) {
-        if self.edit_mode {
-            self.edit_mode = false;
-        } else {
-            self.enter_edit();
+        let next = match self.mode_of(self.focused_leaf) {
+            EditorMode::Reading => EditorMode::LivePreview,
+            _ => EditorMode::Reading,
+        };
+        self.set_mode(self.focused_leaf, next);
+    }
+
+    fn ensure_editor(&mut self, leaf_id: u64, rel: &str) {
+        if !self.editors.contains_key(&(leaf_id, rel.to_string())) {
+            let content = self
+                .vault
+                .notes
+                .get(rel)
+                .map(|n| n.content.clone())
+                .unwrap_or_default();
+            self.editors
+                .insert((leaf_id, rel.to_string()), EditorState::new(content));
         }
     }
 
-    fn save_edit(&mut self) {
-        if self.edit_rel.is_empty() {
-            return;
-        }
-        let rel = self.edit_rel.clone();
-        let path = self.vault.root.join(&rel);
-        if std::fs::write(&path, &self.edit_buffer).is_ok() {
-            if let Some(n) = self.vault.notes.get_mut(&rel) {
-                n.content = self.edit_buffer.clone();
+    fn focused_editor(&mut self) -> Option<(&mut EditorState, String)> {
+        let rel = self.active_rel()?;
+        let leaf = self.focused_leaf;
+        self.ensure_editor(leaf, &rel);
+        let ed = self.editors.get_mut(&(leaf, rel.clone()))?;
+        Some((ed, rel))
+    }
+
+    /// After a buffer change in the focused leaf: sync other leaves
+    /// showing the same note, refresh vault content (outline/backlinks/
+    /// word count derive from it) and schedule debounced autosave.
+    /// Composition (marked text) never autosaves.
+    fn after_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(rel) = self.active_rel() else { return };
+        let leaf = self.focused_leaf;
+        let Some(ed) = self.editors.get(&(leaf, rel.clone())) else { return };
+        let text = ed.text.clone();
+        let composing = ed.is_composing();
+        for ((l, r), other) in self.editors.iter_mut() {
+            if *r == rel && *l != leaf {
+                other.text = text.clone();
+                other.anchor = other.anchor.min(text.len());
+                other.head = other.head.min(text.len());
+                while other.anchor > 0 && !text.is_char_boundary(other.anchor) {
+                    other.anchor -= 1;
+                }
+                while other.head > 0 && !text.is_char_boundary(other.head) {
+                    other.head -= 1;
+                }
             }
-            self.edit_dirty = false;
-            self.status_msg = format!("已保存 {rel}");
+        }
+        if let Some(n) = self.vault.notes.get_mut(&rel) {
+            n.content = text;
+        }
+        self.blink_on = true;
+        if !composing {
+            self.schedule_autosave(cx);
+        }
+        cx.notify();
+    }
+
+    fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
+        self.save_gen += 1;
+        let gen = self.save_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(800))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.save_gen == gen {
+                    this.save_all_dirty();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn save_leaf(&mut self, leaf_id: u64) {
+        let rels: Vec<String> = self
+            .editors
+            .keys()
+            .filter(|(l, _)| *l == leaf_id)
+            .map(|(_, r)| r.clone())
+            .collect();
+        for rel in rels {
+            self.save_rel(&rel);
+        }
+    }
+
+    fn save_all_dirty(&mut self) {
+        let rels: Vec<String> = self
+            .editors
+            .iter()
+            .filter(|(_, e)| e.dirty && !e.is_composing())
+            .map(|((_, r), _)| r.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        for rel in rels {
+            self.save_rel(&rel);
+        }
+    }
+
+    fn save_rel(&mut self, rel: &str) {
+        let Some(text) = self
+            .editors
+            .iter()
+            .find(|((_, r), e)| r == rel && e.dirty)
+            .map(|(_, e)| e.text.clone())
+        else {
+            return;
+        };
+        let path = self.vault.root.join(rel);
+        match std::fs::write(&path, &text) {
+            Ok(()) => {
+                if let Some(n) = self.vault.notes.get_mut(rel) {
+                    n.content = text;
+                }
+                for ((_, r), e) in self.editors.iter_mut() {
+                    if r == rel {
+                        e.dirty = false;
+                    }
+                }
+                self.status_msg = format!("已保存 {rel}");
+            }
+            Err(err) => {
+                self.status_msg = format!("保存失败 {rel}：{err}");
+            }
+        }
+    }
+
+    /// Caret position in window coordinates from the layout cache.
+    fn caret_point(&self, leaf_id: u64, offset: usize) -> Option<(f32, f32, f32)> {
+        let layouts = self.editor_layouts.borrow();
+        let layout = layouts.get(&leaf_id)?;
+        let scroll_y = self
+            .editor_scrolls
+            .get(&leaf_id)
+            .map(|h| f32::from(h.offset().y))
+            .unwrap_or(0.);
+        for line in &layout.lines {
+            if offset >= line.src_start && offset <= line.src_end {
+                let rel = offset - line.src_start;
+                let display = line
+                    .map
+                    .iter()
+                    .position(|&s| s >= rel)
+                    .unwrap_or_else(|| line.wrapped.text.len());
+                let pos = line
+                    .wrapped
+                    .position_for_index(display, px(line.lh))?;
+                return Some((
+                    layout.content_x + f32::from(pos.x),
+                    layout.content_y + line.y + f32::from(pos.y) + scroll_y,
+                    line.lh,
+                ));
+            }
+        }
+        None
+    }
+
+    /// Window point -> source offset via the layout cache.
+    fn offset_for_point(&self, leaf_id: u64, x: f32, y: f32) -> Option<usize> {
+        let layouts = self.editor_layouts.borrow();
+        let layout = layouts.get(&leaf_id)?;
+        let scroll_y = self
+            .editor_scrolls
+            .get(&leaf_id)
+            .map(|h| f32::from(h.offset().y))
+            .unwrap_or(0.);
+        let local_y = y - layout.content_y - scroll_y;
+        let local_x = x - layout.content_x;
+        let mut chosen = layout.lines.last()?;
+        for line in &layout.lines {
+            let h = line.rows as f32 * line.lh;
+            if local_y < line.y + h {
+                chosen = line;
+                break;
+            }
+        }
+        let within_y = (local_y - chosen.y).max(0.);
+        let idx = match chosen.wrapped.closest_index_for_position(
+            point(px(local_x.max(0.)), px(within_y)),
+            px(chosen.lh),
+        ) {
+            Ok(i) | Err(i) => i,
+        };
+        let rel = chosen
+            .map
+            .get(idx.min(chosen.map.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(0);
+        Some(chosen.src_start + rel)
+    }
+
+    /// Visual-row caret movement (up/down/page) using shaped layouts.
+    fn move_visual(&mut self, rows: i32, extend: bool) {
+        let leaf = self.focused_leaf;
+        let Some((ed, _)) = self.focused_editor() else { return };
+        let head = ed.head;
+        let Some((cx, cy, lh)) = self.caret_point(leaf, head) else {
+            return;
+        };
+        let goal = self.goal_x.unwrap_or(cx);
+        self.goal_x = Some(goal);
+        let target_y = cy + rows as f32 * lh + lh / 2.;
+        if let Some(offset) = self.offset_for_point(leaf, goal, target_y) {
+            if let Some((ed, _)) = self.focused_editor() {
+                ed.set_caret(offset, extend);
+            }
         }
     }
 
@@ -810,27 +1079,159 @@ impl AppView {
             cx.notify();
             return;
         }
-        if self.edit_mode {
-            if secondary && ks.key == "s" {
-                self.save_edit();
-            } else if ks.key == "escape" {
-                self.edit_mode = false;
-            } else if ks.key == "backspace" {
-                self.edit_buffer.pop();
-                self.edit_dirty = true;
-            } else if ks.key == "enter" {
-                self.edit_buffer.push('\n');
-                self.edit_dirty = true;
-            } else if ks.key == "tab" {
-                self.edit_buffer.push_str("  ");
-                self.edit_dirty = true;
-            } else if let Some(ch) = &ks.key_char {
-                if !secondary {
-                    self.edit_buffer.push_str(ch);
-                    self.edit_dirty = true;
-                }
+        // Editor keyboard handling. Text insertion itself arrives via
+        // EntityInputHandler (platform IME / key_char), never here, so
+        // composition cannot double-insert.
+        if self.mode_of(self.focused_leaf) != EditorMode::Reading && !self.graph_open() {
+            let composing = self
+                .active_rel()
+                .and_then(|rel| self.editors.get(&(self.focused_leaf, rel)))
+                .map(|e| e.is_composing())
+                .unwrap_or(false);
+            if composing {
+                // IME owns the keyboard while composing.
+                return;
             }
-            cx.notify();
+            let shift = ks.modifiers.shift;
+            let alt = ks.modifiers.alt;
+            let mut edited = false;
+            let mut moved = false;
+            match ks.key.as_str() {
+                "escape" => {
+                    self.set_mode(self.focused_leaf, EditorMode::Reading);
+                }
+                "s" if secondary => {
+                    self.save_all_dirty();
+                    self.status_msg = "已保存".into();
+                }
+                "z" if secondary && shift => {
+                    if let Some((ed, _)) = self.focused_editor() { ed.redo(); }
+                    edited = true;
+                }
+                "z" if secondary => {
+                    if let Some((ed, _)) = self.focused_editor() { ed.undo(); }
+                    edited = true;
+                }
+                "y" if secondary => {
+                    if let Some((ed, _)) = self.focused_editor() { ed.redo(); }
+                    edited = true;
+                }
+                "a" if secondary => {
+                    if let Some((ed, _)) = self.focused_editor() { ed.select_all(); }
+                    moved = true;
+                }
+                "b" if secondary => {
+                    if let Some((ed, _)) = self.focused_editor() { ed.wrap_selection("**"); }
+                    edited = true;
+                }
+                "i" if secondary => {
+                    if let Some((ed, _)) = self.focused_editor() { ed.wrap_selection("*"); }
+                    edited = true;
+                }
+                "c" if secondary => {
+                    if let Some((ed, _)) = self.focused_editor() {
+                        let text = ed.selected_text().to_string();
+                        if !text.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        }
+                    }
+                }
+                "x" if secondary => {
+                    if let Some((ed, _)) = self.focused_editor() {
+                        let text = ed.selected_text().to_string();
+                        if !text.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            ed.insert_text("");
+                            edited = true;
+                        }
+                    }
+                }
+                "v" if secondary => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                        if let Some((ed, _)) = self.focused_editor() {
+                            ed.insert_text(&text);
+                        }
+                        edited = true;
+                    }
+                }
+                "left" if secondary || alt => {
+                    if let Some((ed, _)) = self.focused_editor() { ed.move_word_left(shift); }
+                    moved = true;
+                }
+                "right" if secondary || alt => {
+                    if let Some((ed, _)) = self.focused_editor() { ed.move_word_right(shift); }
+                    moved = true;
+                }
+                "left" => {
+                    if let Some((ed, _)) = self.focused_editor() { ed.move_left(shift); }
+                    moved = true;
+                }
+                "right" => {
+                    if let Some((ed, _)) = self.focused_editor() { ed.move_right(shift); }
+                    moved = true;
+                }
+                "up" if secondary => {
+                    if let Some((ed, _)) = self.focused_editor() { ed.move_doc_start(shift); }
+                    moved = true;
+                }
+                "down" if secondary => {
+                    if let Some((ed, _)) = self.focused_editor() { ed.move_doc_end(shift); }
+                    moved = true;
+                }
+                "up" => { self.move_visual(-1, shift); moved = true; }
+                "down" => { self.move_visual(1, shift); moved = true; }
+                "pageup" => { self.move_visual(-20, shift); moved = true; }
+                "pagedown" => { self.move_visual(20, shift); moved = true; }
+                "home" => {
+                    if let Some((ed, _)) = self.focused_editor() { ed.move_line_start(shift); }
+                    moved = true;
+                }
+                "end" => {
+                    if let Some((ed, _)) = self.focused_editor() { ed.move_line_end(shift); }
+                    moved = true;
+                }
+                "backspace" if secondary || alt => {
+                    if let Some((ed, _)) = self.focused_editor() {
+                        let head = ed.head;
+                        let target = editor::word_left(&ed.text.clone(), head);
+                        ed.anchor = target;
+                        ed.insert_text("");
+                    }
+                    edited = true;
+                }
+                "backspace" => {
+                    if let Some((ed, _)) = self.focused_editor() { ed.backspace(); }
+                    edited = true;
+                }
+                "delete" => {
+                    if let Some((ed, _)) = self.focused_editor() { ed.delete_forward(); }
+                    edited = true;
+                }
+                "enter" => {
+                    if let Some((ed, _)) = self.focused_editor() { ed.insert_newline(); }
+                    edited = true;
+                }
+                "tab" if shift => {
+                    if let Some((ed, _)) = self.focused_editor() { ed.outdent(); }
+                    edited = true;
+                }
+                "tab" => {
+                    if let Some((ed, _)) = self.focused_editor() { ed.indent(); }
+                    edited = true;
+                }
+                _ => {}
+            }
+            if !matches!(ks.key.as_str(), "up" | "down" | "pageup" | "pagedown") {
+                self.goal_x = None;
+            }
+            if edited {
+                self.after_edit(cx);
+            } else {
+                if moved {
+                    self.blink_on = true;
+                }
+                cx.notify();
+            }
             return;
         }
         if self.left_view == LeftView::Search && self.left_visible {
@@ -896,7 +1297,7 @@ fn sort_tree(nodes: &[TreeNode], by_mtime: bool, root: &std::path::Path) -> Vec<
 fn icon_button(t: &Theme, id: impl Into<SharedString>, name: &'static str, active: bool) -> Stateful<Div> {
     div()
         .id(id.into())
-        .size(px(32.))
+        .size(px(28.))
         .flex()
         .items_center()
         .justify_center()
@@ -1362,7 +1763,7 @@ impl AppView {
             .gap(px(2.))
             .pl(px(6.))
             .pr(px(4.))
-            .h(px(40.))
+            .h(px(32.))
             .flex_none()
             .overflow_hidden();
 
@@ -1378,28 +1779,23 @@ impl AppView {
                 .flex()
                 .items_center()
                 .gap(px(5.))
-                .flex_1()
-                .min_w(px(72.))
-                .max_w(px(232.))
+                .w(px(120.))
+                .flex_none()
                 .pl(px(9.))
                 .pr(px(4.))
                 .cursor_pointer();
             if is_active {
-                // 36px tall starting 5px from the top: the extra 1px
-                // covers the header border so tab and editor connect.
+                // Flat connected tab (measured stock Obsidian): editor
+                // background, no outline, bottom merges into the editor.
                 tab = tab
-                    .h(px(36.))
+                    .h(px(28.))
                     .mb(px(-1.))
-                    .rounded_t(px(8.))
-                    .bg(c(t.bg_primary))
-                    .border_t_1()
-                    .border_l_1()
-                    .border_r_1()
-                    .border_color(c(t.border));
+                    .rounded_t(px(6.))
+                    .bg(c(t.bg_primary));
             } else {
                 tab = tab
-                    .h(px(31.))
-                    .mb(px(4.))
+                    .h(px(26.))
+                    .mb(px(3.))
                     .rounded(px(6.))
                     .hover(|s| s.bg(c(t.bg_hover)));
             }
@@ -1413,7 +1809,7 @@ impl AppView {
                     .flex_1()
                     .min_w(px(0.))
                     .truncate()
-                    .text_size(px(self.settings.ui_font_size))
+                    .text_size(px(12.))
                     .text_color(c(if is_active && focused {
                         t.text
                     } else if is_active {
@@ -1449,7 +1845,6 @@ impl AppView {
                         l.active = i;
                         l.graph = false;
                     }
-                    this.edit_mode = false;
                     this.tab_menu = None;
                     this.persist_workspace();
                     cx.notify();
@@ -1473,9 +1868,9 @@ impl AppView {
         bar.child(
             div()
                 .id(SharedString::from(format!("tab-new-{leaf_id}")))
-                .size(px(28.))
+                .size(px(24.))
                 .flex_none()
-                .mb(px(5.))
+                .mb(px(4.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1492,9 +1887,9 @@ impl AppView {
         .child(
             div()
                 .id(SharedString::from(format!("tab-list-{leaf_id}")))
-                .size(px(28.))
+                .size(px(24.))
                 .flex_none()
-                .mb(px(5.))
+                .mb(px(4.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1524,7 +1919,7 @@ impl AppView {
     fn render_view_header(&self, leaf: &Leaf, cx: &mut Context<Self>) -> Div {
         let t = self.theme();
         let leaf_id = leaf.id;
-        let focused = leaf_id == self.focused_leaf;
+        let _focused = leaf_id == self.focused_leaf;
         let crumb = if leaf.graph {
             "图谱".to_string()
         } else if let Some(rel) = leaf.active_tab() {
@@ -1574,8 +1969,12 @@ impl AppView {
                 icon_button(
                     &t,
                     format!("view-mode-{leaf_id}"),
-                    if focused && self.edit_mode { "pen" } else { "book-open" },
-                    focused && self.edit_mode,
+                    match self.mode_of(leaf_id) {
+                        EditorMode::Reading => "book-open",
+                        EditorMode::LivePreview => "pen",
+                        EditorMode::Source => "type",
+                    },
+                    self.mode_of(leaf_id) != EditorMode::Reading,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.set_focus(leaf_id);
@@ -1844,34 +2243,404 @@ impl AppView {
         }
     }
 
-    /// Render one leaf (tab group + content). `rect` is its window-space
-    /// rectangle, used to position split-divider drags precisely.
-    fn render_leaf(&self, leaf: &Leaf, top: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+
+    /// The text editor surface (Live Preview / source). Lines are shaped
+    /// with GPUI's text system (soft wrap at readable width); shaped
+    /// lines are cached by content hash so typing only reshapes the
+    /// edited line. The layout cache feeds mouse hit-testing and IME
+    /// candidate-window bounds.
+    fn render_editor(
+        &mut self,
+        leaf: &Leaf,
+        rect: (f32, f32, f32, f32),
+        top: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme();
         let leaf_id = leaf.id;
         let focused = leaf_id == self.focused_leaf;
+        let mode = self.mode_of(leaf_id);
+        let rel = leaf.active_tab().unwrap_or_default().to_string();
+        self.ensure_editor(leaf_id, &rel);
+        let (text, anchor, head, marked) = {
+            let ed = &self.editors[&(leaf_id, rel.clone())];
+            (ed.text.clone(), ed.anchor, ed.head, ed.marked.clone())
+        };
+        let sel = anchor.min(head)..anchor.max(head);
+        let fs = if mode == EditorMode::Source {
+            (self.settings.editor_font_size - 1.).max(12.)
+        } else {
+            self.settings.editor_font_size
+        };
+        let font_family = if mode == EditorMode::Source { FONT_MONO } else { FONT };
+        let inner_w = if self.settings.readable_line_length {
+            self.settings.line_width.min((rect.2 - 48.).max(200.))
+        } else {
+            (rect.2 - 48.).max(200.)
+        };
+        let content_x = rect.0 + (rect.2 - inner_w) / 2.;
+        let content_y = rect.1 + if top { 0. } else { 32. } + 40. + 16.;
+
+        let caret_line = text[..head.min(text.len())].matches('\n').count();
+        let mut line_els: Vec<Div> = Vec::new();
+        let mut infos: Vec<LineLayoutInfo> = Vec::new();
+        let mut y = 0f32;
+        let mut src_start = 0usize;
+        for (idx, line) in text.split('\n').enumerate() {
+            let src_end = src_start + line.len();
+            let hide = mode == EditorMode::LivePreview && idx != caret_line;
+            let display = display_line(line, hide);
+            // Selection / marked ranges in display coordinates.
+            let to_display = |src: usize| -> usize {
+                let rel_off = src.saturating_sub(src_start).min(line.len());
+                display.source_to_display(rel_off)
+            };
+            let sel_disp = if sel.start < src_end + 1 && sel.end > src_start {
+                Some(to_display(sel.start.max(src_start))..to_display(sel.end.min(src_end)))
+            } else {
+                None
+            };
+            let marked_disp = marked.as_ref().and_then(|m| {
+                if m.start < src_end + 1 && m.end > src_start {
+                    Some(to_display(m.start.max(src_start))..to_display(m.end.min(src_end)))
+                } else {
+                    None
+                }
+            });
+
+            // Live Preview headings render larger (Obsidian behaviour).
+            let heading_level = display.spans.iter().find_map(|(_, k)| match k {
+                SpanKind::Heading(l) => Some(*l),
+                _ => None,
+            });
+            let fs_line = if mode == EditorMode::LivePreview {
+                match heading_level {
+                    Some(1) => fs * 1.75,
+                    Some(2) => fs * 1.45,
+                    Some(3) => fs * 1.25,
+                    Some(_) => fs * 1.1,
+                    None => fs,
+                }
+            } else {
+                fs
+            };
+            let lh_line = fs_line * 1.45;
+            // Highlights for StyledText + runs for shaping (same spans).
+            let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+            let mut runs: Vec<TextRun> = Vec::new();
+            let span_style = |kind: SpanKind| -> (Hsla, bool, bool) {
+                match kind {
+                    SpanKind::Heading(_) => (c(t.text), true, false),
+                    SpanKind::Bold => (c(t.text), true, false),
+                    SpanKind::Italic => (c(t.text), false, true),
+                    SpanKind::Code => (c(t.inline_code_fg), false, false),
+                    SpanKind::Link | SpanKind::Tag => (c(t.accent), false, false),
+                    SpanKind::Quote => (c(t.text_muted), false, false),
+                    SpanKind::Marker => (c(t.text_faint), false, false),
+                    SpanKind::Highlight => (c(t.text), false, false),
+                    SpanKind::Strike => (c(t.text_muted), false, false),
+                    SpanKind::Text => (c(t.text), false, false),
+                }
+            };
+            if display.text.is_empty() {
+                runs.push(TextRun {
+                    len: 1,
+                    font: gpui::font(font_family),
+                    color: c(t.text),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            for (range, kind) in &display.spans {
+                let (color, bold, italic) = span_style(*kind);
+                let mut style = HighlightStyle::default();
+                style.color = Some(color);
+                if bold {
+                    style.font_weight = Some(FontWeight::BOLD);
+                }
+                if italic {
+                    style.font_style = Some(FontStyle::Italic);
+                }
+                if *kind == SpanKind::Code {
+                    style.background_color = Some(c(t.inline_code_bg));
+                }
+                if *kind == SpanKind::Highlight {
+                    style.background_color = Some(rgb(0x8a6d00).opacity(0.45).into());
+                }
+                if *kind == SpanKind::Strike {
+                    style.strikethrough = Some(gpui::StrikethroughStyle {
+                        thickness: px(1.),
+                        color: Some(color),
+                    });
+                }
+                highlights.push((range.clone(), style));
+                let mut font: Font = gpui::font(font_family);
+                if bold {
+                    font = font.bold();
+                }
+                if italic {
+                    font = font.italic();
+                }
+                runs.push(TextRun {
+                    len: range.len(),
+                    font,
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            // Merge selection background / marked underline into the
+            // span highlights by segmenting at every boundary (GPUI
+            // highlights must not overlap).
+            {
+                let mut bounds: Vec<usize> = vec![0, display.text.len()];
+                for (range, _) in &display.spans {
+                    bounds.push(range.start);
+                    bounds.push(range.end);
+                }
+                if let Some(sd) = &sel_disp {
+                    bounds.push(sd.start);
+                    bounds.push(sd.end);
+                }
+                if let Some(md) = &marked_disp {
+                    bounds.push(md.start);
+                    bounds.push(md.end);
+                }
+                bounds.sort_unstable();
+                bounds.dedup();
+                let base_highlights = std::mem::take(&mut highlights);
+                for w in bounds.windows(2) {
+                    let (a, b) = (w[0], w[1]);
+                    if a >= b || b > display.text.len() {
+                        continue;
+                    }
+                    let mut style = base_highlights
+                        .iter()
+                        .find(|(r, _)| r.start <= a && a < r.end)
+                        .map(|(_, st)| *st)
+                        .unwrap_or_default();
+                    let mut styled = style.color.is_some()
+                        || style.font_weight.is_some()
+                        || style.background_color.is_some();
+                    if let Some(sd) = &sel_disp {
+                        if a >= sd.start && b <= sd.end && sd.start < sd.end {
+                            style.background_color =
+                                Some(rgb(t.accent_deep).opacity(0.45).into());
+                            styled = true;
+                        }
+                    }
+                    if let Some(md) = &marked_disp {
+                        if a >= md.start && b <= md.end && md.start < md.end {
+                            style.underline = Some(UnderlineStyle {
+                                color: Some(c(t.accent)),
+                                thickness: px(1.5),
+                                wavy: false,
+                            });
+                            styled = true;
+                        }
+                    }
+                    if styled {
+                        highlights.push((a..b, style));
+                    }
+                }
+            }
+
+            // Shape (cached by content + width + font size).
+            let shape_text = if display.text.is_empty() {
+                " ".to_string()
+            } else {
+                display.text.clone()
+            };
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hasher::write(&mut hasher, shape_text.as_bytes());
+            std::hash::Hasher::write_u32(&mut hasher, inner_w as u32);
+            std::hash::Hasher::write_u32(&mut hasher, (fs_line * 10.) as u32);
+            std::hash::Hasher::write_u8(&mut hasher, hide as u8);
+            let key = std::hash::Hasher::finish(&hasher);
+            let wrapped = {
+                let mut cache = self.editor_shape_cache.borrow_mut();
+                if cache.len() > 4000 {
+                    cache.clear();
+                }
+                cache
+                    .entry(key)
+                    .or_insert_with(|| {
+                        let lines = window
+                            .text_system()
+                            .shape_text(
+                                shape_text.into(),
+                                px(fs_line),
+                                &runs,
+                                Some(px(inner_w)),
+                                None,
+                            )
+                            .unwrap_or_default();
+                        Arc::new(lines.into_iter().next().unwrap_or_default())
+                    })
+                    .clone()
+            };
+            let rows = wrapped.wrap_boundaries.len() + 1;
+
+            let mut line_el = div()
+                .relative()
+                .w(px(inner_w))
+                .h(px(rows as f32 * lh_line))
+                .text_size(px(fs_line))
+                .line_height(px(lh_line))
+                .font_family(font_family)
+                .text_color(c(t.text));
+            if idx == caret_line && focused {
+                line_el = line_el.bg(rgb(t.bg_hover).opacity(0.45));
+            }
+            if !display.text.is_empty() {
+                line_el = line_el.child(
+                    StyledText::new(display.text.clone()).with_highlights(highlights),
+                );
+            }
+            // Caret
+            if focused && self.blink_on && head >= src_start && head <= src_end {
+                let disp = to_display(head);
+                if let Some(pos) = wrapped.position_for_index(disp, px(lh_line)) {
+                    line_el = line_el.child(
+                        div()
+                            .absolute()
+                            .left(px(f32::from(pos.x)))
+                            .top(px(f32::from(pos.y) + 2.))
+                            .w(px(2.))
+                            .h(px(lh_line - 4.))
+                            .rounded(px(1.))
+                            .bg(c(t.accent)),
+                    );
+                }
+            }
+            line_els.push(line_el);
+            infos.push(LineLayoutInfo {
+                src_start,
+                src_end,
+                map: display.map.clone(),
+                wrapped,
+                y,
+                rows,
+                lh: lh_line,
+            });
+            y += rows as f32 * lh_line;
+            src_start = src_end + 1;
+        }
+        self.editor_layouts.borrow_mut().insert(
+            leaf_id,
+            EditorLayout {
+                content_x,
+                content_y,
+                lines: infos,
+            },
+        );
+
+        // Keep the caret in view.
+        let handle = self
+            .editor_scrolls
+            .entry(leaf_id)
+            .or_insert_with(ScrollHandle::new)
+            .clone();
+        if focused {
+            if let Some((_, cy, lh)) = self.caret_point(leaf_id, head) {
+                let view_top = content_y;
+                let view_bottom = rect.1 + rect.3 - 8.;
+                let offset_y = f32::from(handle.offset().y);
+                if cy < view_top {
+                    handle.set_offset(point(px(0.), px(offset_y + (view_top - cy))));
+                } else if cy + lh > view_bottom {
+                    handle.set_offset(point(px(0.), px(offset_y - (cy + lh - view_bottom))));
+                }
+            }
+        }
+
+        let entity = cx.entity();
+        let focus = self.focus.clone();
+        div()
+            .id(SharedString::from(format!("editor-{leaf_id}")))
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .track_scroll(&handle)
+            .cursor(CursorStyle::IBeam)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.set_focus(leaf_id);
+                    let x = f32::from(event.position.x);
+                    let y = f32::from(event.position.y);
+                    if let Some(offset) = this.offset_for_point(leaf_id, x, y) {
+                        let rel = this.active_rel().unwrap_or_default();
+                        this.ensure_editor(leaf_id, &rel);
+                        if let Some(ed) = this.editors.get_mut(&(leaf_id, rel)) {
+                            match event.click_count {
+                                2 => ed.select_word_at(offset),
+                                3 => ed.select_line_at(offset),
+                                _ => ed.set_caret(offset, event.modifiers.shift),
+                            }
+                        }
+                        this.editor_drag = Some(leaf_id);
+                        this.blink_on = true;
+                        this.goal_x = None;
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if this.editor_drag == Some(leaf_id) && event.pressed_button == Some(MouseButton::Left) {
+                    let x = f32::from(event.position.x);
+                    let y = f32::from(event.position.y);
+                    if let Some(offset) = this.offset_for_point(leaf_id, x, y) {
+                        let rel = this.active_rel().unwrap_or_default();
+                        if let Some(ed) = this.editors.get_mut(&(leaf_id, rel)) {
+                            ed.set_caret(offset, true);
+                        }
+                        cx.notify();
+                    }
+                }
+            }))
+            .child(
+                div()
+                    .w(px(inner_w))
+                    .mx_auto()
+                    .py(px(16.))
+                    .flex()
+                    .flex_col()
+                    .children(line_els),
+            )
+            .when(focused, |d| {
+                d.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, cx| {
+                            window.handle_input(
+                                &focus,
+                                ElementInputHandler::new(bounds, entity),
+                                cx,
+                            );
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Render one leaf (tab group + content). `rect` is its window-space
+    /// rectangle, used to position split-divider drags precisely.
+    fn render_leaf(&mut self, leaf: &Leaf, rect: (f32, f32, f32, f32), top: bool, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let leaf_id = leaf.id;
+        let _focused = leaf_id == self.focused_leaf;
+        let mode = self.mode_of(leaf_id);
         let content = if leaf.graph {
             self.render_graph(cx).into_any_element()
-        } else if focused && self.edit_mode {
-            div()
-                .id(SharedString::from(format!("editor-source-{leaf_id}")))
-                .flex_1()
-                .min_h(px(0.))
-                .overflow_y_scroll()
-                .child(
-                    div()
-                        .w_full()
-                        .when(self.settings.readable_line_length, |d| {
-                            d.max_w(px(self.settings.line_width + 48.)).mx_auto()
-                        })
-                        .px(px(24.))
-                        .py(px(16.))
-                        .font_family(FONT_MONO)
-                        .text_size(px(14.))
-                        .line_height(px(23.))
-                        .text_color(c(self.theme().text))
-                        .child(format!("{} ▌", self.edit_buffer)),
-                )
-                .into_any_element()
+        } else if mode != EditorMode::Reading && leaf.active_tab().is_some() {
+            self.render_editor(leaf, rect, top, window, cx)
         } else if let Some(note) = leaf
             .active_tab()
             .and_then(|rel| self.vault.notes.get(rel))
@@ -1930,9 +2699,9 @@ impl AppView {
     }
 
     /// Recursive workspace tree. `rect` = (x, y, w, h) in window space.
-    fn render_node(&self, node: &Node, rect: (f32, f32, f32, f32), top: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_node(&mut self, node: &Node, rect: (f32, f32, f32, f32), top: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match node {
-            Node::Leaf(leaf) => self.render_leaf(leaf, top, cx).into_any_element(),
+            Node::Leaf(leaf) => self.render_leaf(leaf, rect, top, window, cx).into_any_element(),
             Node::Split {
                 id,
                 dir,
@@ -1997,7 +2766,7 @@ impl AppView {
                                     .w(px(aw))
                                     .h_full()
                                     .flex_none()
-                                    .child(self.render_node(a, (x, y, aw, h), top, cx)),
+                                    .child(self.render_node(a, (x, y, aw, h), top, window, cx)),
                             )
                             .child(divider)
                             .child(
@@ -2005,7 +2774,7 @@ impl AppView {
                                     .w(px(bw))
                                     .h_full()
                                     .flex_none()
-                                    .child(self.render_node(b, (x + aw + 5., y, bw, h), top, cx)),
+                                    .child(self.render_node(b, (x + aw + 5., y, bw, h), top, window, cx)),
                             )
                             .into_any_element()
                     }
@@ -2021,7 +2790,7 @@ impl AppView {
                                     .h(px(ah))
                                     .w_full()
                                     .flex_none()
-                                    .child(self.render_node(a, (x, y, w, ah), top, cx)),
+                                    .child(self.render_node(a, (x, y, w, ah), top, window, cx)),
                             )
                             .child(divider)
                             .child(
@@ -2029,7 +2798,7 @@ impl AppView {
                                     .h(px(bh))
                                     .w_full()
                                     .flex_none()
-                                    .child(self.render_node(b, (x, y + ah + 5., w, bh), false, cx)),
+                                    .child(self.render_node(b, (x, y + ah + 5., w, bh), false, window, cx)),
                             )
                             .into_any_element()
                     }
@@ -2348,8 +3117,9 @@ impl AppView {
     /// closed = at the window edge, so they are always reachable.
     fn render_topbar(&self, win_w: f32, cx: &mut Context<Self>) -> Div {
         let t = self.theme();
-        // macOS reserves ~72px for the native traffic lights (drawn by
-        // the OS, never faked); other platforms use a small inset.
+        // macOS: transparent titlebar, traffic lights sit inside our
+        // 32px topbar at x=12 (group ~52px wide) -> reserve 72px.
+        // Other platforms keep native decorations, no reserve.
         let traffic_pad = if cfg!(target_os = "macos") { 72. } else { 0. };
         let ribbon_w = if self.settings.show_ribbon { 44. } else { 0. };
 
@@ -2464,12 +3234,23 @@ impl AppView {
         );
 
         div()
-            .h(px(40.))
+            .h(px(32.))
             .flex_none()
             .flex()
             .bg(c(t.header_bg))
             .border_b_1()
             .border_color(c(t.border))
+            // Blank topbar area drags the window; buttons/tabs above it
+            // keep their clicks. Double-click zooms (macOS behaviour).
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, event: &MouseDownEvent, window, _| {
+                    if event.click_count == 2 {
+                        window.titlebar_double_click();
+                    }
+                }),
+            )
             .child(left_seg)
             .child(center)
             .child(right_seg)
@@ -2547,7 +3328,6 @@ impl AppView {
                             l.active = i;
                             l.graph = false;
                         }
-                        this.edit_mode = false;
                         this.tab_menu = None;
                         this.persist_workspace();
                         cx.notify();
@@ -2555,6 +3335,25 @@ impl AppView {
                 );
             }
         } else {
+            for (label, mode) in [
+                ("阅读模式", EditorMode::Reading),
+                ("实时预览", EditorMode::LivePreview),
+                ("源码模式", EditorMode::Source),
+            ] {
+                menu = menu.child(
+                    item(
+                        format!("more-{leaf_id}-mode-{label}"),
+                        label.to_string(),
+                        self.mode_of(leaf_id) == mode,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.more_menu = None;
+                        this.set_focus(leaf_id);
+                        this.set_mode(leaf_id, mode);
+                        cx.notify();
+                    })),
+                );
+            }
             let actions: [(&str, CommandAction); 4] = [
                 ("向右分屏", CommandAction::SplitRight),
                 ("向下分屏", CommandAction::SplitDown),
@@ -2605,8 +3404,13 @@ impl AppView {
 
     fn render_status_bar(&self) -> Div {
         let words = self
-            .active_note()
-            .map(|n| vault::word_count(&n.content))
+            .active_rel()
+            .and_then(|rel| {
+                self.editors
+                    .get(&(self.focused_leaf, rel.clone()))
+                    .map(|e| vault::word_count(&e.text))
+                    .or_else(|| self.vault.notes.get(&rel).map(|n| vault::word_count(&n.content)))
+            })
             .unwrap_or(0);
         let mut bar = div()
             .flex()
@@ -2636,14 +3440,19 @@ impl AppView {
             );
         }
         bar.child(div().child(format!("{words} 字"))).child(
-            div().child(if self.edit_mode {
-                if self.edit_dirty {
-                    "编辑中 · 未保存 (Ctrl+S)"
-                } else {
-                    "编辑中"
+            div().child({
+                let dirty = self
+                    .active_rel()
+                    .and_then(|rel| self.editors.get(&(self.focused_leaf, rel)))
+                    .map(|e| e.dirty)
+                    .unwrap_or(false);
+                match self.mode_of(self.focused_leaf) {
+                    EditorMode::Reading => "阅读模式".to_string(),
+                    EditorMode::LivePreview if dirty => "实时预览 · 未保存".to_string(),
+                    EditorMode::LivePreview => "实时预览".to_string(),
+                    EditorMode::Source if dirty => "源码模式 · 未保存".to_string(),
+                    EditorMode::Source => "源码模式".to_string(),
                 }
-            } else {
-                "阅读模式"
             }),
         )
     }
@@ -3552,6 +4361,192 @@ fn section_title(t: &Theme, text: &str) -> Div {
         .child(text.to_string())
 }
 
+
+/// IME / text-input bridge for the focused leaf's editor. All platform
+/// ranges are UTF-16 code units; the editor core speaks UTF-8 bytes.
+impl EntityInputHandler for AppView {
+    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        !self.palette_open
+            && !self.settings_open
+            && !self.graph_open()
+            && self.mode_of(self.focused_leaf) != EditorMode::Reading
+    }
+
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let (ed, _) = self.focused_editor()?;
+        let text = ed.text_for_utf16_range(range.clone())?;
+        *adjusted_range = Some(range);
+        Some(text)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let (ed, _) = self.focused_editor()?;
+        let sel = ed.selection();
+        Some(UTF16Selection {
+            range: ed.byte_to_utf16(sel.start)..ed.byte_to_utf16(sel.end),
+            reversed: ed.anchor > ed.head,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let rel = self.active_rel()?;
+        let ed = self.editors.get(&(self.focused_leaf, rel))?;
+        ed.marked
+            .as_ref()
+            .map(|m| ed.byte_to_utf16(m.start)..ed.byte_to_utf16(m.end))
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((ed, _)) = self.focused_editor() {
+            ed.unmark();
+        }
+        self.after_edit(cx);
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.accepts_text_input(_window, cx) {
+            return;
+        }
+        // Convert UTF-16 range to bytes before borrowing mutably twice.
+        let byte_range = match (range, self.active_rel()) {
+            (Some(r), Some(rel)) => self
+                .editors
+                .get(&(self.focused_leaf, rel))
+                .map(|ed| ed.utf16_to_byte(r.start)..ed.utf16_to_byte(r.end)),
+            _ => None,
+        };
+        if let Some((ed, _)) = self.focused_editor() {
+            ed.commit_text(byte_range, text);
+        }
+        self.after_edit(cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.accepts_text_input(_window, cx) {
+            return;
+        }
+        let byte_range = match (range, self.active_rel()) {
+            (Some(r), Some(rel)) => self
+                .editors
+                .get(&(self.focused_leaf, rel))
+                .map(|ed| ed.utf16_to_byte(r.start)..ed.utf16_to_byte(r.end)),
+            _ => None,
+        };
+        // Selected range inside marked text is UTF-16 relative to it.
+        let selected = new_selected_range.map(|r| {
+            let conv = |u: usize| {
+                let mut units = 0usize;
+                for (i, ch) in new_text.char_indices() {
+                    if units >= u {
+                        return i;
+                    }
+                    units += ch.len_utf16();
+                }
+                new_text.len()
+            };
+            conv(r.start)..conv(r.end)
+        });
+        if let Some((ed, _)) = self.focused_editor() {
+            if new_text.is_empty() {
+                ed.cancel_marked();
+            } else {
+                ed.set_marked(byte_range, new_text, selected);
+            }
+        }
+        // Marked text renders underlined in place; after_edit skips
+        // autosave while composing.
+        self.after_edit(cx);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let rel = self.active_rel()?;
+        let ed = self.editors.get(&(self.focused_leaf, rel))?;
+        let start = ed.utf16_to_byte(range_utf16.start);
+        let end = ed.utf16_to_byte(range_utf16.end);
+        let (x1, y, lh) = self.caret_point(self.focused_leaf, start)?;
+        let (x2, _, _) = self.caret_point(self.focused_leaf, end).unwrap_or((x1, y, lh));
+        Some(Bounds {
+            origin: point(px(x1.min(x2)), px(y)),
+            size: size(px((x2 - x1).abs().max(2.)), px(lh)),
+        })
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: gpui::Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let offset = self.offset_for_point(
+            self.focused_leaf,
+            f32::from(point.x),
+            f32::from(point.y),
+        )?;
+        let rel = self.active_rel()?;
+        let ed = self.editors.get(&(self.focused_leaf, rel))?;
+        Some(ed.byte_to_utf16(offset))
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let byte_range = match self.active_rel() {
+            Some(rel) => self
+                .editors
+                .get(&(self.focused_leaf, rel))
+                .map(|ed| ed.utf16_to_byte(range_utf16.start)..ed.utf16_to_byte(range_utf16.end)),
+            None => None,
+        };
+        if let Some((range, (ed, _))) = byte_range.zip(self.focused_editor()) {
+            ed.anchor = range.start;
+            ed.head = range.end;
+        }
+        cx.notify();
+    }
+
+    fn text_length_utf16(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
+        let (ed, _) = self.focused_editor()?;
+        Some(ed.byte_to_utf16(ed.text.len()))
+    }
+}
+
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.focus.is_focused(window) {
@@ -3566,9 +4561,9 @@ impl Render for AppView {
         let status_h = if self.settings.show_status_bar { 26. } else { 0. };
         let center_rect = (
             ribbon_w + left_w,
-            40.,
+            32.,
             (win_w - ribbon_w - left_w - right_w).max(200.),
-            (win_h - status_h - 40.).max(200.),
+            (win_h - status_h - 32.).max(200.),
         );
         let layout = self.layout.clone();
         div()
@@ -3584,6 +4579,7 @@ impl Render for AppView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    this.editor_drag = None;
                     this.on_drag_end(cx);
                 }),
             )
@@ -3609,7 +4605,7 @@ impl Render for AppView {
                             .flex_1()
                             .min_w(px(0.))
                             .h_full()
-                            .child(self.render_node(&layout, center_rect, true, cx)),
+                            .child(self.render_node(&layout, center_rect, true, window, cx)),
                     )
                     .when(self.right_visible, |d| {
                         d.child(self.render_resize_handle(false, cx))
@@ -3651,9 +4647,21 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(gpui::TitlebarOptions {
-                    title: Some("obnote".into()),
-                    ..Default::default()
+                // macOS: transparent titlebar so the traffic lights sit
+                // inside our own 32px topbar (Obsidian-style, one row,
+                // no native title). Windows/Linux keep native
+                // decorations for now (no double title: title only).
+                titlebar: Some(if cfg!(target_os = "macos") {
+                    gpui::TitlebarOptions {
+                        title: None,
+                        appears_transparent: true,
+                        traffic_light_position: Some(point(px(12.), px(10.))),
+                    }
+                } else {
+                    gpui::TitlebarOptions {
+                        title: Some("obnote".into()),
+                        ..Default::default()
+                    }
                 }),
                 ..Default::default()
             },

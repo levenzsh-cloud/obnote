@@ -3,9 +3,10 @@
 纯 Rust + GPUI 的桌面笔记应用，界面框架与布局对齐 Obsidian（Ribbon / 双侧边栏 /
 标签页工作区 / 状态栏 / 命令面板），数据是普通 Markdown 文件，Vault 就是一个文件夹。
 
-当前为 **S1 切片**：分屏工作区、侧边栏拖拽改宽、Obsidian 式设置页（深/浅主题、
-强调色、插件开关，即时生效并持久化），以及与 Obsidian 对齐的统一顶栏（侧边栏
-切换按钮随状态迁移、激活 Tab 与编辑区连通、视图头面包屑与更多菜单）。
+当前为 **P0 切片**：真编辑器（光标/选区/撤销/剪贴板/列表续行）+ 中文 IME
+（EntityInputHandler 组字下划线）+ Live Preview 起步（非光标行隐藏标记），
+以及分屏工作区、侧边栏拖拽改宽、Obsidian 式设置页与统一顶栏（32px，
+macOS 透明标题栏红绿灯嵌顶栏）。
 
 ## 技术栈
 
@@ -33,11 +34,16 @@ cargo test             # 单元测试（Vault 扫描 / Markdown 解析 / 插件�
 
 快捷键：`Ctrl/Cmd+P` 命令面板，`Ctrl/Cmd+O` 快速切换，`Ctrl/Cmd+\` 切换左侧栏，
 `Ctrl/Cmd+,` 打开设置，`Ctrl/Cmd+Alt+\` 向右分屏，`Ctrl/Cmd+Alt+-` 向下分屏，
-`Ctrl/Cmd+Alt+W` 关闭当前分屏，编辑模式下 `Ctrl/Cmd+S` 保存，`Esc` 关闭浮层/退出编辑。
+`Ctrl/Cmd+Alt+W` 关闭当前分屏，`Esc` 关闭浮层/回阅读模式。
+编辑器：方向键/视觉行上下、Home/End、PageUp/Down、`Ctrl/Cmd+←/→` 按词跳、
+Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重做、
+`Ctrl/Cmd+B/I` 粗斜体包裹、`Ctrl/Cmd+C/X/V` 剪贴板、Tab/Shift+Tab 缩进、
+回车续列表/任务/引用；停打 800ms 自动保存（`Ctrl/Cmd+S` 立即保存）。
+视图头图标切换阅读/实时预览，「…」菜单可切源码模式。
 
 配置保存在 Vault 的 `.obnote/` 目录：`settings.json`（设置）与
 `workspace.json`（侧边栏宽度/可见性、分屏树与焦点），重启自动恢复。
-截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow|topbar-open-light|topbar-closed-light|topbar-open-dark|topbar-split`
+截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow|topbar-open-light|topbar-closed-light|topbar-open-dark|topbar-split|editor-source|editor-livepreview|editor-ime`
 以对应界面状态启动。
 
 ## 已实现
@@ -50,7 +56,13 @@ cargo test             # 单元测试（Vault 扫描 / Markdown 解析 / 插件�
 - 大纲、反向链接、标签计数均从 Vault 真实解析；字数真实统计
 - 命令面板浮层：键盘上下/回车/Esc、打字过滤、点击执行；快速切换笔记同理
 - 左右侧栏折叠/展开；图谱视图占位渲染（节点按链接数定大小，点击打开）
-- 简易编辑模式：源码编辑（文末追加式输入、退格、回车、Ctrl+S 保存回文件）
+- **真编辑器**（`src/editor.rs` 内核 + GPUI 渲染）：光标闪烁/选区高亮/当前行
+  弱高亮、软换行、点击/拖拽/双击选词/三击选行、撤销合并、剪贴板、列表续行、
+  自动保存防抖（组字期间不落盘）；每 Leaf 独立光标/滚动，同笔记多 Leaf 文本同步
+- **Live Preview 起步**：非光标行隐藏 `##`/`**`/`[[ ]]` 等标记并按阅读样式
+  渲染（标题放大、任务框、引用线），光标行显示原文；源码模式等宽字体语法着色
+- **中文 IME**：实现 GPUI `EntityInputHandler`（UTF-16 区间换算、marked text
+  下划线、候选窗 bounds、组字期快捷键挂起、确认入撤销栈一步）
 - 插件贡献点：Rust trait 注册表，核心命令与示例插件「灵感卡片」通过同一注册表
   贡献 Ribbon 图标 + 命令 + 状态栏项，UI 上真实可见可点
 - 示例 Vault：`sample-vault/` 8 篇中文笔记（双链/标签/frontmatter/callout/代码块/表格）
@@ -59,14 +71,16 @@ cargo test             # 单元测试（Vault 扫描 / Markdown 解析 / 插件�
   右栏大纲/反链跟随焦点笔记；布局序列化持久化
 - **侧边栏拖拽改宽**：左右边缘手柄 hover/拖拽 accent 高亮、左右拖拽光标、
   180–480px 钳制、双击恢复默认宽，宽度持久化
-- **统一顶栏**：全宽 40px header，左/右视图切换图标与侧边栏切换按钮（panel
+- **统一顶栏**：全宽 32px header（对齐 Obsidian 实测，Tab 120px/12px 扁平连通），左/右视图切换图标与侧边栏切换按钮（panel
   图标，打开时在侧边栏内侧、关闭时贴窗口边缘）与中央 Tab 同行；Ribbon 从顶栏
   下方开始。激活 Tab 编辑区底色、顶部圆角、底部与编辑区连通，非激活 Tab
   hover pill、标题截断、关闭钮 hover 显；Tab 后「+」新建、右端 chevron 下拉
   列全部 Tab。编辑区第二行视图头：后退/前进（暂禁用）、面包屑、阅读/编辑
-  切换、「…」菜单（分屏/关闭 Tab/设置）。左栏工具行：新建笔记/文件夹、
-  名称↔修改时间排序、全部折叠/展开。macOS 顶栏左侧预留 72px 给原生红绿灯
-  （不画假窗口按钮）
+  切换、「…」菜单（阅读/实时预览/源码模式、分屏/关闭 Tab/设置）。左栏工具行：
+  新建笔记/文件夹、名称↔修改时间排序、全部折叠/展开。macOS 透明标题栏
+  （appears_transparent、无标题文字、红绿灯定位顶栏行内，左侧预留 72px）；
+  顶栏空白区可拖拽移窗、双击缩放。Windows/Linux 保留原生装饰（无双标题），
+  自绘窗口按钮后置
 - **设置页**：Obsidian 式弹窗（左导航分组 + 右内容滚动），编辑器（正文字号/
   可读行宽/行宽/默认模式/属性区）、外观（深/浅主题、强调色、界面字号、
   Ribbon/状态栏开关）、文件与链接（新建位置/附件文件夹/链接格式）、
@@ -75,9 +89,14 @@ cargo test             # 单元测试（Vault 扫描 / Markdown 解析 / 插件�
 
 ## 未实现 / 已知限制
 
-- **编辑器**：没有 Live Preview（所见即所得）；编辑模式只是源码追加输入，
-  无光标定位/选区/撤销。中文 IME 未验证（GPUI 平台层支持 IME，但本应用未接
-  EntityInputHandler，S1 专项做）。
+- **编辑器**：Live Preview 仅行内标记隐藏起步——表格/Callout/代码块/图片
+  嵌入的 widget 渲染、属性区编辑、查找替换未做；多光标未做。
+- **IME / macOS 待实测**（开发机为 Linux 无真实输入法与 mac 环境）：组字状态机
+  已用单元测试覆盖（mark→更新→commit/cancel、UTF-16 换算），但候选窗实际
+  定位、拼音/五笔选词上屏、组字期方向键选词需在本机验证——macOS：系统拼音
+  在实时预览打「你好世界」看组字下划线与候选窗贴光标；Windows：微软拼音同上；
+  Linux：fcitx5/ibus 同上。macOS 另需验证：红绿灯与顶栏 32px 对齐、侧栏关闭时
+  左切换钮在红绿灯之后、顶栏拖拽/双击缩放、按钮点击不被拖拽区吞。
 - **插件真沙箱**：插件目前是编译期 Rust trait，无 WASM/JS 运行时、无权限审批、
   无市场。注册表形状即未来 WASM 宿主的契约。
 - Tab 拖拽排序/跨分屏拖拽、右键菜单、主题包/Snippets、快捷键改键：未做。
