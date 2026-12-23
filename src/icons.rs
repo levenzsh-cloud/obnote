@@ -52,6 +52,7 @@ pub fn icon(name: &str, size: f32, color: Hsla) -> impl IntoElement {
         }
         "x" => r#"<path d="M18 6 6 18M6 6l12 12"/>"#,
         "chevron-down" => r#"<path d="m6 9 6 6 6-6"/>"#,
+        "chevron-up" => r#"<path d="m18 15-6-6-6 6"/>"#,
         "chevron-right" => r#"<path d="m9 18 6-6-6-6"/>"#,
         "plus" => r#"<path d="M12 5v14M5 12h14"/>"#,
         "link" => {
@@ -89,6 +90,15 @@ pub fn icon(name: &str, size: f32, color: Hsla) -> impl IntoElement {
         }
         "sun" => r#"<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>"#,
         "moon" => r#"<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>"#,
+        "table" => {
+            r#"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18M15 3v18"/>"#
+        }
+        "lock" => {
+            r#"<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>"#
+        }
+        "pin" => {
+            r#"<path d="M12 17v5M9 3h6l1 7 3 3H5l3-3z"/>"#
+        }
         _ => r#"<circle cx="12" cy="12" r="9"/>"#,
     };
     let data = icon_svg(paths);

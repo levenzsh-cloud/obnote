@@ -44,7 +44,7 @@ Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重
 
 配置保存在 Vault 的 `.obnote/` 目录：`settings.json`（设置）与
 `workspace.json`（侧边栏宽度/可见性、分屏树与焦点），重启自动恢复。
-截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow|topbar-open-light|topbar-closed-light|topbar-open-dark|topbar-split|editor-source|editor-livepreview|editor-ime|index-search|plugin-settings|plugin-approval|plugin-view`（plugin-* 需配合 `OBNOTE_CONFIG_DIR` 指向隔离目录）
+截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow|topbar-open-light|topbar-closed-light|topbar-open-dark|topbar-split|editor-source|editor-livepreview|editor-ime|index-search|plugin-settings|plugin-approval|plugin-view|tab-light|tab-menu|tab-drag`（plugin-* 需配合 `OBNOTE_CONFIG_DIR` 指向隔离目录）
 以对应界面状态启动。
 
 ## 已实现
@@ -149,3 +149,11 @@ src/plugin.rs    插件注册表与示例插件
 src/icons.rs     自绘 SVG 图标
 sample-vault/    示例笔记库
 ```
+
+## Tab 框架（1:1 修正）
+
+- 激活 Tab 与编辑区连通：编辑区底色、顶部圆角、左右细边框，**底部无边框线**，顶栏底边框在激活 Tab 处断开（深/浅主题一致）；非激活 Tab 以 faint 竖线分隔，关闭 × 仅激活/hover 显示，Tab 宽随数量压缩（44–200px）溢出靠 chevron 列表；分屏各 Leaf 同规则，非焦点 Leaf 激活 Tab 弱化但仍连通。
+- 通用右键菜单组件 `src/menu.rs`：圆角深阴影、分隔线、hover、子菜单、危险项红色、快捷键提示、点外/Esc 关闭、边缘翻转、键盘上下/左右/回车。Tab / 文件树 / 编辑器 / 视图头「…」/ chevron 列表共用。
+- Tab 右键菜单全项：关闭/关闭其他/关闭右侧/全部关闭（锁定 Tab 保留）、锁定（pin，不被新打开替换）、关联标签页（与另一 Leaf 联动跟随打开）、阅读/源码打勾切换、在笔记中查找（Ctrl/Cmd+F，计数+上下跳转+高亮；阅读模式自动切 Live Preview；查找框暂不支持中文 IME 组词）、左右/上下分屏（当前 Tab 移入新分屏）、重命名、收藏（`.obnote/bookmarks.json`，左栏书签视图）、将该文件合并到…（二次确认，源文件移入 Vault `.trash`）、增加笔记属性、复制路径子菜单（相对/绝对/Wikilink）、在文件列表中显示当前文件、打开当前笔记的…子菜单（反链/大纲/标签）、使用默认应用打开、在访达/文件管理器中显示、删除文件（二次确认，移入 Vault `.trash`，不进系统回收站）。禁用标注：移动至新窗口、导出为 PDF、打开版本历史。
+- Tab 拖拽：同 Leaf 排序、跨 Leaf 移动、拖到 Leaf 边缘四分之一区域分屏打开（紫色落点高亮+跟随影子，Tab 栏内显示插入线）；中键关闭 Tab；双击 Tab 栏空白新建笔记。
+- 文件树右键：打开/新标签页/左右/上下分屏打开/重命名/复制路径/删除，文件夹上新建笔记/文件夹。编辑器右键：剪切/复制/粘贴/全选/粗体/斜体/插入链接。

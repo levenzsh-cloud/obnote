@@ -10,6 +10,7 @@ mod editor;
 mod icons;
 mod index;
 mod markdown;
+mod menu;
 mod plugin;
 mod plugin_host;
 mod schema_ui;
@@ -143,6 +144,7 @@ enum PaletteMode {
     Commands,
     Notes,
     Rename,
+    Merge,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -172,6 +174,130 @@ enum Drag {
     RightSidebar { start_x: f32, start_w: f32 },
     Split { id: u64, dir: SplitDir, origin: f32, extent: f32 },
     Slider { kind: SliderKind, x0: f32, width: f32 },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum CopyKind {
+    Relative,
+    Absolute,
+    Wikilink,
+}
+
+/// Every context-menu entry maps to one of these; the menu model in
+/// menu.rs stays UI-only (ids), actions live here.
+#[derive(Clone)]
+enum MenuAction {
+    TabClose { leaf: u64, idx: usize },
+    TabCloseOthers { leaf: u64, idx: usize },
+    TabCloseRight { leaf: u64, idx: usize },
+    TabCloseAll { leaf: u64 },
+    TabPin { leaf: u64, idx: usize },
+    TabLink { leaf: u64 },
+    TabMode { leaf: u64, mode: EditorMode },
+    TabFind { leaf: u64 },
+    TabSplit { leaf: u64, idx: usize, dir: SplitDir },
+    TabRename { leaf: u64, idx: usize },
+    TabBookmark { idx_rel: String },
+    TabMerge { source: String },
+    TabAddProperty { leaf: u64, idx: usize },
+    CopyPath { rel: String, kind: CopyKind },
+    RevealInTree { rel: String },
+    OpenRightView { view: RightView },
+    OpenDefault { rel: String },
+    RevealOs { rel: String },
+    DeleteNote { rel: String },
+    FileOpen { rel: String },
+    FileOpenNewTab { rel: String },
+    FileSplit { rel: String, dir: SplitDir },
+    FileRename { rel: String },
+    FolderNewNote { dir: String },
+    FolderNewFolder { dir: String },
+    EditorCut,
+    EditorCopy,
+    EditorPaste,
+    EditorSelectAll,
+    EditorBold,
+    EditorItalic,
+    EditorInsertLink,
+    TabListPick { leaf: u64, idx: usize },
+    MoreMode { leaf: u64, mode: EditorMode },
+    MoreSplit { leaf: u64, dir: SplitDir },
+    MoreCloseSplit { leaf: u64 },
+    MoreCloseTab { leaf: u64 },
+    MoreRename { leaf: u64 },
+    MoreSettings,
+}
+
+struct OpenMenu {
+    x: f32,
+    y: f32,
+    items: Vec<menu::MenuItem>,
+    actions: HashMap<String, MenuAction>,
+    selected: Option<usize>,
+    submenu: Option<usize>,
+    sub_selected: Option<usize>,
+}
+
+#[derive(Clone)]
+enum ConfirmAction {
+    DeleteNote(String),
+    Merge { source: String, target: String },
+}
+
+struct ConfirmState {
+    title: String,
+    body: String,
+    confirm_label: String,
+    action: ConfirmAction,
+}
+
+struct FindState {
+    leaf: u64,
+    query: String,
+    current: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TabDrop {
+    Reorder { leaf: u64, insert: usize },
+    Split { leaf: u64, dir: SplitDir, before: bool },
+}
+
+struct TabDrag {
+    leaf: u64,
+    idx: usize,
+    rel: String,
+    title: String,
+    start_x: f32,
+    start_y: f32,
+    x: f32,
+    y: f32,
+    active: bool,
+    target: Option<TabDrop>,
+}
+
+/// Case-insensitive substring matches (byte ranges), non-overlapping.
+fn find_matches(text: &str, query: &str) -> Vec<Range<usize>> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let hay = text.to_lowercase();
+    let needle = query.to_lowercase();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = hay[from..].find(&needle) {
+        let start = from + pos;
+        // Lowercasing can change byte lengths for a few chars; only
+        // accept matches that land on char boundaries of the original.
+        if text.is_char_boundary(start) && text.is_char_boundary(start + needle.len()) {
+            out.push(start..start + needle.len());
+        }
+        from = start + needle.len().max(1);
+        if from >= hay.len() {
+            break;
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -214,10 +340,17 @@ struct AppView {
     left_view: LeftView,
     right_view: RightView,
     sort_by_mtime: bool,
-    /// Open tab-list dropdown: (leaf id, anchor x, anchor y).
-    tab_menu: Option<(u64, f32, f32)>,
-    /// Open view-header "…" menu: (leaf id, anchor x, anchor y).
-    more_menu: Option<(u64, f32, f32)>,
+    context_menu: Option<OpenMenu>,
+    confirm: Option<ConfirmState>,
+    find: Option<FindState>,
+    bookmarks: Vec<String>,
+    merge_source: Option<String>,
+    tab_drag: Option<TabDrag>,
+    suppress_tab_click: bool,
+    /// leaf id -> window rect, refreshed each render (tab drop zones).
+    leaf_rects: RefCell<HashMap<u64, (f32, f32, f32, f32)>>,
+    /// leaf id -> (x, y, width, tab width) of its tab bar.
+    tab_bar_rects: RefCell<HashMap<u64, (f32, f32, f32, f32)>>,
     search_query: String,
     /// (query, index generation, hits) — search runs once per change,
     /// not per render frame.
@@ -277,6 +410,72 @@ struct AppView {
     focus: FocusHandle,
 }
 
+
+fn bookmarks_path(root: &std::path::Path) -> PathBuf {
+    root.join(".obnote").join("bookmarks.json")
+}
+
+fn load_bookmarks(root: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(bookmarks_path(root))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default()
+}
+
+
+fn reveal_os_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "在访达中显示"
+    } else if cfg!(target_os = "windows") {
+        "在资源管理器中显示"
+    } else {
+        "在文件管理器中显示"
+    }
+}
+
+fn open_with_system(path: &std::path::Path, reveal: bool) -> std::io::Result<()> {
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("open");
+        if reveal {
+            c.arg("-R");
+        }
+        c
+    } else if cfg!(target_os = "windows") {
+        let mut c = std::process::Command::new("explorer");
+        if reveal {
+            c.arg(format!("/select,{}", path.display()));
+            return c.spawn().map(|_| ());
+        }
+        c
+    } else {
+        let mut c = std::process::Command::new("xdg-open");
+        if reveal {
+            if let Some(parent) = path.parent() {
+                c.arg(parent);
+                return c.spawn().map(|_| ());
+            }
+        }
+        c
+    };
+    cmd.arg(path).spawn().map(|_| ())
+}
+
+/// Insert a new frontmatter property line; returns (text, caret).
+/// Creates the frontmatter block when missing. Never rewrites
+/// existing properties.
+fn insert_property(text: &str) -> (String, usize) {
+    if let Some(rest) = text.strip_prefix("---\n") {
+        if let Some(end) = rest.find("\n---") {
+            let insert_at = 4 + end + 1;
+            let mut out = text.to_string();
+            out.insert_str(insert_at, "属性: \n");
+            return (out, insert_at + "属性: ".len());
+        }
+    }
+    let out = format!("---\n属性: \n---\n\n{text}");
+    (out, "---\n属性: ".len())
+}
+
 impl AppView {
     fn new(index: VaultIndex, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load(&index.root);
@@ -317,6 +516,7 @@ impl AppView {
         let next_id = layout.max_id() + 1;
 
         let demo = std::env::var("OBNOTE_DEMO").unwrap_or_default();
+        let bookmarks = load_bookmarks(&index.root);
         let mut view = AppView {
             index,
             registry,
@@ -332,8 +532,15 @@ impl AppView {
             left_view: LeftView::Files,
             right_view: RightView::Outline,
             sort_by_mtime: false,
-            tab_menu: None,
-            more_menu: None,
+            context_menu: None,
+            confirm: None,
+            find: None,
+            bookmarks,
+            merge_source: None,
+            tab_drag: None,
+            suppress_tab_click: false,
+            leaf_rects: RefCell::new(HashMap::new()),
+            tab_bar_rects: RefCell::new(HashMap::new()),
             search_query: String::new(),
             search_cache: RefCell::new(None),
             palette_open: demo == "palette",
@@ -481,6 +688,48 @@ impl AppView {
                         ed.head = at + "纯 Rust + GPUI".len();
                     }
                 }
+            }
+        }
+        if demo.starts_with("tab-") {
+            // Screenshot states for the tab 1:1 slice.
+            view.settings.theme = ThemeKind::Light;
+            view.left_visible = true;
+            view.right_visible = true;
+            let mut tabs: Vec<String> = Vec::new();
+            for candidate in [
+                "欢迎使用 obnote.md",
+                "项目/GPUI 复刻计划.md",
+                "知识库/双链与图谱.md",
+                "项目/插件系统设计.md",
+            ] {
+                if view.index.entries.contains_key(candidate) {
+                    tabs.push(candidate.to_string());
+                }
+            }
+            view.layout = Node::Leaf(Leaf::new(1, tabs));
+            view.focused_leaf = 1;
+            view.next_id = 2;
+            if demo == "tab-menu" {
+                view.tab_context_menu(1, 0, 760., 36.);
+            } else if demo == "tab-drag" {
+                view.split_focused(SplitDir::Vertical, None);
+                let rel = view.active_rel().unwrap_or_default();
+                view.tab_drag = Some(TabDrag {
+                    leaf: 1,
+                    idx: 0,
+                    rel: rel.clone(),
+                    title: index::title_of(&rel),
+                    start_x: 560.,
+                    start_y: 16.,
+                    x: 980.,
+                    y: 300.,
+                    active: true,
+                    target: Some(TabDrop::Split {
+                        leaf: view.focused_leaf,
+                        dir: SplitDir::Vertical,
+                        before: false,
+                    }),
+                });
             }
         }
         if !demo.starts_with("plugin-") {
@@ -996,6 +1245,20 @@ impl AppView {
         if let Some(leaf) = self.layout.leaf_mut(self.focused_leaf) {
             leaf.open(rel_path);
         }
+        // Linked tabs (关联标签页): leaves linked to the focused leaf
+        // follow it to the same note.
+        let focused = self.focused_leaf;
+        let mut ids = Vec::new();
+        self.layout.leaf_ids(&mut ids);
+        for id in ids {
+            if id != focused
+                && self.layout.leaf(id).and_then(|l| l.linked) == Some(focused)
+            {
+                if let Some(leaf) = self.layout.leaf_mut(id) {
+                    leaf.open(rel_path);
+                }
+            }
+        }
         if self.settings.default_mode == DefaultMode::Editing {
             self.set_mode(self.focused_leaf, EditorMode::LivePreview);
         }
@@ -1494,6 +1757,993 @@ impl AppView {
         }
     }
 
+
+    // ---------- context menus (tab / file tree / editor) ----------
+
+    fn open_menu(&mut self, x: f32, y: f32, items: Vec<menu::MenuItem>, actions: HashMap<String, MenuAction>) {
+        self.context_menu = Some(OpenMenu {
+            x,
+            y,
+            items,
+            actions,
+            selected: None,
+            submenu: None,
+            sub_selected: None,
+        });
+    }
+
+    fn tab_context_menu(&mut self, leaf_id: u64, idx: usize, x: f32, y: f32) {
+        let Some(leaf) = self.layout.leaf(leaf_id).cloned() else { return };
+        let Some(rel) = leaf.tabs.get(idx).cloned() else { return };
+        let is_plugin = parse_plugin_tab(&rel).is_some();
+        let pinned = leaf.is_pinned(&rel);
+        let linked = leaf.linked.is_some();
+        let mode = self.mode_of(leaf_id);
+        let bookmarked = self.bookmarks.iter().any(|b| b == &rel);
+        let mut a: HashMap<String, MenuAction> = HashMap::new();
+        let mut reg = |id: &str, action: MenuAction| {
+            a.insert(id.to_string(), action);
+        };
+        reg("close", MenuAction::TabClose { leaf: leaf_id, idx });
+        reg("close-others", MenuAction::TabCloseOthers { leaf: leaf_id, idx });
+        reg("close-right", MenuAction::TabCloseRight { leaf: leaf_id, idx });
+        reg("close-all", MenuAction::TabCloseAll { leaf: leaf_id });
+        reg("pin", MenuAction::TabPin { leaf: leaf_id, idx });
+        reg("link", MenuAction::TabLink { leaf: leaf_id });
+        reg("reading", MenuAction::TabMode { leaf: leaf_id, mode: EditorMode::Reading });
+        reg("source", MenuAction::TabMode { leaf: leaf_id, mode: EditorMode::Source });
+        reg("find", MenuAction::TabFind { leaf: leaf_id });
+        reg("split-right", MenuAction::TabSplit { leaf: leaf_id, idx, dir: SplitDir::Vertical });
+        reg("split-down", MenuAction::TabSplit { leaf: leaf_id, idx, dir: SplitDir::Horizontal });
+        reg("rename", MenuAction::TabRename { leaf: leaf_id, idx });
+        reg("bookmark", MenuAction::TabBookmark { idx_rel: rel.clone() });
+        reg("merge", MenuAction::TabMerge { source: rel.clone() });
+        reg("add-property", MenuAction::TabAddProperty { leaf: leaf_id, idx });
+        reg("copy-rel", MenuAction::CopyPath { rel: rel.clone(), kind: CopyKind::Relative });
+        reg("copy-abs", MenuAction::CopyPath { rel: rel.clone(), kind: CopyKind::Absolute });
+        reg("copy-wiki", MenuAction::CopyPath { rel: rel.clone(), kind: CopyKind::Wikilink });
+        reg("reveal-tree", MenuAction::RevealInTree { rel: rel.clone() });
+        reg("open-outline", MenuAction::OpenRightView { view: RightView::Outline });
+        reg("open-links", MenuAction::OpenRightView { view: RightView::Links });
+        reg("open-tags", MenuAction::OpenRightView { view: RightView::Tags });
+        reg("open-default", MenuAction::OpenDefault { rel: rel.clone() });
+        reg("reveal-os", MenuAction::RevealOs { rel: rel.clone() });
+        reg("delete", MenuAction::DeleteNote { rel: rel.clone() });
+        use menu::MenuItem as M;
+        let note_only = |item: M| if is_plugin { item.disabled() } else { item };
+        let items = vec![
+            M::new("close", "关闭").shortcut("⌘W"),
+            M::new("close-others", "关闭其他标签页"),
+            M::new("close-right", "关闭右侧所有标签页"),
+            M::new("close-all", "全部关闭"),
+            M::new("pin", if pinned { "取消锁定" } else { "锁定" }).sep().checked(pinned),
+            note_only(M::new("link", if linked { "取消关联标签页" } else { "关联标签页…" })).checked(linked),
+            note_only(M::new("reading", "阅读")).checked(mode == EditorMode::Reading),
+            note_only(M::new("source", "源码")).checked(mode == EditorMode::Source),
+            note_only(M::new("find", "在笔记中查找")).shortcut("⌘F"),
+            M::new("move-window", "移动至新窗口").sep().disabled(),
+            M::new("split-right", "左右分屏"),
+            M::new("split-down", "上下分屏"),
+            note_only(M::new("rename", "重命名")).sep(),
+            note_only(M::new("bookmark", if bookmarked { "取消收藏" } else { "收藏" })).checked(bookmarked),
+            note_only(M::new("merge", "将该文件合并到…")),
+            note_only(M::new("add-property", "增加笔记属性")),
+            M::new("export-pdf", "导出为 PDF").disabled(),
+            M::new("history", "打开版本历史").sep().disabled(),
+            M::new("copy-path", "复制路径").submenu(vec![
+                M::new("copy-rel", "相对路径"),
+                M::new("copy-abs", "绝对路径"),
+                M::new("copy-wiki", "Wikilink"),
+            ]),
+            note_only(M::new("reveal-tree", "在文件列表中显示当前文件")),
+            M::new("open-views", "打开当前笔记的…").submenu(vec![
+                M::new("open-outline", "大纲"),
+                M::new("open-links", "链接（反链/出链）"),
+                M::new("open-tags", "标签"),
+            ]),
+            note_only(M::new("open-default", "使用默认应用打开")).sep(),
+            note_only(M::new("reveal-os", reveal_os_label())),
+            note_only(M::new("delete", "删除文件")).sep().danger(),
+        ];
+        self.open_menu(x, y, items, a);
+    }
+
+    fn file_context_menu(&mut self, rel: String, is_dir: bool, x: f32, y: f32) {
+        let mut a: HashMap<String, MenuAction> = HashMap::new();
+        use menu::MenuItem as M;
+        let items = if is_dir {
+            a.insert("new-note".into(), MenuAction::FolderNewNote { dir: rel.clone() });
+            a.insert("new-folder".into(), MenuAction::FolderNewFolder { dir: rel.clone() });
+            a.insert("copy-rel".into(), MenuAction::CopyPath { rel: rel.clone(), kind: CopyKind::Relative });
+            a.insert("copy-abs".into(), MenuAction::CopyPath { rel: rel.clone(), kind: CopyKind::Absolute });
+            a.insert("reveal-os".into(), MenuAction::RevealOs { rel: rel.clone() });
+            vec![
+                M::new("new-note", "新建笔记"),
+                M::new("new-folder", "新建文件夹"),
+                M::new("copy-path", "复制路径").sep().submenu(vec![
+                    M::new("copy-rel", "相对路径"),
+                    M::new("copy-abs", "绝对路径"),
+                ]),
+                M::new("reveal-os", reveal_os_label()),
+            ]
+        } else {
+            a.insert("open".into(), MenuAction::FileOpen { rel: rel.clone() });
+            a.insert("open-new".into(), MenuAction::FileOpenNewTab { rel: rel.clone() });
+            a.insert("split-right".into(), MenuAction::FileSplit { rel: rel.clone(), dir: SplitDir::Vertical });
+            a.insert("split-down".into(), MenuAction::FileSplit { rel: rel.clone(), dir: SplitDir::Horizontal });
+            a.insert("rename".into(), MenuAction::FileRename { rel: rel.clone() });
+            a.insert("copy-rel".into(), MenuAction::CopyPath { rel: rel.clone(), kind: CopyKind::Relative });
+            a.insert("copy-abs".into(), MenuAction::CopyPath { rel: rel.clone(), kind: CopyKind::Absolute });
+            a.insert("copy-wiki".into(), MenuAction::CopyPath { rel: rel.clone(), kind: CopyKind::Wikilink });
+            a.insert("delete".into(), MenuAction::DeleteNote { rel: rel.clone() });
+            vec![
+                M::new("open", "打开"),
+                M::new("open-new", "在新标签页打开"),
+                M::new("split-right", "左右分屏打开").sep(),
+                M::new("split-down", "上下分屏打开"),
+                M::new("rename", "重命名").sep(),
+                M::new("copy-path", "复制路径").submenu(vec![
+                    M::new("copy-rel", "相对路径"),
+                    M::new("copy-abs", "绝对路径"),
+                    M::new("copy-wiki", "Wikilink"),
+                ]),
+                M::new("delete", "删除").sep().danger(),
+            ]
+        };
+        self.open_menu(x, y, items, a);
+    }
+
+    fn editor_context_menu(&mut self, x: f32, y: f32) {
+        let mut a: HashMap<String, MenuAction> = HashMap::new();
+        use menu::MenuItem as M;
+        for (id, action) in [
+            ("cut", MenuAction::EditorCut),
+            ("copy", MenuAction::EditorCopy),
+            ("paste", MenuAction::EditorPaste),
+            ("select-all", MenuAction::EditorSelectAll),
+            ("bold", MenuAction::EditorBold),
+            ("italic", MenuAction::EditorItalic),
+            ("insert-link", MenuAction::EditorInsertLink),
+        ] {
+            a.insert(id.to_string(), action);
+        }
+        let items = vec![
+            M::new("cut", "剪切").shortcut("⌘X"),
+            M::new("copy", "复制").shortcut("⌘C"),
+            M::new("paste", "粘贴").shortcut("⌘V"),
+            M::new("select-all", "全选").sep().shortcut("⌘A"),
+            M::new("bold", "粗体").sep().shortcut("⌘B"),
+            M::new("italic", "斜体").shortcut("⌘I"),
+            M::new("insert-link", "插入链接"),
+        ];
+        self.open_menu(x, y, items, a);
+    }
+
+    fn save_bookmarks(&self) {
+        if let Ok(json) = serde_json::to_string_pretty(&self.bookmarks) {
+            let _ = vaultfs::atomic_write(&self.index.root, ".obnote/bookmarks.json", json.as_bytes());
+        }
+    }
+
+    fn after_tabs_changed(&mut self, leaf_id: u64) {
+        // Leaf emptied by a bulk close: collapse the split if possible.
+        let empty = self.layout.leaf(leaf_id).map(|l| l.tabs.is_empty()).unwrap_or(false);
+        if empty {
+            let mut ids = Vec::new();
+            self.layout.leaf_ids(&mut ids);
+            if ids.len() > 1 && self.layout.close_leaf(leaf_id) {
+                if self.focused_leaf == leaf_id {
+                    self.focused_leaf = self.layout.first_leaf_id();
+                }
+            }
+        }
+        self.persist_workspace();
+    }
+
+    /// Move a tab into a fresh split of its own leaf (Obsidian
+    /// 左右/上下分屏 tab-menu semantics). A lone tab duplicates.
+    fn split_tab(&mut self, leaf_id: u64, idx: usize, dir: SplitDir) {
+        let Some(leaf) = self.layout.leaf(leaf_id).cloned() else { return };
+        let Some(rel) = leaf.tabs.get(idx).cloned() else { return };
+        if leaf.tabs.len() <= 1 {
+            self.set_focus(leaf_id);
+            self.split_focused(dir, Some(rel));
+            return;
+        }
+        let mut next = self.next_id;
+        let Some(new_leaf) = self.layout.split_leaf(leaf_id, dir, Some(rel.clone()), &mut next) else {
+            return;
+        };
+        self.next_id = next;
+        if let Some(old) = self.layout.leaf_mut(leaf_id) {
+            old.tabs.retain(|t| t != &rel);
+            if old.active >= old.tabs.len() {
+                old.active = old.tabs.len().saturating_sub(1);
+            }
+        }
+        if let Some(ed) = self.editors.remove(&(leaf_id, rel.clone())) {
+            self.editors.insert((new_leaf, rel), ed);
+        }
+        self.focused_leaf = new_leaf;
+        self.persist_workspace();
+    }
+
+    fn delete_note(&mut self, rel: &str) {
+        self.save_rel(rel);
+        // Move to vault .trash (recoverable, never a hard delete).
+        let trash_rel = format!(".trash/{}", rel.rsplit('/').next().unwrap_or(rel));
+        let mut target = trash_rel.clone();
+        let mut n = 1;
+        while self.index.root.join(&target).exists() {
+            n += 1;
+            target = format!("{trash_rel}.{n}");
+        }
+        match vaultfs::rename(&self.index.root, rel, &target) {
+            Ok(()) => {
+                self.index.remove(rel);
+                self.bookmarks.retain(|b| b != rel);
+                self.save_bookmarks();
+                fn strip(node: &mut Node, rel: &str) {
+                    match node {
+                        Node::Leaf(l) => {
+                            l.tabs.retain(|t| t != rel);
+                            l.pinned.retain(|t| t != rel);
+                            if l.active >= l.tabs.len() {
+                                l.active = l.tabs.len().saturating_sub(1);
+                            }
+                        }
+                        Node::Split { a, b, .. } => {
+                            strip(a, rel);
+                            strip(b, rel);
+                        }
+                    }
+                }
+                strip(&mut self.layout, rel);
+                self.editors.retain(|(_, r), _| r != rel);
+                self.deleted_open.remove(rel);
+                self.conflicts.remove(rel);
+                self.status_msg = format!("已移入 .trash：{rel}");
+                self.persist_workspace();
+            }
+            Err(err) => self.status_msg = err,
+        }
+    }
+
+    fn merge_notes(&mut self, source: &str, target: &str) {
+        if source == target {
+            return;
+        }
+        self.save_rel(source);
+        self.save_rel(target);
+        let src_text = self.index.note(source).and_then(|e| e.content.clone()).unwrap_or_default();
+        let tgt_text = self.index.note(target).and_then(|e| e.content.clone()).unwrap_or_default();
+        let merged = format!("{}\n\n{}", tgt_text.trim_end(), src_text.trim_start());
+        match vaultfs::atomic_write(&self.index.root, target, merged.as_bytes()) {
+            Ok(()) => {
+                self.record_self_write(target, &merged);
+                self.index.upsert_content(target, &merged);
+                self.refresh_editors(target, &merged);
+                self.delete_note(source);
+                self.open_note(target);
+                self.status_msg = format!("已将 {source} 合并到 {target}（源文件在 .trash）");
+            }
+            Err(err) => self.status_msg = err,
+        }
+    }
+
+    fn add_property(&mut self, leaf_id: u64, idx: usize) {
+        let Some(rel) = self.layout.leaf(leaf_id).and_then(|l| l.tabs.get(idx).cloned()) else {
+            return;
+        };
+        self.set_focus(leaf_id);
+        if let Some(l) = self.layout.leaf_mut(leaf_id) {
+            l.active = idx;
+            l.graph = false;
+        }
+        if self.mode_of(leaf_id) == EditorMode::Reading {
+            self.set_mode(leaf_id, EditorMode::LivePreview);
+        }
+        self.ensure_editor(leaf_id, &rel);
+        if let Some(ed) = self.editors.get_mut(&(leaf_id, rel.clone())) {
+            let text = ed.text.clone();
+            let (new_text, caret) = insert_property(&text);
+            ed.text = new_text;
+            ed.anchor = caret;
+            ed.head = caret;
+            ed.dirty = true;
+        }
+        self.status_msg = "已增加属性，输入属性名与值".into();
+    }
+
+    fn run_menu_action(&mut self, action: MenuAction, cx: &mut Context<Self>) {
+        match action {
+            MenuAction::TabClose { leaf, idx } => {
+                self.set_focus(leaf);
+                self.close_tab(leaf, idx);
+            }
+            MenuAction::TabCloseOthers { leaf, idx } => {
+                if let Some(l) = self.layout.leaf_mut(leaf) {
+                    l.close_others(idx);
+                }
+                self.after_tabs_changed(leaf);
+            }
+            MenuAction::TabCloseRight { leaf, idx } => {
+                if let Some(l) = self.layout.leaf_mut(leaf) {
+                    l.close_right(idx);
+                }
+                self.after_tabs_changed(leaf);
+            }
+            MenuAction::TabCloseAll { leaf } => {
+                if let Some(l) = self.layout.leaf_mut(leaf) {
+                    l.close_all();
+                }
+                self.after_tabs_changed(leaf);
+            }
+            MenuAction::TabPin { leaf, idx } => {
+                if let Some(l) = self.layout.leaf_mut(leaf) {
+                    if let Some(rel) = l.tabs.get(idx).cloned() {
+                        let pinned = l.toggle_pin(&rel);
+                        self.status_msg = if pinned {
+                            format!("已锁定标签页：{}", index::title_of(&rel))
+                        } else {
+                            format!("已取消锁定：{}", index::title_of(&rel))
+                        };
+                    }
+                }
+                self.persist_workspace();
+            }
+            MenuAction::TabLink { leaf } => {
+                let mut ids = Vec::new();
+                self.layout.leaf_ids(&mut ids);
+                if let Some(l) = self.layout.leaf_mut(leaf) {
+                    if l.linked.take().is_some() {
+                        self.status_msg = "已取消关联标签页".into();
+                    } else if let Some(other) = ids.iter().find(|id| **id != leaf) {
+                        l.linked = Some(*other);
+                        self.status_msg = "已关联标签页：在另一分屏打开的笔记会同步到此分屏".into();
+                    } else {
+                        self.status_msg = "只有一个分屏，先左右分屏再关联".into();
+                    }
+                }
+                self.persist_workspace();
+            }
+            MenuAction::TabMode { leaf, mode } => {
+                self.set_focus(leaf);
+                self.set_mode(leaf, mode);
+            }
+            MenuAction::TabFind { leaf } => {
+                self.set_focus(leaf);
+                if self.mode_of(leaf) == EditorMode::Reading {
+                    self.set_mode(leaf, EditorMode::LivePreview);
+                }
+                self.find = Some(FindState { leaf, query: String::new(), current: 0 });
+            }
+            MenuAction::TabSplit { leaf, idx, dir } => self.split_tab(leaf, idx, dir),
+            MenuAction::TabRename { leaf, idx } => {
+                if let Some(rel) = self.layout.leaf(leaf).and_then(|l| l.tabs.get(idx).cloned()) {
+                    self.set_focus(leaf);
+                    self.rename_target = Some(rel.clone());
+                    self.palette_mode = PaletteMode::Rename;
+                    self.palette_query = index::title_of(&rel);
+                    self.palette_index = 0;
+                    self.palette_open = true;
+                }
+            }
+            MenuAction::TabBookmark { idx_rel } => {
+                if let Some(pos) = self.bookmarks.iter().position(|b| b == &idx_rel) {
+                    self.bookmarks.remove(pos);
+                    self.status_msg = "已取消收藏".into();
+                } else {
+                    self.bookmarks.push(idx_rel);
+                    self.status_msg = "已收藏（左栏书签视图）".into();
+                }
+                self.save_bookmarks();
+            }
+            MenuAction::TabMerge { source } => {
+                self.merge_source = Some(source);
+                self.palette_mode = PaletteMode::Merge;
+                self.palette_query.clear();
+                self.palette_index = 0;
+                self.palette_open = true;
+            }
+            MenuAction::TabAddProperty { leaf, idx } => {
+                self.add_property(leaf, idx);
+                self.schedule_autosave(cx);
+            }
+            MenuAction::CopyPath { rel, kind } => {
+                let text = match kind {
+                    CopyKind::Relative => rel.clone(),
+                    CopyKind::Absolute => self.index.root.join(&rel).display().to_string(),
+                    CopyKind::Wikilink => format!("[[{}]]", index::title_of(&rel)),
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.status_msg = "已复制到剪贴板".into();
+            }
+            MenuAction::RevealInTree { rel } => {
+                self.left_visible = true;
+                self.left_view = LeftView::Files;
+                let mut parts: Vec<&str> = rel.split('/').collect();
+                parts.pop();
+                let mut acc = String::new();
+                for part in parts {
+                    if !acc.is_empty() {
+                        acc.push('/');
+                    }
+                    acc.push_str(part);
+                    self.collapsed_dirs.remove(&acc);
+                }
+                self.open_note(&rel);
+                self.persist_workspace();
+            }
+            MenuAction::OpenRightView { view } => {
+                self.right_visible = true;
+                self.right_view = view;
+                self.plugin_sidebar = None;
+                self.persist_workspace();
+            }
+            MenuAction::OpenDefault { rel } => {
+                let path = self.index.root.join(&rel);
+                let _ = open_with_system(&path, false);
+                self.status_msg = format!("已用默认应用打开 {rel}");
+            }
+            MenuAction::RevealOs { rel } => {
+                let path = self.index.root.join(&rel);
+                let _ = open_with_system(&path, true);
+            }
+            MenuAction::DeleteNote { rel } => {
+                self.confirm = Some(ConfirmState {
+                    title: "删除文件？".into(),
+                    body: format!("「{}」将移入 Vault 的 .trash 文件夹，可手动恢复。", index::title_of(&rel)),
+                    confirm_label: "移入 .trash".into(),
+                    action: ConfirmAction::DeleteNote(rel),
+                });
+            }
+            MenuAction::FileOpen { rel } => self.open_note(&rel),
+            MenuAction::FileOpenNewTab { rel } => {
+                // Force a fresh tab even if already open elsewhere.
+                let leaf_id = self.focused_leaf;
+                if let Some(l) = self.layout.leaf_mut(leaf_id) {
+                    if let Some(pos) = l.tabs.iter().position(|t| t == &rel) {
+                        l.active = pos;
+                    } else {
+                        l.tabs.push(rel);
+                        l.active = l.tabs.len() - 1;
+                    }
+                    l.graph = false;
+                }
+                self.persist_workspace();
+            }
+            MenuAction::FileSplit { rel, dir } => {
+                self.split_focused(dir, Some(rel));
+            }
+            MenuAction::FileRename { rel } => {
+                self.rename_target = Some(rel.clone());
+                self.palette_mode = PaletteMode::Rename;
+                self.palette_query = index::title_of(&rel);
+                self.palette_index = 0;
+                self.palette_open = true;
+            }
+            MenuAction::FolderNewNote { dir } => {
+                let mut n = 1;
+                let mut rel = format!("{dir}/未命名.md");
+                while self.index.entries.contains_key(&rel) {
+                    n += 1;
+                    rel = format!("{dir}/未命名 {n}.md");
+                }
+                let content = format!("# {}\n\n", index::title_of(&rel));
+                match vaultfs::atomic_write(&self.index.root, &rel, content.as_bytes()) {
+                    Ok(()) => {
+                        self.record_self_write(&rel, &content);
+                        self.index.upsert_content(&rel, &content);
+                        self.open_note(&rel);
+                    }
+                    Err(err) => self.status_msg = err,
+                }
+            }
+            MenuAction::FolderNewFolder { dir } => {
+                let mut n = 1;
+                let mut rel = format!("{dir}/未命名文件夹");
+                while self.index.root.join(&rel).exists() {
+                    n += 1;
+                    rel = format!("{dir}/未命名文件夹 {n}");
+                }
+                match vaultfs::create_dir(&self.index.root, &rel) {
+                    Ok(()) => {
+                        self.index.add_dir(&rel);
+                        self.status_msg = format!("已新建文件夹 {rel}");
+                    }
+                    Err(err) => self.status_msg = err,
+                }
+            }
+            MenuAction::EditorCut => {
+                if let Some((ed, _)) = self.focused_editor() {
+                    let text = ed.selected_text().to_string();
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        ed.insert_text("");
+                    }
+                }
+                self.after_edit(cx);
+            }
+            MenuAction::EditorCopy => {
+                if let Some((ed, _)) = self.focused_editor() {
+                    let text = ed.selected_text().to_string();
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                }
+            }
+            MenuAction::EditorPaste => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    if let Some((ed, _)) = self.focused_editor() {
+                        ed.insert_text(&text);
+                    }
+                }
+                self.after_edit(cx);
+            }
+            MenuAction::EditorSelectAll => {
+                if let Some((ed, _)) = self.focused_editor() {
+                    ed.select_all();
+                }
+            }
+            MenuAction::EditorBold => {
+                if let Some((ed, _)) = self.focused_editor() {
+                    ed.wrap_selection("**");
+                }
+                self.after_edit(cx);
+            }
+            MenuAction::EditorItalic => {
+                if let Some((ed, _)) = self.focused_editor() {
+                    ed.wrap_selection("*");
+                }
+                self.after_edit(cx);
+            }
+            MenuAction::EditorInsertLink => {
+                if let Some((ed, _)) = self.focused_editor() {
+                    let sel = ed.selected_text().to_string();
+                    if sel.is_empty() {
+                        ed.insert_text("[[]]");
+                        ed.anchor = ed.head.saturating_sub(2);
+                        ed.head = ed.anchor;
+                    } else {
+                        ed.insert_text(&format!("[[{sel}]]"));
+                    }
+                }
+                self.after_edit(cx);
+            }
+            MenuAction::TabListPick { leaf, idx } => {
+                self.set_focus(leaf);
+                if let Some(l) = self.layout.leaf_mut(leaf) {
+                    l.active = idx;
+                    l.graph = false;
+                }
+                self.persist_workspace();
+            }
+            MenuAction::MoreMode { leaf, mode } => {
+                self.set_focus(leaf);
+                self.set_mode(leaf, mode);
+            }
+            MenuAction::MoreSplit { leaf, dir } => {
+                self.set_focus(leaf);
+                self.split_focused(dir, None);
+            }
+            MenuAction::MoreCloseSplit { leaf } => {
+                self.set_focus(leaf);
+                self.close_focused_split();
+            }
+            MenuAction::MoreCloseTab { leaf } => {
+                self.set_focus(leaf);
+                let idx = self.layout.leaf(leaf).map(|l| l.active).unwrap_or(0);
+                self.close_tab(leaf, idx);
+            }
+            MenuAction::MoreRename { leaf } => {
+                let idx = self.layout.leaf(leaf).map(|l| l.active).unwrap_or(0);
+                self.run_menu_action(MenuAction::TabRename { leaf, idx }, cx);
+            }
+            MenuAction::MoreSettings => {
+                self.settings_open = true;
+                self.editing_field = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn run_confirm(&mut self, cx: &mut Context<Self>) {
+        if let Some(confirm) = self.confirm.take() {
+            match confirm.action {
+                ConfirmAction::DeleteNote(rel) => self.delete_note(&rel),
+                ConfirmAction::Merge { source, target } => self.merge_notes(&source, &target),
+            }
+        }
+        cx.notify();
+    }
+
+    /// Jump to find match `dir` (+1/-1) in the find leaf's editor.
+    fn find_jump(&mut self, dir: i32) {
+        let Some(find) = &self.find else { return };
+        let (leaf, query, current) = (find.leaf, find.query.clone(), find.current);
+        let Some(rel) = self.layout.leaf(leaf).and_then(|l| l.active_tab().map(|s| s.to_string())) else {
+            return;
+        };
+        self.ensure_editor(leaf, &rel);
+        let matches = self
+            .editors
+            .get(&(leaf, rel.clone()))
+            .map(|ed| find_matches(&ed.text, &query))
+            .unwrap_or_default();
+        if matches.is_empty() {
+            return;
+        }
+        let next = (current as i32 + dir).rem_euclid(matches.len() as i32) as usize;
+        if let Some(find) = &mut self.find {
+            find.current = next;
+        }
+        let range = matches[next].clone();
+        if let Some(ed) = self.editors.get_mut(&(leaf, rel)) {
+            ed.anchor = range.start;
+            ed.head = range.end;
+        }
+        self.blink_on = true;
+    }
+
+
+    fn menu_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(menu) = &mut self.context_menu else { return };
+        match key {
+            "escape" => {
+                if menu.submenu.take().is_some() {
+                    menu.sub_selected = None;
+                } else {
+                    self.context_menu = None;
+                }
+            }
+            "down" | "up" => {
+                let delta = if key == "down" { 1 } else { -1 };
+                if let Some(sub) = menu.submenu {
+                    if let Some(parent) = menu.items.get(sub) {
+                        menu.sub_selected =
+                            menu::move_selection(&parent.submenu, menu.sub_selected, delta);
+                    }
+                } else {
+                    menu.selected = menu::move_selection(&menu.items, menu.selected, delta);
+                }
+            }
+            "right" => {
+                if let Some(sel) = menu.selected {
+                    if menu.items.get(sel).map(|i| !i.submenu.is_empty()).unwrap_or(false) {
+                        menu.submenu = Some(sel);
+                        menu.sub_selected = menu::move_selection(
+                            &menu.items[sel].submenu,
+                            None,
+                            1,
+                        );
+                    }
+                }
+            }
+            "left" => {
+                menu.submenu = None;
+                menu.sub_selected = None;
+            }
+            "enter" => {
+                let item_id = if let Some(sub) = menu.submenu {
+                    menu.sub_selected
+                        .and_then(|i| menu.items.get(sub).and_then(|p| p.submenu.get(i)))
+                        .filter(|i| i.is_actionable())
+                        .map(|i| i.id.clone())
+                } else {
+                    menu.selected
+                        .and_then(|i| menu.items.get(i))
+                        .filter(|i| i.is_actionable())
+                        .map(|i| i.id.clone())
+                };
+                // Enter on a submenu parent opens it.
+                if item_id.is_none() {
+                    if let Some(sel) = menu.selected {
+                        if menu.items.get(sel).map(|i| !i.submenu.is_empty()).unwrap_or(false) {
+                            menu.submenu = Some(sel);
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+                let action = item_id.and_then(|id| {
+                    self.context_menu
+                        .as_ref()
+                        .and_then(|m| m.actions.get(&id).cloned())
+                });
+                self.context_menu = None;
+                if let Some(action) = action {
+                    self.run_menu_action(action, cx);
+                    return;
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+
+    /// Where would a tab dropped at (x, y) land? Tab bars win
+    /// (reorder / move across leaves); leaf edges mean split-open.
+    fn compute_tab_drop(&self, x: f32, y: f32) -> Option<TabDrop> {
+        for (leaf_id, (bx, by, bw, tab_w)) in self.tab_bar_rects.borrow().iter() {
+            if x >= *bx && x <= bx + bw && y >= *by && y <= by + 32. {
+                let n = self.layout.leaf(*leaf_id).map(|l| l.tabs.len()).unwrap_or(0);
+                let rel_x = x - bx - 6.;
+                let insert = ((rel_x / (tab_w + 2.)).round() as i32)
+                    .clamp(0, n as i32) as usize;
+                return Some(TabDrop::Reorder { leaf: *leaf_id, insert });
+            }
+        }
+        for (leaf_id, (lx, ly, lw, lh)) in self.leaf_rects.borrow().iter() {
+            if x >= *lx && x <= lx + lw && y >= *ly && y <= ly + lh {
+                let fx = (x - lx) / lw.max(1.);
+                let fy = (y - ly) / lh.max(1.);
+                // Nearest edge within the outer quarter splits.
+                let edges = [
+                    (fx, SplitDir::Vertical, true),
+                    (1. - fx, SplitDir::Vertical, false),
+                    (fy, SplitDir::Horizontal, true),
+                    (1. - fy, SplitDir::Horizontal, false),
+                ];
+                let (dist, dir, before) = edges
+                    .into_iter()
+                    .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+                    .unwrap();
+                if dist < 0.25 {
+                    return Some(TabDrop::Split { leaf: *leaf_id, dir, before });
+                }
+                // Centre of a leaf: move the tab into it (append).
+                let n = self.layout.leaf(*leaf_id).map(|l| l.tabs.len()).unwrap_or(0);
+                return Some(TabDrop::Reorder { leaf: *leaf_id, insert: n });
+            }
+        }
+        None
+    }
+
+    fn on_tab_drag_move(&mut self, x: f32, y: f32) -> bool {
+        let Some(drag) = &mut self.tab_drag else { return false };
+        drag.x = x;
+        drag.y = y;
+        if !drag.active
+            && ((x - drag.start_x).abs() > 5. || (y - drag.start_y).abs() > 5.)
+        {
+            drag.active = true;
+        }
+        if drag.active {
+            let target = self.compute_tab_drop(x, y);
+            if let Some(drag) = &mut self.tab_drag {
+                drag.target = target;
+            }
+            return true;
+        }
+        false
+    }
+
+    fn on_tab_drag_end(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.tab_drag.take() else { return };
+        if !drag.active {
+            return;
+        }
+        self.suppress_tab_click = true;
+        let Some(target) = drag.target else {
+            cx.notify();
+            return;
+        };
+        match target {
+            TabDrop::Reorder { leaf: target_leaf, insert } => {
+                if target_leaf == drag.leaf {
+                    let to = if insert > drag.idx { insert - 1 } else { insert };
+                    if let Some(l) = self.layout.leaf_mut(drag.leaf) {
+                        l.move_tab(drag.idx, to.min(l.tabs.len().saturating_sub(1)));
+                    }
+                } else {
+                    // Move across leaves.
+                    if let Some(l) = self.layout.leaf_mut(drag.leaf) {
+                        l.tabs.retain(|t| t != &drag.rel);
+                        if l.active >= l.tabs.len() {
+                            l.active = l.tabs.len().saturating_sub(1);
+                        }
+                    }
+                    if let Some(ed) = self.editors.remove(&(drag.leaf, drag.rel.clone())) {
+                        self.editors.insert((target_leaf, drag.rel.clone()), ed);
+                    }
+                    if let Some(l) = self.layout.leaf_mut(target_leaf) {
+                        let at = insert.min(l.tabs.len());
+                        if !l.tabs.contains(&drag.rel) {
+                            l.tabs.insert(at, drag.rel.clone());
+                        }
+                        l.active = l.tabs.iter().position(|t| t == &drag.rel).unwrap_or(0);
+                        l.graph = false;
+                    }
+                    self.focused_leaf = target_leaf;
+                    self.after_tabs_changed(drag.leaf);
+                }
+            }
+            TabDrop::Split { leaf: target_leaf, dir, before } => {
+                let same_leaf = target_leaf == drag.leaf;
+                let lone = self
+                    .layout
+                    .leaf(drag.leaf)
+                    .map(|l| l.tabs.len() <= 1)
+                    .unwrap_or(true);
+                let mut next = self.next_id;
+                if let Some(new_leaf) = self.layout.split_leaf_side(
+                    target_leaf,
+                    dir,
+                    Some(drag.rel.clone()),
+                    before,
+                    &mut next,
+                ) {
+                    self.next_id = next;
+                    if !(same_leaf && lone) {
+                        if let Some(l) = self.layout.leaf_mut(drag.leaf) {
+                            l.tabs.retain(|t| t != &drag.rel);
+                            if l.active >= l.tabs.len() {
+                                l.active = l.tabs.len().saturating_sub(1);
+                            }
+                        }
+                        if let Some(ed) = self.editors.remove(&(drag.leaf, drag.rel.clone())) {
+                            self.editors.insert((new_leaf, drag.rel.clone()), ed);
+                        }
+                        self.after_tabs_changed(drag.leaf);
+                    }
+                    self.focused_leaf = new_leaf;
+                }
+            }
+        }
+        self.persist_workspace();
+        cx.notify();
+    }
+
+    fn render_tab_drag_ghost(&self) -> Option<AnyElement> {
+        let drag = self.tab_drag.as_ref()?;
+        if !drag.active {
+            return None;
+        }
+        let t = self.theme();
+        let mut root = div().absolute().inset_0();
+        // Split drop zone highlight.
+        if let Some(TabDrop::Split { leaf, dir, before }) = drag.target {
+            if let Some((lx, ly, lw, lh)) = self.leaf_rects.borrow().get(&leaf).copied() {
+                let (zx, zy, zw, zh) = match (dir, before) {
+                    (SplitDir::Vertical, true) => (lx, ly, lw / 2., lh),
+                    (SplitDir::Vertical, false) => (lx + lw / 2., ly, lw / 2., lh),
+                    (SplitDir::Horizontal, true) => (lx, ly, lw, lh / 2.),
+                    (SplitDir::Horizontal, false) => (lx, ly + lh / 2., lw, lh / 2.),
+                };
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(px(zx))
+                        .top(px(zy))
+                        .w(px(zw))
+                        .h(px(zh))
+                        .bg(rgb(t.accent_deep).opacity(0.16))
+                        .border_1()
+                        .border_color(c(t.accent)),
+                );
+            }
+        }
+        Some(
+            root.child(
+                div()
+                    .absolute()
+                    .left(px(drag.x - 40.))
+                    .top(px(drag.y - 14.))
+                    .w(px(120.))
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .px(px(9.))
+                    .rounded(px(7.))
+                    .bg(c(t.bg_primary))
+                    .border_1()
+                    .border_color(c(t.border))
+                    .shadow_lg()
+                    .opacity(0.92)
+                    .child(icon("file", 14., c(t.accent)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(c(t.text))
+                            .child(drag.title.clone()),
+                    ),
+            )
+            .into_any_element(),
+        )
+    }
+
+    fn render_find_bar(&self, leaf_id: u64, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let find = self.find.as_ref()?;
+        if find.leaf != leaf_id {
+            return None;
+        }
+        let t = self.theme();
+        let rel = self.layout.leaf(leaf_id).and_then(|l| l.active_tab().map(|s| s.to_string()))?;
+        let text = self
+            .editors
+            .get(&(leaf_id, rel.clone()))
+            .map(|e| e.text.clone())
+            .or_else(|| self.index.note(&rel).and_then(|e| e.content.clone()))
+            .unwrap_or_default();
+        let total = find_matches(&text, &find.query).len();
+        let label = if find.query.is_empty() {
+            String::new()
+        } else if total == 0 {
+            "无结果".to_string()
+        } else {
+            format!("{} / {}", find.current + 1, total)
+        };
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(12.))
+                .py(px(6.))
+                .flex_none()
+                .bg(c(t.bg_secondary))
+                .border_b_1()
+                .border_color(c(t.border))
+                .child(icon("search", 14., c(t.text_faint)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .bg(c(t.bg_primary))
+                        .border_1()
+                        .border_color(c(t.accent))
+                        .text_size(px(13.))
+                        .text_color(c(if find.query.is_empty() { t.text_faint } else { t.text }))
+                        .child(if find.query.is_empty() {
+                            "在笔记中查找…".to_string()
+                        } else {
+                            find.query.clone()
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(c(t.text_muted))
+                        .child(label),
+                )
+                .child(
+                    icon_button(&t, "find-prev", "chevron-up", false).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.find_jump(-1);
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    icon_button(&t, "find-next", "chevron-down", false).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.find_jump(1);
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    icon_button(&t, "find-close", "x", false).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.find = None;
+                            cx.notify();
+                        },
+                    )),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn palette_items(&self) -> Vec<(String, String, PalettePick)> {
         let q = self.palette_query.to_lowercase();
         match self.palette_mode {
@@ -1511,6 +2761,20 @@ impl AppView {
                 })
                 .collect(),
             PaletteMode::Rename => Vec::new(),
+            PaletteMode::Merge => self
+                .index
+                .entries
+                .values()
+                .filter(|n| Some(&n.rel_path) != self.merge_source.as_ref())
+                .filter(|n| q.is_empty() || n.title.to_lowercase().contains(&q))
+                .map(|n| {
+                    (
+                        n.title.clone(),
+                        format!("合并到 {}", n.rel_path),
+                        PalettePick::MergeTarget(n.rel_path.clone()),
+                    )
+                })
+                .collect(),
             PaletteMode::Notes => self
                 .index
                 .entries
@@ -1573,9 +2837,49 @@ impl AppView {
                 _ => {}
             }
         }
-        if ks.key == "escape" && (self.tab_menu.is_some() || self.more_menu.is_some()) {
-            self.tab_menu = None;
-            self.more_menu = None;
+        if self.context_menu.is_some() {
+            self.menu_key(ks.key.as_str(), cx);
+            return;
+        }
+        if self.confirm.is_some() {
+            match ks.key.as_str() {
+                "escape" => self.confirm = None,
+                "enter" => {
+                    self.run_confirm(cx);
+                    return;
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+        if secondary && ks.key == "f" {
+            let leaf = self.focused_leaf;
+            self.run_menu_action(MenuAction::TabFind { leaf }, cx);
+            return;
+        }
+        if self.find.is_some() && !self.palette_open && !self.settings_open {
+            match ks.key.as_str() {
+                "escape" => self.find = None,
+                "enter" => self.find_jump(if ks.modifiers.shift { -1 } else { 1 }),
+                "backspace" => {
+                    if let Some(find) = &mut self.find {
+                        find.query.pop();
+                        find.current = 0;
+                    }
+                }
+                _ => {
+                    if let Some(ch) = &ks.key_char {
+                        if !secondary {
+                            if let Some(find) = &mut self.find {
+                                find.query.push_str(ch);
+                                find.current = 0;
+                            }
+                            self.find_jump(0);
+                        }
+                    }
+                }
+            }
             cx.notify();
             return;
         }
@@ -1677,6 +2981,20 @@ impl AppView {
                         match pick {
                             PalettePick::Action(a) => self.run_action(a, cx),
                             PalettePick::Note(rel) => self.open_note(&rel),
+                            PalettePick::MergeTarget(target) => {
+                                if let Some(source) = self.merge_source.take() {
+                                    self.confirm = Some(ConfirmState {
+                                        title: "合并文件？".into(),
+                                        body: format!(
+                                            "「{}」的内容将追加到「{}」，源文件移入 .trash。",
+                                            index::title_of(&source),
+                                            index::title_of(&target)
+                                        ),
+                                        confirm_label: "合并".into(),
+                                        action: ConfirmAction::Merge { source, target },
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -1868,6 +3186,7 @@ impl AppView {
 enum PalettePick {
     Action(CommandAction),
     Note(String),
+    MergeTarget(String),
 }
 
 fn c(hex: u32) -> Hsla {
@@ -2075,6 +3394,21 @@ impl AppView {
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(node.name.clone()),
                         )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener({
+                                let rel = rel.clone();
+                                move |this, event: &MouseDownEvent, _, cx| {
+                                    this.file_context_menu(
+                                        rel.clone(),
+                                        true,
+                                        f32::from(event.position.x),
+                                        f32::from(event.position.y),
+                                    );
+                                    cx.notify();
+                                }
+                            }),
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !this.collapsed_dirs.remove(&rel) {
                                 this.collapsed_dirs.insert(rel.clone());
@@ -2109,6 +3443,21 @@ impl AppView {
                                 .text_size(px(13.))
                                 .text_color(c(if is_active { self.theme().text } else { self.theme().text_muted }))
                                 .child(title),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener({
+                                let rel = rel.clone();
+                                move |this, event: &MouseDownEvent, _, cx| {
+                                    this.file_context_menu(
+                                        rel.clone(),
+                                        false,
+                                        f32::from(event.position.x),
+                                        f32::from(event.position.y),
+                                    );
+                                    cx.notify();
+                                }
+                            }),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_note(&rel);
@@ -2352,33 +3701,51 @@ impl AppView {
             }
             LeftView::Bookmarks => {
                 let mut items = Vec::new();
-                for note in self.index.entries.values() {
-                    if note.title.contains("欢迎") {
-                        let rel = note.rel_path.clone();
-                        items.push(
-                            div()
-                                .id(SharedString::from(format!("bookmark-{rel}")))
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .px(px(10.))
-                                .py(px(6.))
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(c(self.theme().bg_hover)))
-                                .child(icon("bookmark", 14., c(self.theme().accent)))
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .text_color(c(self.theme().text))
-                                        .child(note.title.clone()),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_note(&rel);
-                                    cx.notify();
-                                })),
-                        );
-                    }
+                if self.bookmarks.is_empty() {
+                    items.push(
+                        div()
+                            .id("bookmarks-empty")
+                            .px(px(10.))
+                            .py(px(6.))
+                            .text_size(px(13.))
+                            .text_color(c(self.theme().text_faint))
+                            .child("暂无收藏（右键标签页 → 收藏）"),
+                    );
+                }
+                for rel in self.bookmarks.clone() {
+                    let title = self
+                        .index
+                        .entries
+                        .get(&rel)
+                        .map(|n| n.title.clone())
+                        .unwrap_or_else(|| index::title_of(&rel));
+                    let rel2 = rel.clone();
+                    items.push(
+                        div()
+                            .id(SharedString::from(format!("bookmark-{rel}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c(self.theme().bg_hover)))
+                            .child(icon("bookmark", 14., c(self.theme().accent)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .text_color(c(self.theme().text))
+                                    .child(title),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_note(&rel2);
+                                cx.notify();
+                            })),
+                    );
                 }
                 div()
                     .id("bookmarks")
@@ -2434,16 +3801,45 @@ impl AppView {
             )
     }
 
-    /// Tab bar, Obsidian style: the active tab is editor-colored with
-    /// rounded top corners and merges into the editor below (it covers
-    /// the header's bottom border); inactive tabs are transparent with
-    /// muted text and a hover pill. A "+" new-tab button follows the
-    /// tabs and a chevron at the right end lists all tabs.
-    fn render_tabs(&self, leaf: &Leaf, cx: &mut Context<Self>) -> Div {
+    /// Tab bar, Obsidian style (32px header): the active tab is
+    /// editor-colored, top-rounded, side-bordered, and its bottom is
+    /// flush with the editor — the header bottom border breaks under
+    /// it (no line). Inactive tabs are transparent/muted with faint
+    /// vertical separators and a hover pill. Tabs compress to a 44px
+    /// floor when they overflow; "+" and the chevron stay reachable.
+    fn render_tabs(
+        &self,
+        leaf: &Leaf,
+        origin_x: f32,
+        origin_y: f32,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let focused = leaf.id == self.focused_leaf;
         let t = self.theme();
         let leaf_id = leaf.id;
+        let n = leaf.tabs.len() + if leaf.graph { 1 } else { 0 };
+        // Reserve: left pad 6 + "+" 24 + gap + chevron 24 + right pad 4.
+        let avail = (width - 62.).max(44.);
+        let tab_w = if n == 0 {
+            120.
+        } else {
+            (avail / n as f32).clamp(44., 200.)
+        };
+        self.tab_bar_rects
+            .borrow_mut()
+            .insert(leaf_id, (origin_x, origin_y, width, tab_w));
+        let active_idx = if leaf.graph { Some(leaf.tabs.len()) } else if leaf.tabs.is_empty() { None } else { Some(leaf.active) };
+        // Bottom border segments (break under the active tab).
+        let (seg_left_w, seg_right_x) = match active_idx {
+            Some(ai) => {
+                let ax = 6. + ai as f32 * (tab_w + 2.);
+                (ax, ax + tab_w)
+            }
+            None => (width, width),
+        };
         let mut bar = div()
+            .relative()
             .flex()
             .items_end()
             .gap(px(2.))
@@ -2451,92 +3847,27 @@ impl AppView {
             .pr(px(4.))
             .h(px(32.))
             .flex_none()
-            .overflow_hidden();
-
-        let tab_el = |title: String,
-                      icon_name: String,
-                      is_active: bool,
-                      index: Option<usize>,
-                      cx: &mut Context<Self>| {
-            let group = format!("tab-group-{leaf_id}-{}", index.map(|i| i.to_string()).unwrap_or_else(|| "graph".into()));
-            let mut tab = div()
-                .id(SharedString::from(format!("tab-{leaf_id}-{group}")))
-                .group(group.clone())
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .w(px(120.))
-                .flex_none()
-                .pl(px(9.))
-                .pr(px(4.))
-                .cursor_pointer();
-            if is_active {
-                // Flat connected tab (measured stock Obsidian): editor
-                // background, no outline, bottom merges into the editor.
-                tab = tab
-                    .h(px(28.))
-                    .mb(px(-1.))
-                    .rounded_t(px(6.))
-                    .bg(c(t.bg_primary));
-            } else {
-                tab = tab
-                    .h(px(26.))
-                    .mb(px(3.))
-                    .rounded(px(6.))
-                    .hover(|s| s.bg(c(t.bg_hover)));
-            }
-            tab.child(icon(
-                &icon_name,
-                14.,
-                c(if is_active && focused { t.accent } else { t.text_faint }),
-            ))
+            .overflow_hidden()
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(c(if is_active && focused {
-                        t.text
-                    } else if is_active {
-                        t.text_muted
-                    } else {
-                        t.text_muted
-                    }))
-                    .child(title),
+                    .absolute()
+                    .left(px(0.))
+                    .bottom(px(0.))
+                    .w(px(seg_left_w))
+                    .h(px(1.))
+                    .bg(c(t.border)),
             )
-            .when_some(index, |d, i| {
+            .when(seg_right_x < width, |d| {
                 d.child(
                     div()
-                        .id(SharedString::from(format!("tab-close-{leaf_id}-{i}")))
-                        .size(px(18.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .opacity(if is_active { 1. } else { 0. })
-                        .group_hover(group, |s| s.opacity(1.))
-                        .hover(|s| s.bg(c(t.bg_active)))
-                        .child(icon("x", 12., c(t.text_muted)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_focus(leaf_id);
-                            this.close_tab(leaf_id, i);
-                            cx.notify();
-                        })),
+                        .absolute()
+                        .left(px(seg_right_x))
+                        .bottom(px(0.))
+                        .w(px(width - seg_right_x))
+                        .h(px(1.))
+                        .bg(c(t.border)),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_focus(leaf_id);
-                    if let Some(l) = this.layout.leaf_mut(leaf_id) {
-                        l.active = i;
-                        l.graph = false;
-                    }
-                    this.tab_menu = None;
-                    this.persist_workspace();
-                    cx.notify();
-                }))
-            })
-        };
+            });
 
         for (i, rel) in leaf.tabs.iter().enumerate() {
             let (title, tab_icon) = if let Some((pid, vid)) = parse_plugin_tab(rel) {
@@ -2563,14 +3894,215 @@ impl AppView {
                         .get(rel)
                         .map(|n| n.title.clone())
                         .unwrap_or_else(|| index::title_of(rel)),
-                    "file".to_string(),
+                    if rel.ends_with(".base") {
+                        "table".to_string()
+                    } else if rel.ends_with(".canvas") {
+                        "graph".to_string()
+                    } else {
+                        "file".to_string()
+                    },
                 )
             };
             let is_active = i == leaf.active && !leaf.graph;
-            bar = bar.child(tab_el(title, tab_icon, is_active, Some(i), cx));
+            let pinned = leaf.is_pinned(rel);
+            let dragging_this = self
+                .tab_drag
+                .as_ref()
+                .map(|d| d.active && d.leaf == leaf_id && d.idx == i)
+                .unwrap_or(false);
+            // Faint separator before inactive tabs not adjacent to active.
+            if i > 0 && !is_active && active_idx != Some(i - 1) {
+                bar = bar.child(
+                    div()
+                        .flex_none()
+                        .w(px(1.))
+                        .h(px(16.))
+                        .mb(px(8.))
+                        .ml(px(-2.))
+                        .mr(px(-1.))
+                        .bg(c(t.border)),
+                );
+            }
+            let group = format!("tab-group-{leaf_id}-{i}");
+            let rel_down = rel.clone();
+            let title_down = title.clone();
+            let mut tab = div()
+                .id(SharedString::from(format!("tab-{leaf_id}-{i}")))
+                .group(group.clone())
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .w(px(tab_w))
+                .flex_none()
+                .pl(px(9.))
+                .pr(px(4.))
+                .cursor_pointer()
+                .when(dragging_this, |d| d.opacity(0.35));
+            if is_active {
+                tab = tab
+                    .h(px(28.))
+                    .rounded_t(px(7.))
+                    .bg(c(t.bg_primary))
+                    .border_l_1()
+                    .border_r_1()
+                    .border_t_1()
+                    .border_color(c(t.border));
+            } else {
+                tab = tab
+                    .h(px(26.))
+                    .mb(px(3.))
+                    .rounded(px(6.))
+                    .hover(|s| s.bg(c(t.bg_hover)));
+            }
+            tab = tab
+                .child(icon(
+                    &tab_icon,
+                    14.,
+                    c(if is_active && focused { t.accent } else { t.text_faint }),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(13.))
+                        .text_color(c(if is_active && focused {
+                            t.text
+                        } else {
+                            t.text_muted
+                        }))
+                        .child(title),
+                )
+                .when(pinned, |d| {
+                    d.child(icon("lock", 11., c(t.text_faint)))
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!("tab-close-{leaf_id}-{i}")))
+                        .size(px(18.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .opacity(if is_active { 1. } else { 0. })
+                        .group_hover(group, |s| s.opacity(1.))
+                        .hover(|s| s.bg(c(t.bg_active)))
+                        .child(icon("x", 12., c(t.text_muted)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_focus(leaf_id);
+                            this.close_tab(leaf_id, i);
+                            cx.notify();
+                        })),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        this.tab_drag = Some(TabDrag {
+                            leaf: leaf_id,
+                            idx: i,
+                            rel: rel_down.clone(),
+                            title: title_down.clone(),
+                            start_x: f32::from(event.position.x),
+                            start_y: f32::from(event.position.y),
+                            x: f32::from(event.position.x),
+                            y: f32::from(event.position.y),
+                            active: false,
+                            target: None,
+                        });
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        this.set_focus(leaf_id);
+                        this.close_tab(leaf_id, i);
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        this.set_focus(leaf_id);
+                        if let Some(l) = this.layout.leaf_mut(leaf_id) {
+                            l.active = i;
+                            l.graph = false;
+                        }
+                        this.tab_context_menu(
+                            leaf_id,
+                            i,
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                        );
+                        cx.notify();
+                    }),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.suppress_tab_click {
+                        this.suppress_tab_click = false;
+                        return;
+                    }
+                    this.set_focus(leaf_id);
+                    if let Some(l) = this.layout.leaf_mut(leaf_id) {
+                        l.active = i;
+                        l.graph = false;
+                    }
+                    this.context_menu = None;
+                    this.persist_workspace();
+                    cx.notify();
+                }));
+            bar = bar.child(tab);
         }
         if leaf.graph {
-            bar = bar.child(tab_el("图谱".into(), "graph".into(), true, None, cx));
+            bar = bar.child(
+                div()
+                    .id(SharedString::from(format!("tab-{leaf_id}-graph")))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .w(px(tab_w))
+                    .flex_none()
+                    .pl(px(9.))
+                    .pr(px(4.))
+                    .h(px(28.))
+                    .rounded_t(px(7.))
+                    .bg(c(t.bg_primary))
+                    .border_l_1()
+                    .border_r_1()
+                    .border_t_1()
+                    .border_color(c(t.border))
+                    .child(icon("graph", 14., c(if focused { t.accent } else { t.text_faint })))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(c(if focused { t.text } else { t.text_muted }))
+                            .child("图谱"),
+                    ),
+            );
+        }
+        // Drop indicator for reorder drags targeting this bar.
+        if let Some(drag) = &self.tab_drag {
+            if drag.active {
+                if let Some(TabDrop::Reorder { leaf: dl, insert }) = drag.target {
+                    if dl == leaf_id {
+                        let ix = 6. + insert as f32 * (tab_w + 2.) - 2.;
+                        bar = bar.child(
+                            div()
+                                .absolute()
+                                .left(px(ix))
+                                .top(px(4.))
+                                .w(px(2.))
+                                .h(px(24.))
+                                .rounded(px(1.))
+                                .bg(c(t.accent)),
+                        );
+                    }
+                }
+            }
         }
         bar.child(
             div()
@@ -2590,7 +4122,23 @@ impl AppView {
                     this.run_action(CommandAction::NewNote, cx);
                 })),
         )
-        .child(div().flex_1().min_w(px(4.)))
+        .child(
+            // Blank tab-bar area: double-click creates a note (Obsidian).
+            div()
+                .id(SharedString::from(format!("tab-bar-blank-{leaf_id}")))
+                .flex_1()
+                .min_w(px(4.))
+                .h_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        if event.click_count >= 2 {
+                            this.set_focus(leaf_id);
+                            this.run_action(CommandAction::NewNote, cx);
+                        }
+                    }),
+                ),
+        )
         .child(
             div()
                 .id(SharedString::from(format!("tab-list-{leaf_id}")))
@@ -2602,19 +4150,12 @@ impl AppView {
                 .justify_center()
                 .rounded(px(6.))
                 .cursor_pointer()
-                .when(self.tab_menu.map(|m| m.0) == Some(leaf_id), |d| {
-                    d.bg(c(t.bg_active))
-                })
+
                 .hover(|s| s.bg(c(t.bg_hover)))
                 .child(icon("chevron-down", 16., c(t.text_muted)))
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     let pos = event.position();
-                    this.tab_menu = if this.tab_menu.map(|m| m.0) == Some(leaf_id) {
-                        None
-                    } else {
-                        Some((leaf_id, f32::from(pos.x), f32::from(pos.y)))
-                    };
-                    this.more_menu = None;
+                    this.tab_list_menu(leaf_id, f32::from(pos.x), f32::from(pos.y));
                     cx.notify();
                 })),
         )
@@ -2697,16 +4238,11 @@ impl AppView {
                 })),
             )
             .child(
-                icon_button(&t, format!("view-more-{leaf_id}"), "ellipsis", self.more_menu.map(|m| m.0) == Some(leaf_id))
+                icon_button(&t, format!("view-more-{leaf_id}"), "ellipsis", false)
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                         let pos = event.position();
                         this.set_focus(leaf_id);
-                        this.more_menu = if this.more_menu.map(|m| m.0) == Some(leaf_id) {
-                            None
-                        } else {
-                            Some((leaf_id, f32::from(pos.x), f32::from(pos.y)))
-                        };
-                        this.tab_menu = None;
+                        this.more_context_menu(leaf_id, f32::from(pos.x), f32::from(pos.y));
                         cx.notify();
                     })),
             )
@@ -3011,6 +4547,13 @@ impl AppView {
         let content_y = rect.1 + if top { 0. } else { 32. } + 40. + 16.;
 
         let caret_line = text[..head.min(text.len())].matches('\n').count();
+        let find_ranges: Vec<Range<usize>> = match &self.find {
+            Some(find) if find.leaf == leaf_id && !find.query.is_empty() => {
+                find_matches(&text, &find.query)
+            }
+            _ => Vec::new(),
+        };
+        let find_current = self.find.as_ref().map(|f| f.current).unwrap_or(usize::MAX);
         // Live Preview code-block widgets: fenced blocks whose language a
         // loaded plugin handles render as Schema when the caret is
         // outside the block (Obsidian behaviour).
@@ -3213,6 +4756,21 @@ impl AppView {
                     bounds.push(md.start);
                     bounds.push(md.end);
                 }
+                let find_disp: Vec<(Range<usize>, bool)> = find_ranges
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.start < src_end + 1 && r.end > src_start)
+                    .map(|(i, r)| {
+                        (
+                            to_display(r.start.max(src_start))..to_display(r.end.min(src_end)),
+                            i == find_current,
+                        )
+                    })
+                    .collect();
+                for (fd, _) in &find_disp {
+                    bounds.push(fd.start);
+                    bounds.push(fd.end);
+                }
                 bounds.sort_unstable();
                 bounds.dedup();
                 let base_highlights = std::mem::take(&mut highlights);
@@ -3233,6 +4791,16 @@ impl AppView {
                         if a >= sd.start && b <= sd.end && sd.start < sd.end {
                             style.background_color =
                                 Some(rgb(t.accent_deep).opacity(0.45).into());
+                            styled = true;
+                        }
+                    }
+                    for (fd, is_current) in &find_disp {
+                        if a >= fd.start && b <= fd.end && fd.start < fd.end {
+                            style.background_color = Some(
+                                rgb(if *is_current { 0xd97706 } else { 0x8a6d00 })
+                                    .opacity(if *is_current { 0.65 } else { 0.40 })
+                                    .into(),
+                            );
                             styled = true;
                         }
                     }
@@ -3372,6 +4940,17 @@ impl AppView {
             .overflow_y_scroll()
             .track_scroll(&handle)
             .cursor(CursorStyle::IBeam)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.set_focus(leaf_id);
+                    this.editor_context_menu(
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                    );
+                    cx.notify();
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -3524,6 +5103,7 @@ impl AppView {
                 .into_any_element()
         };
 
+        self.leaf_rects.borrow_mut().insert(leaf_id, rect);
         div()
             .id(SharedString::from(format!("leaf-{leaf_id}")))
             .size_full()
@@ -3544,8 +5124,9 @@ impl AppView {
             )
             // Top-edge leaves keep their tab bar in the unified topbar;
             // lower split leaves carry their own tab bar here.
-            .when(!top, |d| d.child(self.render_tabs(leaf, cx)))
+            .when(!top, |d| d.child(self.render_tabs(leaf, rect.0, rect.1, rect.2, cx)))
             .child(self.render_view_header(leaf, cx))
+            .children(self.render_find_bar(leaf_id, cx))
             .child(content)
     }
 
@@ -4060,6 +5641,8 @@ impl AppView {
             .w(px(left_seg_w))
             .flex_none()
             .h_full()
+            .border_b_1()
+            .border_color(c(t.border))
             .flex()
             .items_center()
             .gap(px(2.))
@@ -4099,6 +5682,7 @@ impl AppView {
         let mut leaves = Vec::new();
         Self::top_leaves(&self.layout, center_w, &mut leaves);
         let mut center = div().flex_1().min_w(px(0.)).h_full().flex();
+        let mut center_x = left_seg_w;
         for (i, (leaf, w)) in leaves.iter().enumerate() {
             if i > 0 {
                 center = center.child(
@@ -4107,13 +5691,17 @@ impl AppView {
                     ),
                 );
             }
+            if i > 0 {
+                center_x += 5.;
+            }
             center = center.child(
                 div()
                     .w(px(*w))
                     .flex_none()
                     .h_full()
-                    .child(self.render_tabs(leaf, cx)),
+                    .child(self.render_tabs(leaf, center_x, 0., *w, cx)),
             );
+            center_x += *w;
         }
 
         // --- right segment ---
@@ -4121,6 +5709,8 @@ impl AppView {
             .w(px(right_seg_w))
             .flex_none()
             .h_full()
+            .border_b_1()
+            .border_color(c(t.border))
             .flex()
             .items_center()
             .gap(px(2.))
@@ -4158,8 +5748,8 @@ impl AppView {
             .flex_none()
             .flex()
             .bg(c(t.header_bg))
-            .border_b_1()
-            .border_color(c(t.border))
+            // No container bottom border: side segments carry their
+            // own, tab bars break theirs under the active tab.
             // Blank topbar area drags the window; buttons/tabs above it
             // keep their clicks. Double-click zooms (macOS behaviour).
             .window_control_area(WindowControlArea::Drag)
@@ -4176,164 +5766,345 @@ impl AppView {
             .child(right_seg)
     }
 
-    /// Dropdown overlays for the tab-list chevron and the view-header
-    /// "…" menu, anchored at the click point, with a click-away scrim.
-    fn render_menus(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let t = self.theme();
-        let (leaf_id, ax, ay, is_tab_menu) = match (self.tab_menu, self.more_menu) {
-            (Some((id, x, y)), _) => (id, x, y, true),
-            (_, Some((id, x, y))) => (id, x, y, false),
-            _ => return None,
-        };
-        let leaf = self.layout.leaf(leaf_id)?.clone();
-        let menu_w = 248.;
-        let left = (ax - menu_w + 28.).max(8.);
-        let top = ay + 20.;
-
-        let item = |id: String, label: String, active: bool| {
-            div()
-                .id(SharedString::from(id))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .px(px(10.))
-                .py(px(6.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .when(active, |d| d.bg(c(t.bg_active)))
-                .hover(|s| s.bg(c(t.bg_hover)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate()
-                        .text_size(px(13.))
-                        .text_color(c(t.text))
-                        .child(label),
-                )
-        };
-
-        let mut menu = div()
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .w(px(menu_w))
-            .p(px(6.))
-            .flex()
-            .flex_col()
-            .gap(px(1.))
-            .rounded(px(10.))
-            .bg(c(t.modal_bg))
-            .border_1()
-            .border_color(c(t.modal_border))
-            .shadow_lg();
-
-        if is_tab_menu {
-            for (i, rel) in leaf.tabs.iter().enumerate() {
-                let title = self
-                    .index
-                    .entries
-                    .get(rel)
-                    .map(|n| n.title.clone())
-                    .unwrap_or_else(|| index::title_of(rel));
-                menu = menu.child(
-                    item(
-                        format!("tab-menu-{leaf_id}-{i}"),
-                        title,
-                        i == leaf.active && !leaf.graph,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_focus(leaf_id);
-                        if let Some(l) = this.layout.leaf_mut(leaf_id) {
-                            l.active = i;
-                            l.graph = false;
-                        }
-                        this.tab_menu = None;
-                        this.persist_workspace();
-                        cx.notify();
-                    })),
-                );
-            }
-        } else {
-            for (label, mode) in [
-                ("阅读模式", EditorMode::Reading),
-                ("实时预览", EditorMode::LivePreview),
-                ("源码模式", EditorMode::Source),
-            ] {
-                menu = menu.child(
-                    item(
-                        format!("more-{leaf_id}-mode-{label}"),
-                        label.to_string(),
-                        self.mode_of(leaf_id) == mode,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.more_menu = None;
-                        this.set_focus(leaf_id);
-                        this.set_mode(leaf_id, mode);
-                        cx.notify();
-                    })),
-                );
-            }
-            let actions: [(&str, CommandAction); 4] = [
-                ("向右分屏", CommandAction::SplitRight),
-                ("向下分屏", CommandAction::SplitDown),
-                ("关闭当前分屏", CommandAction::CloseSplit),
-                ("打开设置", CommandAction::OpenSettings),
-            ];
-            for (label, action) in actions {
-                menu = menu.child(
-                    item(format!("more-{leaf_id}-{label}"), label.to_string(), false).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.more_menu = None;
-                            this.set_focus(leaf_id);
-                            this.run_action(action.clone(), cx);
-                        }),
-                    ),
-                );
-            }
-            if let Some(rel) = leaf.active_tab().map(|r| r.to_string()) {
-                menu = menu.child(
-                    item(format!("more-{leaf_id}-rename"), "重命名笔记…".into(), false).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.more_menu = None;
-                            this.set_focus(leaf_id);
-                            this.rename_target = Some(rel.clone());
-                            this.palette_mode = PaletteMode::Rename;
-                            this.palette_query = index::title_of(&rel);
-                            this.palette_index = 0;
-                            this.palette_open = true;
-                            cx.notify();
-                        }),
-                    ),
-                );
-            }
-            let active_idx = leaf.active;
-            menu = menu.child(
-                item(format!("more-{leaf_id}-close-tab"), "关闭标签页".into(), false).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.more_menu = None;
-                        this.set_focus(leaf_id);
-                        this.close_tab(leaf_id, active_idx);
-                        cx.notify();
-                    }),
-                ),
+    fn tab_list_menu(&mut self, leaf_id: u64, x: f32, y: f32) {
+        let Some(leaf) = self.layout.leaf(leaf_id).cloned() else { return };
+        let mut actions = HashMap::new();
+        let mut items = Vec::new();
+        for (i, rel) in leaf.tabs.iter().enumerate() {
+            let title = self
+                .index
+                .entries
+                .get(rel)
+                .map(|n| n.title.clone())
+                .unwrap_or_else(|| index::title_of(rel));
+            let id = format!("pick-{i}");
+            actions.insert(id.clone(), MenuAction::TabListPick { leaf: leaf_id, idx: i });
+            items.push(
+                menu::MenuItem::new(&id, &title)
+                    .checked(i == leaf.active && !leaf.graph),
             );
         }
+        self.open_menu(x - 220., y + 8., items, actions);
+    }
 
+    fn more_context_menu(&mut self, leaf_id: u64, x: f32, y: f32) {
+        use menu::MenuItem as M;
+        let mut a: HashMap<String, MenuAction> = HashMap::new();
+        for (id, mode) in [
+            ("reading", EditorMode::Reading),
+            ("live", EditorMode::LivePreview),
+            ("source", EditorMode::Source),
+        ] {
+            a.insert(id.into(), MenuAction::MoreMode { leaf: leaf_id, mode });
+        }
+        a.insert("split-right".into(), MenuAction::MoreSplit { leaf: leaf_id, dir: SplitDir::Vertical });
+        a.insert("split-down".into(), MenuAction::MoreSplit { leaf: leaf_id, dir: SplitDir::Horizontal });
+        a.insert("close-split".into(), MenuAction::MoreCloseSplit { leaf: leaf_id });
+        a.insert("rename".into(), MenuAction::MoreRename { leaf: leaf_id });
+        a.insert("close-tab".into(), MenuAction::MoreCloseTab { leaf: leaf_id });
+        a.insert("settings".into(), MenuAction::MoreSettings);
+        let mode = self.mode_of(leaf_id);
+        let items = vec![
+            M::new("reading", "阅读模式").checked(mode == EditorMode::Reading),
+            M::new("live", "实时预览").checked(mode == EditorMode::LivePreview),
+            M::new("source", "源码模式").checked(mode == EditorMode::Source),
+            M::new("split-right", "左右分屏").sep(),
+            M::new("split-down", "上下分屏"),
+            M::new("close-split", "关闭当前分屏"),
+            M::new("rename", "重命名笔记…").sep(),
+            M::new("close-tab", "关闭标签页"),
+            M::new("settings", "打开设置").sep(),
+        ];
+        self.open_menu(x - 220., y + 8., items, a);
+    }
+
+    /// Generic context-menu overlay (menu.rs model): Obsidian shape —
+    /// rounded, deep shadow, separators, hover highlight, checked
+    /// tick, shortcut hints, submenu chevron, danger items red.
+    /// Placement flips at window edges; scrim click / Esc closes.
+    fn render_menus(&self, win_w: f32, win_h: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let open = self.context_menu.as_ref()?;
+        let t = self.theme();
+        let menu_w = 248.;
+        let menu_h = menu::menu_height(&open.items);
+        let (mx, my) = menu::place_menu(open.x, open.y, menu_w, menu_h, win_w, win_h);
+
+        let render_items = |items: &[menu::MenuItem],
+                            selected: Option<usize>,
+                            submenu_of: Option<usize>,
+                            in_submenu: bool,
+                            cx: &mut Context<Self>| {
+            let mut col = div().flex().flex_col().p(px(6.));
+            let mut y = 6f32;
+            for (i, item) in items.iter().enumerate() {
+                if item.separator_before {
+                    col = col.child(
+                        div()
+                            .h(px(1.))
+                            .my(px(4.))
+                            .mx(px(8.))
+                            .bg(c(t.border)),
+                    );
+                    y += 9.;
+                }
+                let item_y = y;
+                y += 30.;
+                let id = item.id.clone();
+                let has_sub = !item.submenu.is_empty();
+                let disabled = item.disabled;
+                let highlighted = selected == Some(i) || submenu_of == Some(i);
+                let mut row = div()
+                    .id(SharedString::from(format!(
+                        "menu-{}-{i}-{id}",
+                        if in_submenu { "sub" } else { "main" }
+                    )))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(30.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .when(highlighted && !disabled, |d| d.bg(c(t.bg_hover)))
+                    .when(!disabled, |d| d.cursor_pointer())
+                    .child(
+                        div()
+                            .w(px(16.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(item.checked, |d| {
+                                d.child(icon("check", 14., c(t.text_muted)))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(14.))
+                            .text_color(c(if disabled {
+                                t.text_faint
+                            } else if item.danger {
+                                0xe5534b
+                            } else {
+                                t.text
+                            }))
+                            .child(item.label.clone()),
+                    );
+                if let Some(shortcut) = &item.shortcut {
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(c(t.text_faint))
+                            .child(shortcut.clone()),
+                    );
+                }
+                if has_sub {
+                    row = row.child(icon("chevron-right", 14., c(t.text_faint)));
+                }
+                if !disabled {
+                    row = row
+                        .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
+                            if let Some(menu) = &mut this.context_menu {
+                                if in_submenu {
+                                    if menu.sub_selected != Some(i) {
+                                        menu.sub_selected = Some(i);
+                                        cx.notify();
+                                    }
+                                } else if menu.selected != Some(i)
+                                    || menu.submenu != if has_sub { Some(i) } else { None }
+                                {
+                                    menu.selected = Some(i);
+                                    menu.submenu = if has_sub { Some(i) } else { None };
+                                    menu.sub_selected = None;
+                                    cx.notify();
+                                }
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if has_sub {
+                                if let Some(menu) = &mut this.context_menu {
+                                    menu.submenu = Some(i);
+                                    menu.selected = Some(i);
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            let action = this
+                                .context_menu
+                                .as_ref()
+                                .and_then(|m| m.actions.get(&id).cloned());
+                            this.context_menu = None;
+                            if let Some(action) = action {
+                                this.run_menu_action(action, cx);
+                            }
+                            cx.notify();
+                        }));
+                }
+                let _ = item_y;
+                col = col.child(row);
+            }
+            col
+        };
+
+        let mut root = div()
+            .id("menu-scrim")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(mx))
+                    .top(px(my))
+                    .w(px(menu_w))
+                    .rounded(px(10.))
+                    .bg(c(t.modal_bg))
+                    .border_1()
+                    .border_color(c(t.modal_border))
+                    .shadow_lg()
+                    .child(render_items(
+                        &open.items,
+                        open.selected,
+                        open.submenu,
+                        false,
+                        cx,
+                    )),
+            );
+        if let Some(sub_idx) = open.submenu {
+            if let Some(parent) = open.items.get(sub_idx) {
+                if !parent.submenu.is_empty() {
+                    // Item y inside the parent menu.
+                    let mut item_y = my + 6.;
+                    for (i, item) in open.items.iter().enumerate() {
+                        if item.separator_before {
+                            item_y += 9.;
+                        }
+                        if i == sub_idx {
+                            break;
+                        }
+                        item_y += 28.;
+                    }
+                    let sub_w = 208.;
+                    let sub_h = menu::menu_height(&parent.submenu);
+                    let (sx, sy) =
+                        menu::place_submenu(mx, menu_w, item_y - 6., sub_w, sub_h, win_w, win_h);
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .left(px(sx))
+                            .top(px(sy))
+                            .w(px(sub_w))
+                            .rounded(px(10.))
+                            .bg(c(t.modal_bg))
+                            .border_1()
+                            .border_color(c(t.modal_border))
+                            .shadow_lg()
+                            .child(render_items(
+                                &parent.submenu,
+                                open.sub_selected,
+                                None,
+                                true,
+                                cx,
+                            )),
+                    );
+                }
+            }
+        }
+        Some(root.into_any_element())
+    }
+
+    fn render_confirm(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let confirm = self.confirm.as_ref()?;
+        let t = self.theme();
         Some(
             div()
-                .id("menu-scrim")
+                .id("confirm-scrim")
                 .absolute()
                 .inset_0()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                        this.tab_menu = None;
-                        this.more_menu = None;
-                        cx.notify();
-                    }),
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(0x000000).opacity(t.scrim))
+                .child(
+                    div()
+                        .w(px(380.))
+                        .p(px(20.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .rounded(px(12.))
+                        .bg(c(t.modal_bg))
+                        .border_1()
+                        .border_color(c(t.modal_border))
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(t.text))
+                                .child(confirm.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(c(t.text_muted))
+                                .child(confirm.body.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.))
+                                .mt(px(6.))
+                                .child(
+                                    div()
+                                        .id("confirm-cancel")
+                                        .px(px(14.))
+                                        .py(px(6.))
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .bg(c(t.bg_hover))
+                                        .text_size(px(13.))
+                                        .text_color(c(t.text))
+                                        .child("取消")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("confirm-ok")
+                                        .px(px(14.))
+                                        .py(px(6.))
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .bg(c(0xc93a32))
+                                        .text_size(px(13.))
+                                        .text_color(c(0xffffff))
+                                        .child(confirm.confirm_label.clone())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.run_confirm(cx);
+                                        })),
+                                ),
+                        ),
                 )
-                .child(menu)
                 .into_any_element(),
         )
     }
@@ -5772,6 +7543,7 @@ impl AppView {
             PaletteMode::Commands => "输入命令…",
             PaletteMode::Notes => "输入笔记名…",
             PaletteMode::Rename => "输入新名称，回车确认…",
+            PaletteMode::Merge => "选择合并目标笔记…",
         };
         let mut list = div().flex().flex_col().py(px(6.));
         for (i, (title, hint, pick)) in items.iter().enumerate() {
@@ -5793,7 +7565,7 @@ impl AppView {
                     .child(icon(
                         match self.palette_mode {
                             PaletteMode::Commands => "command",
-                            PaletteMode::Notes | PaletteMode::Rename => "file",
+                            PaletteMode::Notes | PaletteMode::Rename | PaletteMode::Merge => "file",
                         },
                         15.,
                         c(if selected { self.theme().accent } else { self.theme().text_faint }),
@@ -5817,6 +7589,21 @@ impl AppView {
                             PalettePick::Action(a) => this.run_action(a, cx),
                             PalettePick::Note(rel) => {
                                 this.open_note(&rel);
+                                cx.notify();
+                            }
+                            PalettePick::MergeTarget(target) => {
+                                if let Some(source) = this.merge_source.take() {
+                                    this.confirm = Some(ConfirmState {
+                                        title: "合并文件？".into(),
+                                        body: format!(
+                                            "「{}」的内容将追加到「{}」，源文件移入 .trash。",
+                                            index::title_of(&source),
+                                            index::title_of(&target)
+                                        ),
+                                        confirm_label: "合并".into(),
+                                        action: ConfirmAction::Merge { source, target },
+                                    });
+                                }
                                 cx.notify();
                             }
                         }
@@ -5924,6 +7711,9 @@ impl EntityInputHandler for AppView {
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
         !self.palette_open
             && !self.settings_open
+            && self.find.is_none()
+            && self.context_menu.is_none()
+            && self.confirm.is_none()
             && !self.graph_open()
             && self.mode_of(self.focused_leaf) != EditorMode::Reading
     }
@@ -6667,12 +8457,20 @@ impl Render for AppView {
                 this.on_key(event, cx);
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if this.tab_drag.is_some() {
+                    let x = f32::from(event.position.x);
+                    let y = f32::from(event.position.y);
+                    if this.on_tab_drag_move(x, y) {
+                        cx.notify();
+                    }
+                }
                 this.on_drag_move(event, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
                     this.editor_drag = None;
+                    this.on_tab_drag_end(cx);
                     this.on_drag_end(cx);
                 }),
             )
@@ -6709,7 +8507,9 @@ impl Render for AppView {
             .when(self.settings.show_status_bar, |d| {
                 d.child(self.render_status_bar())
             })
-            .children(self.render_menus(cx))
+            .children(self.render_menus(win_w, win_h, cx))
+            .children(self.render_confirm(cx))
+            .children(self.render_tab_drag_ghost())
             .when(self.palette_open, |d| d.child(self.render_palette(cx)))
             .when(self.settings_open, |d| {
                 d.child(self.render_settings(win_w, win_h, cx))
@@ -6809,4 +8609,29 @@ fn main() {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tab_slice_tests {
+    use super::*;
+
+    #[test]
+    fn find_matches_counts_and_offsets() {
+        let text = "插件系统与插件平台，Plugin 插件";
+        let m = find_matches(text, "插件");
+        assert_eq!(m.len(), 3);
+        assert_eq!(&text[m[0].clone()], "插件");
+        assert_eq!(find_matches(text, "plugin").len(), 1);
+        assert!(find_matches(text, "").is_empty());
+        assert!(find_matches(text, "不存在").is_empty());
+    }
+
+    #[test]
+    fn insert_property_creates_and_appends() {
+        let (out, caret) = insert_property("# 标题\n");
+        assert!(out.starts_with("---\n属性: \n---\n"));
+        assert_eq!(&out[..caret], "---\n属性: ");
+        let (out, _) = insert_property("---\ntags: [a]\n---\n正文");
+        assert!(out.contains("tags: [a]\n属性: \n---"));
+    }
 }
