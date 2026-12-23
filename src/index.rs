@@ -1,0 +1,1256 @@
+//! Resident in-memory vault index.
+//!
+//! Opening a vault walks it once and builds this index; afterwards the
+//! file tree, search, outline, backlinks, tags, quick switcher and graph
+//! all read from memory (zero disk reads). The watcher (see
+//! [`crate::watcher`]) and the editor feed incremental updates through
+//! [`VaultIndex::upsert_content`] / [`VaultIndex::remove`] /
+//! [`VaultIndex::reconcile_paths`], so the index stays in lock-step with
+//! the disk without rescanning.
+//!
+//! Link resolution rules (Obsidian-like, deterministic):
+//! 1. exact vault-relative path (`知识库/双链与图谱`, `.md` optional);
+//! 2. path relative to the linking note's folder;
+//! 3. path-suffix match (`子目录/笔记` matching `a/子目录/笔记.md`);
+//! 4. unique-or-ambiguous basename (title) match;
+//! 5. frontmatter `aliases` match.
+//! Ambiguity at any step resolves to the shortest path, then
+//! lexicographically smallest — stable across runs.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use crate::vault::{extract_headings, extract_tags, split_frontmatter, word_count, Heading, TreeNode};
+use crate::vaultfs::content_hash;
+
+/// Notes larger than this are indexed by metadata only (no full text in
+/// memory, excluded from full-text search) and flagged `truncated`.
+pub const MAX_INDEXED_BYTES: u64 = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LinkKind {
+    Wiki,
+    Markdown,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinkRef {
+    /// Raw target as written, alias/anchor stripped, `.md` kept if written.
+    pub target: String,
+    pub alias: Option<String>,
+    pub anchor: Option<String>,
+    pub kind: LinkKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct NoteEntry {
+    pub rel_path: String,
+    /// File name without `.md`.
+    pub title: String,
+    /// Raw frontmatter pairs (P2 Properties UI reads these).
+    #[allow(dead_code)]
+    pub frontmatter: Vec<(String, String)>,
+    pub aliases: Vec<String>,
+    /// Deduped, order of first appearance (frontmatter tags first).
+    pub tags: Vec<String>,
+    pub outlinks: Vec<LinkRef>,
+    pub headings: Vec<Heading>,
+    pub word_count: usize,
+    pub mtime: Option<SystemTime>,
+    pub size: u64,
+    /// Full text for search/reading; `None` when `truncated` or a stub
+    /// entry created before the background build finished.
+    pub content: Option<String>,
+    pub truncated: bool,
+    pub hash: u64,
+}
+
+impl NoteEntry {
+    #[allow(dead_code)] // used by tests and future plugin API
+    pub fn content_str(&self) -> &str {
+        self.content.as_deref().unwrap_or("")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub rel_path: String,
+    pub title: String,
+    pub hits: usize,
+    pub title_hit: bool,
+    pub snippet: String,
+}
+
+/// What a reconcile pass changed; the UI uses this to refresh open
+/// editors, tabs and panels.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ReconcileReport {
+    pub created: Vec<String>,
+    pub modified: Vec<String>,
+    pub deleted: Vec<String>,
+    /// (old_rel, new_rel) pairs matched by content hash within one batch.
+    pub renamed: Vec<(String, String)>,
+    pub dirs_changed: bool,
+}
+
+impl ReconcileReport {
+    pub fn is_empty(&self) -> bool {
+        self.created.is_empty()
+            && self.modified.is_empty()
+            && self.deleted.is_empty()
+            && self.renamed.is_empty()
+            && !self.dirs_changed
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VaultIndex {
+    pub root: PathBuf,
+    pub name: String,
+    pub tree: Vec<TreeNode>,
+    /// rel_path -> entry, sorted by path.
+    pub entries: BTreeMap<String, NoteEntry>,
+    /// All folders (rel paths), including empty ones, for the file tree.
+    pub dirs: BTreeSet<String>,
+    /// False while the background build is still running (stub entries).
+    pub ready: bool,
+    /// Bumped on every index mutation; UI caches key on it.
+    pub generation: u64,
+    backlinks: BTreeMap<String, Vec<String>>,
+    /// title/alias -> rel_paths (shortest first), for O(1) resolution.
+    by_title: HashMap<String, Vec<String>>,
+    by_alias: HashMap<String, Vec<String>>,
+    tag_counts: Vec<(String, usize)>,
+    graph: Option<BTreeMap<String, Vec<String>>>,
+}
+
+impl VaultIndex {
+    /// Empty index for `root` (UI shows before the background build).
+    pub fn empty(root: &Path) -> VaultIndex {
+        VaultIndex {
+            root: root.to_path_buf(),
+            name: vault_name(root),
+            tree: Vec::new(),
+            entries: BTreeMap::new(),
+            dirs: BTreeSet::new(),
+            ready: false,
+            generation: 0,
+            backlinks: BTreeMap::new(),
+            by_title: HashMap::new(),
+            by_alias: HashMap::new(),
+            tag_counts: Vec::new(),
+            graph: None,
+        }
+    }
+
+    /// Path-only scan: tree + stub entries, no file contents read. Fast
+    /// enough for the UI thread so tabs/layout restore immediately;
+    /// [`VaultIndex::build`] on a background thread replaces it.
+    pub fn scan_paths(root: &Path) -> VaultIndex {
+        let mut index = VaultIndex::empty(root);
+        let mut rels = Vec::new();
+        walk_vault(root, root, &mut index.dirs, &mut rels);
+        for rel in rels {
+            let meta = std::fs::metadata(root.join(&rel)).ok();
+            index.entries.insert(
+                rel.clone(),
+                NoteEntry {
+                    title: title_of(&rel),
+                    rel_path: rel,
+                    frontmatter: Vec::new(),
+                    aliases: Vec::new(),
+                    tags: Vec::new(),
+                    outlinks: Vec::new(),
+                    headings: Vec::new(),
+                    word_count: 0,
+                    mtime: meta.as_ref().and_then(|m| m.modified().ok()),
+                    size: meta.map(|m| m.len()).unwrap_or(0),
+                    content: None,
+                    truncated: false,
+                    hash: 0,
+                },
+            );
+        }
+        index.rebuild_lookup_maps();
+        index.rebuild_tree();
+        index
+    }
+
+    /// Full build: walk once, read and parse every note.
+    pub fn build(root: &Path) -> VaultIndex {
+        let mut index = VaultIndex::empty(root);
+        let mut rels = Vec::new();
+        walk_vault(root, root, &mut index.dirs, &mut rels);
+        for rel in rels {
+            if let Some(entry) = read_entry(root, &rel) {
+                index.entries.insert(rel, entry);
+            }
+        }
+        index.ready = true;
+        index.rebuild_derived();
+        index.rebuild_tree();
+        index
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn contains(&self, rel: &str) -> bool {
+        self.entries.contains_key(rel)
+    }
+
+    pub fn note(&self, rel: &str) -> Option<&NoteEntry> {
+        self.entries.get(rel)
+    }
+
+    /// Insert/replace one note from in-memory content (editor save path).
+    /// Only this note is reparsed; derived maps are rebuilt from parsed
+    /// metadata (cheap: no disk, no reparsing other notes).
+    pub fn upsert_content(&mut self, rel: &str, content: &str) {
+        let meta = std::fs::metadata(self.root.join(rel)).ok();
+        let entry = parse_entry(
+            rel,
+            content.to_string(),
+            meta.as_ref().and_then(|m| m.modified().ok()),
+            meta.map(|m| m.len()).unwrap_or(content.len() as u64),
+        );
+        let is_new = !self.entries.contains_key(rel);
+        self.entries.insert(rel.to_string(), entry);
+        if is_new {
+            self.note_parent_dirs(rel);
+            self.rebuild_tree();
+        }
+        self.rebuild_derived();
+    }
+
+    /// Insert/replace one note by reading it from disk.
+    /// Returns false if the file is gone/unreadable (entry removed).
+    pub fn upsert_from_disk(&mut self, rel: &str) -> bool {
+        match read_entry(&self.root, rel) {
+            Some(entry) => {
+                let is_new = !self.entries.contains_key(rel);
+                self.entries.insert(rel.to_string(), entry);
+                if is_new {
+                    self.note_parent_dirs(rel);
+                    self.rebuild_tree();
+                }
+                self.rebuild_derived();
+                true
+            }
+            None => {
+                self.remove(rel);
+                false
+            }
+        }
+    }
+
+    pub fn remove(&mut self, rel: &str) -> Option<NoteEntry> {
+        let old = self.entries.remove(rel)?;
+        self.rebuild_tree();
+        self.rebuild_derived();
+        Some(old)
+    }
+
+    /// Reconcile a batch of changed absolute paths (from the watcher)
+    /// against the index. `self_writes` maps rel_path -> content hash of
+    /// writes we performed ourselves; matching events are echoes and are
+    /// skipped (the index already reflects them).
+    pub fn reconcile_paths(
+        &mut self,
+        paths: &[PathBuf],
+        self_writes: &HashMap<String, u64>,
+    ) -> ReconcileReport {
+        let mut report = ReconcileReport::default();
+        // First pass: classify. Deleted entries keep their hash so a
+        // create in the same batch with identical content is a rename.
+        let mut deleted_hashes: Vec<(String, u64, u64)> = Vec::new(); // rel, hash, size
+        let mut to_read: Vec<String> = Vec::new();
+        for path in paths {
+            let Some(rel) = self.rel_of(path) else { continue };
+            if is_ignored_rel(&rel) {
+                continue;
+            }
+            let abs = self.root.join(&rel);
+            if abs.is_dir() {
+                if self.dirs.insert(rel.clone()) {
+                    report.dirs_changed = true;
+                }
+                // A new folder may arrive with notes inside (move-in):
+                // walk just that subtree.
+                let mut sub_dirs = BTreeSet::new();
+                let mut sub_notes = Vec::new();
+                walk_vault(&self.root, &abs, &mut sub_dirs, &mut sub_notes);
+                for d in sub_dirs {
+                    if self.dirs.insert(d) {
+                        report.dirs_changed = true;
+                    }
+                }
+                for n in sub_notes {
+                    if !self.entries.contains_key(&n) {
+                        to_read.push(n);
+                    }
+                }
+                continue;
+            }
+            if !rel.ends_with(".md") {
+                // A vanished folder shows up as a missing non-md path.
+                if !abs.exists() && self.dirs.remove(&rel) {
+                    report.dirs_changed = true;
+                    let prefix = format!("{rel}/");
+                    let gone: Vec<String> = self
+                        .entries
+                        .keys()
+                        .filter(|k| k.starts_with(&prefix))
+                        .cloned()
+                        .collect();
+                    for g in gone {
+                        if let Some(e) = self.entries.remove(&g) {
+                            deleted_hashes.push((g.clone(), e.hash, e.size));
+                            report.deleted.push(g);
+                        }
+                    }
+                    self.dirs.retain(|d| !d.starts_with(&prefix));
+                }
+                continue;
+            }
+            if abs.exists() {
+                to_read.push(rel);
+            } else if let Some(e) = self.entries.remove(&rel) {
+                deleted_hashes.push((rel.clone(), e.hash, e.size));
+                report.deleted.push(rel);
+            }
+        }
+        // Second pass: read creates/modifies, matching renames by hash.
+        for rel in to_read {
+            let Some(entry) = read_entry(&self.root, &rel) else {
+                continue;
+            };
+            if let Some(&own) = self_writes.get(&rel) {
+                if own == entry.hash {
+                    // Echo of our own save; index already has this content
+                    // (or the editor buffer does). Refresh metadata only.
+                    if let Some(cur) = self.entries.get_mut(&rel) {
+                        cur.mtime = entry.mtime;
+                        cur.size = entry.size;
+                    }
+                    continue;
+                }
+            }
+            let existed = self.entries.get(&rel).map(|e| e.hash);
+            if existed == Some(entry.hash) && entry.hash != 0 {
+                continue; // touch without content change
+            }
+            if existed.is_none() {
+                if let Some(pos) = deleted_hashes
+                    .iter()
+                    .position(|(_, h, s)| *h == entry.hash && *s == entry.size && entry.hash != 0)
+                {
+                    let (old_rel, _, _) = deleted_hashes.remove(pos);
+                    report.deleted.retain(|d| d != &old_rel);
+                    report.renamed.push((old_rel, rel.clone()));
+                } else {
+                    report.created.push(rel.clone());
+                }
+                self.note_parent_dirs(&rel);
+            } else {
+                report.modified.push(rel.clone());
+            }
+            self.entries.insert(rel, entry);
+        }
+        if !report.is_empty() {
+            self.rebuild_tree();
+            self.rebuild_derived();
+        }
+        report
+    }
+
+    /// Register a folder created in-app (file tree shows empty folders).
+    pub fn add_dir(&mut self, rel: &str) {
+        if self.dirs.insert(rel.to_string()) {
+            self.rebuild_tree();
+        }
+    }
+
+    fn note_parent_dirs(&mut self, rel: &str) {
+        let mut cur = String::new();
+        let parts: Vec<&str> = rel.split('/').collect();
+        for part in &parts[..parts.len().saturating_sub(1)] {
+            if !cur.is_empty() {
+                cur.push('/');
+            }
+            cur.push_str(part);
+            self.dirs.insert(cur.clone());
+        }
+    }
+
+    pub fn rel_of(&self, path: &Path) -> Option<String> {
+        path.strip_prefix(&self.root)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Resolve a link target to a note rel_path. `from_rel` is the
+    /// linking note (for folder-relative Markdown links).
+    pub fn resolve_link(&self, target: &str, from_rel: Option<&str>) -> Option<String> {
+        let target = target.trim().trim_start_matches('/');
+        if target.is_empty() {
+            return None;
+        }
+        let no_ext = target.strip_suffix(".md").unwrap_or(target);
+        // 1. exact path
+        let exact = format!("{no_ext}.md");
+        if self.entries.contains_key(&exact) {
+            return Some(exact);
+        }
+        // 2. relative to the linking note's folder
+        if let Some(from) = from_rel {
+            if let Some(dir) = from.rsplit_once('/').map(|(d, _)| d) {
+                let rel = format!("{dir}/{no_ext}.md");
+                if self.entries.contains_key(&rel) {
+                    return Some(rel);
+                }
+            }
+        }
+        // 3. path suffix
+        if no_ext.contains('/') {
+            let suffix = format!("/{no_ext}.md");
+            let mut matches: Vec<&String> = self
+                .entries
+                .keys()
+                .filter(|k| k.ends_with(&suffix))
+                .collect();
+            if !matches.is_empty() {
+                matches.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
+                return Some(matches[0].clone());
+            }
+        }
+        // 4. basename / title (lookup map, shortest path first)
+        let base = no_ext.rsplit('/').next().unwrap_or(no_ext);
+        if let Some(matches) = self.by_title.get(base) {
+            if let Some(first) = matches.first() {
+                return Some(first.clone());
+            }
+        }
+        // 5. aliases
+        for key in [base, no_ext] {
+            if let Some(matches) = self.by_alias.get(key) {
+                if let Some(first) = matches.first() {
+                    return Some(first.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Notes linking to `rel_path`, as (rel_path, title), path-sorted.
+    pub fn backlinks(&self, rel_path: &str) -> Vec<(String, String)> {
+        self.backlinks
+            .get(rel_path)
+            .map(|rels| {
+                rels.iter()
+                    .filter_map(|r| self.entries.get(r).map(|e| (r.clone(), e.title.clone())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Resolved outgoing links of a note: (rel_path, title), deduped.
+    pub fn outgoing(&self, rel_path: &str) -> Vec<(String, String)> {
+        let Some(entry) = self.entries.get(rel_path) else {
+            return Vec::new();
+        };
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for link in &entry.outlinks {
+            if let Some(rel) = self.resolve_link(&link.target, Some(rel_path)) {
+                if rel != rel_path && seen.insert(rel.clone()) {
+                    let title = self
+                        .entries
+                        .get(&rel)
+                        .map(|e| e.title.clone())
+                        .unwrap_or_else(|| rel.clone());
+                    out.push((rel, title));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn tag_counts(&self) -> &[(String, usize)] {
+        &self.tag_counts
+    }
+
+    /// Graph adjacency (resolved outlinks per note), built lazily and
+    /// invalidated on any index change.
+    pub fn graph_adjacency(&mut self) -> &BTreeMap<String, Vec<String>> {
+        if self.graph.is_none() {
+            let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for rel in self.entries.keys() {
+                let targets: Vec<String> =
+                    self.outgoing(rel).into_iter().map(|(r, _)| r).collect();
+                adj.insert(rel.clone(), targets);
+            }
+            self.graph = Some(adj);
+        }
+        self.graph.as_ref().unwrap()
+    }
+
+    /// Title + full-text substring search over the resident index.
+    /// Title hits rank first, then by hit count, then path.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        for entry in self.entries.values() {
+            let title_hit = entry.title.to_lowercase().contains(&q)
+                || entry.rel_path.to_lowercase().contains(&q);
+            let (count, snippet) = match &entry.content {
+                Some(content) => {
+                    if q.is_ascii() {
+                        let lower = content.to_lowercase();
+                        let count = lower.matches(&q).count();
+                        let snippet = if count > 0 {
+                            make_snippet(content, &lower, &q)
+                        } else {
+                            String::new()
+                        };
+                        (count, snippet)
+                    } else {
+                        // CJK queries: case folding is identity, search
+                        // the original text without allocating a copy.
+                        let count = content.matches(&q).count();
+                        let snippet = if count > 0 {
+                            make_snippet(content, content, &q)
+                        } else {
+                            String::new()
+                        };
+                        (count, snippet)
+                    }
+                }
+                None => (0, String::new()),
+            };
+            if title_hit || count > 0 {
+                hits.push(SearchHit {
+                    rel_path: entry.rel_path.clone(),
+                    title: entry.title.clone(),
+                    hits: count,
+                    title_hit,
+                    snippet,
+                });
+            }
+        }
+        hits.sort_by(|a, b| {
+            b.title_hit
+                .cmp(&a.title_hit)
+                .then(b.hits.cmp(&a.hits))
+                .then(a.rel_path.cmp(&b.rel_path))
+        });
+        hits.truncate(limit);
+        hits
+    }
+
+    /// Approximate resident memory of indexed text + metadata, for the
+    /// performance report. (Allocator overhead not counted.)
+    pub fn approx_memory_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for e in self.entries.values() {
+            total += e.content.as_ref().map(|c| c.len()).unwrap_or(0);
+            total += e.rel_path.len() + e.title.len() + 256;
+            total += e.outlinks.len() * 64 + e.tags.len() * 32 + e.headings.len() * 48;
+        }
+        total
+    }
+
+    fn rebuild_lookup_maps(&mut self) {
+        self.by_title.clear();
+        self.by_alias.clear();
+        for entry in self.entries.values() {
+            self.by_title
+                .entry(entry.title.clone())
+                .or_default()
+                .push(entry.rel_path.clone());
+            for alias in &entry.aliases {
+                self.by_alias
+                    .entry(alias.clone())
+                    .or_default()
+                    .push(entry.rel_path.clone());
+            }
+        }
+        for v in self.by_title.values_mut().chain(self.by_alias.values_mut()) {
+            v.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
+        }
+    }
+
+    fn rebuild_derived(&mut self) {
+        self.generation += 1;
+        self.graph = None;
+        self.rebuild_lookup_maps();
+        let mut backlinks: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut tags: BTreeMap<String, usize> = BTreeMap::new();
+        // Collect resolutions first to avoid borrow conflicts.
+        let mut resolved: Vec<(String, String)> = Vec::new();
+        for entry in self.entries.values() {
+            for tag in &entry.tags {
+                *tags.entry(tag.clone()).or_default() += 1;
+            }
+            let mut seen = BTreeSet::new();
+            for link in &entry.outlinks {
+                if let Some(target) = self.resolve_link(&link.target, Some(&entry.rel_path)) {
+                    if target != entry.rel_path && seen.insert(target.clone()) {
+                        resolved.push((target, entry.rel_path.clone()));
+                    }
+                }
+            }
+        }
+        for (target, source) in resolved {
+            backlinks.entry(target).or_default().push(source);
+        }
+        for v in backlinks.values_mut() {
+            v.sort();
+        }
+        self.backlinks = backlinks;
+        let mut counts: Vec<(String, usize)> = tags.into_iter().collect();
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        self.tag_counts = counts;
+    }
+
+    fn rebuild_tree(&mut self) {
+        self.tree = build_tree(&self.dirs, &self.entries);
+    }
+}
+
+fn vault_name(root: &Path) -> String {
+    root.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Vault".to_string())
+}
+
+pub fn title_of(rel: &str) -> String {
+    rel.rsplit('/')
+        .next()
+        .unwrap_or(rel)
+        .strip_suffix(".md")
+        .unwrap_or(rel)
+        .to_string()
+}
+
+/// Hidden paths (`.obnote/`, `.obsidian/`, `.git/`, dotfiles) never enter
+/// the index.
+pub fn is_ignored_rel(rel: &str) -> bool {
+    rel.split('/').any(|p| p.starts_with('.'))
+}
+
+fn walk_vault(root: &Path, dir: &Path, dirs: &mut BTreeSet<String>, notes: &mut Vec<String>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(root) else { continue };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue; // never index through symlinks
+        }
+        if ft.is_dir() {
+            dirs.insert(rel);
+            walk_vault(root, &path, dirs, notes);
+        } else if name.ends_with(".md") {
+            notes.push(rel);
+        }
+    }
+}
+
+fn read_entry(root: &Path, rel: &str) -> Option<NoteEntry> {
+    let path = root.join(rel);
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let size = meta.len();
+    let mtime = meta.modified().ok();
+    if size > MAX_INDEXED_BYTES {
+        return Some(NoteEntry {
+            rel_path: rel.to_string(),
+            title: title_of(rel),
+            frontmatter: Vec::new(),
+            aliases: Vec::new(),
+            tags: Vec::new(),
+            outlinks: Vec::new(),
+            headings: Vec::new(),
+            word_count: 0,
+            mtime,
+            size,
+            content: None,
+            truncated: true,
+            hash: 0,
+        });
+    }
+    let content = std::fs::read_to_string(&path).ok()?;
+    Some(parse_entry(rel, content, mtime, size))
+}
+
+pub fn parse_entry(
+    rel: &str,
+    content: String,
+    mtime: Option<SystemTime>,
+    size: u64,
+) -> NoteEntry {
+    let (frontmatter, _) = split_frontmatter(&content);
+    let mut aliases = Vec::new();
+    for (k, v) in &frontmatter {
+        if k == "aliases" || k == "alias" {
+            for a in v.trim_matches(|c| c == '[' || c == ']').split(',') {
+                let a = a.trim().trim_matches(|c| c == '"' || c == '\'');
+                if !a.is_empty() {
+                    aliases.push(a.to_string());
+                }
+            }
+        }
+    }
+    let mut tags: Vec<String> = Vec::new();
+    for t in extract_tags(&content) {
+        if !tags.contains(&t) {
+            tags.push(t);
+        }
+    }
+    NoteEntry {
+        rel_path: rel.to_string(),
+        title: title_of(rel),
+        frontmatter,
+        aliases,
+        tags,
+        outlinks: extract_outlinks(&content),
+        headings: extract_headings(&content),
+        word_count: word_count(&content),
+        mtime,
+        size,
+        hash: content_hash(content.as_bytes()),
+        content: Some(content),
+        truncated: false,
+    }
+}
+
+/// Wikilinks and Markdown links, in order of appearance. Code fences and
+/// inline code are skipped; external URLs, anchors and images excluded.
+pub fn extract_outlinks(content: &str) -> Vec<LinkRef> {
+    let mut out = Vec::new();
+    let mut in_code = false;
+    for line in content.lines() {
+        if line.trim_start().starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            continue;
+        }
+        let mut rest = line;
+        loop {
+            // Find the earliest of `[[` and `](` patterns.
+            let wiki = rest.find("[[");
+            let md = rest.find("](");
+            match (wiki, md) {
+                (Some(w), Some(m)) if m < w => {
+                    if !take_md_link(&mut rest, m, &mut out) {
+                        break;
+                    }
+                }
+                (Some(w), _) => {
+                    let after = &rest[w + 2..];
+                    let Some(end) = after.find("]]") else { break };
+                    let inner = &after[..end];
+                    let (target_part, alias) = match inner.split_once('|') {
+                        Some((t, a)) => (t, Some(a.trim().to_string())),
+                        None => (inner, None),
+                    };
+                    let (target, anchor) = match target_part.split_once('#') {
+                        Some((t, a)) => (t.trim(), Some(a.trim().to_string())),
+                        None => (target_part.trim(), None),
+                    };
+                    if !target.is_empty() {
+                        out.push(LinkRef {
+                            target: target.to_string(),
+                            alias,
+                            anchor,
+                            kind: LinkKind::Wiki,
+                        });
+                    }
+                    rest = &after[end + 2..];
+                }
+                (None, Some(m)) => {
+                    if !take_md_link(&mut rest, m, &mut out) {
+                        break;
+                    }
+                }
+                (None, None) => break,
+            }
+        }
+    }
+    out
+}
+
+/// Consume a `](target)` at byte offset `m` in `rest`. Returns false when
+/// no closing paren exists (stop scanning the line).
+fn take_md_link(rest: &mut &str, m: usize, out: &mut Vec<LinkRef>) -> bool {
+    let after = &rest[m + 2..];
+    let Some(end) = after.find(')') else { return false };
+    let raw = after[..end].trim();
+    // `[text](<path with spaces>)` and `[text](path "title")` forms.
+    let raw = raw.strip_prefix('<').and_then(|r| r.strip_suffix('>')).unwrap_or(raw);
+    let raw = raw.split_whitespace().next().unwrap_or(raw);
+    let is_image = rest[..m]
+        .rfind('[')
+        .map(|open| rest[..open].ends_with('!'))
+        .unwrap_or(false);
+    if !is_image
+        && !raw.is_empty()
+        && !raw.starts_with('#')
+        && !raw.contains("://")
+        && !raw.starts_with("mailto:")
+    {
+        let decoded = percent_decode(raw);
+        let (target, anchor) = match decoded.split_once('#') {
+            Some((t, a)) => (t.to_string(), Some(a.to_string())),
+            None => (decoded, None),
+        };
+        if !target.is_empty() {
+            out.push(LinkRef {
+                target,
+                alias: None,
+                anchor,
+                kind: LinkKind::Markdown,
+            });
+        }
+    }
+    *rest = &after[end + 1..];
+    true
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Rewrite links in `content` that resolve (via `index`, from `from_rel`)
+/// to `old_rel`, pointing them at `new_rel` instead. Alias and anchor are
+/// preserved; path-style links stay path-style, basename links stay
+/// basename-style. Returns the rewritten content if anything changed.
+pub fn rewrite_links_for_rename(
+    index: &VaultIndex,
+    from_rel: &str,
+    content: &str,
+    old_rel: &str,
+    new_rel: &str,
+) -> Option<String> {
+    let old_title = title_of(old_rel);
+    let new_title = title_of(new_rel);
+    let new_no_ext = new_rel.strip_suffix(".md").unwrap_or(new_rel);
+    let mut changed = false;
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    loop {
+        let wiki = rest.find("[[");
+        let md = rest.find("](");
+        let next = match (wiki, md) {
+            (Some(w), Some(m)) => Some(w.min(m)),
+            (Some(w), None) => Some(w),
+            (None, Some(m)) => Some(m),
+            (None, None) => None,
+        };
+        let Some(at) = next else {
+            out.push_str(rest);
+            break;
+        };
+        if wiki == Some(at) {
+            let after = &rest[at + 2..];
+            let Some(end) = after.find("]]") else {
+                out.push_str(rest);
+                break;
+            };
+            let inner = &after[..end];
+            let (target_part, alias) = match inner.split_once('|') {
+                Some((t, a)) => (t, Some(a)),
+                None => (inner, None),
+            };
+            let (target, anchor) = match target_part.split_once('#') {
+                Some((t, a)) => (t.trim(), Some(a)),
+                None => (target_part.trim(), None),
+            };
+            out.push_str(&rest[..at]);
+            if index.resolve_link(target, Some(from_rel)).as_deref() == Some(old_rel) {
+                changed = true;
+                let new_target = if target.contains('/') {
+                    new_no_ext.to_string()
+                } else {
+                    new_title.clone()
+                };
+                out.push_str("[[");
+                out.push_str(&new_target);
+                if let Some(a) = anchor {
+                    out.push('#');
+                    out.push_str(a);
+                }
+                if let Some(a) = alias {
+                    out.push('|');
+                    out.push_str(a);
+                } else if target == old_title && new_title != old_title {
+                    // Plain [[old]] displayed the old title; Obsidian
+                    // updates the display text too.
+                }
+                out.push_str("]]");
+            } else {
+                out.push_str(&rest[at..at + 2 + end + 2]);
+            }
+            rest = &after[end + 2..];
+        } else {
+            let after = &rest[at + 2..];
+            let Some(end) = after.find(')') else {
+                out.push_str(rest);
+                break;
+            };
+            let raw = after[..end].trim();
+            let decoded = percent_decode(raw.split_whitespace().next().unwrap_or(raw));
+            let (target, anchor) = match decoded.split_once('#') {
+                Some((t, a)) => (t, Some(a)),
+                None => (decoded.as_str(), None),
+            };
+            out.push_str(&rest[..at + 2]);
+            if !raw.contains("://")
+                && index.resolve_link(target, Some(from_rel)).as_deref() == Some(old_rel)
+            {
+                changed = true;
+                // Keep the link folder-relative if it was written that way.
+                let new_target = if target.contains('/') {
+                    relative_link(from_rel, new_rel)
+                } else {
+                    format!("{new_title}.md")
+                };
+                out.push_str(&new_target.replace(' ', "%20"));
+                if let Some(a) = anchor {
+                    out.push('#');
+                    out.push_str(a);
+                }
+            } else {
+                out.push_str(&after[..end]);
+            }
+            out.push(')');
+            rest = &after[end + 1..];
+        }
+    }
+    if changed {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Path of `to_rel` relative to the folder containing `from_rel`.
+fn relative_link(from_rel: &str, to_rel: &str) -> String {
+    let from_dir: Vec<&str> = match from_rel.rsplit_once('/') {
+        Some((d, _)) => d.split('/').collect(),
+        None => Vec::new(),
+    };
+    let to_parts: Vec<&str> = to_rel.split('/').collect();
+    let mut common = 0;
+    while common < from_dir.len()
+        && common < to_parts.len().saturating_sub(1)
+        && from_dir[common] == to_parts[common]
+    {
+        common += 1;
+    }
+    let mut parts: Vec<String> = (common..from_dir.len()).map(|_| "..".to_string()).collect();
+    parts.extend(to_parts[common..].iter().map(|s| s.to_string()));
+    parts.join("/")
+}
+
+fn make_snippet(content: &str, lower: &str, query_lower: &str) -> String {
+    let Some(byte_at) = lower.find(query_lower) else {
+        return String::new();
+    };
+    // Char-safe window around the hit: ~28 chars before, ~48 after.
+    let mut start = byte_at;
+    for _ in 0..28 {
+        if start == 0 {
+            break;
+        }
+        start -= 1;
+        while start > 0 && !content.is_char_boundary(start) {
+            start -= 1;
+        }
+        if content[start..].starts_with('\n') {
+            start += 1;
+            break;
+        }
+    }
+    let mut end = (byte_at + query_lower.len()).min(content.len());
+    for _ in 0..48 {
+        if end >= content.len() {
+            break;
+        }
+        end += 1;
+        while end < content.len() && !content.is_char_boundary(end) {
+            end += 1;
+        }
+        if content[..end].ends_with('\n') {
+            end -= 1;
+            break;
+        }
+    }
+    let mut snippet: String = content[start..end]
+        .chars()
+        .map(|c| if c == '\n' { ' ' } else { c })
+        .collect();
+    snippet = snippet.trim().to_string();
+    if start > 0 {
+        snippet = format!("…{snippet}");
+    }
+    if end < content.len() {
+        snippet.push('…');
+    }
+    snippet
+}
+
+fn build_tree(dirs: &BTreeSet<String>, entries: &BTreeMap<String, NoteEntry>) -> Vec<TreeNode> {
+    fn level(
+        prefix: &str,
+        dirs: &BTreeSet<String>,
+        entries: &BTreeMap<String, NoteEntry>,
+    ) -> Vec<TreeNode> {
+        let mut nodes = Vec::new();
+        // Folders first (Obsidian default), then notes, each name-sorted.
+        let mut child_dirs: Vec<&String> = dirs
+            .iter()
+            .filter(|d| parent_of(d) == prefix)
+            .collect();
+        child_dirs.sort();
+        for dir in child_dirs {
+            nodes.push(TreeNode {
+                name: dir.rsplit('/').next().unwrap_or(dir).to_string(),
+                rel_path: dir.clone(),
+                is_dir: true,
+                children: level(dir, dirs, entries),
+            });
+        }
+        let mut child_notes: Vec<&NoteEntry> = entries
+            .values()
+            .filter(|e| parent_of(&e.rel_path) == prefix)
+            .collect();
+        child_notes.sort_by(|a, b| a.title.cmp(&b.title));
+        for note in child_notes {
+            nodes.push(TreeNode {
+                name: format!("{}.md", note.title),
+                rel_path: note.rel_path.clone(),
+                is_dir: false,
+                children: Vec::new(),
+            });
+        }
+        nodes
+    }
+    level("", dirs, entries)
+}
+
+fn parent_of(rel: &str) -> &str {
+    rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn temp_vault(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "obnote-index-{tag}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    pub(crate) fn write(root: &Path, rel: &str, content: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn builds_index_with_derived_maps() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("sample-vault");
+        let index = VaultIndex::build(&root);
+        assert!(index.ready);
+        assert_eq!(index.len(), 8);
+        let welcome = index.note("欢迎使用 obnote.md").unwrap();
+        assert!(welcome.tags.contains(&"入门".to_string()));
+        assert!(welcome.aliases.contains(&"首页".to_string()));
+        assert!(!welcome.headings.is_empty());
+        assert!(welcome.word_count > 50);
+        assert!(index.backlinks("欢迎使用 obnote.md").len() >= 4);
+        assert!(index
+            .tag_counts()
+            .iter()
+            .any(|(t, c)| t == "入门" && *c >= 1));
+        // Alias resolution.
+        assert_eq!(
+            index.resolve_link("首页", None).as_deref(),
+            Some("欢迎使用 obnote.md")
+        );
+        // Search hits title and body with snippet.
+        let hits = index.search("双链", 10);
+        assert!(hits.iter().any(|h| h.title_hit));
+        assert!(hits.iter().all(|h| h.title_hit || !h.snippet.is_empty()));
+    }
+
+    #[test]
+    fn incremental_upsert_and_remove() {
+        let root = temp_vault("incr");
+        write(&root, "a.md", "# A\n\n[[b]] #旧标签\n");
+        write(&root, "b.md", "# B\n");
+        let mut index = VaultIndex::build(&root);
+        assert_eq!(index.backlinks("b.md").len(), 1);
+
+        index.upsert_content("a.md", "# A\n\n改后无链接 #新标签\n");
+        assert!(index.backlinks("b.md").is_empty());
+        assert!(index.tag_counts().iter().any(|(t, _)| t == "新标签"));
+        assert!(!index.tag_counts().iter().any(|(t, _)| t == "旧标签"));
+
+        index.upsert_content("子/c.md", "# C\n\n[[a]]\n");
+        assert_eq!(index.backlinks("a.md").len(), 1);
+        assert!(index.dirs.contains("子"));
+        assert_eq!(index.tree[0].name, "子");
+
+        index.remove("子/c.md");
+        assert!(index.backlinks("a.md").is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn link_resolution_ambiguity_is_deterministic() {
+        let root = temp_vault("ambig");
+        write(&root, "深/更深/同名.md", "# 深\n");
+        write(&root, "浅/同名.md", "# 浅\n");
+        write(&root, "同名.md", "# 根\n");
+        write(&root, "浅/引用.md", "[[同名]] [[浅/同名]] [x](同名.md)\n");
+        let index = VaultIndex::build(&root);
+        // Exact path wins.
+        assert_eq!(
+            index.resolve_link("浅/同名", None).as_deref(),
+            Some("浅/同名.md")
+        );
+        // Basename ambiguity: shortest path (root) wins.
+        assert_eq!(index.resolve_link("同名", None).as_deref(), Some("同名.md"));
+        // Folder-relative md link from 浅/ resolves inside 浅/.
+        let out = index.outgoing("浅/引用.md");
+        assert!(out.iter().any(|(r, _)| r == "浅/同名.md"), "{out:?}");
+        assert!(out.iter().any(|(r, _)| r == "同名.md"), "{out:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extracts_wiki_and_md_links() {
+        let md = "[[目标|别名]] [[目录/目标#锚点]] [文本](目录/另一篇.md#节) [外](https://x.dev) ![图](img.png) [空格](my%20note.md)\n```\n[[代码里]]\n```\n";
+        let links = extract_outlinks(md);
+        assert_eq!(links.len(), 4, "{links:?}");
+        assert_eq!(links[0].alias.as_deref(), Some("别名"));
+        assert_eq!(links[1].anchor.as_deref(), Some("锚点"));
+        assert_eq!(links[2].kind, LinkKind::Markdown);
+        assert_eq!(links[3].target, "my note.md");
+    }
+
+    #[test]
+    fn rename_rewrites_links_preserving_alias() {
+        let root = temp_vault("rename");
+        write(&root, "旧名.md", "# 旧\n");
+        write(
+            &root,
+            "引用.md",
+            "[[旧名]] [[旧名|显示名]] [[旧名#小节]] [x](旧名.md) [[无关]]\n",
+        );
+        let index = VaultIndex::build(&root);
+        let content = index.note("引用.md").unwrap().content_str().to_string();
+        let rewritten =
+            rewrite_links_for_rename(&index, "引用.md", &content, "旧名.md", "新名.md").unwrap();
+        assert_eq!(
+            rewritten,
+            "[[新名]] [[新名|显示名]] [[新名#小节]] [x](新名.md) [[无关]]\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Performance acceptance: synthetic 2000-note Chinese vault.
+    /// Run with: cargo test -- --ignored --nocapture index_perf
+    #[test]
+    #[ignore]
+    fn index_perf_2000_notes() {
+        let root = temp_vault("perf");
+        for i in 0..2000 {
+            let dir = format!("分类{}", i % 20);
+            let body = format!(
+                "---\ntags: [标签{}, 工作]\naliases: [别名{i}]\n---\n\n# 笔记{i}\n\n这是第 {i} 篇中文笔记，讨论插件系统与索引设计。链接 [[笔记{}]] 与 [[分类{}/笔记{}]]。#主题{}\n\n{}\n",
+                i % 50,
+                (i + 1) % 2000,
+                (i + 7) % 20,
+                (i + 7) % 2000,
+                i % 30,
+                "正文段落，包含足够多的中文内容用于全文搜索与字数统计。".repeat(12),
+            );
+            write(&root, &format!("{dir}/笔记{i}.md"), &body);
+        }
+        let t0 = std::time::Instant::now();
+        let index = VaultIndex::build(&root);
+        let build_ms = t0.elapsed().as_millis();
+        assert_eq!(index.len(), 2000);
+
+        let t1 = std::time::Instant::now();
+        let hits = index.search("插件系统", 50);
+        let search_ms = t1.elapsed().as_millis();
+        assert_eq!(hits.len(), 50);
+
+        let t2 = std::time::Instant::now();
+        let mut index = index;
+        index.upsert_content("分类0/笔记0.md", "# 改\n\n[[笔记1]]\n");
+        let upsert_ms = t2.elapsed().as_millis();
+
+        let rss_kb = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("VmRSS:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|v| v.parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        println!(
+            "PERF build={build_ms}ms search={search_ms}ms upsert={upsert_ms}ms approx_index={:.1}MiB rss={:.1}MiB",
+            index.approx_memory_bytes() as f64 / 1048576.0,
+            rss_kb as f64 / 1024.0
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

@@ -8,10 +8,13 @@
 
 mod editor;
 mod icons;
+mod index;
 mod markdown;
 mod plugin;
 mod settings;
 mod vault;
+mod vaultfs;
+mod watcher;
 mod workspace;
 
 use std::cell::RefCell;
@@ -19,6 +22,8 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
+use std::time::Instant;
 
 use gpui::{
     canvas, div, point, prelude::*, px, rgb, size, AnyElement, App, Bounds, ClickEvent,
@@ -36,7 +41,8 @@ use markdown::{Block, Span};
 use plugin::{CommandAction, PluginOptions, Registry};
 use settings::{DefaultMode, LinkFormat, Settings, ThemeKind, WorkspaceState};
 use workspace::{Leaf, Node, SplitDir};
-use vault::{TreeNode, Vault};
+use index::{NoteEntry, VaultIndex};
+use vault::TreeNode;
 
 /// Design tokens mirroring Obsidian's default themes. Every color in the
 /// UI comes from here; accent is user-configurable in settings.
@@ -133,6 +139,7 @@ enum RightView {
 enum PaletteMode {
     Commands,
     Notes,
+    Rename,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -190,7 +197,7 @@ struct EditorLayout {
 }
 
 struct AppView {
-    vault: Vault,
+    index: VaultIndex,
     registry: Registry,
     settings: Settings,
     layout: Node,
@@ -209,6 +216,9 @@ struct AppView {
     /// Open view-header "…" menu: (leaf id, anchor x, anchor y).
     more_menu: Option<(u64, f32, f32)>,
     search_query: String,
+    /// (query, index generation, hits) — search runs once per change,
+    /// not per render frame.
+    search_cache: RefCell<Option<(String, u64, Vec<index::SearchHit>)>>,
     palette_open: bool,
     palette_mode: PaletteMode,
     palette_query: String,
@@ -230,13 +240,26 @@ struct AppView {
     save_gen: u64,
     goal_x: Option<f32>,
     status_msg: String,
+    /// Background index build result + filesystem watcher batches,
+    /// polled on a timer (GPUI entities are single-threaded).
+    index_rx: Option<Receiver<VaultIndex>>,
+    watcher: Option<watcher::WatcherHandle>,
+    /// rel -> (content hash, when) for writes we performed; watcher
+    /// echoes matching these are suppressed in reconcile.
+    self_writes: HashMap<String, (u64, Instant)>,
+    /// rel -> external content that conflicts with unsaved edits.
+    conflicts: HashMap<String, String>,
+    /// Open notes whose file was deleted externally (content retained).
+    deleted_open: HashSet<String>,
+    /// Note being renamed via the palette input.
+    rename_target: Option<String>,
     focus: FocusHandle,
 }
 
 impl AppView {
-    fn new(vault: Vault, cx: &mut Context<Self>) -> Self {
-        let settings = Settings::load(&vault.root);
-        let ws = WorkspaceState::load(&vault.root);
+    fn new(index: VaultIndex, cx: &mut Context<Self>) -> Self {
+        let settings = Settings::load(&index.root);
+        let ws = WorkspaceState::load(&index.root);
         let registry = plugin::build_registry_with(PluginOptions {
             inspiration: settings.inspiration_enabled,
             graph: settings.core_graph_enabled,
@@ -250,18 +273,18 @@ impl AppView {
                 "项目/GPUI 复刻计划.md",
                 "知识库/双链与图谱.md",
             ] {
-                if vault.notes.contains_key(candidate) {
+                if index.contains(candidate) {
                     tabs.push(candidate.to_string());
                 }
             }
             if tabs.is_empty() {
-                if let Some(first) = vault.notes.keys().next() {
+                if let Some(first) = index.entries.keys().next() {
                     tabs.push(first.clone());
                 }
             }
             Node::Leaf(Leaf::new(1, tabs))
         });
-        layout.retain_tabs(&|t| vault.notes.contains_key(t));
+        layout.retain_tabs(&|t| index.contains(t));
         let focused_leaf = if layout.leaf(ws.focused_leaf).is_some() {
             ws.focused_leaf
         } else {
@@ -271,7 +294,7 @@ impl AppView {
 
         let demo = std::env::var("OBNOTE_DEMO").unwrap_or_default();
         let mut view = AppView {
-            vault,
+            index,
             registry,
             settings,
             layout,
@@ -288,6 +311,7 @@ impl AppView {
             tab_menu: None,
             more_menu: None,
             search_query: String::new(),
+            search_cache: RefCell::new(None),
             palette_open: demo == "palette",
             palette_mode: PaletteMode::Commands,
             palette_query: String::new(),
@@ -311,6 +335,12 @@ impl AppView {
             save_gen: 0,
             goal_x: None,
             status_msg: String::new(),
+            index_rx: None,
+            watcher: None,
+            self_writes: HashMap::new(),
+            conflicts: HashMap::new(),
+            deleted_open: HashSet::new(),
+            rename_target: None,
             focus: cx.focus_handle(),
         };
         // Screenshot states for the topbar slice (theme/sidebar overrides
@@ -330,7 +360,7 @@ impl AppView {
                 "项目/GPUI 复刻计划.md",
                 "知识库/双链与图谱.md",
             ] {
-                if view.vault.notes.contains_key(candidate) {
+                if view.index.entries.contains_key(candidate) {
                     tabs.push(candidate.to_string());
                 }
             }
@@ -341,8 +371,8 @@ impl AppView {
         if demo == "split" || demo == "topbar-split" {
             // Screenshot state: a right split showing the second note.
             let tab = view
-                .vault
-                .notes
+                .index
+                .entries
                 .keys()
                 .find(|k| k.contains("GPUI"))
                 .cloned()
@@ -352,6 +382,11 @@ impl AppView {
         if demo == "narrow" {
             view.left_width = 196.;
             view.right_width = 224.;
+        }
+        if demo == "index-search" {
+            view.left_visible = true;
+            view.left_view = LeftView::Search;
+            view.search_query = "插件".to_string();
         }
         // Screenshot states for the editor slice.
         if demo.starts_with("editor-") {
@@ -378,6 +413,7 @@ impl AppView {
                 }
             }
         }
+        view.start_index_and_watcher(cx);
         // Caret blink loop (only repaints; rendering checks focus/mode).
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -405,7 +441,7 @@ impl AppView {
     }
 
     fn persist_settings(&self) {
-        self.settings.save(&self.vault.root);
+        self.settings.save(&self.index.root);
     }
 
     fn persist_workspace(&self) {
@@ -417,7 +453,439 @@ impl AppView {
             layout: Some(self.layout.clone()),
             focused_leaf: self.focused_leaf,
         }
-        .save(&self.vault.root);
+        .save(&self.index.root);
+    }
+
+    /// Kick off the background index build + filesystem watcher, and a
+    /// poll loop that drains both on the UI thread. The window renders
+    /// immediately from the path-only stub index.
+    fn start_index_and_watcher(&mut self, cx: &mut Context<Self>) {
+        let root = self.index.root.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<VaultIndex>();
+        self.index_rx = Some(rx);
+        let build_root = root.clone();
+        std::thread::Builder::new()
+            .name("obnote-index-build".into())
+            .spawn(move || {
+                let built = VaultIndex::build(&build_root);
+                let _ = tx.send(built);
+            })
+            .ok();
+        let watcher = watcher::start(&root);
+        eprintln!("obnote: file watcher mode = {:?}", watcher.mode);
+        self.watcher = Some(watcher);
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(120))
+                .await;
+            if this
+                .update(cx, |this, cx| {
+                    if this.poll_external() {
+                        cx.notify();
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn record_self_write(&mut self, rel: &str, content: &str) {
+        self.self_writes.insert(
+            rel.to_string(),
+            (vaultfs::content_hash(content.as_bytes()), Instant::now()),
+        );
+    }
+
+    /// Drain background build + watcher batches. Returns true if the UI
+    /// should repaint.
+    fn poll_external(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(rx) = &self.index_rx {
+            if let Ok(built) = rx.try_recv() {
+                self.index = built;
+                self.index_rx = None;
+                // Edits/saves that raced the build win over its snapshot.
+                let dirty: Vec<(String, String)> = self
+                    .editors
+                    .iter()
+                    .filter(|(_, e)| e.dirty)
+                    .map(|((_, r), e)| (r.clone(), e.text.clone()))
+                    .collect();
+                for (rel, text) in dirty {
+                    self.index.upsert_content(&rel, &text);
+                }
+                let saved: Vec<String> = self.self_writes.keys().cloned().collect();
+                for rel in saved {
+                    self.index.upsert_from_disk(&rel);
+                }
+                eprintln!(
+                    "obnote: index ready: {} notes, ~{:.1} MiB resident",
+                    self.index.len(),
+                    self.index.approx_memory_bytes() as f64 / 1048576.0
+                );
+                self.status_msg = format!("已索引 {} 篇笔记", self.index.len());
+                changed = true;
+            }
+        }
+        let batches: Vec<Vec<PathBuf>> = match &self.watcher {
+            Some(w) => {
+                let mut out = Vec::new();
+                while let Ok(batch) = w.batches.try_recv() {
+                    out.push(batch);
+                }
+                out
+            }
+            None => Vec::new(),
+        };
+        for batch in batches {
+            if self.reconcile_batch(batch) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn reconcile_batch(&mut self, batch: Vec<PathBuf>) -> bool {
+        // Snapshot open-note contents before reconcile so deletions can
+        // retain them in their tabs.
+        let mut open_contents: HashMap<String, String> = HashMap::new();
+        for rel in self.all_open_rels() {
+            if let Some(entry) = self.index.note(&rel) {
+                if let Some(content) = &entry.content {
+                    open_contents.insert(rel, content.clone());
+                }
+            }
+        }
+        self.self_writes
+            .retain(|_, (_, at)| at.elapsed() < std::time::Duration::from_secs(15));
+        let own: HashMap<String, u64> = self
+            .self_writes
+            .iter()
+            .map(|(k, (h, _))| (k.clone(), *h))
+            .collect();
+        let report = self.index.reconcile_paths(&batch, &own);
+        if report.is_empty() {
+            return false;
+        }
+        // Renames: tabs and editor state follow the file.
+        for (old, new) in &report.renamed {
+            self.rename_open_refs(old, new);
+            self.status_msg = format!("外部重命名：{old} → {new}");
+        }
+        for rel in report.created.iter().chain(report.modified.iter()) {
+            self.deleted_open.remove(rel);
+            if self.is_open(rel) {
+                let external = self
+                    .index
+                    .note(rel)
+                    .and_then(|e| e.content.clone())
+                    .unwrap_or_default();
+                if self.rel_is_dirty(rel) {
+                    // Never silently overwrite unsaved work.
+                    self.conflicts.insert(rel.clone(), external);
+                    self.status_msg = format!("冲突：{rel} 被外部修改，你的未保存修改已保留");
+                } else {
+                    self.refresh_editors(rel, &external);
+                }
+            }
+        }
+        for rel in &report.deleted {
+            if self.is_open(rel) {
+                // Retain content in every leaf showing it.
+                let content = open_contents.get(rel).cloned().unwrap_or_default();
+                for leaf_id in self.leaves_showing(rel) {
+                    self.editors
+                        .entry((leaf_id, rel.clone()))
+                        .or_insert_with(|| EditorState::new(content.clone()));
+                }
+                self.deleted_open.insert(rel.clone());
+                self.status_msg = format!("文件已在外部删除：{rel}（内容保留在标签页）");
+            }
+        }
+        let external_count =
+            report.created.len() + report.modified.len() + report.deleted.len();
+        if external_count > 0 && self.conflicts.is_empty() && self.deleted_open.is_empty() {
+            self.status_msg = format!("外部变更已同步：{external_count} 篇");
+        }
+        true
+    }
+
+    fn all_open_rels(&self) -> Vec<String> {
+        let mut rels = Vec::new();
+        fn walk(node: &Node, out: &mut Vec<String>) {
+            match node {
+                Node::Leaf(leaf) => out.extend(leaf.tabs.iter().cloned()),
+                Node::Split { a, b, .. } => {
+                    walk(a, out);
+                    walk(b, out);
+                }
+            }
+        }
+        walk(&self.layout, &mut rels);
+        rels.sort();
+        rels.dedup();
+        rels
+    }
+
+    fn is_open(&self, rel: &str) -> bool {
+        self.all_open_rels().iter().any(|r| r == rel)
+            || self.editors.keys().any(|(_, r)| r == rel)
+    }
+
+    fn leaves_showing(&self, rel: &str) -> Vec<u64> {
+        let mut out = Vec::new();
+        fn walk(node: &Node, rel: &str, out: &mut Vec<u64>) {
+            match node {
+                Node::Leaf(leaf) => {
+                    if leaf.tabs.iter().any(|t| t == rel) {
+                        out.push(leaf.id);
+                    }
+                }
+                Node::Split { a, b, .. } => {
+                    walk(a, rel, out);
+                    walk(b, rel, out);
+                }
+            }
+        }
+        walk(&self.layout, rel, &mut out);
+        out
+    }
+
+    fn rel_is_dirty(&self, rel: &str) -> bool {
+        self.editors
+            .iter()
+            .any(|((_, r), e)| r == rel && (e.dirty || e.is_composing()))
+    }
+
+    /// Replace editor buffers for `rel` with external content, keeping
+    /// each caret's line/column (clamped to the new text).
+    fn refresh_editors(&mut self, rel: &str, external: &str) {
+        for ((_, r), ed) in self.editors.iter_mut() {
+            if r == rel {
+                let (line, col) = line_col_of(&ed.text, ed.head);
+                let (aline, acol) = line_col_of(&ed.text, ed.anchor);
+                ed.text = external.to_string();
+                ed.head = offset_of_line_col(external, line, col);
+                ed.anchor = offset_of_line_col(external, aline, acol);
+                ed.marked = None;
+                ed.dirty = false;
+            }
+        }
+    }
+
+    fn rename_open_refs(&mut self, old: &str, new: &str) {
+        fn walk(node: &mut Node, old: &str, new: &str) {
+            match node {
+                Node::Leaf(leaf) => {
+                    for tab in leaf.tabs.iter_mut() {
+                        if tab == old {
+                            *tab = new.to_string();
+                        }
+                    }
+                }
+                Node::Split { a, b, .. } => {
+                    walk(a, old, new);
+                    walk(b, old, new);
+                }
+            }
+        }
+        walk(&mut self.layout, old, new);
+        let keys: Vec<(u64, String)> = self
+            .editors
+            .keys()
+            .filter(|(_, r)| r == old)
+            .cloned()
+            .collect();
+        for (leaf, _) in keys {
+            if let Some(ed) = self.editors.remove(&(leaf, old.to_string())) {
+                self.editors.insert((leaf, new.to_string()), ed);
+            }
+        }
+        if let Some(c) = self.conflicts.remove(old) {
+            self.conflicts.insert(new.to_string(), c);
+        }
+        if self.deleted_open.remove(old) {
+            self.deleted_open.insert(new.to_string());
+        }
+        self.persist_workspace();
+    }
+
+    /// Conflict resolution from the banner.
+    fn resolve_conflict(&mut self, rel: &str, load_external: bool) {
+        let Some(external) = self.conflicts.remove(rel) else {
+            return;
+        };
+        if load_external {
+            self.refresh_editors(rel, &external);
+            self.index.upsert_content(rel, &external);
+            self.status_msg = format!("已载入外部版本：{rel}");
+        } else {
+            // Keep mine: force-save the buffer over the external version.
+            for ((_, r), e) in self.editors.iter_mut() {
+                if r == rel {
+                    e.dirty = true;
+                }
+            }
+            self.save_rel(rel);
+            self.status_msg = format!("已保留我的版本并覆盖：{rel}");
+        }
+    }
+
+    /// Restore an externally deleted note from its retained tab content.
+    fn restore_deleted(&mut self, rel: &str) {
+        let content = self
+            .editors
+            .iter()
+            .find(|((_, r), _)| r == rel)
+            .map(|(_, e)| e.text.clone())
+            .unwrap_or_default();
+        match vaultfs::atomic_write(&self.index.root, rel, content.as_bytes()) {
+            Ok(()) => {
+                self.record_self_write(rel, &content);
+                self.index.upsert_content(rel, &content);
+                self.deleted_open.remove(rel);
+                for ((_, r), e) in self.editors.iter_mut() {
+                    if r == rel {
+                        e.dirty = false;
+                    }
+                }
+                self.status_msg = format!("已恢复文件：{rel}");
+            }
+            Err(err) => self.status_msg = err,
+        }
+    }
+
+    /// In-app rename: move the file, then rewrite every wikilink/md link
+    /// in the vault that resolved to it (alias/anchor preserved).
+    fn rename_note(&mut self, old_rel: &str, new_title: &str) {
+        let new_title = new_title.trim().trim_end_matches(".md");
+        if new_title.is_empty() || new_title.contains('/') || new_title.contains('\\') {
+            self.status_msg = "名称无效".into();
+            return;
+        }
+        let new_rel = match old_rel.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/{new_title}.md"),
+            None => format!("{new_title}.md"),
+        };
+        if new_rel == old_rel {
+            return;
+        }
+        if self.index.contains(&new_rel) {
+            self.status_msg = format!("已存在同名笔记：{new_rel}");
+            return;
+        }
+        // Flush unsaved edits of the note itself first.
+        self.save_rel(old_rel);
+        if let Err(err) = vaultfs::rename(&self.index.root, old_rel, &new_rel) {
+            self.status_msg = err;
+            return;
+        }
+        self.index.remove(old_rel);
+        self.index.upsert_from_disk(&new_rel);
+        self.rename_open_refs(old_rel, &new_rel);
+        self.deleted_open.remove(old_rel);
+        // Rewrite inbound links across the vault.
+        let mut rewritten = 0usize;
+        let sources: Vec<(String, String)> = self
+            .index
+            .entries
+            .values()
+            .filter_map(|e| e.content.clone().map(|c| (e.rel_path.clone(), c)))
+            .collect();
+        for (rel, content) in sources {
+            if let Some(new_content) =
+                index::rewrite_links_for_rename(&self.index, &rel, &content, old_rel, &new_rel)
+            {
+                if self.rel_is_dirty(&rel) {
+                    // Buffer wins; rewrite it and let autosave persist.
+                    for ((_, r), e) in self.editors.iter_mut() {
+                        if r == &rel {
+                            e.text = new_content.clone();
+                        }
+                    }
+                    self.index.upsert_content(&rel, &new_content);
+                } else if vaultfs::atomic_write(
+                    &self.index.root,
+                    &rel,
+                    new_content.as_bytes(),
+                )
+                .is_ok()
+                {
+                    self.record_self_write(&rel, &new_content);
+                    self.index.upsert_content(&rel, &new_content);
+                    self.refresh_editors(&rel, &new_content);
+                }
+                rewritten += 1;
+            }
+        }
+        self.status_msg = format!(
+            "已重命名为 {new_title}，更新 {rewritten} 篇笔记中的链接"
+        );
+    }
+
+    /// Banner for external-change conflicts / deletions of open notes.
+    fn render_conflict_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let rel = self.active_rel()?;
+        let t = self.theme();
+        let (message, actions): (String, Vec<(&'static str, bool)>) =
+            if self.conflicts.contains_key(&rel) {
+                (
+                    format!("「{}」被外部修改，你有未保存的修改。", index::title_of(&rel)),
+                    vec![("载入外部版本", true), ("保留我的版本", false)],
+                )
+            } else if self.deleted_open.contains(&rel) {
+                (
+                    format!(
+                        "「{}」的文件已在外部删除，内容保留在此标签页。",
+                        index::title_of(&rel)
+                    ),
+                    vec![("另存恢复文件", true), ("忽略", false)],
+                )
+            } else {
+                return None;
+            };
+        let is_conflict = self.conflicts.contains_key(&rel);
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(14.))
+            .py(px(7.))
+            .flex_none()
+            .bg(rgb(t.accent_deep).opacity(0.18))
+            .border_b_1()
+            .border_color(c(t.border))
+            .text_size(px(13.))
+            .text_color(c(t.text))
+            .child(div().flex_1().child(message));
+        for (label, primary) in actions {
+            let rel = rel.clone();
+            bar = bar.child(
+                div()
+                    .id(SharedString::from(format!("banner-{label}")))
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .bg(c(if primary { t.accent_deep } else { t.bg_hover }))
+                    .text_color(c(if primary { 0xffffff } else { t.text }))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if is_conflict {
+                            this.resolve_conflict(&rel, primary);
+                        } else if primary {
+                            this.restore_deleted(&rel);
+                        } else {
+                            this.deleted_open.remove(&rel);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        Some(bar.into_any_element())
     }
 
     fn focused(&self) -> Option<&Leaf> {
@@ -433,9 +901,9 @@ impl AppView {
         self.focused().map(|l| l.graph).unwrap_or(false)
     }
 
-    fn active_note(&self) -> Option<&vault::Note> {
+    fn active_note(&self) -> Option<&NoteEntry> {
         self.active_rel()
-            .and_then(|rel| self.vault.notes.get(&rel))
+            .and_then(|rel| self.index.note(&rel))
     }
 
     fn set_focus(&mut self, leaf_id: u64) {
@@ -517,32 +985,26 @@ impl AppView {
                 };
                 let mut n = 1;
                 let mut rel = format!("{prefix}未命名.md");
-                while self.vault.notes.contains_key(&rel) {
+                while self.index.entries.contains_key(&rel) {
                     n += 1;
                     rel = format!("{prefix}未命名 {n}.md");
                 }
-                let path = self.vault.root.join(&rel);
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let title = rel
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&rel)
-                    .trim_end_matches(".md")
-                    .to_string();
+                let title = index::title_of(&rel);
                 let content = format!("# {title}\n\n");
-                if std::fs::write(&path, &content).is_ok() {
-                    let root = self.vault.root.clone();
-                    self.vault = Vault::load(&root);
-                    self.open_note(&rel);
-                    self.status_msg = format!("已新建 {rel}");
+                match vaultfs::atomic_write(&self.index.root, &rel, content.as_bytes()) {
+                    Ok(()) => {
+                        self.record_self_write(&rel, &content);
+                        self.index.upsert_content(&rel, &content);
+                        self.open_note(&rel);
+                        self.status_msg = format!("已新建 {rel}");
+                    }
+                    Err(err) => self.status_msg = err,
                 }
             }
             CommandAction::OpenDailyNote => {
                 if let Some(rel) = self
-                    .vault
-                    .notes
+                    .index
+                    .entries
                     .keys()
                     .find(|k| k.starts_with("日记/"))
                     .cloned()
@@ -580,11 +1042,14 @@ impl AppView {
                     let addition = format!(
                         "\n> [!quote] 灵感卡片\n> 把想法先写下来，结构会自己浮现。见 {link}。\n"
                     );
-                    let addition = addition.as_str();
-                    if let Some(n) = self.vault.notes.get_mut(&rel) {
-                        n.content.push_str(addition);
+                    let leaf = self.focused_leaf;
+                    self.ensure_editor(leaf, &rel);
+                    if let Some(ed) = self.editors.get_mut(&(leaf, rel.clone())) {
+                        ed.text.push_str(&addition);
+                        ed.dirty = true;
                     }
-                    self.status_msg = "灵感卡片已插入当前笔记（未保存）".into();
+                    self.after_edit(cx);
+                    self.status_msg = "灵感卡片已插入当前笔记".into();
                 }
             }
         }
@@ -624,10 +1089,14 @@ impl AppView {
     fn ensure_editor(&mut self, leaf_id: u64, rel: &str) {
         if !self.editors.contains_key(&(leaf_id, rel.to_string())) {
             let content = self
-                .vault
-                .notes
-                .get(rel)
-                .map(|n| n.content.clone())
+                .index
+                .note(rel)
+                .and_then(|n| n.content.clone())
+                .or_else(|| {
+                    // Stub (index still building) or oversized note:
+                    // read the body from disk on open.
+                    std::fs::read_to_string(self.index.root.join(rel)).ok()
+                })
                 .unwrap_or_default();
             self.editors
                 .insert((leaf_id, rel.to_string()), EditorState::new(content));
@@ -643,9 +1112,9 @@ impl AppView {
     }
 
     /// After a buffer change in the focused leaf: sync other leaves
-    /// showing the same note, refresh vault content (outline/backlinks/
-    /// word count derive from it) and schedule debounced autosave.
-    /// Composition (marked text) never autosaves.
+    /// showing the same note and schedule debounced autosave; the
+    /// resident index updates incrementally at save time (not per
+    /// keystroke). Composition (marked text) never autosaves.
     fn after_edit(&mut self, cx: &mut Context<Self>) {
         let Some(rel) = self.active_rel() else { return };
         let leaf = self.focused_leaf;
@@ -664,9 +1133,6 @@ impl AppView {
                     other.head -= 1;
                 }
             }
-        }
-        if let Some(n) = self.vault.notes.get_mut(&rel) {
-            n.content = text;
         }
         self.blink_on = true;
         if !composing {
@@ -719,6 +1185,12 @@ impl AppView {
     }
 
     fn save_rel(&mut self, rel: &str) {
+        // A pending external-change conflict (or external deletion)
+        // blocks autosave: the banner choice decides what lands on
+        // disk, never a silent overwrite/recreate.
+        if self.conflicts.contains_key(rel) || self.deleted_open.contains(rel) {
+            return;
+        }
         let Some(text) = self
             .editors
             .iter()
@@ -727,12 +1199,11 @@ impl AppView {
         else {
             return;
         };
-        let path = self.vault.root.join(rel);
-        match std::fs::write(&path, &text) {
+        match vaultfs::atomic_write(&self.index.root, rel, text.as_bytes()) {
             Ok(()) => {
-                if let Some(n) = self.vault.notes.get_mut(rel) {
-                    n.content = text;
-                }
+                self.record_self_write(rel, &text);
+                self.index.upsert_content(rel, &text);
+                self.deleted_open.remove(rel);
                 for ((_, r), e) in self.editors.iter_mut() {
                     if r == rel {
                         e.dirty = false;
@@ -946,9 +1417,10 @@ impl AppView {
                     )
                 })
                 .collect(),
+            PaletteMode::Rename => Vec::new(),
             PaletteMode::Notes => self
-                .vault
-                .notes
+                .index
+                .entries
                 .values()
                 .filter(|n| q.is_empty() || n.title.to_lowercase().contains(&q))
                 .map(|n| {
@@ -1054,6 +1526,15 @@ impl AppView {
                     }
                 }
                 "enter" => {
+                    if self.palette_mode == PaletteMode::Rename {
+                        self.palette_open = false;
+                        if let Some(old) = self.rename_target.take() {
+                            let new_title = self.palette_query.clone();
+                            self.rename_note(&old, &new_title);
+                        }
+                        cx.notify();
+                        return;
+                    }
                     let items = self.palette_items();
                     if let Some((_, _, pick)) = items.get(self.palette_index).cloned() {
                         self.palette_open = false;
@@ -1268,23 +1749,19 @@ fn collect_dirs(nodes: &[TreeNode], out: &mut Vec<String>) {
 
 /// File-tree order: folders first; then by name, or by modification time
 /// (newest first) when the sort toggle is on.
-fn sort_tree(nodes: &[TreeNode], by_mtime: bool, root: &std::path::Path) -> Vec<TreeNode> {
+fn sort_tree(nodes: &[TreeNode], by_mtime: bool, index: &VaultIndex) -> Vec<TreeNode> {
     let mut out: Vec<TreeNode> = nodes
         .iter()
         .map(|n| TreeNode {
-            children: sort_tree(&n.children, by_mtime, root),
+            children: sort_tree(&n.children, by_mtime, index),
             ..n.clone()
         })
         .collect();
     out.sort_by(|a, b| {
         b.is_dir.cmp(&a.is_dir).then_with(|| {
             if by_mtime && !a.is_dir && !b.is_dir {
-                let ma = std::fs::metadata(root.join(&a.rel_path))
-                    .and_then(|m| m.modified())
-                    .ok();
-                let mb = std::fs::metadata(root.join(&b.rel_path))
-                    .and_then(|m| m.modified())
-                    .ok();
+                let ma = index.note(&a.rel_path).and_then(|e| e.mtime);
+                let mb = index.note(&b.rel_path).and_then(|e| e.mtime);
                 mb.cmp(&ma).then(a.name.cmp(&b.name))
             } else {
                 a.name.cmp(&b.name)
@@ -1506,14 +1983,16 @@ impl AppView {
     fn new_folder(&mut self) {
         let mut n = 1;
         let mut name = "未命名文件夹".to_string();
-        while self.vault.root.join(&name).exists() {
+        while self.index.root.join(&name).exists() {
             n += 1;
             name = format!("未命名文件夹 {n}");
         }
-        if std::fs::create_dir_all(self.vault.root.join(&name)).is_ok() {
-            let root = self.vault.root.clone();
-            self.vault = Vault::load(&root);
-            self.status_msg = format!("已新建文件夹 {name}");
+        match vaultfs::create_dir(&self.index.root, &name) {
+            Ok(()) => {
+                self.index.add_dir(&name);
+                self.status_msg = format!("已新建文件夹 {name}");
+            }
+            Err(err) => self.status_msg = err,
         }
     }
 
@@ -1559,7 +2038,7 @@ impl AppView {
                 icon_button(&t, "tool-collapse", "fold", false).on_click(cx.listener(
                     |this, _, _, cx| {
                         let mut dirs = Vec::new();
-                        collect_dirs(&this.vault.tree, &mut dirs);
+                        collect_dirs(&this.index.tree, &mut dirs);
                         if dirs.iter().all(|d| this.collapsed_dirs.contains(d)) {
                             this.collapsed_dirs.clear();
                         } else {
@@ -1579,21 +2058,17 @@ impl AppView {
                 .px(px(4.))
                 .pb(px(12.))
                 .children(self.render_tree_nodes(
-                    &sort_tree(&self.vault.tree, self.sort_by_mtime, &self.vault.root),
+                    &sort_tree(&self.index.tree, self.sort_by_mtime, &self.index),
                     0,
                     cx,
                 ))
                 .into_any_element(),
             LeftView::Search => {
-                let q = self.search_query.to_lowercase();
+                // Title + full-text search over the resident index
+                // (zero disk reads), with hit snippets.
                 let mut results = Vec::new();
-                for note in self.vault.notes.values() {
-                    let hits = if q.is_empty() {
-                        0
-                    } else {
-                        note.content.to_lowercase().matches(&q).count()
-                    };
-                    if q.is_empty() || hits > 0 || note.title.to_lowercase().contains(&q) {
+                if self.search_query.trim().is_empty() {
+                    for note in self.index.entries.values() {
                         let rel = note.rel_path.clone();
                         results.push(
                             div()
@@ -1613,16 +2088,87 @@ impl AppView {
                                     div()
                                         .text_size(px(11.))
                                         .text_color(c(self.theme().text_faint))
-                                        .child(if q.is_empty() {
-                                            note.rel_path.clone()
-                                        } else {
-                                            format!("{} · {hits} 处匹配", note.rel_path)
-                                        }),
+                                        .child(note.rel_path.clone()),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_note(&rel);
                                     cx.notify();
                                 })),
+                        );
+                    }
+                } else {
+                    let hits = {
+                        let mut cache = self.search_cache.borrow_mut();
+                        let stale = cache
+                            .as_ref()
+                            .map(|(q, gen, _)| {
+                                q != &self.search_query || *gen != self.index.generation
+                            })
+                            .unwrap_or(true);
+                        if stale {
+                            *cache = Some((
+                                self.search_query.clone(),
+                                self.index.generation,
+                                self.index.search(&self.search_query, 100),
+                            ));
+                        }
+                        cache.as_ref().unwrap().2.clone()
+                    };
+                    for hit in hits {
+                        let rel = hit.rel_path.clone();
+                        let meta = if hit.hits > 0 {
+                            format!("{} · {} 处匹配", hit.rel_path, hit.hits)
+                        } else {
+                            hit.rel_path.clone()
+                        };
+                        results.push(
+                            div()
+                                .id(SharedString::from(format!("search-{rel}")))
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c(self.theme().bg_hover)))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .text_color(c(self.theme().text))
+                                        .child(hit.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(c(self.theme().text_faint))
+                                        .child(meta),
+                                )
+                                .when(!hit.snippet.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .mt(px(2.))
+                                            .text_size(px(12.))
+                                            .text_color(c(self.theme().text_muted))
+                                            .child(hit.snippet.clone()),
+                                    )
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_note(&rel);
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    if results.is_empty() {
+                        results.push(
+                            div()
+                                .id("search-empty")
+                                .px(px(10.))
+                                .py(px(6.))
+                                .text_size(px(13.))
+                                .text_color(c(self.theme().text_faint))
+                                .child(if self.index.ready {
+                                    "无匹配结果".to_string()
+                                } else {
+                                    "索引构建中…".to_string()
+                                }),
                         );
                     }
                 }
@@ -1666,7 +2212,7 @@ impl AppView {
             }
             LeftView::Bookmarks => {
                 let mut items = Vec::new();
-                for note in self.vault.notes.values() {
+                for note in self.index.entries.values() {
                     if note.title.contains("欢迎") {
                         let rel = note.rel_path.clone();
                         items.push(
@@ -1734,7 +2280,7 @@ impl AppView {
                             .text_size(px(13.))
                             .text_color(c(self.theme().text))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(self.vault.name.clone()),
+                            .child(self.index.name.clone()),
                     )
                     .child(div().flex_1())
                     .child(
@@ -1854,11 +2400,11 @@ impl AppView {
 
         for (i, rel) in leaf.tabs.iter().enumerate() {
             let title = self
-                .vault
-                .notes
+                .index
+                .entries
                 .get(rel)
                 .map(|n| n.title.clone())
-                .unwrap_or_else(|| rel.clone());
+                .unwrap_or_else(|| index::title_of(rel));
             let is_active = i == leaf.active && !leaf.graph;
             bar = bar.child(tab_el(title, "file", is_active, Some(i), cx));
         }
@@ -1924,11 +2470,11 @@ impl AppView {
             "图谱".to_string()
         } else if let Some(rel) = leaf.active_tab() {
             let title = self
-                .vault
-                .notes
+                .index
+                .entries
                 .get(rel)
                 .map(|n| n.title.clone())
-                .unwrap_or_else(|| rel.to_string());
+                .unwrap_or_else(|| index::title_of(rel));
             match rel.rsplit_once('/') {
                 Some((folder, _)) => format!("{folder} / {title}"),
                 None => title,
@@ -2641,11 +3187,18 @@ impl AppView {
             self.render_graph(cx).into_any_element()
         } else if mode != EditorMode::Reading && leaf.active_tab().is_some() {
             self.render_editor(leaf, rect, top, window, cx)
-        } else if let Some(note) = leaf
-            .active_tab()
-            .and_then(|rel| self.vault.notes.get(rel))
-        {
-            let blocks = markdown::parse(&note.content);
+        } else if let Some(text) = leaf.active_tab().and_then(|rel| {
+            self.index
+                .note(rel)
+                .and_then(|n| n.content.clone())
+                .or_else(|| {
+                    self.editors
+                        .get(&(leaf_id, rel.to_string()))
+                        .map(|e| e.text.clone())
+                })
+                .or_else(|| std::fs::read_to_string(self.index.root.join(rel)).ok())
+        }) {
+            let blocks = markdown::parse(&text);
             div()
                 .id(SharedString::from(format!("editor-reading-{leaf_id}")))
                 .flex_1()
@@ -2876,8 +3429,8 @@ impl AppView {
             }))
     }
 
-    fn render_graph(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let count = self.vault.notes.len();
+    fn render_graph(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let count = self.index.len();
         let n = count.max(1) as f32;
         let mut canvas = div()
             .id("graph")
@@ -2886,12 +3439,20 @@ impl AppView {
             .min_h(px(0.))
             .overflow_hidden()
             .bg(c(self.theme().bg_primary));
-        for (i, note) in self.vault.notes.values().enumerate() {
+        // Degree from the lazily built graph adjacency + backlinks.
+        let degrees: HashMap<String, usize> = self
+            .index
+            .graph_adjacency()
+            .iter()
+            .map(|(rel, targets)| (rel.clone(), targets.len()))
+            .collect();
+        for (i, note) in self.index.entries.values().enumerate() {
             let angle = i as f32 / n * std::f32::consts::TAU;
             let radius = if i == 0 { 0. } else { 34. };
             let x = 50. + radius * angle.cos();
             let y = 50. + radius * 1.15 * angle.sin();
-            let links = vault::extract_links(&note.content).len();
+            let links = degrees.get(&note.rel_path).copied().unwrap_or(0)
+                + self.index.backlinks(&note.rel_path).len();
             let dot = 10. + links as f32 * 2.5;
             let rel = note.rel_path.clone();
             canvas = canvas.child(
@@ -2952,7 +3513,7 @@ impl AppView {
 
         let mut outline = div().flex().flex_col().gap(px(1.)).child(section_title(&self.theme(), "大纲"));
         if let Some(note) = self.active_note() {
-            for heading in vault::extract_headings(&note.content) {
+            for heading in &note.headings {
                 outline = outline.child(
                     div()
                         .pl(px((heading.level.saturating_sub(1)) as f32 * 14. + 6.))
@@ -2960,7 +3521,7 @@ impl AppView {
                         .rounded(px(4.))
                         .text_size(px(13.))
                         .text_color(c(if heading.level == 1 { self.theme().text } else { self.theme().text_muted }))
-                        .child(heading.text),
+                        .child(heading.text.clone()),
                 );
             }
         }
@@ -2974,7 +3535,7 @@ impl AppView {
             .gap(px(1.))
             .child(section_title(&self.theme(), "反向链接"));
         if let Some(note) = self.active_note() {
-            let links = self.vault.backlinks(&note.rel_path.clone());
+            let links = self.index.backlinks(&note.rel_path.clone());
             if links.is_empty() {
                 backlinks = backlinks.child(
                     div()
@@ -3019,34 +3580,27 @@ impl AppView {
                 .gap(px(1.))
                 .child(section_title(&self.theme(), "出链"));
             if let Some(note) = self.active_note() {
-                let mut seen = std::collections::HashSet::new();
-                for target in vault::extract_links(&note.content) {
-                    if !seen.insert(target.clone()) {
-                        continue;
-                    }
-                    if let Some(rel) = self.vault.resolve_link(&target) {
-                        let title = self.vault.notes.get(&rel).map(|n| n.title.clone()).unwrap_or(target);
-                        outgoing = outgoing.child(
-                            div()
-                                .id(SharedString::from(format!("outlink-{rel}")))
-                                .flex().items_center().gap(px(7.))
-                                .px(px(6.)).py(px(4.)).rounded(px(4.)).cursor_pointer()
-                                .hover(|s| s.bg(c(self.theme().bg_hover)))
-                                .child(icon("link", 13., c(self.theme().accent)))
-                                .child(div().text_size(px(13.)).text_color(c(self.theme().text_muted)).child(title))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_note(&rel);
-                                    cx.notify();
-                                })),
-                        );
-                    }
+                for (rel, title) in self.index.outgoing(&note.rel_path.clone()) {
+                    outgoing = outgoing.child(
+                        div()
+                            .id(SharedString::from(format!("outlink-{rel}")))
+                            .flex().items_center().gap(px(7.))
+                            .px(px(6.)).py(px(4.)).rounded(px(4.)).cursor_pointer()
+                            .hover(|s| s.bg(c(self.theme().bg_hover)))
+                            .child(icon("link", 13., c(self.theme().accent)))
+                            .child(div().text_size(px(13.)).text_color(c(self.theme().text_muted)).child(title))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_note(&rel);
+                                cx.notify();
+                            })),
+                    );
                 }
             }
             scroll = scroll.child(backlinks).child(outgoing);
         }
 
         let mut chips = div().flex().flex_wrap().gap(px(6.));
-        for (tag, count) in self.vault.tag_counts() {
+        for (tag, count) in self.index.tag_counts().iter() {
             chips = chips.child(
                 div()
                     .flex()
@@ -3311,11 +3865,11 @@ impl AppView {
         if is_tab_menu {
             for (i, rel) in leaf.tabs.iter().enumerate() {
                 let title = self
-                    .vault
-                    .notes
+                    .index
+                    .entries
                     .get(rel)
                     .map(|n| n.title.clone())
-                    .unwrap_or_else(|| rel.clone());
+                    .unwrap_or_else(|| index::title_of(rel));
                 menu = menu.child(
                     item(
                         format!("tab-menu-{leaf_id}-{i}"),
@@ -3371,6 +3925,22 @@ impl AppView {
                     ),
                 );
             }
+            if let Some(rel) = leaf.active_tab().map(|r| r.to_string()) {
+                menu = menu.child(
+                    item(format!("more-{leaf_id}-rename"), "重命名笔记…".into(), false).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.more_menu = None;
+                            this.set_focus(leaf_id);
+                            this.rename_target = Some(rel.clone());
+                            this.palette_mode = PaletteMode::Rename;
+                            this.palette_query = index::title_of(&rel);
+                            this.palette_index = 0;
+                            this.palette_open = true;
+                            cx.notify();
+                        }),
+                    ),
+                );
+            }
             let active_idx = leaf.active;
             menu = menu.child(
                 item(format!("more-{leaf_id}-close-tab"), "关闭标签页".into(), false).on_click(
@@ -3409,7 +3979,7 @@ impl AppView {
                 self.editors
                     .get(&(self.focused_leaf, rel.clone()))
                     .map(|e| vault::word_count(&e.text))
-                    .or_else(|| self.vault.notes.get(&rel).map(|n| vault::word_count(&n.content)))
+                    .or_else(|| self.index.note(&rel).map(|n| n.word_count))
             })
             .unwrap_or(0);
         let mut bar = div()
@@ -3424,7 +3994,11 @@ impl AppView {
             .border_color(c(self.theme().border))
             .text_size(px(12.))
             .text_color(c(self.theme().text_muted))
-            .child(div().child(format!("{} 篇笔记", self.vault.notes.len())));
+            .child(div().child(if self.index.ready {
+                format!("{} 篇笔记", self.index.len())
+            } else {
+                format!("{} 篇笔记 · 索引中…", self.index.len())
+            }));
         if !self.status_msg.is_empty() {
             bar = bar.child(div().text_color(c(self.theme().accent)).child(self.status_msg.clone()));
         }
@@ -3446,12 +4020,21 @@ impl AppView {
                     .and_then(|rel| self.editors.get(&(self.focused_leaf, rel)))
                     .map(|e| e.dirty)
                     .unwrap_or(false);
-                match self.mode_of(self.focused_leaf) {
+                let truncated = self
+                    .active_rel()
+                    .and_then(|rel| self.index.note(&rel))
+                    .map(|n| n.truncated)
+                    .unwrap_or(false);
+                if truncated {
+                    "大文件 · 仅元数据索引".to_string()
+                } else {
+                    match self.mode_of(self.focused_leaf) {
                     EditorMode::Reading => "阅读模式".to_string(),
                     EditorMode::LivePreview if dirty => "实时预览 · 未保存".to_string(),
                     EditorMode::LivePreview => "实时预览".to_string(),
                     EditorMode::Source if dirty => "源码模式 · 未保存".to_string(),
-                    EditorMode::Source => "源码模式".to_string(),
+                        EditorMode::Source => "源码模式".to_string(),
+                    }
                 }
             }),
         )
@@ -4220,6 +4803,7 @@ impl AppView {
         let placeholder = match self.palette_mode {
             PaletteMode::Commands => "输入命令…",
             PaletteMode::Notes => "输入笔记名…",
+            PaletteMode::Rename => "输入新名称，回车确认…",
         };
         let mut list = div().flex().flex_col().py(px(6.));
         for (i, (title, hint, pick)) in items.iter().enumerate() {
@@ -4241,7 +4825,7 @@ impl AppView {
                     .child(icon(
                         match self.palette_mode {
                             PaletteMode::Commands => "command",
-                            PaletteMode::Notes => "file",
+                            PaletteMode::Notes | PaletteMode::Rename => "file",
                         },
                         15.,
                         c(if selected { self.theme().accent } else { self.theme().text_faint }),
@@ -4278,7 +4862,11 @@ impl AppView {
                     .py(px(12.))
                     .text_size(px(13.))
                     .text_color(c(self.theme().text_faint))
-                    .child("无匹配结果"),
+                    .child(if self.palette_mode == PaletteMode::Rename {
+                        "回车确认重命名，全库双链将自动更新"
+                    } else {
+                        "无匹配结果"
+                    }),
             );
         }
 
@@ -4590,6 +5178,7 @@ impl Render for AppView {
             .font_family(FONT)
             .text_color(c(self.theme().text))
             .child(self.render_topbar(win_w, cx))
+            .children(self.render_conflict_banner(cx))
             .child(
                 div()
                     .flex_1()
@@ -4623,6 +5212,48 @@ impl Render for AppView {
     }
 }
 
+/// (line, column-in-chars) of a byte offset.
+fn line_col_of(text: &str, offset: usize) -> (usize, usize) {
+    let offset = offset.min(text.len());
+    let mut line = 0;
+    let mut line_start = 0;
+    for (i, ch) in text.char_indices() {
+        if i >= offset {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            line_start = i + 1;
+        }
+    }
+    (line, text[line_start..offset].chars().count())
+}
+
+/// Byte offset of (line, column-in-chars), clamped to the text.
+fn offset_of_line_col(text: &str, line: usize, col: usize) -> usize {
+    let mut cur = 0;
+    let mut start = 0;
+    for (i, ch) in text.char_indices() {
+        if cur == line {
+            break;
+        }
+        if ch == '\n' {
+            cur += 1;
+            start = i + 1;
+        }
+    }
+    if cur < line {
+        return text.len();
+    }
+    let line_text = &text[start..];
+    let line_end = line_text.find('\n').unwrap_or(line_text.len());
+    let mut offset = start;
+    for ch in line_text[..line_end].chars().take(col) {
+        offset += ch.len_utf8();
+    }
+    offset.min(start + line_end)
+}
+
 fn main() {
     let vault_path = std::env::args()
         .nth(1)
@@ -4635,11 +5266,13 @@ fn main() {
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("sample-vault")
             }
         });
-    let vault = Vault::load(&vault_path);
+    // Path-only scan for instant first paint; full index builds on a
+    // background thread inside AppView.
+    let index = VaultIndex::scan_paths(&vault_path);
     eprintln!(
-        "obnote: vault={} notes={}",
-        vault.root.display(),
-        vault.notes.len()
+        "obnote: vault={} notes={} (indexing in background)",
+        index.root.display(),
+        index.len()
     );
 
     application().run(move |cx: &mut App| {
@@ -4665,7 +5298,7 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |_, cx| cx.new(|cx| AppView::new(vault, cx)),
+            |_, cx| cx.new(|cx| AppView::new(index, cx)),
         )
         .detach_and_log_err(cx);
         cx.activate(true);

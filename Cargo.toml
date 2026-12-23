@@ -7,9 +7,10 @@ description = "ObNote: pure-Rust GPUI desktop notes app with an Obsidian-style l
 [dependencies]
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "x11", "wayland"] }
-anyhow = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+anyhow = "=1.0.105"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+notify = "=9.0.1"
 
 [profile.dev]
 debug = 1

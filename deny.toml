@@ -1,0 +1,45 @@
+# cargo-deny policy for ObNote. Run: cargo deny check
+# Supply-chain discipline (borrowed as an idea from Opensidian's setup):
+# permissive-license allowlist, no unknown registries or git sources,
+# exact version pins in Cargo.toml for direct dependencies.
+
+[graph]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "CC0-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "MPL-2.0",
+]
+confidence-threshold = 0.8
+exceptions = []
+# Copyleft (GPL/LGPL/AGPL) is intentionally not allowed: ObNote is
+# clean-room and must not absorb GPL code or dependencies.
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = false
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

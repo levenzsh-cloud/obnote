@@ -4,6 +4,7 @@
 标签页工作区 / 状态栏 / 命令面板），数据是普通 Markdown 文件，Vault 就是一个文件夹。
 
 当前为 **P0 切片**：真编辑器（光标/选区/撤销/剪贴板/列表续行）+ 中文 IME
++ 常驻内存索引与文件监听对账（外部改动自动同步、冲突横幅、重命名更新双链）
 （EntityInputHandler 组字下划线）+ Live Preview 起步（非光标行隐藏标记），
 以及分屏工作区、侧边栏拖拽改宽、Obsidian 式设置页与统一顶栏（32px，
 macOS 透明标题栏红绿灯嵌顶栏）。
@@ -43,7 +44,7 @@ Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重
 
 配置保存在 Vault 的 `.obnote/` 目录：`settings.json`（设置）与
 `workspace.json`（侧边栏宽度/可见性、分屏树与焦点），重启自动恢复。
-截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow|topbar-open-light|topbar-closed-light|topbar-open-dark|topbar-split|editor-source|editor-livepreview|editor-ime`
+截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow|topbar-open-light|topbar-closed-light|topbar-open-dark|topbar-split|editor-source|editor-livepreview|editor-ime|index-search`
 以对应界面状态启动。
 
 ## 已实现
@@ -81,6 +82,23 @@ Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重
   （appears_transparent、无标题文字、红绿灯定位顶栏行内，左侧预留 72px）；
   顶栏空白区可拖拽移窗、双击缩放。Windows/Linux 保留原生装饰（无双标题），
   自绘窗口按钮后置
+- **常驻内存索引**（`src/index.rs`）：打开 Vault 时后台线程一次建索引（界面先出，
+  状态栏显示「索引中…」），文件树/全文搜索（带命中片段）/大纲/反链/出链/标签/
+  快速切换/图谱/字数全部走内存零读盘；编辑保存后增量更新单篇，不全量重扫。
+  单篇 >8MiB 只索引元数据（不进全文搜索）。链接解析：精确路径 → 相对路径 →
+  路径后缀 → 文件名 → 别名，歧义取最短路径
+- **文件监听对账**（`src/watcher.rs`，notify `=9.0.1`）：inotify/FSEvents/
+  ReadDirectoryChangesW，200ms 防抖合并，不可用时 1 秒轮询兜底。外部新建/删除/
+  重命名/修改自动同步到文件树与各面板；外部改了打开中的干净笔记 → 编辑器刷新
+  并保留光标行列；有未保存修改 → 冲突横幅选「载入外部版本 / 保留我的版本」，
+  绝不静默覆盖；外部删除打开中的笔记 → 内容保留在标签页，可另存恢复。
+  自身保存的回声事件按内容哈希抑制
+- **安全写收口**（`src/vaultfs.rs`）：所有 Vault 写（笔记/设置/workspace）走原子
+  替换（临时文件+rename）、路径 confined 在 Vault 内、拒绝跟随符号链接写出
+- **重命名更新双链**：视图头「…」菜单 → 重命名笔记，全库 wikilink/Markdown
+  链接自动改写（别名/锚点保留）；外部重命名靠监听对账，标签页跟随
+- **供应链纪律**：直接依赖全部 `=` 钉版，`deny.toml`（cargo-deny 许可证白名单
+  + 未知 registry/git deny）
 - **设置页**：Obsidian 式弹窗（左导航分组 + 右内容滚动），编辑器（正文字号/
   可读行宽/行宽/默认模式/属性区）、外观（深/浅主题、强调色、界面字号、
   Ribbon/状态栏开关）、文件与链接（新建位置/附件文件夹/链接格式）、
@@ -100,7 +118,7 @@ Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重
 - **插件真沙箱**：插件目前是编译期 Rust trait，无 WASM/JS 运行时、无权限审批、
   无市场。注册表形状即未来 WASM 宿主的契约。
 - Tab 拖拽排序/跨分屏拖拽、右键菜单、主题包/Snippets、快捷键改键：未做。
-- 文件监听、链接重命名自动更新、全文索引：未做（搜索为内存子串匹配）。
+- 查找替换、多光标、Tab 拖拽/右键菜单：未做（见编辑器限制）。
 - 字体写死 `Noto Sans CJK SC`（Linux 验证环境）；macOS/Windows 需做字体回退表。
 - 三端打包（安装包、签名、自动更新）：未做，仅 `cargo run`。
 - GPUI 仍是 0.x，升级可能有 breaking API 变化，版本已钉死 `=0.3.0`。
@@ -111,7 +129,10 @@ Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重
 src/main.rs      应用与全部 UI（布局/交互/命令面板/设置页/图谱占位）
 src/workspace.rs 分屏布局树（Split/Leaf、关闭塌陷、序列化）
 src/settings.rs  设置与工作区状态持久化（<vault>/.obnote/）
-src/vault.rs     Vault 扫描、标题/链接/标签解析、反链、字数
+src/index.rs     常驻内存索引（条目/反链/标签/搜索/图谱邻接/对账）
+src/watcher.rs   文件监听（notify + 轮询兜底、200ms 防抖）
+src/vaultfs.rs   安全写（原子替换、confined、拒符号链接）
+src/vault.rs     frontmatter/标题/标签解析、字数
 src/markdown.rs  Markdown 块/行内解析 → 渲染模型
 src/plugin.rs    插件注册表与示例插件
 src/icons.rs     自绘 SVG 图标

@@ -123,12 +123,12 @@ fn load_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
         .unwrap_or_default()
 }
 
-fn save_json<T: Serialize>(path: &Path, value: &T) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+fn save_json<T: Serialize>(vault_root: &Path, file_name: &str, value: &T) {
+    // Atomic + confined write through vaultfs (temp file + rename,
+    // symlink components refused), same as note saves.
     if let Ok(json) = serde_json::to_string_pretty(value) {
-        let _ = std::fs::write(path, json);
+        let rel = format!(".obnote/{file_name}");
+        let _ = crate::vaultfs::atomic_write(vault_root, &rel, json.as_bytes());
     }
 }
 
@@ -142,7 +142,7 @@ impl Settings {
     }
 
     pub fn save(&self, vault_root: &Path) {
-        save_json(&config_dir(vault_root).join("settings.json"), self);
+        save_json(vault_root, "settings.json", self);
     }
 }
 
@@ -155,7 +155,7 @@ impl WorkspaceState {
     }
 
     pub fn save(&self, vault_root: &Path) {
-        save_json(&config_dir(vault_root).join("workspace.json"), self);
+        save_json(vault_root, "workspace.json", self);
     }
 }
 
