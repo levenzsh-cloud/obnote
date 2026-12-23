@@ -2,12 +2,14 @@
 name = "obnote"
 version = "0.1.0"
 edition = "2021"
-description = "S0 spike: pure-Rust GPUI desktop notes app with an Obsidian-style layout"
+description = "ObNote: pure-Rust GPUI desktop notes app with an Obsidian-style layout"
 
 [dependencies]
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "x11", "wayland"] }
 anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [profile.dev]
 debug = 1

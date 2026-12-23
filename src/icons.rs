@@ -59,6 +59,20 @@ pub fn icon(name: &str, size: f32, color: Hsla) -> impl IntoElement {
         "vault" => {
             r#"<path d="m12 2 9 5-9 5-9-5z"/><path d="m3 12 9 5 9-5"/><path d="m3 17 9 5 9-5"/>"#
         }
+        "columns" => r#"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M12 3v18"/>"#,
+        "rows" => r#"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 12h18"/>"#,
+        "keyboard" => {
+            r#"<rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9 14h6"/>"#
+        }
+        "puzzle" => r#"<rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/>"#,
+        "info" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/>"#,
+        "sliders" => r#"<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h13M21 18h-1"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="19" cy="18" r="2"/>"#,
+        "type" => r#"<path d="M5 7V5h14v2M12 5v14M9 19h6"/>"#,
+        "palette" => {
+            r##"<circle cx="12" cy="12" r="9"/><circle cx="8.5" cy="10" r=".8" fill="#ffffff"/><circle cx="12" cy="7.5" r=".8" fill="#ffffff"/><circle cx="15.5" cy="10" r=".8" fill="#ffffff"/><path d="M12 21c4 0 9-2.7 9-9"/>"##
+        }
+        "sun" => r#"<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>"#,
+        "moon" => r#"<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>"#,
         _ => r#"<circle cx="12" cy="12" r="9"/>"#,
     };
     let data = icon_svg(paths);

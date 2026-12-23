@@ -3,7 +3,8 @@
 纯 Rust + GPUI 的桌面笔记应用，界面框架与布局对齐 Obsidian（Ribbon / 双侧边栏 /
 标签页工作区 / 状态栏 / 命令面板），数据是普通 Markdown 文件，Vault 就是一个文件夹。
 
-当前为 **S0 Spike**：验证 GPUI 路线下布局、渲染、交互与插件贡献点是否成立。
+当前为 **S1 切片**：在 S0 布局骨架上增加了分屏工作区、侧边栏拖拽改宽与
+Obsidian 式设置页（深/浅主题、强调色、插件开关，全部即时生效并持久化）。
 
 ## 技术栈
 
@@ -30,9 +31,15 @@ cargo test             # 单元测试（Vault 扫描 / Markdown 解析 / 插件�
 更新后重新运行：`git pull && cargo run`（依赖变化时 Cargo 会自动重编）。
 
 快捷键：`Ctrl/Cmd+P` 命令面板，`Ctrl/Cmd+O` 快速切换，`Ctrl/Cmd+\` 切换左侧栏，
-编辑模式下 `Ctrl/Cmd+S` 保存，`Esc` 关闭浮层/退出编辑。
+`Ctrl/Cmd+,` 打开设置，`Ctrl/Cmd+Alt+\` 向右分屏，`Ctrl/Cmd+Alt+-` 向下分屏，
+`Ctrl/Cmd+Alt+W` 关闭当前分屏，编辑模式下 `Ctrl/Cmd+S` 保存，`Esc` 关闭浮层/退出编辑。
 
-## 已实现（S0）
+配置保存在 Vault 的 `.obnote/` 目录：`settings.json`（设置）与
+`workspace.json`（侧边栏宽度/可见性、分屏树与焦点），重启自动恢复。
+截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow`
+以对应界面状态启动。
+
+## 已实现
 
 - Obsidian 布局骨架（深色）：44px Ribbon、左 Sidedock（文件/搜索/书签三视图）、
   中央 Tabs 工作区、右 Sidedock（大纲/反链/标签）、底部状态栏
@@ -46,6 +53,16 @@ cargo test             # 单元测试（Vault 扫描 / Markdown 解析 / 插件�
 - 插件贡献点：Rust trait 注册表，核心命令与示例插件「灵感卡片」通过同一注册表
   贡献 Ribbon 图标 + 命令 + 状态栏项，UI 上真实可见可点
 - 示例 Vault：`sample-vault/` 8 篇中文笔记（双链/标签/frontmatter/callout/代码块/表格）
+- **分屏工作区**：递归 Split 树（向右/向下分屏、关闭分屏），每分屏独立 Tab 栏，
+  点击切换焦点（焦点分屏 Tab 栏更亮），分隔条拖拽调比例；打开文件进入焦点分屏，
+  右栏大纲/反链跟随焦点笔记；布局序列化持久化
+- **侧边栏拖拽改宽**：左右边缘手柄 hover/拖拽 accent 高亮、左右拖拽光标、
+  180–480px 钳制、双击恢复默认宽，宽度持久化
+- **设置页**：Obsidian 式弹窗（左导航分组 + 右内容滚动），编辑器（正文字号/
+  可读行宽/行宽/默认模式/属性区）、外观（深/浅主题、强调色、界面字号、
+  Ribbon/状态栏开关）、文件与链接（新建位置/附件文件夹/链接格式）、
+  快捷键（可搜索的只读列表）、核心插件开关（关掉示例插件后 Ribbon/命令/
+  状态栏项真实消失）、第三方插件空状态、关于；全部即时生效并落盘
 
 ## 未实现 / 已知限制
 
@@ -54,7 +71,7 @@ cargo test             # 单元测试（Vault 扫描 / Markdown 解析 / 插件�
   EntityInputHandler，S1 专项做）。
 - **插件真沙箱**：插件目前是编译期 Rust trait，无 WASM/JS 运行时、无权限审批、
   无市场。注册表形状即未来 WASM 宿主的契约。
-- 分屏、拖拽改宽、Tab 拖拽、右键菜单、设置页、主题/Snippets：未做。
+- Tab 拖拽排序/跨分屏拖拽、右键菜单、主题包/Snippets、快捷键改键：未做。
 - 文件监听、链接重命名自动更新、全文索引：未做（搜索为内存子串匹配）。
 - 字体写死 `Noto Sans CJK SC`（Linux 验证环境）；macOS/Windows 需做字体回退表。
 - 三端打包（安装包、签名、自动更新）：未做，仅 `cargo run`。
@@ -63,7 +80,9 @@ cargo test             # 单元测试（Vault 扫描 / Markdown 解析 / 插件�
 ## 结构
 
 ```
-src/main.rs      应用与全部 UI（布局/交互/命令面板/图谱占位）
+src/main.rs      应用与全部 UI（布局/交互/命令面板/设置页/图谱占位）
+src/workspace.rs 分屏布局树（Split/Leaf、关闭塌陷、序列化）
+src/settings.rs  设置与工作区状态持久化（<vault>/.obnote/）
 src/vault.rs     Vault 扫描、标题/链接/标签解析、反链、字数
 src/markdown.rs  Markdown 块/行内解析 → 渲染模型
 src/plugin.rs    插件注册表与示例插件

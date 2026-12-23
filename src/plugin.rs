@@ -26,6 +26,10 @@ pub enum CommandAction {
     ToggleRightSidebar,
     ToggleEditMode,
     OpenQuickSwitcher,
+    SplitRight,
+    SplitDown,
+    CloseSplit,
+    OpenSettings,
     /// Contributed by the example plugin: append an inspiration callout.
     InsertInspiration,
 }
@@ -101,6 +105,10 @@ impl CorePlugin for CoreCommands {
             ("toggle-right", "切换右侧边栏", "Toggle right sidebar", CommandAction::ToggleRightSidebar),
             ("toggle-edit", "切换编辑模式", "Toggle edit mode", CommandAction::ToggleEditMode),
             ("quick-switcher", "快速切换笔记", "Quick switcher", CommandAction::OpenQuickSwitcher),
+            ("split-right", "向右分屏", "Split right", CommandAction::SplitRight),
+            ("split-down", "向下分屏", "Split down", CommandAction::SplitDown),
+            ("close-split", "关闭当前分屏", "Close current split", CommandAction::CloseSplit),
+            ("open-settings", "打开设置", "Open settings", CommandAction::OpenSettings),
         ];
         for (id, title, hint, action) in cmds {
             r.add_command(CommandDef {
@@ -149,11 +157,39 @@ impl CorePlugin for InspirationPlugin {
     }
 }
 
+/// Which optional plugins are enabled (from settings). Disabled plugins
+/// contribute nothing: no ribbon icon, no command, no status item.
+#[derive(Debug, Clone, Copy)]
+pub struct PluginOptions {
+    pub inspiration: bool,
+    pub graph: bool,
+    pub daily: bool,
+}
+
+impl Default for PluginOptions {
+    fn default() -> Self {
+        PluginOptions { inspiration: true, graph: true, daily: true }
+    }
+}
+
 pub fn build_registry() -> Registry {
+    build_registry_with(PluginOptions::default())
+}
+
+pub fn build_registry_with(opts: PluginOptions) -> Registry {
     let mut registry = Registry::default();
-    for plugin in [&CoreCommands as &dyn CorePlugin, &InspirationPlugin] {
-        registry.plugins.push(plugin.manifest());
-        plugin.register(&mut registry);
+    registry.plugins.push(CoreCommands.manifest());
+    CoreCommands.register(&mut registry);
+    // Core-plugin toggles remove their commands from the palette.
+    if !opts.graph {
+        registry.commands.retain(|c| c.action != CommandAction::OpenGraph);
+    }
+    if !opts.daily {
+        registry.commands.retain(|c| c.action != CommandAction::OpenDailyNote);
+    }
+    if opts.inspiration {
+        registry.plugins.push(InspirationPlugin.manifest());
+        InspirationPlugin.register(&mut registry);
     }
     registry
 }
