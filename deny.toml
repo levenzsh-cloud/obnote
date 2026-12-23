@@ -24,6 +24,8 @@ allow = [
     "Unicode-3.0",
     "Unlicense",
     "MPL-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSL-1.0",
 ]
 confidence-threshold = 0.8
 exceptions = []

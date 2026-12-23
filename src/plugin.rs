@@ -1,23 +1,181 @@
-//! Plugin contribution registry (S0).
+//! Plugin contribution registry + manifest contract (P1).
 //!
-//! Every feature — core or third-party — contributes UI through the same
-//! registry: ribbon icons, commands (command palette), and status bar items.
-//! In S0 plugins are compiled-in Rust implementing [`CorePlugin`]. The
-//! registry shape is the contract a future WASM plugin host will fill:
-//! a manifest plus the same three contribution kinds, gated by capabilities
-//! the user approves at install time. No JS/WASM sandbox exists yet.
+//! Everything — core features and third-party WASM plugins — contributes
+//! through the same registry shape: commands, ribbon icons, status bar
+//! items, views, a settings page, and code-block processors. A third-party
+//! plugin declares the same shape in `manifest.json` (see
+//! `docs/plugin-sdk.md`); core plugins construct it in Rust. Commands carry
+//! their permission annotation so the registry doubles as the tool
+//! registry future AI/MCP surfaces will expose (command = tool).
 
-#[derive(Debug, Clone)]
-pub struct PluginManifest {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub version: &'static str,
-    pub description: &'static str,
+use serde::{Deserialize, Serialize};
+
+/// Capabilities a plugin may request in its manifest. Unknown values fail
+/// manifest parsing, so a plugin asking for something this build does not
+/// understand is refused with a visible reason instead of silently loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Permission {
+    #[serde(rename = "vault:read")]
+    VaultRead,
+    #[serde(rename = "vault:write")]
+    VaultWrite,
+    #[serde(rename = "editor:read")]
+    EditorRead,
+    #[serde(rename = "editor:write")]
+    EditorWrite,
+    #[serde(rename = "network")]
+    Network,
+    #[serde(rename = "clipboard")]
+    Clipboard,
+    #[serde(rename = "ai:invoke")]
+    AiInvoke,
 }
 
-/// What running a command does. S0 keeps this a closed enum; a sandboxed
-/// plugin host will replace it with capability-checked host calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl Permission {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Permission::VaultRead => "vault:read",
+            Permission::VaultWrite => "vault:write",
+            Permission::EditorRead => "editor:read",
+            Permission::EditorWrite => "editor:write",
+            Permission::Network => "network",
+            Permission::Clipboard => "clipboard",
+            Permission::AiInvoke => "ai:invoke",
+        }
+    }
+    /// (short label, plain-language explanation) for the approval dialog.
+    pub fn describe(&self) -> (&'static str, &'static str) {
+        match self {
+            Permission::VaultRead => ("读取 Vault", "列出并读取 Vault 中的笔记内容"),
+            Permission::VaultWrite => ("写入 Vault", "新建或修改 Vault 中的笔记（经安全写通道）"),
+            Permission::EditorRead => ("读取编辑器", "读取当前笔记与选区"),
+            Permission::EditorWrite => ("修改编辑器", "向当前笔记插入或替换文本"),
+            Permission::Network => ("网络访问", "向外部网络发起请求（宿主代理，v1 暂未开放）"),
+            Permission::Clipboard => ("剪贴板", "读写系统剪贴板（v1 暂未开放）"),
+            Permission::AiInvoke => ("调用 AI", "通过宿主调用已配置的大模型（P3 起）"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CommandContrib {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub hint: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RibbonContrib {
+    pub icon: String,
+    pub tooltip: String,
+    /// A command id from `commands`, or `view:<viewId>` to open a view.
+    pub command: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StatusBarContrib {
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewPlacement {
+    #[default]
+    Sidebar,
+    Center,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ViewContrib {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub placement: ViewPlacement,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CodeBlockContrib {
+    pub language: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Contributes {
+    pub commands: Vec<CommandContrib>,
+    pub ribbon: Vec<RibbonContrib>,
+    pub status_bar: Vec<StatusBarContrib>,
+    pub views: Vec<ViewContrib>,
+    pub settings_page: bool,
+    pub code_block_processors: Vec<CodeBlockContrib>,
+}
+
+/// The `manifest.json` contract (docs/plugin-sdk.md). Core plugins build
+/// the same struct in code with empty permissions (they are trusted).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Manifest {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub min_app_version: String,
+    #[serde(default)]
+    pub permissions: Vec<Permission>,
+    #[serde(default)]
+    pub contributes: Contributes,
+}
+
+fn version_tuple(v: &str) -> Vec<u64> {
+    v.split('.')
+        .map(|p| p.trim().parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
+impl Manifest {
+    /// Validate identity fields and the minimum app version. Returns a
+    /// user-visible reason on failure (shown greyed in settings).
+    pub fn validate(&self, app_version: &str) -> Result<(), String> {
+        if self.id.is_empty()
+            || !self
+                .id
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || "-_.".contains(ch))
+        {
+            return Err(format!("插件 id 不合法：{:?}（只允许小写字母/数字/-_.）", self.id));
+        }
+        if self.name.trim().is_empty() {
+            return Err("manifest 缺少 name".into());
+        }
+        if self.version.trim().is_empty() {
+            return Err("manifest 缺少 version".into());
+        }
+        if !self.min_app_version.is_empty()
+            && version_tuple(&self.min_app_version) > version_tuple(app_version)
+        {
+            return Err(format!(
+                "需要 ObNote ≥ {}（当前 {}）",
+                self.min_app_version, app_version
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What running a command does. Core actions are a closed enum; plugin
+/// commands dispatch into the WASM host by (plugin_id, command_id).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandAction {
     OpenGraph,
     NewNote,
@@ -30,135 +188,273 @@ pub enum CommandAction {
     SplitDown,
     CloseSplit,
     OpenSettings,
-    /// Contributed by the example plugin: append an inspiration callout.
     InsertInspiration,
+    PluginCommand { plugin_id: String, command_id: String },
+    OpenPluginView { plugin_id: String, view_id: String },
 }
 
 #[derive(Debug, Clone)]
 pub struct RibbonItem {
-    pub plugin_id: &'static str,
-    pub icon: &'static str,
-    pub tooltip: &'static str,
+    pub plugin_id: String,
+    pub icon: String,
+    pub tooltip: String,
     pub action: CommandAction,
 }
 
 #[derive(Debug, Clone)]
 pub struct CommandDef {
-    pub plugin_id: &'static str,
-    pub id: &'static str,
-    pub title: &'static str,
-    pub hint: &'static str,
+    // plugin_id/id/permissions are the tool-registry identity surface
+    // for P3/P4 AI/MCP exposure; palette dispatch uses `action` today.
+    #[allow(dead_code)]
+    pub plugin_id: String,
+    #[allow(dead_code)]
+    pub id: String,
+    pub title: String,
+    pub hint: String,
     pub action: CommandAction,
+    /// Capability annotation (command = tool); empty for core commands.
+    #[allow(dead_code)]
+    pub permissions: Vec<Permission>,
 }
 
 #[derive(Debug, Clone)]
 pub struct StatusItem {
-    pub plugin_id: &'static str,
+    pub plugin_id: String,
     pub text: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone)]
+pub struct ViewDef {
+    pub plugin_id: String,
+    pub id: String,
+    pub title: String,
+    pub icon: String,
+    pub placement: ViewPlacement,
+}
+
+#[derive(Debug, Clone)]
+pub struct CodeBlockDef {
+    pub plugin_id: String,
+    pub language: String,
+}
+
+#[derive(Debug, Default, Clone)]
 pub struct Registry {
-    pub plugins: Vec<PluginManifest>,
+    pub plugins: Vec<Manifest>,
     pub ribbon: Vec<RibbonItem>,
     pub commands: Vec<CommandDef>,
     pub status: Vec<StatusItem>,
+    pub views: Vec<ViewDef>,
+    pub code_blocks: Vec<CodeBlockDef>,
 }
 
 impl Registry {
-    pub fn add_ribbon(&mut self, item: RibbonItem) {
-        self.ribbon.push(item);
-    }
-    pub fn add_command(&mut self, cmd: CommandDef) {
-        self.commands.push(cmd);
-    }
-    pub fn add_status(&mut self, item: StatusItem) {
-        self.status.push(item);
-    }
-}
-
-pub trait CorePlugin {
-    fn manifest(&self) -> PluginManifest;
-    fn register(&self, registry: &mut Registry);
-}
-
-/// Built-in workspace commands, registered through the same path as plugins
-/// so the command palette has a single source of truth.
-pub struct CoreCommands;
-
-impl CorePlugin for CoreCommands {
-    fn manifest(&self) -> PluginManifest {
-        PluginManifest {
-            id: "core",
-            name: "核心功能",
-            version: "0.1.0",
-            description: "工作区、图谱、日记等内置命令",
+    /// Fold one manifest's contributions into the registry. `action_for`
+    /// maps a declared command id to its dispatch action (core enum for
+    /// built-ins, WASM dispatch for third-party plugins).
+    pub fn add_manifest(
+        &mut self,
+        manifest: &Manifest,
+        action_for: &dyn Fn(&str) -> Option<CommandAction>,
+    ) {
+        self.plugins.push(manifest.clone());
+        for cmd in &manifest.contributes.commands {
+            if let Some(action) = action_for(&cmd.id) {
+                self.commands.push(CommandDef {
+                    plugin_id: manifest.id.clone(),
+                    id: cmd.id.clone(),
+                    title: cmd.title.clone(),
+                    hint: if cmd.hint.is_empty() {
+                        manifest.name.clone()
+                    } else {
+                        cmd.hint.clone()
+                    },
+                    action,
+                    permissions: manifest.permissions.clone(),
+                });
+            }
         }
-    }
-
-    fn register(&self, r: &mut Registry) {
-        let cmds = [
-            ("open-graph", "打开图谱", "Graph view", CommandAction::OpenGraph),
-            ("new-note", "新建笔记", "Create new note", CommandAction::NewNote),
-            ("daily-note", "打开今日日记", "Daily note", CommandAction::OpenDailyNote),
-            ("toggle-left", "切换左侧边栏", "Toggle left sidebar", CommandAction::ToggleLeftSidebar),
-            ("toggle-right", "切换右侧边栏", "Toggle right sidebar", CommandAction::ToggleRightSidebar),
-            ("toggle-edit", "切换编辑模式", "Toggle edit mode", CommandAction::ToggleEditMode),
-            ("quick-switcher", "快速切换笔记", "Quick switcher", CommandAction::OpenQuickSwitcher),
-            ("split-right", "向右分屏", "Split right", CommandAction::SplitRight),
-            ("split-down", "向下分屏", "Split down", CommandAction::SplitDown),
-            ("close-split", "关闭当前分屏", "Close current split", CommandAction::CloseSplit),
-            ("open-settings", "打开设置", "Open settings", CommandAction::OpenSettings),
-        ];
-        for (id, title, hint, action) in cmds {
-            r.add_command(CommandDef {
-                plugin_id: "core",
-                id,
-                title,
-                hint,
-                action,
+        for item in &manifest.contributes.ribbon {
+            let action = if let Some(view_id) = item.command.strip_prefix("view:") {
+                Some(CommandAction::OpenPluginView {
+                    plugin_id: manifest.id.clone(),
+                    view_id: view_id.to_string(),
+                })
+            } else {
+                action_for(&item.command)
+            };
+            if let Some(action) = action {
+                self.ribbon.push(RibbonItem {
+                    plugin_id: manifest.id.clone(),
+                    icon: item.icon.clone(),
+                    tooltip: item.tooltip.clone(),
+                    action,
+                });
+            }
+        }
+        for item in &manifest.contributes.status_bar {
+            self.status.push(StatusItem {
+                plugin_id: manifest.id.clone(),
+                text: item.text.clone(),
+            });
+        }
+        for view in &manifest.contributes.views {
+            self.views.push(ViewDef {
+                plugin_id: manifest.id.clone(),
+                id: view.id.clone(),
+                title: view.title.clone(),
+                icon: view.icon.clone(),
+                placement: view.placement,
+            });
+        }
+        for cb in &manifest.contributes.code_block_processors {
+            self.code_blocks.push(CodeBlockDef {
+                plugin_id: manifest.id.clone(),
+                language: cb.language.clone(),
             });
         }
     }
-}
 
-/// Example third-party-style plugin proving all three contribution points:
-/// a ribbon icon, a command, and a status bar item.
-pub struct InspirationPlugin;
-
-impl CorePlugin for InspirationPlugin {
-    fn manifest(&self) -> PluginManifest {
-        PluginManifest {
-            id: "inspiration",
-            name: "灵感卡片",
-            version: "0.1.0",
-            description: "示例插件：一键插入灵感 callout",
-        }
+    pub fn view(&self, plugin_id: &str, view_id: &str) -> Option<&ViewDef> {
+        self.views
+            .iter()
+            .find(|v| v.plugin_id == plugin_id && v.id == view_id)
     }
 
-    fn register(&self, r: &mut Registry) {
-        r.add_ribbon(RibbonItem {
-            plugin_id: "inspiration",
-            icon: "sparkles",
-            tooltip: "插入灵感卡片",
-            action: CommandAction::InsertInspiration,
-        });
-        r.add_command(CommandDef {
-            plugin_id: "inspiration",
-            id: "insert-inspiration",
-            title: "插入灵感卡片",
-            hint: "灵感卡片插件",
-            action: CommandAction::InsertInspiration,
-        });
-        r.add_status(StatusItem {
-            plugin_id: "inspiration",
-            text: "灵感插件已启用".to_string(),
-        });
+    pub fn code_block_plugin(&self, language: &str) -> Option<&str> {
+        self.code_blocks
+            .iter()
+            .find(|c| c.language == language)
+            .map(|c| c.plugin_id.as_str())
     }
 }
 
-/// Which optional plugins are enabled (from settings). Disabled plugins
-/// contribute nothing: no ribbon icon, no command, no status item.
+fn core_manifest(
+    id: &str,
+    name: &str,
+    description: &str,
+    contributes: Contributes,
+) -> Manifest {
+    Manifest {
+        id: id.into(),
+        name: name.into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        author: "ObNote".into(),
+        description: description.into(),
+        min_app_version: String::new(),
+        permissions: Vec::new(),
+        contributes,
+    }
+}
+
+fn cmd(id: &str, title: &str, hint: &str) -> CommandContrib {
+    CommandContrib {
+        id: id.into(),
+        title: title.into(),
+        hint: hint.into(),
+    }
+}
+
+/// Core plugins, expressed in the same manifest/contributes shape as
+/// third-party plugins — the registry cannot tell them apart except for
+/// dispatch. Graph/daily/inspiration are individually toggleable.
+pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, CommandAction)>)> {
+    let mut out = Vec::new();
+    out.push((
+        core_manifest(
+            "core.workspace",
+            "核心功能",
+            "工作区、快速切换、设置等内置命令",
+            Contributes {
+                commands: vec![
+                    cmd("new-note", "新建笔记", "Create new note"),
+                    cmd("toggle-left", "切换左侧边栏", "Toggle left sidebar"),
+                    cmd("toggle-right", "切换右侧边栏", "Toggle right sidebar"),
+                    cmd("toggle-edit", "切换编辑模式", "Toggle edit mode"),
+                    cmd("quick-switcher", "快速切换笔记", "Quick switcher"),
+                    cmd("split-right", "向右分屏", "Split right"),
+                    cmd("split-down", "向下分屏", "Split down"),
+                    cmd("close-split", "关闭当前分屏", "Close current split"),
+                    cmd("open-settings", "打开设置", "Open settings"),
+                ],
+                ..Default::default()
+            },
+        ),
+        vec![
+            ("new-note", CommandAction::NewNote),
+            ("toggle-left", CommandAction::ToggleLeftSidebar),
+            ("toggle-right", CommandAction::ToggleRightSidebar),
+            ("toggle-edit", CommandAction::ToggleEditMode),
+            ("quick-switcher", CommandAction::OpenQuickSwitcher),
+            ("split-right", CommandAction::SplitRight),
+            ("split-down", CommandAction::SplitDown),
+            ("close-split", CommandAction::CloseSplit),
+            ("open-settings", CommandAction::OpenSettings),
+        ],
+    ));
+    if opts.graph {
+        out.push((
+            core_manifest(
+                "core.graph",
+                "图谱视图",
+                "Ribbon 图谱入口与「打开图谱」命令",
+                Contributes {
+                    commands: vec![cmd("open-graph", "打开图谱", "Graph view")],
+                    ribbon: vec![RibbonContrib {
+                        icon: "graph".into(),
+                        tooltip: "打开图谱".into(),
+                        command: "open-graph".into(),
+                    }],
+                    ..Default::default()
+                },
+            ),
+            vec![("open-graph", CommandAction::OpenGraph)],
+        ));
+    }
+    if opts.daily {
+        out.push((
+            core_manifest(
+                "core.daily",
+                "日记",
+                "Ribbon 日记入口与「打开今日日记」命令",
+                Contributes {
+                    commands: vec![cmd("daily-note", "打开今日日记", "Daily note")],
+                    ribbon: vec![RibbonContrib {
+                        icon: "calendar".into(),
+                        tooltip: "打开今日日记".into(),
+                        command: "daily-note".into(),
+                    }],
+                    ..Default::default()
+                },
+            ),
+            vec![("daily-note", CommandAction::OpenDailyNote)],
+        ));
+    }
+    if opts.inspiration {
+        out.push((
+            core_manifest(
+                "core.inspiration",
+                "灵感卡片",
+                "示例核心插件：一键插入灵感 callout",
+                Contributes {
+                    commands: vec![cmd("insert-inspiration", "插入灵感卡片", "灵感卡片插件")],
+                    ribbon: vec![RibbonContrib {
+                        icon: "sparkles".into(),
+                        tooltip: "插入灵感卡片".into(),
+                        command: "insert-inspiration".into(),
+                    }],
+                    status_bar: vec![StatusBarContrib {
+                        text: "灵感插件已启用".into(),
+                    }],
+                    ..Default::default()
+                },
+            ),
+            vec![("insert-inspiration", CommandAction::InsertInspiration)],
+        ));
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct PluginOptions {
     pub inspiration: bool,
@@ -168,28 +464,34 @@ pub struct PluginOptions {
 
 impl Default for PluginOptions {
     fn default() -> Self {
-        PluginOptions { inspiration: true, graph: true, daily: true }
+        PluginOptions {
+            inspiration: true,
+            graph: true,
+            daily: true,
+        }
     }
 }
 
-pub fn build_registry() -> Registry {
-    build_registry_with(PluginOptions::default())
-}
-
-pub fn build_registry_with(opts: PluginOptions) -> Registry {
+/// Build the unified registry: core plugins + enabled third-party
+/// manifests (already trust/approval-checked by the plugin host).
+pub fn build_registry_with(opts: PluginOptions, third_party: &[Manifest]) -> Registry {
     let mut registry = Registry::default();
-    registry.plugins.push(CoreCommands.manifest());
-    CoreCommands.register(&mut registry);
-    // Core-plugin toggles remove their commands from the palette.
-    if !opts.graph {
-        registry.commands.retain(|c| c.action != CommandAction::OpenGraph);
+    for (manifest, actions) in core_manifests(opts) {
+        registry.add_manifest(&manifest, &|id| {
+            actions
+                .iter()
+                .find(|(cid, _)| *cid == id)
+                .map(|(_, a)| a.clone())
+        });
     }
-    if !opts.daily {
-        registry.commands.retain(|c| c.action != CommandAction::OpenDailyNote);
-    }
-    if opts.inspiration {
-        registry.plugins.push(InspirationPlugin.manifest());
-        InspirationPlugin.register(&mut registry);
+    for manifest in third_party {
+        let pid = manifest.id.clone();
+        registry.add_manifest(manifest, &|id| {
+            Some(CommandAction::PluginCommand {
+                plugin_id: pid.clone(),
+                command_id: id.to_string(),
+            })
+        });
     }
     registry
 }
@@ -199,11 +501,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn example_plugin_contributes_all_three_points() {
-        let r = build_registry();
-        assert!(r.ribbon.iter().any(|i| i.plugin_id == "inspiration"));
-        assert!(r.commands.iter().any(|c| c.plugin_id == "inspiration"));
-        assert!(r.status.iter().any(|s| s.plugin_id == "inspiration"));
-        assert!(r.commands.len() >= 8);
+    fn core_plugins_use_contributes_shape() {
+        let r = build_registry_with(PluginOptions::default(), &[]);
+        // Graph/daily/inspiration contribute ribbon + command via registry.
+        for pid in ["core.graph", "core.daily", "core.inspiration"] {
+            assert!(r.ribbon.iter().any(|i| i.plugin_id == pid), "{pid} ribbon");
+            assert!(r.commands.iter().any(|c| c.plugin_id == pid), "{pid} command");
+        }
+        assert!(r.status.iter().any(|s| s.plugin_id == "core.inspiration"));
+        assert!(r.commands.len() >= 12);
+        // Toggles remove contributions entirely.
+        let off = build_registry_with(
+            PluginOptions { inspiration: false, graph: false, daily: false },
+            &[],
+        );
+        assert!(!off.ribbon.iter().any(|i| i.plugin_id.starts_with("core.")));
+        assert!(!off.commands.iter().any(|c| c.action == CommandAction::OpenGraph));
+    }
+
+    #[test]
+    fn third_party_manifest_folds_into_registry() {
+        let manifest: Manifest = serde_json::from_str(
+            r#"{
+              "id": "word-stats", "name": "字数统计", "version": "0.1.0",
+              "permissions": ["vault:read", "editor:write"],
+              "contributes": {
+                "commands": [{"id": "insert-stats", "title": "插入统计"}],
+                "ribbon": [{"icon": "type", "tooltip": "字数统计", "command": "view:stats"}],
+                "views": [{"id": "stats", "title": "字数统计", "placement": "sidebar"}],
+                "codeBlockProcessors": [{"language": "wordstats"}]
+              }
+            }"#,
+        )
+        .unwrap();
+        manifest.validate("0.1.0").unwrap();
+        let r = build_registry_with(PluginOptions::default(), &[manifest]);
+        let command = r
+            .commands
+            .iter()
+            .find(|c| c.plugin_id == "word-stats")
+            .unwrap();
+        assert_eq!(command.permissions.len(), 2);
+        assert!(matches!(
+            command.action,
+            CommandAction::PluginCommand { .. }
+        ));
+        assert!(r.ribbon.iter().any(|i| matches!(
+            &i.action,
+            CommandAction::OpenPluginView { view_id, .. } if view_id == "stats"
+        )));
+        assert_eq!(r.code_block_plugin("wordstats"), Some("word-stats"));
+    }
+
+    #[test]
+    fn unknown_permission_is_rejected() {
+        let err = serde_json::from_str::<Manifest>(
+            r#"{"id":"x","name":"x","version":"1","permissions":["fs:root"]}"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown variant"), "{err}");
     }
 }

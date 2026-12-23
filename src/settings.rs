@@ -63,6 +63,10 @@ pub struct Settings {
     pub inspiration_enabled: bool,
     pub core_graph_enabled: bool,
     pub core_daily_enabled: bool,
+    /// Enabled third-party plugin ids. Enablement alone never runs code:
+    /// vault trust + permission approval (outside the vault) gate loads.
+    #[serde(default)]
+    pub enabled_plugins: Vec<String>,
 }
 
 impl Default for Settings {
@@ -84,6 +88,7 @@ impl Default for Settings {
             inspiration_enabled: true,
             core_graph_enabled: true,
             core_daily_enabled: true,
+            enabled_plugins: Vec::new(),
         }
     }
 }

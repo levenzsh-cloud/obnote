@@ -11,6 +11,8 @@ mod icons;
 mod index;
 mod markdown;
 mod plugin;
+mod plugin_host;
+mod schema_ui;
 mod settings;
 mod vault;
 mod vaultfs;
@@ -38,7 +40,8 @@ use gpui_platform::application;
 use editor::{display_line, EditorMode, EditorState, SpanKind};
 use icons::icon;
 use markdown::{Block, Span};
-use plugin::{CommandAction, PluginOptions, Registry};
+use plugin::{CommandAction, PluginOptions, Registry, ViewPlacement};
+use plugin_host::{DiscoveredPlugin, Effect, HostContext, LoadedPlugin, PluginHost, TrustStore};
 use settings::{DefaultMode, LinkFormat, Settings, ThemeKind, WorkspaceState};
 use workspace::{Leaf, Node, SplitDir};
 use index::{NoteEntry, VaultIndex};
@@ -253,6 +256,24 @@ struct AppView {
     deleted_open: HashSet<String>,
     /// Note being renamed via the palette input.
     rename_target: Option<String>,
+    // --- P1 plugin platform state ---
+    plugin_host: Option<PluginHost>,
+    discovered_plugins: Vec<DiscoveredPlugin>,
+    trust_store: TrustStore,
+    loaded_plugins: HashMap<String, LoadedPlugin>,
+    plugin_errors: HashMap<String, String>,
+    approval_pending: Option<String>,
+    uninstall_pending: Option<String>,
+    /// Sidebar plugin view currently shown in the right dock.
+    plugin_sidebar: Option<(String, String)>,
+    plugin_view_cache: HashMap<(String, String), serde_json::Value>,
+    plugin_settings_cache: HashMap<String, serde_json::Value>,
+    /// (plugin, language, source hash) -> rendered schema.
+    code_block_cache: RefCell<HashMap<(String, String, u64), serde_json::Value>>,
+    plugin_input: schema_ui::SchemaInputState,
+    /// (plugin, view) owning the focused schema input.
+    plugin_input_target: Option<(String, String)>,
+    plugin_status: HashMap<String, String>,
     focus: FocusHandle,
 }
 
@@ -260,11 +281,14 @@ impl AppView {
     fn new(index: VaultIndex, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load(&index.root);
         let ws = WorkspaceState::load(&index.root);
-        let registry = plugin::build_registry_with(PluginOptions {
-            inspiration: settings.inspiration_enabled,
-            graph: settings.core_graph_enabled,
-            daily: settings.core_daily_enabled,
-        });
+        let registry = plugin::build_registry_with(
+            PluginOptions {
+                inspiration: settings.inspiration_enabled,
+                graph: settings.core_graph_enabled,
+                daily: settings.core_daily_enabled,
+            },
+            &[],
+        );
 
         let mut layout = ws.layout.clone().unwrap_or_else(|| {
             let mut tabs: Vec<String> = Vec::new();
@@ -341,6 +365,20 @@ impl AppView {
             conflicts: HashMap::new(),
             deleted_open: HashSet::new(),
             rename_target: None,
+            plugin_host: PluginHost::new().ok(),
+            discovered_plugins: Vec::new(),
+            trust_store: TrustStore::load(),
+            loaded_plugins: HashMap::new(),
+            plugin_errors: HashMap::new(),
+            approval_pending: None,
+            uninstall_pending: None,
+            plugin_sidebar: None,
+            plugin_view_cache: HashMap::new(),
+            plugin_settings_cache: HashMap::new(),
+            code_block_cache: RefCell::new(HashMap::new()),
+            plugin_input: schema_ui::SchemaInputState::default(),
+            plugin_input_target: None,
+            plugin_status: HashMap::new(),
             focus: cx.focus_handle(),
         };
         // Screenshot states for the topbar slice (theme/sidebar overrides
@@ -388,6 +426,38 @@ impl AppView {
             view.left_view = LeftView::Search;
             view.search_query = "插件".to_string();
         }
+        // Screenshot states for the P1 plugin platform. The demo config
+        // dir is isolated via OBNOTE_CONFIG_DIR by the screenshot script,
+        // so trust/approval here never touches the user's real store.
+        if demo.starts_with("plugin-") {
+            view.install_example_plugin();
+            view.reload_plugins();
+            if demo == "plugin-settings" {
+                view.settings_open = true;
+                view.settings_page = SettingsPage::CommunityPlugins;
+            } else if demo == "plugin-approval" {
+                view.settings_open = true;
+                view.settings_page = SettingsPage::CommunityPlugins;
+                view.approval_pending = Some("word-stats".to_string());
+            } else if demo == "plugin-view" {
+                let root = view.index.root.clone();
+                view.trust_store.set_trusted(&root, true);
+                if let Some(manifest) = view
+                    .discovered_plugins
+                    .iter()
+                    .find(|d| d.id() == "word-stats")
+                    .and_then(|d| d.manifest.clone())
+                {
+                    view.trust_store
+                        .approve(&root, "word-stats", &manifest.permissions);
+                }
+                if !view.settings.enabled_plugins.iter().any(|id| id == "word-stats") {
+                    view.settings.enabled_plugins.push("word-stats".to_string());
+                }
+                view.reload_plugins();
+                view.open_plugin_view("word-stats", "stats");
+            }
+        }
         // Screenshot states for the editor slice.
         if demo.starts_with("editor-") {
             let mode = if demo == "editor-source" {
@@ -412,6 +482,9 @@ impl AppView {
                     }
                 }
             }
+        }
+        if !demo.starts_with("plugin-") {
+            view.reload_plugins();
         }
         view.start_index_and_watcher(cx);
         // Caret blink loop (only repaints; rendering checks focus/mode).
@@ -527,6 +600,12 @@ impl AppView {
                     self.index.approx_memory_bytes() as f64 / 1048576.0
                 );
                 self.status_msg = format!("已索引 {} 篇笔记", self.index.len());
+                // Plugin views/code blocks rendered against the stub
+                // index need a refresh with real data.
+                self.code_block_cache.borrow_mut().clear();
+                if let Some((pid, vid)) = self.plugin_sidebar.clone() {
+                    self.refresh_plugin_view(&pid, &vid);
+                }
                 changed = true;
             }
         }
@@ -1052,6 +1131,12 @@ impl AppView {
                     self.status_msg = "灵感卡片已插入当前笔记".into();
                 }
             }
+            CommandAction::PluginCommand { plugin_id, command_id } => {
+                self.run_plugin_command(&plugin_id, &command_id, cx);
+            }
+            CommandAction::OpenPluginView { plugin_id, view_id } => {
+                self.open_plugin_view(&plugin_id, &view_id);
+            }
         }
         cx.notify();
     }
@@ -1300,11 +1385,19 @@ impl AppView {
     }
 
     fn rebuild_registry(&mut self) {
-        self.registry = plugin::build_registry_with(PluginOptions {
-            inspiration: self.settings.inspiration_enabled,
-            graph: self.settings.core_graph_enabled,
-            daily: self.settings.core_daily_enabled,
-        });
+        let manifests: Vec<plugin::Manifest> = self
+            .loaded_plugins
+            .values()
+            .map(|p| p.manifest.clone())
+            .collect();
+        self.registry = plugin::build_registry_with(
+            PluginOptions {
+                inspiration: self.settings.inspiration_enabled,
+                graph: self.settings.core_graph_enabled,
+                daily: self.settings.core_daily_enabled,
+            },
+            &manifests,
+        );
     }
 
     fn settings_type(&mut self, ch: &str) {
@@ -1411,9 +1504,9 @@ impl AppView {
                 .filter(|c| q.is_empty() || c.title.to_lowercase().contains(&q))
                 .map(|c| {
                     (
-                        c.title.to_string(),
-                        c.hint.to_string(),
-                        PalettePick::Action(c.action),
+                        c.title.clone(),
+                        c.hint.clone(),
+                        PalettePick::Action(c.action.clone()),
                     )
                 })
                 .collect(),
@@ -1483,6 +1576,49 @@ impl AppView {
         if ks.key == "escape" && (self.tab_menu.is_some() || self.more_menu.is_some()) {
             self.tab_menu = None;
             self.more_menu = None;
+            cx.notify();
+            return;
+        }
+        if self.plugin_input.focused_event.is_some()
+            && !self.palette_open
+            && self.approval_pending.is_none()
+        {
+            match ks.key.as_str() {
+                "escape" => {
+                    self.plugin_input.focused_event = None;
+                    self.plugin_input_target = None;
+                }
+                "backspace" => {
+                    self.plugin_input.buffer.pop();
+                }
+                "enter" => {
+                    if let (Some(event), Some((pid, vid))) = (
+                        self.plugin_input.focused_event.take(),
+                        self.plugin_input_target.take(),
+                    ) {
+                        let value = std::mem::take(&mut self.plugin_input.buffer);
+                        self.plugin_event(
+                            &pid,
+                            &vid,
+                            &event,
+                            serde_json::json!({"value": value}),
+                            cx,
+                        );
+                    }
+                }
+                _ => {
+                    if let Some(ch) = &ks.key_char {
+                        if !secondary {
+                            self.plugin_input.buffer.push_str(ch);
+                        }
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if self.approval_pending.is_some() && ks.key == "escape" {
+            self.approval_pending = None;
             cx.notify();
             return;
         }
@@ -1771,7 +1907,7 @@ fn sort_tree(nodes: &[TreeNode], by_mtime: bool, index: &VaultIndex) -> Vec<Tree
     out
 }
 
-fn icon_button(t: &Theme, id: impl Into<SharedString>, name: &'static str, active: bool) -> Stateful<Div> {
+fn icon_button(t: &Theme, id: impl Into<SharedString>, name: &str, active: bool) -> Stateful<Div> {
     div()
         .id(id.into())
         .size(px(28.))
@@ -1842,19 +1978,11 @@ impl AppView {
             .border_r_1()
             .border_color(c(self.theme().border));
 
-        let core_items: [(&str, &str, CommandAction); 4] = [
+        let core_items: [(&str, &str, CommandAction); 2] = [
             ("ribbon-switcher", "search", CommandAction::OpenQuickSwitcher),
-            ("ribbon-graph", "graph", CommandAction::OpenGraph),
-            ("ribbon-daily", "calendar", CommandAction::OpenDailyNote),
             ("ribbon-palette", "command", CommandAction::OpenQuickSwitcher),
         ];
         for (id, name, action) in core_items {
-            if name == "graph" && !self.settings.core_graph_enabled {
-                continue;
-            }
-            if name == "calendar" && !self.settings.core_daily_enabled {
-                continue;
-            }
             let is_palette = id == "ribbon-palette";
             ribbon = ribbon.child(
                 icon_button(&self.theme(), id, name, self.graph_open() && name == "graph").on_click(
@@ -1866,18 +1994,30 @@ impl AppView {
                             this.palette_index = 0;
                             cx.notify();
                         } else {
-                            this.run_action(action, cx);
+                            this.run_action(action.clone(), cx);
                         }
                     }),
                 ),
             );
         }
         for item in self.registry.ribbon.clone() {
-            let action = item.action;
+            let action = item.action.clone();
+            let active = (item.icon == "graph" && self.graph_open())
+                || self
+                    .plugin_sidebar
+                    .as_ref()
+                    .map(|(pid, _)| pid == &item.plugin_id)
+                    .unwrap_or(false);
             ribbon = ribbon.child(
-                icon_button(&self.theme(), format!("ribbon-{}", item.plugin_id), item.icon, false).on_click(
-                    cx.listener(move |this, _, _, cx| this.run_action(action, cx)),
-                ),
+                icon_button(
+                    &self.theme(),
+                    format!("ribbon-{}-{}", item.plugin_id, item.tooltip),
+                    &item.icon,
+                    active,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.run_action(action.clone(), cx)
+                })),
             );
         }
 
@@ -2314,7 +2454,7 @@ impl AppView {
             .overflow_hidden();
 
         let tab_el = |title: String,
-                      icon_name: &'static str,
+                      icon_name: String,
                       is_active: bool,
                       index: Option<usize>,
                       cx: &mut Context<Self>| {
@@ -2346,7 +2486,7 @@ impl AppView {
                     .hover(|s| s.bg(c(t.bg_hover)));
             }
             tab.child(icon(
-                icon_name,
+                &icon_name,
                 14.,
                 c(if is_active && focused { t.accent } else { t.text_faint }),
             ))
@@ -2399,17 +2539,38 @@ impl AppView {
         };
 
         for (i, rel) in leaf.tabs.iter().enumerate() {
-            let title = self
-                .index
-                .entries
-                .get(rel)
-                .map(|n| n.title.clone())
-                .unwrap_or_else(|| index::title_of(rel));
+            let (title, tab_icon) = if let Some((pid, vid)) = parse_plugin_tab(rel) {
+                (
+                    self.registry
+                        .view(&pid, &vid)
+                        .map(|v| v.title.clone())
+                        .unwrap_or_else(|| vid.clone()),
+                    self.registry
+                        .view(&pid, &vid)
+                        .map(|v| {
+                            if v.icon.is_empty() {
+                                "puzzle".to_string()
+                            } else {
+                                v.icon.clone()
+                            }
+                        })
+                        .unwrap_or_else(|| "puzzle".to_string()),
+                )
+            } else {
+                (
+                    self.index
+                        .entries
+                        .get(rel)
+                        .map(|n| n.title.clone())
+                        .unwrap_or_else(|| index::title_of(rel)),
+                    "file".to_string(),
+                )
+            };
             let is_active = i == leaf.active && !leaf.graph;
-            bar = bar.child(tab_el(title, "file", is_active, Some(i), cx));
+            bar = bar.child(tab_el(title, tab_icon, is_active, Some(i), cx));
         }
         if leaf.graph {
-            bar = bar.child(tab_el("图谱".into(), "graph", true, None, cx));
+            bar = bar.child(tab_el("图谱".into(), "graph".into(), true, None, cx));
         }
         bar.child(
             div()
@@ -2468,6 +2629,13 @@ impl AppView {
         let _focused = leaf_id == self.focused_leaf;
         let crumb = if leaf.graph {
             "图谱".to_string()
+        } else if let Some((pid, vid)) =
+            leaf.active_tab().and_then(|rel| parse_plugin_tab(rel))
+        {
+            self.registry
+                .view(&pid, &vid)
+                .map(|v| v.title.clone())
+                .unwrap_or(vid)
         } else if let Some(rel) = leaf.active_tab() {
             let title = self
                 .index
@@ -2544,7 +2712,7 @@ impl AppView {
             )
     }
 
-    fn render_block(&self, block: &Block) -> Div {
+    fn render_block(&self, block: &Block, cx: &mut Context<Self>) -> Div {
         let fs = self.settings.editor_font_size;
         match block {
             Block::Properties(props) => {
@@ -2721,7 +2889,20 @@ impl AppView {
                     .border_color(c(accent))
                     .children(inner)
             }
-            Block::Code { lang, text } => div()
+            Block::Code { lang, text } => {
+                if let Some((pid, schema)) = self.code_block_schema(lang, text) {
+                    let handler =
+                        self.plugin_event_handler(&pid, &format!("__codeblock:{lang}"), cx);
+                    return div()
+                        .mb(px(16.))
+                        .child(schema_ui::render_schema(
+                            &schema,
+                            &self.schema_theme(),
+                            &self.plugin_input,
+                            &handler,
+                        ));
+                }
+                div()
                 .mb(px(16.))
                 .rounded(px(8.))
                 .bg(c(self.theme().code_bg))
@@ -2745,7 +2926,8 @@ impl AppView {
                         .line_height(px(20.))
                         .text_color(c(self.theme().code_fg))
                         .child(text.clone()),
-                ),
+                )
+            }
             Block::Table { headers, rows } => {
                 let header_row = div().flex().bg(c(self.theme().bg_secondary)).children(
                     headers.iter().map(|h| {
@@ -2829,11 +3011,87 @@ impl AppView {
         let content_y = rect.1 + if top { 0. } else { 32. } + 40. + 16.;
 
         let caret_line = text[..head.min(text.len())].matches('\n').count();
+        // Live Preview code-block widgets: fenced blocks whose language a
+        // loaded plugin handles render as Schema when the caret is
+        // outside the block (Obsidian behaviour).
+        let lines: Vec<&str> = text.split('\n').collect();
+        let mut fence_blocks: HashMap<usize, (usize, String, String)> = HashMap::new();
+        if mode == EditorMode::LivePreview {
+            self.fill_code_block_cache(&text);
+            let mut i = 0;
+            while i < lines.len() {
+                let trimmed = lines[i].trim_start();
+                if let Some(rest) = trimmed.strip_prefix("```") {
+                    let lang = rest.trim().to_string();
+                    if self.registry.code_block_plugin(&lang).is_some() {
+                        let mut j = i + 1;
+                        let mut source = String::new();
+                        while j < lines.len() && !lines[j].trim_start().starts_with("```") {
+                            if !source.is_empty() {
+                                source.push('\n');
+                            }
+                            source.push_str(lines[j]);
+                            j += 1;
+                        }
+                        if j < lines.len() {
+                            fence_blocks.insert(i, (j, lang, source));
+                            i = j;
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
         let mut line_els: Vec<Div> = Vec::new();
         let mut infos: Vec<LineLayoutInfo> = Vec::new();
         let mut y = 0f32;
         let mut src_start = 0usize;
-        for (idx, line) in text.split('\n').enumerate() {
+        let mut idx = 0usize;
+        while idx < lines.len() {
+            let line = lines[idx];
+            if let Some((end_idx, lang, source)) = fence_blocks.get(&idx).cloned() {
+                if caret_line < idx || caret_line > end_idx {
+                    if let Some((pid, schema)) = self.code_block_schema(&lang, &source) {
+                        let handler = self
+                            .plugin_event_handler(&pid, &format!("__codeblock:{lang}"), cx);
+                        let lh = fs * 1.45;
+                        let widget_rows = 8usize;
+                        line_els.push(
+                            div()
+                                .w(px(inner_w))
+                                .h(px(widget_rows as f32 * lh))
+                                .overflow_hidden()
+                                .child(schema_ui::render_schema(
+                                    &schema,
+                                    &self.schema_theme(),
+                                    &self.plugin_input,
+                                    &handler,
+                                )),
+                        );
+                        // Layout infos for every covered source line so
+                        // caret/mouse mapping below the widget stays sane
+                        // (height is an estimate; see README limits).
+                        let mut covered_start = src_start;
+                        for covered in idx..=end_idx {
+                            let covered_len = lines[covered].len();
+                            infos.push(LineLayoutInfo {
+                                src_start: covered_start,
+                                src_end: covered_start + covered_len,
+                                map: (0..=covered_len).collect(),
+                                wrapped: Arc::new(WrappedLine::default()),
+                                y,
+                                rows: if covered == idx { widget_rows } else { 0 },
+                                lh,
+                            });
+                            covered_start += covered_len + 1;
+                        }
+                        y += widget_rows as f32 * lh;
+                        src_start = covered_start;
+                        idx = end_idx + 1;
+                        continue;
+                    }
+                }
+            }
             let src_end = src_start + line.len();
             let hide = mode == EditorMode::LivePreview && idx != caret_line;
             let display = display_line(line, hide);
@@ -3074,6 +3332,7 @@ impl AppView {
             });
             y += rows as f32 * lh_line;
             src_start = src_end + 1;
+            idx += 1;
         }
         self.editor_layouts.borrow_mut().insert(
             leaf_id,
@@ -3183,8 +3442,46 @@ impl AppView {
         let leaf_id = leaf.id;
         let _focused = leaf_id == self.focused_leaf;
         let mode = self.mode_of(leaf_id);
+        let plugin_tab = leaf.active_tab().and_then(|rel| parse_plugin_tab(rel));
         let content = if leaf.graph {
             self.render_graph(cx).into_any_element()
+        } else if let Some((pid, vid)) = plugin_tab {
+            let schema = self
+                .plugin_view_cache
+                .get(&(pid.clone(), vid.clone()))
+                .cloned();
+            let handler = self.plugin_event_handler(&pid, &vid, cx);
+            let title = self
+                .registry
+                .view(&pid, &vid)
+                .map(|v| v.title.clone())
+                .unwrap_or_else(|| vid.clone());
+            div()
+                .id(SharedString::from(format!("plugin-view-{leaf_id}")))
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(760.))
+                        .mx_auto()
+                        .px(px(24.))
+                        .py(px(16.))
+                        .child(match schema {
+                            Some(schema) => schema_ui::render_schema(
+                                &schema,
+                                &self.schema_theme(),
+                                &self.plugin_input,
+                                &handler,
+                            ),
+                            None => div()
+                                .text_size(px(13.))
+                                .text_color(c(self.theme().text_faint))
+                                .child(format!("插件视图「{title}」未加载")),
+                        }),
+                )
+                .into_any_element()
         } else if mode != EditorMode::Reading && leaf.active_tab().is_some() {
             self.render_editor(leaf, rect, top, window, cx)
         } else if let Some(text) = leaf.active_tab().and_then(|rel| {
@@ -3198,6 +3495,7 @@ impl AppView {
                 })
                 .or_else(|| std::fs::read_to_string(self.index.root.join(rel)).ok())
         }) {
+            self.fill_code_block_cache(&text);
             let blocks = markdown::parse(&text);
             div()
                 .id(SharedString::from(format!("editor-reading-{leaf_id}")))
@@ -3212,7 +3510,7 @@ impl AppView {
                         })
                         .px(px(24.))
                         .py(px(16.))
-                        .children(blocks.iter().map(|b| self.render_block(b))),
+                        .children(blocks.iter().map(|b| self.render_block(b, cx))),
                 )
                 .into_any_element()
         } else {
@@ -3498,6 +3796,74 @@ impl AppView {
     }
 
     fn render_right(&self, cx: &mut Context<Self>) -> Div {
+        if let Some((pid, vid)) = self.plugin_sidebar.clone() {
+            let t = self.theme();
+            let title = self
+                .registry
+                .view(&pid, &vid)
+                .map(|v| v.title.clone())
+                .unwrap_or_else(|| vid.clone());
+            let schema = self
+                .plugin_view_cache
+                .get(&(pid.clone(), vid.clone()))
+                .cloned();
+            let handler = self.plugin_event_handler(&pid, &vid, cx);
+            return div()
+                .w(px(self.right_width))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .bg(c(t.bg_secondary))
+                .border_l_1()
+                .border_color(c(t.border))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(14.))
+                        .pt(px(12.))
+                        .pb(px(8.))
+                        .child(icon("puzzle", 14., c(t.accent)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(t.text_muted))
+                                .child(title),
+                        )
+                        .child(
+                            icon_button(&t, "plugin-sidebar-close", "x", false).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.plugin_sidebar = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("plugin-sidebar-scroll")
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_y_scroll()
+                        .px(px(14.))
+                        .pb(px(16.))
+                        .child(match schema {
+                            Some(schema) => schema_ui::render_schema(
+                                &schema,
+                                &self.schema_theme(),
+                                &self.plugin_input,
+                                &handler,
+                            ),
+                            None => div()
+                                .text_size(px(13.))
+                                .text_color(c(t.text_faint))
+                                .child("插件视图未加载"),
+                        }),
+                );
+        }
         // View switchers live in the topbar; the panel shows one view.
         let mut scroll = div()
             .id("right-scroll")
@@ -3920,7 +4286,7 @@ impl AppView {
                         cx.listener(move |this, _, _, cx| {
                             this.more_menu = None;
                             this.set_focus(leaf_id);
-                            this.run_action(action, cx);
+                            this.run_action(action.clone(), cx);
                         }),
                     ),
                 );
@@ -4004,13 +4370,18 @@ impl AppView {
         }
         bar = bar.child(div().flex_1());
         for item in &self.registry.status {
+            let text = self
+                .plugin_status
+                .get(&item.plugin_id)
+                .cloned()
+                .unwrap_or_else(|| item.text.clone());
             bar = bar.child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(5.))
                     .child(icon("sparkles", 12., c(self.theme().accent)))
-                    .child(item.text.clone()),
+                    .child(text),
             );
         }
         bar.child(div().child(format!("{words} 字"))).child(
@@ -4483,7 +4854,7 @@ impl AppView {
             ),
             SettingsPage::Hotkeys => {
                 let q = self.hotkey_query.to_lowercase();
-                let shortcut = |action: CommandAction| match action {
+                let shortcut = |action: &CommandAction| match action {
                     CommandAction::OpenQuickSwitcher => "Ctrl/Cmd+O",
                     CommandAction::ToggleLeftSidebar => "Ctrl/Cmd+\\",
                     CommandAction::SplitRight => "Ctrl/Cmd+Alt+\\",
@@ -4506,7 +4877,7 @@ impl AppView {
                 let mut rows: Vec<(String, String)> =
                     vec![("打开命令面板".into(), "Ctrl/Cmd+P".into())];
                 for cmd in &self.registry.commands {
-                    rows.push((cmd.title.to_string(), shortcut(cmd.action).to_string()));
+                    rows.push((cmd.title.clone(), shortcut(&cmd.action).to_string()));
                 }
                 for (title, keys) in rows {
                     if !q.is_empty() && !title.to_lowercase().contains(&q) {
@@ -4578,38 +4949,12 @@ impl AppView {
                         .line_height(px(18.))
                         .text_color(c(t.text_faint))
                         .child(
-                            "文件浏览器、搜索、命令面板等核心功能始终启用。插件目前是编译期 Rust 注册表，WASM 沙箱与市场在后续切片。",
+                            "文件浏览器、搜索、命令面板等核心功能始终启用。核心插件与第三方 WASM 插件走同一贡献注册表；第三方插件在「第三方插件」页管理（受限模式 + 权限审批 + 沙箱）。",
                         ),
                 ),
             ),
-            SettingsPage::CommunityPlugins => (
-                "第三方插件".into(),
-                body.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(12.))
-                        .py(px(64.))
-                        .child(icon("puzzle", 40., c(t.text_faint)))
-                        .child(
-                            div()
-                                .text_size(px(15.))
-                                .text_color(c(t.text_muted))
-                                .child("尚未安装第三方插件"),
-                        )
-                        .child(
-                            div()
-                                .max_w(px(420.))
-                                .text_size(px(13.))
-                                .line_height(px(20.))
-                                .text_color(c(t.text_faint))
-                                .child(
-                                    "插件沙箱（WASM 运行时、权限审批与市场）尚未实现。当前注册表形状即未来宿主契约，示例插件见「核心插件」页。",
-                                ),
-                        ),
-                ),
-            ),
+            SettingsPage::CommunityPlugins =>
+                ("第三方插件".into(), self.community_plugins_page(cx)),
             SettingsPage::About => (
                 "关于".into(),
                 body.child(self.setting_row(
@@ -4648,6 +4993,621 @@ impl AppView {
         }
     }
 
+    fn plugin_toggle(
+        &self,
+        id: String,
+        on: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let t = self.theme();
+        div()
+            .id(SharedString::from(id))
+            .w(px(40.))
+            .h(px(22.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .px(px(2.))
+            .rounded_full()
+            .cursor_pointer()
+            .bg(c(if on { t.accent_deep } else { t.bg_active }))
+            .hover(|s| s.opacity(0.85))
+            .child(
+                div()
+                    .size(px(18.))
+                    .rounded_full()
+                    .bg(c(0xffffff))
+                    .when(on, |d| d.ml(px(18.))),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                on_click(this, cx);
+                cx.notify();
+            }))
+    }
+
+    fn small_button(
+        &self,
+        id: String,
+        label: &str,
+        primary: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let t = self.theme();
+        div()
+            .id(SharedString::from(id))
+            .px(px(12.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_size(px(13.))
+            .when(primary, |d| d.bg(c(t.accent_deep)).text_color(c(0xffffff)))
+            .when(!primary, |d| {
+                d.bg(c(t.bg_hover))
+                    .border_1()
+                    .border_color(c(t.border))
+                    .text_color(c(t.text))
+            })
+            .hover(|s| s.opacity(0.85))
+            .child(label.to_string())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                on_click(this, cx);
+                cx.notify();
+            }))
+    }
+
+    /// Settings → 第三方插件：restricted mode switch, discovered plugins
+    /// with enable/approve/uninstall, per-plugin Schema settings.
+    fn community_plugins_page(&self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme();
+        let trust = self.trust_store.trust_for(&self.index.root);
+        let mut page = div().flex().flex_col();
+
+        // Restricted mode row.
+        page = page.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(24.))
+                .py(px(14.))
+                .border_b_1()
+                .border_color(c(t.border))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .text_color(c(t.text))
+                                        .child("信任此 Vault 的第三方插件"),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(7.))
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(rgb(if trust.trusted {
+                                            0x4caf7d
+                                        } else {
+                                            0xe8a13a
+                                        })
+                                        .opacity(0.18))
+                                        .text_size(px(11.))
+                                        .text_color(c(if trust.trusted {
+                                            0x4caf7d
+                                        } else {
+                                            0xe8a13a
+                                        }))
+                                        .child(if trust.trusted {
+                                            "已信任"
+                                        } else {
+                                            "受限模式"
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(c(t.text_muted))
+                                .child(
+                                    "关闭时（受限模式）不运行任何第三方插件代码。信任开关保存在 Vault 之外，Vault 不能自行开启；每个插件启用时还需逐项批准权限。",
+                                ),
+                        ),
+                )
+                .child(self.plugin_toggle(
+                    "vault-trust-toggle".into(),
+                    trust.trusted,
+                    cx,
+                    move |this, _cx| {
+                        let root = this.index.root.clone();
+                        let now = this.trust_store.trust_for(&root).trusted;
+                        this.trust_store.set_trusted(&root, !now);
+                        this.reload_plugins();
+                        this.status_msg = if !now {
+                            "已信任此 Vault，插件按审批状态加载".into()
+                        } else {
+                            "已进入受限模式，第三方插件已停用".into()
+                        };
+                    },
+                )),
+        );
+
+        if self.discovered_plugins.is_empty() {
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(12.))
+                    .py(px(48.))
+                    .child(icon("puzzle", 40., c(t.text_faint)))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .text_color(c(t.text_muted))
+                            .child("尚未安装第三方插件"),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(440.))
+                            .text_size(px(13.))
+                            .line_height(px(20.))
+                            .text_color(c(t.text_faint))
+                            .child(
+                                "把插件放进 Vault 的 .obnote/plugins/<id>/（manifest.json + main.wasm），或先安装内置示例插件体验完整链路。",
+                            ),
+                    )
+                    .child(self.small_button(
+                        "install-example".into(),
+                        "安装示例插件（字数统计）",
+                        true,
+                        cx,
+                        |this, _cx| {
+                            this.install_example_plugin();
+                            this.reload_plugins();
+                        },
+                    )),
+            );
+            return page;
+        }
+
+        for entry in self.discovered_plugins.clone() {
+            let pid = entry.id().to_string();
+            let enabled = self.settings.enabled_plugins.iter().any(|id| id == &pid);
+            let loaded = self.loaded_plugins.contains_key(&pid);
+            let broken = entry.error.is_some();
+            let (name, meta, desc, permissions) = match &entry.manifest {
+                Some(m) => (
+                    m.name.clone(),
+                    format!(
+                        "v{}{}",
+                        m.version,
+                        if m.author.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", m.author)
+                        }
+                    ),
+                    m.description.clone(),
+                    m.permissions.clone(),
+                ),
+                None => (entry.folder.clone(), String::new(), String::new(), Vec::new()),
+            };
+            let unapproved = entry.manifest.as_ref().map(|m| {
+                plugin_host::unapproved_permissions(m, trust.approvals.get(&pid))
+            });
+            let status = if broken {
+                ("无法加载", 0xe06a5a)
+            } else if loaded {
+                ("运行中", 0x4caf7d)
+            } else if !trust.trusted {
+                ("受限模式未运行", 0xe8a13a)
+            } else if enabled && unapproved.as_ref().map(|u| !u.is_empty()).unwrap_or(false) {
+                ("待权限审批", 0xe8a13a)
+            } else if enabled {
+                ("已启用未加载", 0xe8a13a)
+            } else {
+                ("未启用", t.text_faint)
+            };
+
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .py(px(14.))
+                .border_b_1()
+                .border_color(c(t.border))
+                .when(broken, |d| d.opacity(0.55));
+            // Header row: icon, name/meta, status, toggle.
+            let pid_toggle = pid.clone();
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(icon("puzzle", 18., c(t.accent)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(t.text))
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(c(t.text_faint))
+                                    .child(meta),
+                            )
+                            .child(
+                                div()
+                                    .px(px(7.))
+                                    .py(px(1.))
+                                    .rounded_full()
+                                    .bg(rgb(status.1).opacity(0.16))
+                                    .text_size(px(11.))
+                                    .text_color(c(status.1))
+                                    .child(status.0),
+                            ),
+                    )
+                    .when(!broken, |d| {
+                        d.child(self.plugin_toggle(
+                            format!("plugin-toggle-{pid}"),
+                            enabled,
+                            cx,
+                            move |this, _cx| {
+                                let now = this
+                                    .settings
+                                    .enabled_plugins
+                                    .iter()
+                                    .any(|id| id == &pid_toggle);
+                                this.set_plugin_enabled(&pid_toggle, !now);
+                            },
+                        ))
+                    }),
+            );
+            if !desc.is_empty() {
+                card = card.child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(c(t.text_muted))
+                        .child(desc),
+                );
+            }
+            if let Some(err) = &entry.error {
+                card = card.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(c(0xe06a5a))
+                        .child(err.clone()),
+                );
+            }
+            if let Some(err) = self.plugin_errors.get(&pid) {
+                if !broken {
+                    card = card.child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .text_color(c(0xe06a5a))
+                            .child(err.clone()),
+                    );
+                }
+            }
+            if !permissions.is_empty() {
+                let mut chips = div().flex().flex_wrap().gap(px(6.)).items_center().child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(c(t.text_faint))
+                        .child("权限"),
+                );
+                for perm in &permissions {
+                    chips = chips.child(
+                        div()
+                            .px(px(7.))
+                            .py(px(1.))
+                            .rounded_full()
+                            .bg(c(t.bg_hover))
+                            .border_1()
+                            .border_color(c(t.border))
+                            .text_size(px(11.))
+                            .text_color(c(t.text_muted))
+                            .child(format!("{} · {}", perm.as_str(), perm.describe().0)),
+                    );
+                }
+                card = card.child(chips);
+            }
+            // Actions row.
+            let mut actions = div().flex().gap(px(8.)).items_center();
+            if enabled
+                && !loaded
+                && unapproved.as_ref().map(|u| !u.is_empty()).unwrap_or(false)
+            {
+                let pid_approve = pid.clone();
+                actions = actions.child(self.small_button(
+                    format!("plugin-approve-{pid}"),
+                    "审批权限",
+                    true,
+                    cx,
+                    move |this, _cx| {
+                        this.approval_pending = Some(pid_approve.clone());
+                    },
+                ));
+            }
+            if self.uninstall_pending.as_deref() == Some(pid.as_str()) {
+                let pid_confirm = pid.clone();
+                actions = actions
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(c(0xe06a5a))
+                            .child("确认删除插件目录？"),
+                    )
+                    .child(self.small_button(
+                        format!("plugin-uninstall-confirm-{pid}"),
+                        "确认卸载",
+                        true,
+                        cx,
+                        move |this, _cx| this.uninstall_plugin(&pid_confirm),
+                    ))
+                    .child(self.small_button(
+                        format!("plugin-uninstall-cancel-{pid}"),
+                        "取消",
+                        false,
+                        cx,
+                        |this, _cx| this.uninstall_pending = None,
+                    ));
+            } else {
+                let pid_uninstall = pid.clone();
+                actions = actions.child(self.small_button(
+                    format!("plugin-uninstall-{pid}"),
+                    "卸载",
+                    false,
+                    cx,
+                    move |this, _cx| {
+                        this.uninstall_pending = Some(pid_uninstall.clone());
+                    },
+                ));
+            }
+            card = card.child(actions);
+            // Plugin's own settings (Schema) when loaded.
+            if loaded
+                && entry
+                    .manifest
+                    .as_ref()
+                    .map(|m| m.contributes.settings_page)
+                    .unwrap_or(false)
+            {
+                if let Some(schema) = self.plugin_settings_cache.get(&pid) {
+                    let handler = self.plugin_event_handler(&pid, "__settings", cx);
+                    card = card.child(
+                        div()
+                            .mt(px(4.))
+                            .p(px(12.))
+                            .rounded(px(8.))
+                            .bg(c(t.bg_secondary))
+                            .border_1()
+                            .border_color(c(t.border))
+                            .child(schema_ui::render_schema(
+                                schema,
+                                &self.schema_theme(),
+                                &self.plugin_input,
+                                &handler,
+                            )),
+                    );
+                }
+            }
+            page = page.child(card);
+        }
+
+        // Install example affordance when it is not present yet.
+        if !self
+            .discovered_plugins
+            .iter()
+            .any(|d| d.id() == "word-stats")
+        {
+            page = page.child(
+                div().py(px(14.)).child(self.small_button(
+                    "install-example".into(),
+                    "安装示例插件（字数统计）",
+                    false,
+                    cx,
+                    |this, _cx| {
+                        this.install_example_plugin();
+                        this.reload_plugins();
+                    },
+                )),
+            );
+        }
+        page
+    }
+
+    /// Permission approval modal (shown when enabling a plugin whose
+    /// declared permissions are not yet approved).
+    fn render_approval_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pid = self.approval_pending.clone()?;
+        let entry = self.discovered_plugins.iter().find(|d| d.id() == pid)?;
+        let manifest = entry.manifest.clone()?;
+        let t = self.theme();
+        let trust = self.trust_store.trust_for(&self.index.root);
+        let mut rows = div().flex().flex_col().gap(px(10.));
+        if manifest.permissions.is_empty() {
+            rows = rows.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(c(t.text_muted))
+                    .child("此插件不请求任何敏感权限。"),
+            );
+        }
+        for perm in &manifest.permissions {
+            let (label, desc) = perm.describe();
+            rows = rows.child(
+                div()
+                    .flex()
+                    .gap(px(10.))
+                    .child(icon("check", 16., c(t.accent)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c(t.text))
+                                            .child(label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(c(t.text_faint))
+                                            .child(perm.as_str()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(c(t.text_muted))
+                                    .child(desc),
+                            ),
+                    ),
+            );
+        }
+        let pid_approve = pid.clone();
+        let modal = div()
+            .id("approval-modal")
+            .w(px(460.))
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .p(px(24.))
+            .rounded(px(12.))
+            .bg(c(t.modal_bg))
+            .border_1()
+            .border_color(c(t.modal_border))
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(icon("puzzle", 22., c(t.accent)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(t.text))
+                                    .child(format!("启用插件「{}」？", manifest.name)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(c(t.text_faint))
+                                    .child(format!(
+                                        "{} · v{}{}",
+                                        manifest.id,
+                                        manifest.version,
+                                        if manifest.author.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" · {}", manifest.author)
+                                        }
+                                    )),
+                            ),
+                    ),
+            )
+            .when(!manifest.description.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(13.))
+                        .line_height(px(19.))
+                        .text_color(c(t.text_muted))
+                        .child(manifest.description.clone()),
+                )
+            })
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(t.text))
+                    .child("它请求以下权限，宿主会在每次调用时复检："),
+            )
+            .child(rows)
+            .when(!trust.trusted, |d| {
+                d.child(
+                    div()
+                        .px(px(12.))
+                        .py(px(9.))
+                        .rounded(px(8.))
+                        .bg(rgb(0xe8a13a).opacity(0.12))
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(c(0xe8a13a))
+                        .child(
+                            "当前 Vault 处于受限模式：批准权限后仍需在设置页打开「信任此 Vault」插件才会运行。",
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(10.))
+                    .child(self.small_button(
+                        "approval-cancel".into(),
+                        "取消",
+                        false,
+                        cx,
+                        |this, _cx| this.approval_pending = None,
+                    ))
+                    .child(self.small_button(
+                        "approval-confirm".into(),
+                        "批准并启用",
+                        true,
+                        cx,
+                        move |this, _cx| this.approve_plugin(&pid_approve),
+                    )),
+            );
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(0x000000).opacity(t.scrim))
+                .child(modal)
+                .into_any_element(),
+        )
+    }
+
     fn render_settings(&self, win_w: f32, win_h: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = self.theme();
         let modal_w = (win_w - 80.).min(900.).max(560.);
@@ -4682,6 +5642,14 @@ impl AppView {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.settings_page = page;
                     this.editing_field = None;
+                    if page == SettingsPage::CommunityPlugins {
+                        this.reload_plugins();
+                        let loaded: Vec<String> =
+                            this.loaded_plugins.keys().cloned().collect();
+                        for pid in loaded {
+                            this.refresh_plugin_settings(&pid);
+                        }
+                    }
                     cx.notify();
                 }))
         };
@@ -5135,6 +6103,543 @@ impl EntityInputHandler for AppView {
     }
 }
 
+
+impl AppView {
+    fn schema_theme(&self) -> schema_ui::SchemaTheme {
+        let t = self.theme();
+        schema_ui::SchemaTheme {
+            bg_primary: t.bg_primary,
+            bg_secondary: t.bg_secondary,
+            bg_hover: t.bg_hover,
+            bg_active: t.bg_active,
+            border: t.border,
+            text: t.text,
+            text_muted: t.text_muted,
+            text_faint: t.text_faint,
+            accent: t.accent,
+            accent_deep: t.accent_deep,
+        }
+    }
+
+    fn plugin_event_handler(
+        &self,
+        plugin_id: &str,
+        view_id: &str,
+        cx: &mut Context<Self>,
+    ) -> schema_ui::EventHandler {
+        let weak = cx.weak_entity();
+        let plugin_id = plugin_id.to_string();
+        let view_id = view_id.to_string();
+        std::rc::Rc::new(move |event, payload, _window, cx| {
+            let plugin_id = plugin_id.clone();
+            let view_id = view_id.clone();
+            let _ = weak.update(cx, |this, cx| {
+                this.plugin_event(&plugin_id, &view_id, &event, payload, cx);
+                cx.notify();
+            });
+        })
+    }
+
+    /// Install the bundled example plugin into this vault (explicit user
+    /// action from settings; never auto-installed, never auto-enabled).
+    fn install_example_plugin(&mut self) {
+        let manifest = include_str!("../examples/plugins/word-stats/manifest.json");
+        // The example wasm ships as base64 text in the repo; decode to
+        // real bytes so the installed plugin dir holds a true main.wasm.
+        let wasm = match plugin_host::decode_base64(include_str!(
+            "../examples/plugins/word-stats/main.wasm.b64"
+        )) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.status_msg = format!("安装示例插件失败：内置 wasm 解码错误：{e}");
+                return;
+            }
+        };
+        let base = ".obnote/plugins/word-stats";
+        let a = vaultfs::atomic_write(
+            &self.index.root,
+            &format!("{base}/manifest.json"),
+            manifest.as_bytes(),
+        );
+        let b = vaultfs::atomic_write(&self.index.root, &format!("{base}/main.wasm"), &wasm);
+        match (a, b) {
+            (Ok(()), Ok(())) => {
+                self.status_msg = "示例插件已安装（未启用）".into();
+                self.discovered_plugins = plugin_host::discover(&self.index.root);
+            }
+            (Err(e), _) | (_, Err(e)) => self.status_msg = format!("安装示例插件失败：{e}"),
+        }
+    }
+
+    /// (Re)discover plugins and load those that pass trust + enablement +
+    /// approval. Everything else stays unloaded with a visible reason.
+    fn reload_plugins(&mut self) {
+        for (_, mut plugin) in self.loaded_plugins.drain() {
+            plugin.unload();
+        }
+        self.plugin_errors.clear();
+        self.plugin_view_cache.clear();
+        self.plugin_settings_cache.clear();
+        self.code_block_cache.borrow_mut().clear();
+        self.discovered_plugins = plugin_host::discover(&self.index.root);
+        let trust = self.trust_store.trust_for(&self.index.root);
+        let discovered = self.discovered_plugins.clone();
+        for entry in &discovered {
+            let Some(manifest) = &entry.manifest else { continue };
+            if entry.error.is_some() {
+                continue;
+            }
+            let enabled = self
+                .settings
+                .enabled_plugins
+                .iter()
+                .any(|id| id == &manifest.id);
+            if let Err(reason) = plugin_host::can_load(&trust, enabled, manifest) {
+                if enabled {
+                    self.plugin_errors.insert(manifest.id.clone(), reason);
+                }
+                continue;
+            }
+            match &self.plugin_host {
+                Some(host) => match host.load(&self.index.root, entry) {
+                    Ok(plugin) => {
+                        self.loaded_plugins.insert(manifest.id.clone(), plugin);
+                    }
+                    Err(err) => {
+                        self.plugin_errors.insert(manifest.id.clone(), err);
+                    }
+                },
+                None => {
+                    self.plugin_errors
+                        .insert(manifest.id.clone(), "WASM 运行时初始化失败".into());
+                }
+            }
+        }
+        if let Some((pid, _)) = &self.plugin_sidebar {
+            if !self.loaded_plugins.contains_key(pid) {
+                self.plugin_sidebar = None;
+            }
+        }
+        self.rebuild_registry();
+    }
+
+    fn set_plugin_enabled(&mut self, plugin_id: &str, enabled: bool) {
+        if enabled {
+            if !self.settings.enabled_plugins.iter().any(|id| id == plugin_id) {
+                self.settings.enabled_plugins.push(plugin_id.to_string());
+            }
+            // Enabling surfaces the permission approval before any load.
+            let trust = self.trust_store.trust_for(&self.index.root);
+            if let Some(manifest) = self
+                .discovered_plugins
+                .iter()
+                .find(|d| d.id() == plugin_id)
+                .and_then(|d| d.manifest.clone())
+            {
+                if !plugin_host::unapproved_permissions(
+                    &manifest,
+                    trust.approvals.get(plugin_id),
+                )
+                .is_empty()
+                {
+                    self.approval_pending = Some(plugin_id.to_string());
+                }
+            }
+        } else {
+            self.settings.enabled_plugins.retain(|id| id != plugin_id);
+            if self.approval_pending.as_deref() == Some(plugin_id) {
+                self.approval_pending = None;
+            }
+        }
+        self.persist_settings();
+        self.reload_plugins();
+    }
+
+    fn approve_plugin(&mut self, plugin_id: &str) {
+        if let Some(manifest) = self
+            .discovered_plugins
+            .iter()
+            .find(|d| d.id() == plugin_id)
+            .and_then(|d| d.manifest.clone())
+        {
+            let root = self.index.root.clone();
+            self.trust_store
+                .approve(&root, plugin_id, &manifest.permissions);
+        }
+        self.approval_pending = None;
+        self.reload_plugins();
+        if self.loaded_plugins.contains_key(plugin_id) {
+            self.status_msg = format!("插件 {plugin_id} 已批准并加载");
+        }
+    }
+
+    fn uninstall_plugin(&mut self, plugin_id: &str) {
+        self.settings.enabled_plugins.retain(|id| id != plugin_id);
+        self.persist_settings();
+        let dir = plugin_host::plugins_dir(&self.index.root).join(plugin_id);
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => self.status_msg = format!("插件 {plugin_id} 已卸载"),
+            Err(err) => self.status_msg = format!("卸载失败：{err}"),
+        }
+        self.uninstall_pending = None;
+        self.reload_plugins();
+    }
+
+    fn host_context(&self) -> HostContext {
+        let notes = self
+            .index
+            .entries
+            .values()
+            .map(|n| plugin_host::NoteInfo {
+                path: n.rel_path.clone(),
+                title: n.title.clone(),
+                word_count: n.word_count,
+                tags: n.tags.clone(),
+            })
+            .collect();
+        let mut contents = HashMap::new();
+        let active = self.active_rel().and_then(|rel| {
+            if rel.starts_with("plugin:") {
+                return None;
+            }
+            let leaf = self.focused_leaf;
+            let (selection, text) = match self.editors.get(&(leaf, rel.clone())) {
+                Some(ed) => (ed.selected_text().to_string(), Some(ed.text.clone())),
+                None => (String::new(), None),
+            };
+            if let Some(text) = text {
+                contents.insert(rel.clone(), text);
+            }
+            Some(plugin_host::ActiveNote {
+                title: index::title_of(&rel),
+                path: rel,
+                selection,
+            })
+        });
+        HostContext {
+            notes,
+            contents,
+            active,
+        }
+    }
+
+    fn apply_plugin_effects(
+        &mut self,
+        plugin_id: &str,
+        effects: Vec<Effect>,
+        cx: &mut Context<Self>,
+    ) {
+        for effect in effects {
+            match effect {
+                Effect::Notice(message) => self.status_msg = message,
+                Effect::Log(message) => {
+                    eprintln!("obnote: plugin {plugin_id}: {message}");
+                }
+                Effect::SetStatus(text) => {
+                    self.plugin_status.insert(plugin_id.to_string(), text);
+                }
+                Effect::InsertText(text) => {
+                    if let Some(rel) = self.active_rel() {
+                        if !rel.starts_with("plugin:") {
+                            let leaf = self.focused_leaf;
+                            self.ensure_editor(leaf, &rel);
+                            if let Some(ed) = self.editors.get_mut(&(leaf, rel)) {
+                                ed.insert_text(&text);
+                            }
+                            self.after_edit(cx);
+                        }
+                    }
+                }
+                Effect::CreateNote { path, content } => {
+                    if self.index.entries.contains_key(&path) {
+                        self.status_msg = format!("插件新建失败：{path} 已存在");
+                    } else {
+                        match vaultfs::atomic_write(
+                            &self.index.root,
+                            &path,
+                            content.as_bytes(),
+                        ) {
+                            Ok(()) => {
+                                self.record_self_write(&path, &content);
+                                self.index.upsert_content(&path, &content);
+                                self.status_msg = format!("插件已新建 {path}");
+                            }
+                            Err(err) => self.status_msg = format!("插件新建失败：{err}"),
+                        }
+                    }
+                }
+                Effect::UpdateNote { path, content } => {
+                    match vaultfs::atomic_write(&self.index.root, &path, content.as_bytes())
+                    {
+                        Ok(()) => {
+                            self.record_self_write(&path, &content);
+                            self.index.upsert_content(&path, &content);
+                            if self.is_open(&path) && !self.rel_is_dirty(&path) {
+                                self.refresh_editors(&path, &content);
+                            } else if self.is_open(&path) {
+                                self.conflicts.insert(path.clone(), content);
+                            }
+                            self.status_msg = format!("插件已更新 {path}");
+                        }
+                        Err(err) => self.status_msg = format!("插件更新失败：{err}"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Call a plugin export; on trap/error the plugin is unloaded and
+    /// the error surfaces in settings + status bar (host stays up).
+    fn call_plugin(
+        &mut self,
+        plugin_id: &str,
+        export: &str,
+        payload: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) -> Option<serde_json::Value> {
+        let mut plugin = self.loaded_plugins.remove(plugin_id)?;
+        let ctx = self.host_context();
+        match plugin.call_json(export, &payload, ctx) {
+            Ok((value, effects)) => {
+                self.loaded_plugins.insert(plugin_id.to_string(), plugin);
+                self.apply_plugin_effects(plugin_id, effects, cx);
+                Some(value)
+            }
+            Err(err) => {
+                self.plugin_errors.insert(plugin_id.to_string(), err.clone());
+                self.status_msg = format!("插件 {plugin_id} 出错已停用：{err}");
+                self.code_block_cache.borrow_mut().clear();
+                self.rebuild_registry();
+                None
+            }
+        }
+    }
+
+    fn run_plugin_command(
+        &mut self,
+        plugin_id: &str,
+        command_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.loaded_plugins.contains_key(plugin_id) {
+            self.status_msg = format!("插件 {plugin_id} 未加载（受限模式/未启用/待审批）");
+            return;
+        }
+        if let Some(response) = self.call_plugin(
+            plugin_id,
+            "obnote_on_command",
+            serde_json::json!({"commandId": command_id}),
+            cx,
+        ) {
+            if let Some(view_id) = response.get("openView").and_then(|v| v.as_str()) {
+                let view_id = view_id.to_string();
+                self.open_plugin_view(plugin_id, &view_id);
+            }
+        }
+    }
+
+    fn refresh_plugin_view(&mut self, plugin_id: &str, view_id: &str) {
+        // No Context handy on every path; effects from view renders are
+        // applied with a detached no-op context via call_plugin_raw.
+        if let Some(schema) = self.call_plugin_no_cx(
+            plugin_id,
+            "obnote_on_view_render",
+            serde_json::json!({"viewId": view_id}),
+        ) {
+            self.plugin_view_cache
+                .insert((plugin_id.to_string(), view_id.to_string()), schema);
+        }
+    }
+
+    /// call_plugin variant for render/index paths without a Context:
+    /// effects that need the editor are queued into status only. View
+    /// renders should be pure; insert/write effects still apply.
+    fn call_plugin_no_cx(
+        &mut self,
+        plugin_id: &str,
+        export: &str,
+        payload: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        let mut plugin = self.loaded_plugins.remove(plugin_id)?;
+        let ctx = self.host_context();
+        match plugin.call_json(export, &payload, ctx) {
+            Ok((value, effects)) => {
+                self.loaded_plugins.insert(plugin_id.to_string(), plugin);
+                for effect in effects {
+                    match effect {
+                        Effect::Notice(message) => self.status_msg = message,
+                        Effect::Log(message) => {
+                            eprintln!("obnote: plugin {plugin_id}: {message}")
+                        }
+                        Effect::SetStatus(text) => {
+                            self.plugin_status.insert(plugin_id.to_string(), text);
+                        }
+                        // Writes from a render are applied directly.
+                        Effect::CreateNote { path, content }
+                        | Effect::UpdateNote { path, content } => {
+                            if vaultfs::atomic_write(
+                                &self.index.root,
+                                &path,
+                                content.as_bytes(),
+                            )
+                            .is_ok()
+                            {
+                                self.record_self_write(&path, &content);
+                                self.index.upsert_content(&path, &content);
+                            }
+                        }
+                        Effect::InsertText(_) => {
+                            self.status_msg =
+                                "插件在渲染期间请求插入文本，已忽略".into();
+                        }
+                    }
+                }
+                Some(value)
+            }
+            Err(err) => {
+                self.plugin_errors.insert(plugin_id.to_string(), err.clone());
+                self.status_msg = format!("插件 {plugin_id} 出错已停用：{err}");
+                self.rebuild_registry();
+                None
+            }
+        }
+    }
+
+    fn open_plugin_view(&mut self, plugin_id: &str, view_id: &str) {
+        let placement = self
+            .registry
+            .view(plugin_id, view_id)
+            .map(|v| v.placement)
+            .unwrap_or(ViewPlacement::Sidebar);
+        self.refresh_plugin_view(plugin_id, view_id);
+        match placement {
+            ViewPlacement::Sidebar => {
+                self.plugin_sidebar = Some((plugin_id.to_string(), view_id.to_string()));
+                self.right_visible = true;
+            }
+            ViewPlacement::Center => {
+                let tab = format!("plugin:{plugin_id}:{view_id}");
+                if let Some(leaf) = self.layout.leaf_mut(self.focused_leaf) {
+                    leaf.open(&tab);
+                    leaf.graph = false;
+                }
+            }
+        }
+        self.persist_workspace();
+    }
+
+    fn refresh_plugin_settings(&mut self, plugin_id: &str) {
+        if let Some(schema) = self.call_plugin_no_cx(
+            plugin_id,
+            "obnote_on_view_render",
+            serde_json::json!({"viewId": "__settings"}),
+        ) {
+            self.plugin_settings_cache
+                .insert(plugin_id.to_string(), schema);
+        }
+    }
+
+    fn plugin_event(
+        &mut self,
+        plugin_id: &str,
+        view_id: &str,
+        event: &str,
+        payload: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        if event == "__focus_input" {
+            self.plugin_input.focused_event = payload
+                .get("event")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            self.plugin_input.buffer = payload
+                .get("value")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            self.plugin_input_target = Some((plugin_id.to_string(), view_id.to_string()));
+            return;
+        }
+        if let Some(schema) = self.call_plugin(
+            plugin_id,
+            "obnote_on_event",
+            serde_json::json!({
+                "viewId": view_id,
+                "eventId": event,
+                "payload": payload,
+            }),
+            cx,
+        ) {
+            if view_id == "__settings" {
+                self.plugin_settings_cache
+                    .insert(plugin_id.to_string(), schema);
+            } else if let Some(lang) = view_id.strip_prefix("__codeblock:") {
+                let _ = lang;
+                self.code_block_cache.borrow_mut().clear();
+            } else {
+                self.plugin_view_cache
+                    .insert((plugin_id.to_string(), view_id.to_string()), schema);
+            }
+        }
+    }
+
+    /// Fill the code-block schema cache for registered languages in
+    /// `text` (reading + Live Preview render from cache; disabling a
+    /// plugin clears it via reload).
+    fn fill_code_block_cache(&mut self, text: &str) {
+        if self.registry.code_blocks.is_empty() {
+            return;
+        }
+        for block in markdown::parse(text) {
+            if let Block::Code { lang, text: source } = block {
+                let Some(plugin_id) = self
+                    .registry
+                    .code_block_plugin(&lang)
+                    .map(|s| s.to_string())
+                else {
+                    continue;
+                };
+                let key = (
+                    plugin_id.clone(),
+                    lang.clone(),
+                    vaultfs::content_hash(source.as_bytes()),
+                );
+                if self.code_block_cache.borrow().contains_key(&key) {
+                    continue;
+                }
+                if let Some(schema) = self.call_plugin_no_cx(
+                    &plugin_id,
+                    "obnote_on_code_block",
+                    serde_json::json!({"language": lang, "source": source}),
+                ) {
+                    self.code_block_cache.borrow_mut().insert(key, schema);
+                }
+            }
+        }
+    }
+
+    fn code_block_schema(&self, lang: &str, source: &str) -> Option<(String, serde_json::Value)> {
+        let plugin_id = self.registry.code_block_plugin(lang)?.to_string();
+        let key = (
+            plugin_id.clone(),
+            lang.to_string(),
+            vaultfs::content_hash(source.as_bytes()),
+        );
+        self.code_block_cache
+            .borrow()
+            .get(&key)
+            .cloned()
+            .map(|schema| (plugin_id, schema))
+    }
+}
+
+/// Parse a `plugin:<pluginId>:<viewId>` center tab id.
+fn parse_plugin_tab(tab: &str) -> Option<(String, String)> {
+    let rest = tab.strip_prefix("plugin:")?;
+    let (plugin_id, view_id) = rest.split_once(':')?;
+    Some((plugin_id.to_string(), view_id.to_string()))
+}
+
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.focus.is_focused(window) {
@@ -5209,6 +6714,7 @@ impl Render for AppView {
             .when(self.settings_open, |d| {
                 d.child(self.render_settings(win_w, win_h, cx))
             })
+            .children(self.render_approval_modal(cx))
     }
 }
 

@@ -1,0 +1,13 @@
+[package]
+name = "word-stats"
+version = "0.1.0"
+edition = "2021"
+description = "ObNote example WASM plugin: vault word/tag statistics"
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"

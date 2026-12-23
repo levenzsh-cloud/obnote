@@ -3,7 +3,7 @@
 纯 Rust + GPUI 的桌面笔记应用，界面框架与布局对齐 Obsidian（Ribbon / 双侧边栏 /
 标签页工作区 / 状态栏 / 命令面板），数据是普通 Markdown 文件，Vault 就是一个文件夹。
 
-当前为 **P0 切片**：真编辑器（光标/选区/撤销/剪贴板/列表续行）+ 中文 IME
+当前为 **P1 切片**（插件平台 v1）+ P0 地基：真编辑器（光标/选区/撤销/剪贴板/列表续行）+ 中文 IME
 + 常驻内存索引与文件监听对账（外部改动自动同步、冲突横幅、重命名更新双链）
 （EntityInputHandler 组字下划线）+ Live Preview 起步（非光标行隐藏标记），
 以及分屏工作区、侧边栏拖拽改宽、Obsidian 式设置页与统一顶栏（32px，
@@ -44,7 +44,7 @@ Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重
 
 配置保存在 Vault 的 `.obnote/` 目录：`settings.json`（设置）与
 `workspace.json`（侧边栏宽度/可见性、分屏树与焦点），重启自动恢复。
-截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow|topbar-open-light|topbar-closed-light|topbar-open-dark|topbar-split|editor-source|editor-livepreview|editor-ime|index-search`
+截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow|topbar-open-light|topbar-closed-light|topbar-open-dark|topbar-split|editor-source|editor-livepreview|editor-ime|index-search|plugin-settings|plugin-approval|plugin-view`（plugin-* 需配合 `OBNOTE_CONFIG_DIR` 指向隔离目录）
 以对应界面状态启动。
 
 ## 已实现
@@ -64,8 +64,17 @@ Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重
   渲染（标题放大、任务框、引用线），光标行显示原文；源码模式等宽字体语法着色
 - **中文 IME**：实现 GPUI `EntityInputHandler`（UTF-16 区间换算、marked text
   下划线、候选窗 bounds、组字期快捷键挂起、确认入撤销栈一步）
-- 插件贡献点：Rust trait 注册表，核心命令与示例插件「灵感卡片」通过同一注册表
-  贡献 Ribbon 图标 + 命令 + 状态栏项，UI 上真实可见可点
+- **插件平台 v1**（`src/plugin.rs` 注册表 + `src/plugin_host.rs` WASM 宿主 +
+  `src/schema_ui.rs` 声明式 UI）：核心插件（图谱/日记/灵感卡片）与第三方
+  WASM 插件走同一 manifest/contributes 注册表（命令/Ribbon/状态栏/视图/
+  设置页/代码块处理器，命令带权限标注）；第三方插件放
+  `<vault>/.obnote/plugins/<id>/`（manifest.json + main.wasm），受限模式
+  默认不运行，信任开关与权限审批记录存 Vault 之外，启用时逐项审批；
+  wasmtime 沙箱（无 WASI、fuel 超时、16MiB 内存上限、host_call 唯一能力面
+  且逐次复检权限）；插件视图/设置/代码块走声明式 Schema 由宿主渲染；
+  示例插件 `examples/plugins/word-stats/`（预编译 wasm 以 base64 文本
+  `main.wasm.b64` 随仓，`build.sh` 可再生，设置页可一键安装），
+  SDK 文档 `docs/plugin-sdk.md`
 - 示例 Vault：`sample-vault/` 8 篇中文笔记（双链/标签/frontmatter/callout/代码块/表格）
 - **分屏工作区**：递归 Split 树（向右/向下分屏、关闭分屏），每分屏独立 Tab 栏，
   点击切换焦点（焦点分屏 Tab 栏更亮），分隔条拖拽调比例；打开文件进入焦点分屏，
@@ -115,8 +124,10 @@ Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重
   在实时预览打「你好世界」看组字下划线与候选窗贴光标；Windows：微软拼音同上；
   Linux：fcitx5/ibus 同上。macOS 另需验证：红绿灯与顶栏 32px 对齐、侧栏关闭时
   左切换钮在红绿灯之后、顶栏拖拽/双击缩放、按钮点击不被拖拽区吞。
-- **插件真沙箱**：插件目前是编译期 Rust trait，无 WASM/JS 运行时、无权限审批、
-  无市场。注册表形状即未来 WASM 宿主的契约。
+- **插件生态后续**：市场目录与签名、JS 社区插件兼容、热重载、AI 生成插件
+  在 P5；`network`/`clipboard` 权限已声明但 host 方法 v1 未开放，
+  `ai:invoke` 待 P3。Live Preview 代码块 widget 高度为估算（8 行），
+  复杂 Schema 可能裁剪或留白；阅读视图无此限制。
 - Tab 拖拽排序/跨分屏拖拽、右键菜单、主题包/Snippets、快捷键改键：未做。
 - 查找替换、多光标、Tab 拖拽/右键菜单：未做（见编辑器限制）。
 - 字体写死 `Noto Sans CJK SC`（Linux 验证环境）；macOS/Windows 需做字体回退表。

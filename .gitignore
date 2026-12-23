@@ -2,3 +2,4 @@
 *.pdb
 .DS_Store
 sample-vault/.obnote/
+examples/plugins/*/main.wasm
