@@ -117,6 +117,27 @@ pub struct Contributes {
     pub code_block_processors: Vec<CodeBlockContrib>,
 }
 
+/// Plugin implementation kind (P4). `wasm` = sandboxed core module
+/// (`main.wasm`); `declarative` = no code at all, behavior is an action
+/// DSL in `plugin.json` interpreted by the host (see declarative.rs) —
+/// the format AI-generated plugins use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginKind {
+    #[default]
+    Wasm,
+    Declarative,
+}
+
+impl PluginKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            PluginKind::Wasm => "WASM",
+            PluginKind::Declarative => "声明式",
+        }
+    }
+}
+
 /// The `manifest.json` contract (docs/plugin-sdk.md). Core plugins build
 /// the same struct in code with empty permissions (they are trusted).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -131,6 +152,8 @@ pub struct Manifest {
     pub description: String,
     #[serde(default)]
     pub min_app_version: String,
+    #[serde(default)]
+    pub kind: PluginKind,
     #[serde(default)]
     pub permissions: Vec<Permission>,
     #[serde(default)]
@@ -189,6 +212,13 @@ pub enum CommandAction {
     CloseSplit,
     OpenSettings,
     InsertInspiration,
+    NewBase,
+    OpenAssets,
+    ImportCsv,
+    OpenAi,
+    OpenReviewCenter,
+    OpenMcpSettings,
+    GeneratePlugin,
     PluginCommand { plugin_id: String, command_id: String },
     OpenPluginView { plugin_id: String, view_id: String },
 }
@@ -342,6 +372,7 @@ fn core_manifest(
         author: "ObNote".into(),
         description: description.into(),
         min_app_version: String::new(),
+        kind: PluginKind::Wasm,
         permissions: Vec::new(),
         contributes,
     }
@@ -390,6 +421,80 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
             ("split-down", CommandAction::SplitDown),
             ("close-split", CommandAction::CloseSplit),
             ("open-settings", CommandAction::OpenSettings),
+        ],
+    ));
+    out.push((
+        core_manifest(
+            "core.data",
+            "数据库与附件",
+            "Properties、.base 数据库视图、附件面板与 CSV 导入",
+            Contributes {
+                commands: vec![
+                    cmd("new-base", "新建数据库", "Create new base"),
+                    cmd("open-assets", "打开附件面板", "Open attachments"),
+                    cmd("import-csv", "导入 CSV", "Import CSV"),
+                ],
+                ribbon: vec![
+                    RibbonContrib {
+                        icon: "database".into(),
+                        tooltip: "新建数据库".into(),
+                        command: "new-base".into(),
+                    },
+                    RibbonContrib {
+                        icon: "paperclip".into(),
+                        tooltip: "附件面板".into(),
+                        command: "open-assets".into(),
+                    },
+                ],
+                ..Default::default()
+            },
+        ),
+        vec![
+            ("new-base", CommandAction::NewBase),
+            ("open-assets", CommandAction::OpenAssets),
+            ("import-csv", CommandAction::ImportCsv),
+        ],
+    ));
+    out.push((
+        core_manifest(
+            "core.ai",
+            "AI 助手",
+            "AI 侧边栏（Ask/Edit/Agent）、行内 AI 与 Vault RAG",
+            Contributes {
+                commands: vec![cmd("open-ai", "打开 AI 侧边栏", "Open AI sidebar")],
+                ribbon: vec![RibbonContrib {
+                    icon: "sparkles".into(),
+                    tooltip: "AI 助手".into(),
+                    command: "open-ai".into(),
+                }],
+                ..Default::default()
+            },
+        ),
+        vec![("open-ai", CommandAction::OpenAi)],
+    ));
+    out.push((
+        core_manifest(
+            "core.mcp",
+            "MCP 与审核",
+            "MCP Server/Client、ChangeSet 审核中心与 AI 生成插件",
+            Contributes {
+                commands: vec![
+                    cmd("open-review", "打开审核中心", "Open review center"),
+                    cmd("open-mcp", "打开 MCP 设置", "Open MCP settings"),
+                    cmd("generate-plugin", "AI 生成插件", "Generate plugin with AI"),
+                ],
+                ribbon: vec![RibbonContrib {
+                    icon: "square-check".into(),
+                    tooltip: "审核中心".into(),
+                    command: "open-review".into(),
+                }],
+                ..Default::default()
+            },
+        ),
+        vec![
+            ("open-review", CommandAction::OpenReviewCenter),
+            ("open-mcp", CommandAction::OpenMcpSettings),
+            ("generate-plugin", CommandAction::GeneratePlugin),
         ],
     ));
     if opts.graph {
@@ -515,7 +620,11 @@ mod tests {
             PluginOptions { inspiration: false, graph: false, daily: false },
             &[],
         );
-        assert!(!off.ribbon.iter().any(|i| i.plugin_id.starts_with("core.")));
+        // Toggleable core plugins vanish; core.workspace/core.data stay.
+        for pid in ["core.graph", "core.daily", "core.inspiration"] {
+            assert!(!off.ribbon.iter().any(|i| i.plugin_id == pid), "{pid} off");
+        }
+        assert!(off.ribbon.iter().any(|i| i.plugin_id == "core.data"));
         assert!(!off.commands.iter().any(|c| c.action == CommandAction::OpenGraph));
     }
 

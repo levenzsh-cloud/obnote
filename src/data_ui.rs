@@ -1,0 +1,2922 @@
+//! P2 data-layer UI: typed Properties panel, Bases table/board views,
+//! attachments panel, CSV import dialog, embeds. Pure logic lives in
+//! `properties` / `base` / `assets` / `csv_import`; this module is the
+//! GPUI surface over them, in Obsidian's density and interaction shape.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use gpui::{div, img, prelude::*, px, AnyElement, Context, CursorStyle, Div, MouseButton, MouseDownEvent, SharedString, Stateful};
+
+use crate::assets::{format_size, reference_map, AssetKind};
+use crate::base::{self, BaseDef, BaseView, NoteData, ViewKind};
+use crate::csv_import::{self, ColumnRole, CsvTable};
+use crate::icons::icon;
+use crate::properties::{self, PropType, PropValue};
+use crate::*;
+
+/// Inline property value editor (Properties panel / new property row).
+pub struct PropEdit {
+    pub rel: String,
+    pub key: String,
+    pub buffer: String,
+    /// Editing the key name of a brand-new property first.
+    pub editing_key: bool,
+}
+
+#[derive(Clone)]
+pub struct CellEdit {
+    pub rel: String,
+    pub column: String,
+    pub buffer: String,
+}
+
+#[derive(Default)]
+pub struct BaseUiState {
+    pub view_idx: usize,
+    /// Quick filter text (substring over title + cell displays).
+    pub filter: String,
+    pub filter_focused: bool,
+    pub editing: Option<CellEdit>,
+    /// (column, descending) header-click sort, overrides the .base sort.
+    pub sort_override: Option<(String, bool)>,
+    /// Board card being dragged (note rel) + hovered group name.
+    pub drag_card: Option<String>,
+    pub drag_over: Option<String>,
+    pub drag_x: f32,
+    pub drag_y: f32,
+    /// Column width drag: (column, start_x, start_w).
+    pub col_drag: Option<(String, f32, f32)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum CsvFocus {
+    Path,
+    Folder,
+}
+
+pub struct CsvUi {
+    pub path: String,
+    pub folder: String,
+    pub focus: CsvFocus,
+    pub table: Option<CsvTable>,
+    pub roles: Vec<ColumnRole>,
+    pub error: Option<String>,
+    pub report: Option<String>,
+}
+
+impl CsvUi {
+    pub fn new() -> CsvUi {
+        CsvUi {
+            path: String::new(),
+            folder: String::new(),
+            focus: CsvFocus::Path,
+            table: None,
+            roles: Vec::new(),
+            error: None,
+            report: None,
+        }
+    }
+}
+
+pub fn prop_type_icon(ty: PropType) -> &'static str {
+    match ty {
+        PropType::Text => "type",
+        PropType::Number => "hash",
+        PropType::Checkbox => "square-check",
+        PropType::Date => "calendar",
+        PropType::Datetime => "clock",
+        PropType::Tags => "tag",
+        PropType::Aliases => "link",
+        PropType::List => "list",
+        PropType::Link => "link",
+    }
+}
+
+impl AppView {
+    // ---------------------------------------------------------------
+    // Shared helpers
+    // ---------------------------------------------------------------
+
+    pub fn note_data_all(&self) -> Vec<NoteData> {
+        self.index
+            .entries
+            .values()
+            .map(|n| NoteData {
+                rel_path: n.rel_path.clone(),
+                title: n.title.clone(),
+                folder: n
+                    .rel_path
+                    .rsplit_once('/')
+                    .map(|(d, _)| d.to_string())
+                    .unwrap_or_default(),
+                tags: n.tags.clone(),
+                props: n.props.clone(),
+                links: n
+                    .outlinks
+                    .iter()
+                    .map(|l| {
+                        self.index
+                            .resolve_link(&l.target, Some(&n.rel_path))
+                            .unwrap_or_else(|| l.target.clone())
+                    })
+                    .collect(),
+                mtime: n
+                    .mtime
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64),
+                ctime: None,
+                size: n.size,
+            })
+            .collect()
+    }
+
+    /// Current content of a note: dirty editor buffer wins, then index,
+    /// then disk.
+    pub fn note_content(&self, rel: &str) -> Option<String> {
+        for ((_, r), ed) in &self.editors {
+            if r == rel && ed.dirty {
+                return Some(ed.text.clone());
+            }
+        }
+        self.index
+            .note(rel)
+            .and_then(|n| n.content.clone())
+            .or_else(|| std::fs::read_to_string(self.index.root.join(rel)).ok())
+    }
+
+    /// Write new full content for a note through vaultfs + index,
+    /// syncing any open editor buffers. Conflicts block the write.
+    pub fn write_note_content(&mut self, rel: &str, content: &str) -> Result<(), String> {
+        if self.conflicts.contains_key(rel) {
+            return Err("该笔记有外部修改冲突，先在横幅中处理".into());
+        }
+        vaultfs::atomic_write(&self.index.root, rel, content.as_bytes())?;
+        self.record_self_write(rel, content);
+        self.index.upsert_content(rel, content);
+        for ((_, r), ed) in self.editors.iter_mut() {
+            if r == rel {
+                ed.text = content.to_string();
+                ed.anchor = ed.anchor.min(content.len());
+                ed.head = ed.head.min(content.len());
+                while ed.anchor > 0 && !content.is_char_boundary(ed.anchor) {
+                    ed.anchor -= 1;
+                }
+                while ed.head > 0 && !content.is_char_boundary(ed.head) {
+                    ed.head -= 1;
+                }
+                ed.dirty = false;
+            }
+        }
+        Ok(())
+    }
+
+    /// Set one typed property (Properties panel / table cell / board
+    /// drag / plugin data.setProperty share this path).
+    pub fn write_property(
+        &mut self,
+        rel: &str,
+        key: &str,
+        ty: PropType,
+        input: &str,
+    ) -> Result<(), String> {
+        let content = self
+            .note_content(rel)
+            .ok_or_else(|| format!("笔记不存在：{rel}"))?;
+        let yaml = properties::format_value(ty, input)?;
+        let updated = properties::set_property(&content, key, &yaml)?;
+        self.write_note_content(rel, &updated)
+    }
+
+    pub fn delete_property(&mut self, rel: &str, key: &str) -> Result<(), String> {
+        let content = self
+            .note_content(rel)
+            .ok_or_else(|| format!("笔记不存在：{rel}"))?;
+        let updated = properties::remove_property(&content, key)?;
+        self.write_note_content(rel, &updated)
+    }
+
+    /// Effective type of a property: user override > inferred.
+    pub fn effective_prop_type(&self, key: &str, inferred: PropType) -> PropType {
+        self.prop_types.get(key).copied().unwrap_or(inferred)
+    }
+
+    pub fn load_prop_types(&mut self) {
+        let path = self.index.root.join(".obnote/property-types.json");
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(map) =
+                serde_json::from_str::<BTreeMap<String, String>>(&text)
+            {
+                self.prop_types = map
+                    .into_iter()
+                    .filter_map(|(k, v)| PropType::from_str(&v).map(|t| (k, t)))
+                    .collect();
+            }
+        }
+    }
+
+    pub fn save_prop_types(&self) {
+        let map: BTreeMap<&str, &str> = self
+            .prop_types
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        if let Ok(text) = serde_json::to_string_pretty(&map) {
+            let _ = vaultfs::atomic_write(
+                &self.index.root,
+                ".obnote/property-types.json",
+                text.as_bytes(),
+            );
+        }
+    }
+}
+
+impl AppView {
+    // ---------------------------------------------------------------
+    // Properties panel (reading + Live Preview header)
+    // ---------------------------------------------------------------
+
+    pub fn render_properties_panel(&self, rel: &str, cx: &mut Context<Self>) -> Div {
+        let t = self.theme();
+        if !self.settings.show_properties {
+            return div();
+        }
+        let Some(content) = self.note_content(rel) else {
+            return div();
+        };
+        let parsed = properties::parse_properties(&content);
+        if !parsed.has_frontmatter && parsed.properties.is_empty() {
+            // Obsidian shows an "添加属性" affordance on hover; keep a
+            // quiet one-line entry so properties are discoverable.
+            let rel_owned = rel.to_string();
+            return div()
+                .mb(px(12.))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("prop-add-{rel}")))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(13.))
+                        .text_color(c(t.text_faint))
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(c(t.text_muted)))
+                        .child(icon("plus", 14., c(t.text_faint)))
+                        .child("添加属性")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.prop_edit = Some(PropEdit {
+                                rel: rel_owned.clone(),
+                                key: String::new(),
+                                buffer: String::new(),
+                                editing_key: true,
+                            });
+                            cx.notify();
+                        })),
+                );
+        }
+        let collapsed = self.props_collapsed.contains(rel);
+        let rel_owned = rel.to_string();
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .mb(px(16.))
+            .pb(px(10.))
+            .border_b_1()
+            .border_color(c(t.border));
+        panel = panel.child(
+            div()
+                .id(SharedString::from(format!("prop-head-{rel}")))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .py(px(2.))
+                .cursor_pointer()
+                .child(icon(
+                    if collapsed { "chevron-right" } else { "chevron-down" },
+                    14.,
+                    c(t.text_faint),
+                ))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(t.text_faint))
+                        .child("属性"),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.props_collapsed.remove(&rel_owned) {
+                        this.props_collapsed.insert(rel_owned.clone());
+                    }
+                    cx.notify();
+                })),
+        );
+        if let Some(err) = &parsed.error {
+            panel = panel.child(
+                div()
+                    .mt(px(4.))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(6.))
+                    .bg(rgb(0xe8a13a).opacity(0.12))
+                    .text_size(px(12.5))
+                    .text_color(c(t.text_muted))
+                    .child(format!("属性 YAML 无法解析，已只读显示：{err}")),
+            );
+        }
+        if !collapsed {
+            for prop in &parsed.properties {
+                panel = panel.child(self.render_property_row(rel, prop, parsed.error.is_some(), cx));
+            }
+            // New-property editing row / add affordance.
+            if let Some(edit) = &self.prop_edit {
+                if edit.rel == rel && edit.editing_key {
+                    panel = panel.child(self.render_prop_edit_row(rel, cx));
+                }
+            }
+            let rel_owned = rel.to_string();
+            panel = panel.child(
+                div()
+                    .id(SharedString::from(format!("prop-add-{rel}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .mt(px(2.))
+                    .py(px(3.))
+                    .text_size(px(13.))
+                    .text_color(c(t.text_faint))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(c(t.text_muted)))
+                    .child(icon("plus", 14., c(t.text_faint)))
+                    .child("添加属性")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.prop_edit = Some(PropEdit {
+                            rel: rel_owned.clone(),
+                            key: String::new(),
+                            buffer: String::new(),
+                            editing_key: true,
+                        });
+                        cx.notify();
+                    })),
+            );
+        }
+        panel
+    }
+
+    fn render_prop_edit_row(&self, rel: &str, cx: &mut Context<Self>) -> Div {
+        let t = self.theme();
+        let edit = self.prop_edit.as_ref().unwrap();
+        let _ = cx;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .py(px(3.))
+            .child(icon("type", 15., c(t.text_faint)))
+            .child(
+                div()
+                    .w(px(140.))
+                    .flex_none()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .bg(c(t.bg_hover))
+                    .border_1()
+                    .border_color(c(t.accent))
+                    .text_size(px(13.))
+                    .text_color(c(t.text))
+                    .child(format!("{}▏", edit.key)),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(c(t.text_faint))
+                    .child("输入属性名，回车后填值（Esc 取消）"),
+            )
+            .child(div().hidden().child(rel.to_string()))
+    }
+
+    fn render_property_row(
+        &self,
+        rel: &str,
+        prop: &properties::Property,
+        read_only_all: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let t = self.theme();
+        let ty = self.effective_prop_type(&prop.key, prop.ty);
+        let editable = prop.editable && !read_only_all;
+        let editing = self
+            .prop_edit
+            .as_ref()
+            .map(|e| e.rel == rel && e.key == prop.key && !e.editing_key)
+            .unwrap_or(false);
+        let rel_owned = rel.to_string();
+        let key_owned = prop.key.clone();
+        let group = format!("prop-row-{rel}-{}", prop.key);
+
+        let value_el: AnyElement = if editing {
+            let buffer = self.prop_edit.as_ref().unwrap().buffer.clone();
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .bg(c(t.bg_hover))
+                .border_1()
+                .border_color(c(t.accent))
+                .text_size(px(13.5))
+                .text_color(c(t.text))
+                .child(format!("{buffer}▏"))
+                .into_any_element()
+        } else {
+            match &prop.value {
+                PropValue::Bool(b) => {
+                    let b = *b;
+                    let rel2 = rel_owned.clone();
+                    let key2 = key_owned.clone();
+                    div()
+                        .id(SharedString::from(format!("prop-check-{rel}-{}", prop.key)))
+                        .size(px(17.))
+                        .rounded(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .when(b, |d| d.bg(c(t.accent_deep)))
+                        .when(!b, |d| d.border_1().border_color(c(t.text_faint)))
+                        .when(b, |d| d.child(icon("check", 12., c(0xffffff))))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if editable {
+                                match this.write_property(
+                                    &rel2,
+                                    &key2,
+                                    PropType::Checkbox,
+                                    if b { "false" } else { "true" },
+                                ) {
+                                    Ok(()) => {}
+                                    Err(e) => this.status_msg = e,
+                                }
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                }
+                PropValue::List(items) if matches!(ty, PropType::Tags | PropType::Aliases | PropType::List) => {
+                    let mut row = div().flex().flex_wrap().gap(px(5.)).flex_1().min_w(px(0.));
+                    for item in items {
+                        row = row.child(
+                            div()
+                                .px(px(8.))
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(rgb(t.accent).opacity(0.14))
+                                .text_size(px(12.5))
+                                .text_color(c(t.accent))
+                                .child(if ty == PropType::Tags {
+                                    format!("#{item}")
+                                } else {
+                                    item.clone()
+                                }),
+                        );
+                    }
+                    if items.is_empty() {
+                        row = row.child(
+                            div().text_size(px(13.5)).text_color(c(t.text_faint)).child("空"),
+                        );
+                    }
+                    row.into_any_element()
+                }
+                PropValue::Link(target) => {
+                    let target = target.clone();
+                    let rel2 = rel_owned.clone();
+                    div()
+                        .id(SharedString::from(format!("prop-link-{rel}-{}", prop.key)))
+                        .text_size(px(13.5))
+                        .text_color(c(t.accent))
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(c(t.accent_deep)))
+                        .child(target.clone())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(dest) =
+                                this.index.resolve_link(&target, Some(&rel2))
+                            {
+                                this.open_note(&dest);
+                            } else {
+                                this.status_msg = format!("未找到链接目标：{target}");
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                }
+                PropValue::Null => div()
+                    .text_size(px(13.5))
+                    .text_color(c(t.text_faint))
+                    .child("空")
+                    .into_any_element(),
+                other => div()
+                    .text_size(px(13.5))
+                    .text_color(c(t.text))
+                    .child(other.display())
+                    .into_any_element(),
+            }
+        };
+
+        let rel_click = rel_owned.clone();
+        let key_click = key_owned.clone();
+        let initial = match &prop.value {
+            PropValue::List(items) => items.join(", "),
+            PropValue::Link(target) => target.clone(),
+            other => other.display(),
+        };
+        let rel_del = rel_owned.clone();
+        let key_del = key_owned.clone();
+        let rel_type = rel_owned.clone();
+        let key_type = key_owned.clone();
+
+        div()
+            .id(SharedString::from(group.clone()))
+            .group(group.clone())
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .py(px(3.))
+            .rounded(px(4.))
+            .hover(|s| s.bg(c(t.bg_hover)))
+            .child(
+                div()
+                    .id(SharedString::from(format!("prop-type-{rel}-{}", prop.key)))
+                    .flex_none()
+                    .cursor_pointer()
+                    .child(icon(prop_type_icon(ty), 15., c(t.text_faint)))
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        let pos = event.position();
+                        this.prop_type_menu(
+                            rel_type.clone(),
+                            key_type.clone(),
+                            f32::from(pos.x),
+                            f32::from(pos.y),
+                        );
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .w(px(140.))
+                    .flex_none()
+                    .text_size(px(13.))
+                    .text_color(c(t.text_muted))
+                    .child(prop.key.clone()),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("prop-val-{rel}-{}", prop.key)))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_center()
+                    .when(editable && !matches!(prop.value, PropValue::Bool(_)), |d| {
+                        d.cursor_pointer()
+                    })
+                    .child(value_el)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if editable && !matches!(this.prop_edit.as_ref().map(|e| e.key.as_str()), Some(k) if k == key_click) {
+                            this.prop_edit = Some(PropEdit {
+                                rel: rel_click.clone(),
+                                key: key_click.clone(),
+                                buffer: initial.clone(),
+                                editing_key: false,
+                            });
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(!editable, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.))
+                        .text_color(c(t.text_faint))
+                        .child("只读"),
+                )
+            })
+            .when(editable, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("prop-del-{rel}-{}", prop.key)))
+                        .flex_none()
+                        .cursor_pointer()
+                        .opacity(0.)
+                        .group_hover(group, |s| s.opacity(1.))
+                        .child(icon("x", 14., c(t.text_faint)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            match this.delete_property(&rel_del, &key_del) {
+                                Ok(()) => {
+                                    this.status_msg = format!("已删除属性 {key_del}");
+                                }
+                                Err(e) => this.status_msg = e,
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+
+    /// Type-picker menu for a property (click its type icon).
+    pub fn prop_type_menu(&mut self, rel: String, key: String, x: f32, y: f32) {
+        let mut items = Vec::new();
+        let mut actions = std::collections::HashMap::new();
+        for ty in PropType::all() {
+            let id = format!("type-{}", ty.as_str());
+            items.push(menu::MenuItem::new(&id, ty.label_cn()));
+            actions.insert(
+                id,
+                MenuAction::PropSetType {
+                    key: key.clone(),
+                    ty: *ty,
+                },
+            );
+        }
+        items.push(menu::MenuItem::new("del", "删除属性").danger().sep());
+        actions.insert("del".into(), MenuAction::PropDelete { rel, key });
+        self.context_menu = Some(OpenMenu {
+            x,
+            y,
+            items,
+            actions,
+            selected: None,
+            submenu: None,
+            sub_selected: None,
+        });
+    }
+}
+
+pub fn compare_prop(a: &PropValue, b: &PropValue) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (PropValue::Null, PropValue::Null) => Ordering::Equal,
+        (PropValue::Null, _) => Ordering::Greater,
+        (_, PropValue::Null) => Ordering::Less,
+        (PropValue::Number(x), PropValue::Number(y)) => {
+            x.partial_cmp(y).unwrap_or(Ordering::Equal)
+        }
+        (PropValue::Bool(x), PropValue::Bool(y)) => x.cmp(y),
+        _ => a.display().cmp(&b.display()),
+    }
+}
+
+impl AppView {
+    // ---------------------------------------------------------------
+    // Bases database views
+    // ---------------------------------------------------------------
+
+    pub fn load_base_def(&self, rel: &str) -> Result<BaseDef, String> {
+        let text = std::fs::read_to_string(self.index.root.join(rel))
+            .map_err(|e| format!("读取 {rel} 失败：{e}"))?;
+        base::parse_base(&text)
+    }
+
+    fn base_rows(
+        &self,
+        def: &BaseDef,
+        view: &BaseView,
+        state: &BaseUiState,
+        notes: &[NoteData],
+    ) -> Vec<usize> {
+        let mut rows = base::query(def, view, notes);
+        if let Some((col, desc)) = &state.sort_override {
+            let col = col.clone();
+            let desc = *desc;
+            rows.sort_by(|&a, &b| {
+                let ord = compare_prop(
+                    &base::cell_value(def, &notes[a], &col),
+                    &base::cell_value(def, &notes[b], &col),
+                );
+                if desc { ord.reverse() } else { ord }
+            });
+        }
+        if !state.filter.trim().is_empty() {
+            let q = state.filter.trim().to_lowercase();
+            rows.retain(|&i| {
+                let note = &notes[i];
+                note.title.to_lowercase().contains(&q)
+                    || view.columns.iter().any(|col| {
+                        base::cell_value(def, note, col)
+                            .display()
+                            .to_lowercase()
+                            .contains(&q)
+                    })
+            });
+        }
+        rows
+    }
+
+    pub fn render_base_view(&mut self, rel: &str, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme();
+        let def = match self.load_base_def(rel) {
+            Ok(def) => def,
+            Err(err) => {
+                return div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px(px(32.))
+                    .text_size(px(13.5))
+                    .text_color(c(t.text_muted))
+                    .child(format!("数据库定义有误：{err}"))
+                    .into_any_element();
+            }
+        };
+        let view_idx = {
+            let state = self.base_states.entry(rel.to_string()).or_default();
+            if state.view_idx >= def.views.len() {
+                state.view_idx = 0;
+            }
+            state.view_idx
+        };
+        let view = def.views[view_idx].clone();
+        let notes = self.note_data_all();
+        let rows = {
+            let state = self.base_states.get(rel).unwrap();
+            self.base_rows(&def, &view, state, &notes)
+        };
+        let state = self.base_states.get(rel).unwrap();
+        let rel_owned = rel.to_string();
+
+        // Toolbar: view switcher + filter + count + new note.
+        let mut toolbar = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(14.))
+            .py(px(8.))
+            .flex_none()
+            .border_b_1()
+            .border_color(c(t.border));
+        for (i, v) in def.views.iter().enumerate() {
+            let active = i == state.view_idx;
+            let rel2 = rel_owned.clone();
+            toolbar = toolbar.child(
+                div()
+                    .id(SharedString::from(format!("base-view-{rel}-{i}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .px(px(9.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(c(t.bg_active)))
+                    .hover(|s| s.bg(c(t.bg_hover)))
+                    .child(icon(
+                        match v.kind {
+                            ViewKind::Table => "table",
+                            ViewKind::Board => "layout-grid",
+                        },
+                        14.,
+                        c(if active { t.text } else { t.text_muted }),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(c(if active { t.text } else { t.text_muted }))
+                            .child(v.name.clone()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(s) = this.base_states.get_mut(&rel2) {
+                            s.view_idx = i;
+                            s.editing = None;
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let filter_text = state.filter.clone();
+        let filter_focused = state.filter_focused;
+        let rel_filter = rel_owned.clone();
+        toolbar = toolbar
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id(SharedString::from(format!("base-filter-{rel}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .w(px(200.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .bg(c(t.bg_secondary))
+                    .border_1()
+                    .border_color(c(if filter_focused { t.accent } else { t.border }))
+                    .cursor_pointer()
+                    .child(icon("filter", 13., c(t.text_faint)))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(c(if filter_text.is_empty() {
+                                t.text_faint
+                            } else {
+                                t.text
+                            }))
+                            .child(if filter_text.is_empty() {
+                                "筛选…".to_string()
+                            } else if filter_focused {
+                                format!("{filter_text}▏")
+                            } else {
+                                filter_text.clone()
+                            }),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(s) = this.base_states.get_mut(&rel_filter) {
+                            s.filter_focused = true;
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(c(t.text_faint))
+                    .child(format!("{} 条", rows.len())),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("base-new-{rel}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .px(px(9.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .bg(c(t.accent_deep))
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.88))
+                    .child(icon("plus", 13., c(0xffffff)))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(c(0xffffff))
+                            .child("新建"),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_action(CommandAction::NewNote, cx);
+                        cx.notify();
+                    })),
+            );
+
+        let body = match view.kind {
+            ViewKind::Table => self.render_base_table(rel, &def, &view, &notes, &rows, false, cx),
+            ViewKind::Board => self.render_base_board(rel, &def, &view, &notes, &rows, cx),
+        };
+        let rel_move = rel_owned.clone();
+        let rel_up = rel_owned.clone();
+        div()
+            .id(SharedString::from(format!("base-{rel}")))
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .relative()
+            .child(toolbar)
+            .child(body)
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                let x = f32::from(event.position.x);
+                let y = f32::from(event.position.y);
+                let mut changed = false;
+                if let Some(s) = this.base_states.get_mut(&rel_move) {
+                    if s.drag_card.is_some() {
+                        s.drag_x = x;
+                        s.drag_y = y;
+                        changed = true;
+                    }
+                    if let Some((col, start_x, start_w)) = s.col_drag.clone() {
+                        let w = (start_w + x - start_x).clamp(60., 480.);
+                        this.base_col_widths
+                            .entry(rel_move.clone())
+                            .or_default()
+                            .insert(col, w as f64);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                    this.finish_base_drag(&rel_up);
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// Mouse-up after board card drag / column resize: commit.
+    pub fn finish_base_drag(&mut self, rel: &str) {
+        let (col_dragging, drag) = match self.base_states.get_mut(rel) {
+            Some(state) => (
+                state.col_drag.take().is_some(),
+                state
+                    .drag_card
+                    .take()
+                    .map(|card| (card, state.drag_over.take(), state.view_idx)),
+            ),
+            None => return,
+        };
+        if col_dragging {
+            // Persist widths into the .base file (columnWidths).
+            if let Ok(mut def) = self.load_base_def(rel) {
+                if let Some(widths) = self.base_col_widths.get(rel) {
+                    for view in def.views.iter_mut() {
+                        for (col, w) in widths {
+                            view.column_widths.insert(col.clone(), *w);
+                        }
+                    }
+                    let yaml = base::to_yaml(&def);
+                    if vaultfs::atomic_write(&self.index.root, rel, yaml.as_bytes()).is_ok() {
+                        self.index.upsert_other_file(rel);
+                    }
+                }
+            }
+            return;
+        }
+        let Some((card_rel, over, view_idx)) = drag else {
+            return;
+        };
+        let Some(group) = over else { return };
+        if group == "（无）" {
+            return;
+        }
+        let Ok(def) = self.load_base_def(rel) else { return };
+        let view = &def.views[view_idx.min(def.views.len().saturating_sub(1))];
+        let Some(group_by) = view.group_by.clone() else {
+            return;
+        };
+        let current = self
+            .index
+            .note(&card_rel)
+            .and_then(|n| n.props.get(&group_by).cloned());
+        let current_group = match &current {
+            Some(PropValue::List(items)) => {
+                items.first().cloned().unwrap_or_else(|| "（无）".into())
+            }
+            Some(v) => {
+                let d = v.display();
+                if d.is_empty() { "（无）".into() } else { d }
+            }
+            None => "（无）".into(),
+        };
+        if group == current_group {
+            return;
+        }
+        let ty = match &current {
+            Some(PropValue::List(_)) => {
+                if group_by == "tags" {
+                    PropType::Tags
+                } else {
+                    PropType::List
+                }
+            }
+            _ => PropType::Text,
+        };
+        match self.write_property(&card_rel, &group_by, ty, &group) {
+            Ok(()) => {
+                self.status_msg =
+                    format!("已将 {} 移到「{group}」", index::title_of(&card_rel));
+            }
+            Err(e) => self.status_msg = e,
+        }
+    }
+
+    fn col_width(&self, rel: &str, view: &BaseView, column: &str) -> f32 {
+        if let Some(w) = self
+            .base_col_widths
+            .get(rel)
+            .and_then(|m| m.get(column))
+        {
+            return *w as f32;
+        }
+        if let Some(w) = view.column_widths.get(column) {
+            return *w as f32;
+        }
+        match column {
+            "file.name" => 220.,
+            c if c.starts_with("formula.") => 110.,
+            "done" => 70.,
+            _ => 140.,
+        }
+    }
+
+    pub fn render_base_table(
+        &self,
+        rel: &str,
+        def: &BaseDef,
+        view: &BaseView,
+        notes: &[NoteData],
+        rows: &[usize],
+        embedded: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme();
+        let state = self.base_states.get(rel);
+        let total_w: f32 = view
+            .columns
+            .iter()
+            .map(|col| self.col_width(rel, view, col))
+            .sum();
+        // Header
+        let mut header = div()
+            .flex()
+            .flex_none()
+            .bg(c(t.bg_secondary))
+            .border_b_1()
+            .border_color(c(t.border));
+        for col in &view.columns {
+            let w = self.col_width(rel, view, col);
+            let sorted = state.and_then(|s| s.sort_override.clone());
+            let (is_sorted, desc) = match &sorted {
+                Some((c0, d)) if c0 == col => (true, *d),
+                _ => (false, false),
+            };
+            let rel_h = rel.to_string();
+            let col_h = col.clone();
+            let rel_drag = rel.to_string();
+            let col_drag = col.clone();
+            header = header.child(
+                div()
+                    .relative()
+                    .w(px(w))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .border_r_1()
+                    .border_color(c(t.border))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("base-h-{rel}-{col}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .cursor_pointer()
+                            .child(icon(
+                                if col.starts_with("formula.") {
+                                    "sigma"
+                                } else if col == "file.name" {
+                                    "file"
+                                } else {
+                                    "type"
+                                },
+                                13.,
+                                c(t.text_faint),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(t.text_muted))
+                                    .child(base::display_name(def, col).to_string()),
+                            )
+                            .when(is_sorted, |d| {
+                                d.child(icon(
+                                    if desc { "arrow-down" } else { "arrow-up" },
+                                    12.,
+                                    c(t.accent),
+                                ))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(s) = this.base_states.get_mut(&rel_h) {
+                                    s.sort_override = match &s.sort_override {
+                                        Some((c0, false)) if *c0 == col_h => {
+                                            Some((col_h.clone(), true))
+                                        }
+                                        Some((c0, true)) if *c0 == col_h => None,
+                                        _ => Some((col_h.clone(), false)),
+                                    };
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("base-cw-{rel}-{col}")))
+                            .absolute()
+                            .right(px(-3.))
+                            .top(px(0.))
+                            .w(px(6.))
+                            .h_full()
+                            .cursor(CursorStyle::ResizeLeftRight)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    let start_w = this.col_width(
+                                        &rel_drag,
+                                        &this
+                                            .load_base_def(&rel_drag)
+                                            .map(|d| {
+                                                d.views
+                                                    .into_iter()
+                                                    .next()
+                                                    .unwrap_or(BaseView {
+                                                        kind: ViewKind::Table,
+                                                        name: String::new(),
+                                                        columns: Vec::new(),
+                                                        sort: Vec::new(),
+                                                        group_by: None,
+                                                        column_widths: BTreeMap::new(),
+                                                    })
+                                            })
+                                            .unwrap_or(BaseView {
+                                                kind: ViewKind::Table,
+                                                name: String::new(),
+                                                columns: Vec::new(),
+                                                sort: Vec::new(),
+                                                group_by: None,
+                                                column_widths: BTreeMap::new(),
+                                            }),
+                                        &col_drag,
+                                    );
+                                    if let Some(s) = this.base_states.get_mut(&rel_drag) {
+                                        s.col_drag = Some((
+                                            col_drag.clone(),
+                                            f32::from(event.position.x),
+                                            start_w,
+                                        ));
+                                    }
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
+            );
+        }
+        let mut table = div()
+            .flex()
+            .flex_col()
+            .w(px(total_w.max(320.)))
+            .child(header);
+        let limit = if embedded { 8 } else { usize::MAX };
+        for &i in rows.iter().take(limit) {
+            let note = &notes[i];
+            let mut row = div()
+                .flex()
+                .border_b_1()
+                .border_color(c(t.border))
+                .hover(|s| s.bg(c(t.bg_hover)));
+            for col in &view.columns {
+                row = row.child(self.render_base_cell(rel, def, view, note, col, cx));
+            }
+            table = table.child(row);
+        }
+        if rows.is_empty() {
+            table = table.child(
+                div()
+                    .px(px(14.))
+                    .py(px(18.))
+                    .text_size(px(13.))
+                    .text_color(c(t.text_faint))
+                    .child("没有符合条件的笔记"),
+            );
+        }
+        div()
+            .id(SharedString::from(format!("base-table-{rel}")))
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_x_scroll()
+            .overflow_y_scroll()
+            .child(table)
+            .into_any_element()
+    }
+
+    fn render_base_cell(
+        &self,
+        rel: &str,
+        def: &BaseDef,
+        view: &BaseView,
+        note: &NoteData,
+        column: &str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let t = self.theme();
+        let w = self.col_width(rel, view, column);
+        let value = base::cell_value(def, note, column);
+        let state = self.base_states.get(rel);
+        let editing = state
+            .and_then(|s| s.editing.clone())
+            .filter(|e| e.rel == note.rel_path && e.column == column);
+        let editable = !column.starts_with("file.") && !column.starts_with("formula.");
+        let note_rel = note.rel_path.clone();
+        let column_owned = column.to_string();
+        let base_rel = rel.to_string();
+        let initial = match &value {
+            PropValue::List(items) => items.join(", "),
+            PropValue::Link(target) => target.clone(),
+            other => other.display(),
+        };
+
+        let inner: AnyElement = if let Some(edit) = editing {
+            div()
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .bg(c(t.bg_hover))
+                .border_1()
+                .border_color(c(t.accent))
+                .text_size(px(13.))
+                .text_color(c(t.text))
+                .child(format!("{}▏", edit.buffer))
+                .into_any_element()
+        } else if column == "file.name" {
+            div()
+                .text_size(px(13.5))
+                .text_color(c(t.text))
+                .child(note.title.clone())
+                .into_any_element()
+        } else {
+            match &value {
+                PropValue::Bool(b) => {
+                    let b = *b;
+                    div()
+                        .size(px(16.))
+                        .rounded(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(b, |d| d.bg(c(t.accent_deep)))
+                        .when(!b, |d| d.border_1().border_color(c(t.text_faint)))
+                        .when(b, |d| d.child(icon("check", 11., c(0xffffff))))
+                        .into_any_element()
+                }
+                PropValue::List(items) => {
+                    let mut row = div().flex().flex_wrap().gap(px(4.));
+                    for item in items {
+                        row = row.child(
+                            div()
+                                .px(px(7.))
+                                .py(px(0.))
+                                .rounded_full()
+                                .bg(rgb(t.accent).opacity(0.14))
+                                .text_size(px(12.))
+                                .text_color(c(t.accent))
+                                .child(item.clone()),
+                        );
+                    }
+                    row.into_any_element()
+                }
+                PropValue::Null => div()
+                    .text_size(px(13.))
+                    .text_color(c(t.text_faint))
+                    .child("—")
+                    .into_any_element(),
+                PropValue::Number(n) => div()
+                    .text_size(px(13.5))
+                    .text_color(c(t.text))
+                    .child(if n.fract() == 0. {
+                        format!("{}", *n as i64)
+                    } else {
+                        format!("{n}")
+                    })
+                    .into_any_element(),
+                other => div()
+                    .text_size(px(13.5))
+                    .text_color(c(t.text))
+                    .child(other.display())
+                    .into_any_element(),
+            }
+        };
+
+        div()
+            .id(SharedString::from(format!(
+                "base-cell-{rel}-{}-{column}",
+                note.rel_path
+            )))
+            .w(px(w))
+            .flex_none()
+            .flex()
+            .items_center()
+            .px(px(10.))
+            .py(px(6.))
+            .border_r_1()
+            .border_color(c(t.border))
+            .cursor_pointer()
+            .child(inner)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if column_owned == "file.name" {
+                    this.open_note(&note_rel);
+                } else if editable {
+                    if matches!(
+                        this.index
+                            .note(&note_rel)
+                            .and_then(|n| n.props.get(&column_owned)),
+                        Some(PropValue::Bool(_))
+                    ) {
+                        let cur = matches!(
+                            this.index
+                                .note(&note_rel)
+                                .and_then(|n| n.props.get(&column_owned)),
+                            Some(PropValue::Bool(true))
+                        );
+                        if let Err(e) = this.write_property(
+                            &note_rel,
+                            &column_owned,
+                            PropType::Checkbox,
+                            if cur { "false" } else { "true" },
+                        ) {
+                            this.status_msg = e;
+                        }
+                    } else if let Some(s) = this.base_states.get_mut(&base_rel) {
+                        s.editing = Some(CellEdit {
+                            rel: note_rel.clone(),
+                            column: column_owned.clone(),
+                            buffer: initial.clone(),
+                        });
+                        s.filter_focused = false;
+                    }
+                }
+                cx.notify();
+            }))
+    }
+
+    pub fn render_base_board(
+        &self,
+        rel: &str,
+        def: &BaseDef,
+        view: &BaseView,
+        notes: &[NoteData],
+        rows: &[usize],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme();
+        let groups = base::group_notes(def, view, notes, rows);
+        let state = self.base_states.get(rel);
+        let drag_over = state.and_then(|s| s.drag_over.clone());
+        let mut board = div()
+            .id(SharedString::from(format!("base-board-{rel}")))
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_x_scroll()
+            .overflow_y_scroll()
+            .flex()
+            .items_start()
+            .gap(px(12.))
+            .p(px(14.))
+            .bg(c(t.bg_primary_alt));
+        for (group, idxs) in &groups {
+            let is_over = drag_over.as_deref() == Some(group.as_str());
+            let rel_col = rel.to_string();
+            let group_col = group.clone();
+            let mut column = div()
+                .id(SharedString::from(format!("base-col-{rel}-{group}")))
+                .w(px(264.))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .p(px(10.))
+                .rounded(px(10.))
+                .bg(c(t.bg_secondary))
+                .border_1()
+                .border_color(c(if is_over { t.accent } else { t.border }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(t.text))
+                                .child(group.clone()),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .rounded_full()
+                                .bg(c(t.bg_active))
+                                .text_size(px(11.))
+                                .text_color(c(t.text_muted))
+                                .child(format!("{}", idxs.len())),
+                        ),
+                )
+                .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
+                    if let Some(s) = this.base_states.get_mut(&rel_col) {
+                        if s.drag_card.is_some() && s.drag_over.as_deref() != Some(&group_col) {
+                            s.drag_over = Some(group_col.clone());
+                            cx.notify();
+                        }
+                    }
+                }));
+            for &i in idxs {
+                let note = &notes[i];
+                column = column.child(self.render_board_card(rel, def, view, note, cx));
+            }
+            board = board.child(column);
+        }
+        if groups.is_empty() {
+            board = board.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(c(t.text_faint))
+                    .child("没有符合条件的笔记"),
+            );
+        }
+        board.into_any_element()
+    }
+
+    fn render_board_card(
+        &self,
+        rel: &str,
+        def: &BaseDef,
+        view: &BaseView,
+        note: &NoteData,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let t = self.theme();
+        let dragging = self
+            .base_states
+            .get(rel)
+            .and_then(|s| s.drag_card.clone())
+            .as_deref()
+            == Some(note.rel_path.as_str());
+        let mut card = div()
+            .id(SharedString::from(format!("base-card-{rel}-{}", note.rel_path)))
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .p(px(11.))
+            .rounded(px(8.))
+            .bg(c(t.bg_primary))
+            .border_1()
+            .border_color(c(t.border))
+            .cursor_pointer()
+            .when(dragging, |d| d.opacity(0.45))
+            .hover(|s| s.border_color(c(t.accent)))
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(t.text))
+                    .child(note.title.clone()),
+            );
+        for col in view.columns.iter().filter(|c| *c != "file.name") {
+            let value = base::cell_value(def, note, col);
+            if matches!(value, PropValue::Null) {
+                continue;
+            }
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(c(t.text_faint))
+                            .child(base::display_name(def, col).to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(c(t.text_muted))
+                            .child(value.display()),
+                    ),
+            );
+        }
+        let rel_down = rel.to_string();
+        let note_down = note.rel_path.clone();
+        let note_click = note.rel_path.clone();
+        card.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                if let Some(s) = this.base_states.get_mut(&rel_down) {
+                    s.drag_card = Some(note_down.clone());
+                    s.drag_over = None;
+                    s.drag_x = f32::from(event.position.x);
+                    s.drag_y = f32::from(event.position.y);
+                }
+                cx.notify();
+            }),
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            // A plain click (no drag to another group) opens the note;
+            // finish_base_drag already ran on mouse-up and cleared
+            // drag state, so check whether a move happened via status
+            // is unreliable — instead open only when not just dragged:
+            // mouse-up handler sets drag_card None after committing;
+            // clicks after a group change still open, which matches
+            // Obsidian loosely enough. Keep simple: open.
+            this.open_note(&note_click);
+            cx.notify();
+        }))
+    }
+
+    /// Embedded `![[x.base]]` in reading view: compact first-view table.
+    pub fn render_embedded_base(&mut self, rel: &str, cx: &mut Context<Self>) -> Div {
+        let t = self.theme();
+        let def = match self.load_base_def(rel) {
+            Ok(def) => def,
+            Err(err) => {
+                return div()
+                    .mb(px(16.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(c(t.border))
+                    .text_size(px(13.))
+                    .text_color(c(t.text_muted))
+                    .child(format!("数据库 {rel} 定义有误：{err}"));
+            }
+        };
+        let view = def.views[0].clone();
+        let notes = self.note_data_all();
+        let state = BaseUiState::default();
+        let rows = self.base_rows(&def, &view, &state, &notes);
+        let rel_open = rel.to_string();
+        div()
+            .mb(px(16.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(c(t.border))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(12.))
+                    .py(px(7.))
+                    .bg(c(t.bg_secondary))
+                    .border_b_1()
+                    .border_color(c(t.border))
+                    .child(icon("database", 14., c(t.text_muted)))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("embed-base-open-{rel}")))
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(t.text))
+                            .cursor_pointer()
+                            .child(index::title_of(rel).trim_end_matches(".base").to_string())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_note(&rel_open);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(c(t.text_faint))
+                            .child(format!("{} 条", rows.len())),
+                    ),
+            )
+            .child(self.render_base_table(rel, &def, &view, &notes, &rows, true, cx))
+    }
+}
+
+impl AppView {
+    // ---------------------------------------------------------------
+    // Attachments panel + preview
+    // ---------------------------------------------------------------
+
+    pub fn asset_refs(&self) -> BTreeMap<String, Vec<String>> {
+        let notes: Vec<(String, String)> = self
+            .index
+            .entries
+            .values()
+            .filter_map(|n| n.content.clone().map(|c| (n.rel_path.clone(), c)))
+            .collect();
+        let atts: Vec<String> = self
+            .index
+            .attachments
+            .iter()
+            .map(|a| a.rel_path.clone())
+            .collect();
+        reference_map(&notes, &atts)
+    }
+
+    pub fn render_assets_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme();
+        let refs = self.asset_refs();
+        let kinds: [(Option<AssetKind>, &str); 6] = [
+            (None, "全部"),
+            (Some(AssetKind::Image), "图片"),
+            (Some(AssetKind::Pdf), "PDF"),
+            (Some(AssetKind::Audio), "音频"),
+            (Some(AssetKind::Video), "视频"),
+            (Some(AssetKind::Other), "其他"),
+        ];
+        let mut chips = div().flex().flex_wrap().gap(px(5.)).px(px(10.)).py(px(8.)).flex_none();
+        for (kind, label) in kinds {
+            let active = self.asset_filter == kind;
+            chips = chips.child(
+                div()
+                    .id(SharedString::from(format!("asset-chip-{label}")))
+                    .px(px(9.))
+                    .py(px(3.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(c(t.accent_deep)))
+                    .when(!active, |d| d.bg(c(t.bg_hover)))
+                    .text_size(px(12.))
+                    .text_color(c(if active { 0xffffff } else { t.text_muted }))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.asset_filter = kind;
+                        cx.notify();
+                    })),
+            );
+        }
+        let filtered: Vec<_> = self
+            .index
+            .attachments
+            .iter()
+            .filter(|a| self.asset_filter.map(|k| k == a.kind).unwrap_or(true))
+            .cloned()
+            .collect();
+        let mut grid = div()
+            .id("assets-grid")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .px(px(10.))
+            .pb(px(12.))
+            .flex()
+            .flex_wrap()
+            .gap(px(8.))
+            .content_start();
+        if filtered.is_empty() {
+            grid = grid.child(
+                div()
+                    .py(px(16.))
+                    .text_size(px(13.))
+                    .text_color(c(t.text_faint))
+                    .child("暂无附件。粘贴或拖入图片即可存入附件文件夹。"),
+            );
+        }
+        for att in &filtered {
+            let ref_count = refs.get(&att.rel_path).map(|v| v.len()).unwrap_or(0);
+            let selected = self.asset_selected.as_deref() == Some(att.rel_path.as_str());
+            let rel_click = att.rel_path.clone();
+            let thumb: AnyElement = if att.kind == AssetKind::Image {
+                img(self.index.root.join(&att.rel_path))
+                    .w(px(104.))
+                    .h(px(72.))
+                    .rounded(px(6.))
+                    .into_any_element()
+            } else {
+                div()
+                    .w(px(104.))
+                    .h(px(72.))
+                    .rounded(px(6.))
+                    .bg(c(t.bg_hover))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(
+                        match att.kind {
+                            AssetKind::Pdf => "file",
+                            AssetKind::Audio => "music",
+                            AssetKind::Video => "video",
+                            _ => "paperclip",
+                        },
+                        26.,
+                        c(t.text_faint),
+                    ))
+                    .into_any_element()
+            };
+            grid = grid.child(
+                div()
+                    .id(SharedString::from(format!("asset-{}", att.rel_path)))
+                    .w(px(112.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .p(px(4.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .when(selected, |d| {
+                        d.bg(c(t.bg_active)).border_1().border_color(c(t.accent))
+                    })
+                    .hover(|s| s.bg(c(t.bg_hover)))
+                    .child(thumb)
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(c(t.text))
+                            .child(att.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(c(t.text_faint))
+                                    .child(format_size(att.size)),
+                            )
+                            .child(if ref_count == 0 {
+                                div()
+                                    .px(px(5.))
+                                    .rounded_full()
+                                    .bg(rgb(0xe8a13a).opacity(0.18))
+                                    .text_size(px(10.5))
+                                    .text_color(c(0xe8a13a))
+                                    .child("未引用")
+                            } else {
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(c(t.text_faint))
+                                    .child(format!("{ref_count} 处引用"))
+                            }),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.asset_selected = Some(rel_click.clone());
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut panel = div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .child(chips)
+            .child(grid);
+        if let Some(sel) = &self.asset_selected {
+            if let Some(att) = self
+                .index
+                .attachments
+                .iter()
+                .find(|a| &a.rel_path == sel)
+                .cloned()
+            {
+                panel = panel.child(self.render_asset_detail(&att, &refs, cx));
+            }
+        }
+        panel.into_any_element()
+    }
+
+    fn render_asset_detail(
+        &self,
+        att: &crate::assets::Attachment,
+        refs: &BTreeMap<String, Vec<String>>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = self.theme();
+        let rel = att.rel_path.clone();
+        let referenced_by = refs.get(&rel).cloned().unwrap_or_default();
+        let mut detail = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .p(px(12.))
+            .border_t_1()
+            .border_color(c(t.border))
+            .bg(c(t.bg_secondary));
+        if att.kind == AssetKind::Image {
+            detail = detail.child(
+                img(self.index.root.join(&rel))
+                    .w_full()
+                    .h(px(150.))
+                    .rounded(px(8.)),
+            );
+        }
+        detail = detail
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(t.text))
+                    .child(att.name.clone()),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(c(t.text_faint))
+                    .child(format!(
+                        "{} · {} · {}",
+                        att.kind.label_cn(),
+                        format_size(att.size),
+                        rel
+                    )),
+            );
+        if referenced_by.is_empty() {
+            detail = detail.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(c(0xe8a13a))
+                    .child("未被任何笔记引用"),
+            );
+        } else {
+            detail = detail.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(c(t.text_muted))
+                    .child(format!("被 {} 篇笔记引用：", referenced_by.len())),
+            );
+            for note_rel in &referenced_by {
+                let note_rel = note_rel.clone();
+                detail = detail.child(
+                    div()
+                        .id(SharedString::from(format!("asset-ref-{note_rel}")))
+                        .text_size(px(12.5))
+                        .text_color(c(t.accent))
+                        .cursor_pointer()
+                        .child(index::title_of(&note_rel))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_note(&note_rel);
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        // Rename inline editor.
+        if let Some((edit_rel, buffer)) = &self.asset_edit {
+            if edit_rel == &rel {
+                detail = detail.child(
+                    div()
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(6.))
+                        .bg(c(t.bg_hover))
+                        .border_1()
+                        .border_color(c(t.accent))
+                        .text_size(px(13.))
+                        .text_color(c(t.text))
+                        .child(format!("{buffer}▏")),
+                );
+            }
+        }
+        let rel_open = rel.clone();
+        let rel_rename = rel.clone();
+        let name_rename = att.name.clone();
+        let rel_del = rel.clone();
+        let ref_count = referenced_by.len();
+        detail.child(
+            div()
+                .flex()
+                .gap(px(6.))
+                .mt(px(4.))
+                .child(self.data_button("asset-open", "打开", false, cx, move |this, cx| {
+                    this.open_note(&rel_open);
+                    cx.notify();
+                }))
+                .child(self.data_button("asset-rename", "重命名", false, cx, move |this, cx| {
+                    this.asset_edit = Some((rel_rename.clone(), name_rename.clone()));
+                    cx.notify();
+                }))
+                .child(self.data_button("asset-del", "删除", true, cx, move |this, cx| {
+                    this.confirm = Some(ConfirmState {
+                        title: "删除附件？".into(),
+                        body: format!(
+                            "「{rel_del}」将移入 Vault 的 .trash。当前有 {ref_count} 篇笔记引用它，删除后这些引用会失效。"
+                        ),
+                        confirm_label: "删除".into(),
+                        action: ConfirmAction::DeleteAsset(rel_del.clone()),
+                    });
+                    cx.notify();
+                })),
+        )
+    }
+
+    pub fn data_button(
+        &self,
+        id: &str,
+        label: &str,
+        danger: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let t = self.theme();
+        div()
+            .id(SharedString::from(id.to_string()))
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .bg(c(t.bg_hover))
+            .hover(|s| s.bg(c(t.bg_active)))
+            .text_size(px(12.5))
+            .text_color(c(if danger { 0xe5534b } else { t.text }))
+            .child(label.to_string())
+            .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+    }
+
+    /// Attachment opened as a tab: image preview / file info page.
+    pub fn render_asset_tab(&self, rel: &str, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme();
+        let att = self
+            .index
+            .attachments
+            .iter()
+            .find(|a| a.rel_path == rel)
+            .cloned();
+        let Some(att) = att else {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(c(t.text_faint))
+                .child("附件不存在")
+                .into_any_element();
+        };
+        let rel_open = rel.to_string();
+        div()
+            .id(SharedString::from(format!("asset-tab-{rel}")))
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(14.))
+            .p(px(28.))
+            .child(if att.kind == AssetKind::Image {
+                img(self.index.root.join(rel))
+                    .max_w(px(760.))
+                    .w_full()
+                    .rounded(px(8.))
+                    .into_any_element()
+            } else {
+                div()
+                    .size(px(96.))
+                    .rounded(px(16.))
+                    .bg(c(t.bg_secondary))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(
+                        match att.kind {
+                            AssetKind::Pdf => "file",
+                            AssetKind::Audio => "music",
+                            AssetKind::Video => "video",
+                            _ => "paperclip",
+                        },
+                        44.,
+                        c(t.text_faint),
+                    ))
+                    .into_any_element()
+            })
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(t.text))
+                    .child(att.name.clone()),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(c(t.text_faint))
+                    .child(format!(
+                        "{} · {} · {}",
+                        att.kind.label_cn(),
+                        format_size(att.size),
+                        rel
+                    )),
+            )
+            .child(self.data_button("asset-tab-open", "使用默认应用打开", false, cx, move |this, cx| {
+                this.run_menu_action(
+                    MenuAction::OpenDefault { rel: rel_open.clone() },
+                    cx,
+                );
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// Rename an attachment and rewrite references in every note.
+    pub fn rename_asset(&mut self, old_rel: &str, new_name: &str) {
+        let new_name = new_name.trim();
+        if new_name.is_empty() || new_name.contains('/') || new_name.contains('\\') {
+            self.status_msg = "附件名不合法".into();
+            return;
+        }
+        let dir = old_rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let new_rel = if dir.is_empty() {
+            new_name.to_string()
+        } else {
+            format!("{dir}/{new_name}")
+        };
+        if new_rel == old_rel {
+            return;
+        }
+        if self.index.contains_file(&new_rel) {
+            self.status_msg = format!("已存在同名文件：{new_rel}");
+            return;
+        }
+        let from = self.index.root.join(old_rel);
+        let to = self.index.root.join(&new_rel);
+        if let Err(e) = std::fs::rename(&from, &to) {
+            self.status_msg = format!("重命名失败：{e}");
+            return;
+        }
+        self.index.remove_other_file(old_rel);
+        self.index.upsert_other_file(&new_rel);
+        // Rewrite references (only notes that reference it).
+        let refs = self.asset_refs();
+        let mut updated = 0;
+        if let Some(notes) = refs.get(old_rel) {
+            for note_rel in notes.clone() {
+                if let Some(content) = self.note_content(&note_rel) {
+                    let rewritten =
+                        crate::assets::rewrite_asset_refs(&content, old_rel, &new_rel);
+                    if rewritten != content
+                        && self.write_note_content(&note_rel, &rewritten).is_ok()
+                    {
+                        updated += 1;
+                    }
+                }
+            }
+        }
+        // Tabs + selection follow.
+        self.rename_open_refs(old_rel, &new_rel);
+        if self.asset_selected.as_deref() == Some(old_rel) {
+            self.asset_selected = Some(new_rel.clone());
+        }
+        self.persist_workspace();
+        self.status_msg = format!("已重命名为 {new_rel}，更新 {updated} 篇笔记的引用");
+    }
+
+    pub fn delete_asset(&mut self, rel: &str) {
+        let trash_rel = format!(".trash/{}", rel.rsplit('/').next().unwrap_or(rel));
+        let mut target = trash_rel.clone();
+        let mut n = 1;
+        while self.index.root.join(&target).exists() {
+            n += 1;
+            target = format!("{trash_rel}.{n}");
+        }
+        let _ = vaultfs::create_dir(&self.index.root, ".trash");
+        match vaultfs::rename(&self.index.root, rel, &target) {
+            Ok(()) => {
+                self.index.remove_other_file(rel);
+                if self.asset_selected.as_deref() == Some(rel) {
+                    self.asset_selected = None;
+                }
+                self.status_msg = format!("已将 {rel} 移入 .trash");
+            }
+            Err(e) => self.status_msg = e,
+        }
+    }
+}
+
+impl AppView {
+    // ---------------------------------------------------------------
+    // CSV import
+    // ---------------------------------------------------------------
+
+    pub fn open_csv_import(&mut self, cx: &mut Context<Self>) {
+        self.csv = Some(CsvUi::new());
+        // Native file picker when the platform offers one; the path
+        // input in the dialog is the fallback (and stays editable).
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 CSV 文件".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.first() {
+                    let path = path.to_string_lossy().into_owned();
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(csv) = &mut this.csv {
+                            csv.path = path;
+                        }
+                        this.csv_load_preview();
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn csv_load_preview(&mut self) {
+        let Some(csv) = &mut self.csv else { return };
+        let path = csv.path.trim().to_string();
+        if path.is_empty() {
+            csv.error = Some("先选择或输入 CSV 文件路径".into());
+            return;
+        }
+        // Accept absolute paths and vault-relative paths.
+        let abs = if std::path::Path::new(&path).is_absolute() {
+            std::path::PathBuf::from(&path)
+        } else {
+            self.index.root.join(&path)
+        };
+        match std::fs::read_to_string(&abs) {
+            Ok(text) => match csv_import::parse_csv(&text) {
+                Ok(table) => {
+                    csv.roles = csv_import::guess_roles(&table.headers);
+                    csv.table = Some(table);
+                    csv.error = None;
+                    csv.report = None;
+                }
+                Err(e) => csv.error = Some(e),
+            },
+            Err(e) => csv.error = Some(format!("读取失败：{e}")),
+        }
+    }
+
+    pub fn csv_run_import(&mut self) {
+        let Some(csv) = &self.csv else { return };
+        let Some(table) = &csv.table else {
+            return;
+        };
+        let plan = csv_import::ImportPlan {
+            folder: csv.folder.trim().trim_matches('/').to_string(),
+            roles: csv.roles.clone(),
+        };
+        let existing: BTreeSet<String> = self.index.entries.keys().cloned().collect();
+        let (notes, report) = csv_import::plan_import(table, &plan, &existing);
+        let mut created = 0;
+        let mut failures = Vec::new();
+        for note in &notes {
+            match vaultfs::atomic_write(&self.index.root, &note.rel_path, note.content.as_bytes())
+            {
+                Ok(()) => {
+                    self.record_self_write(&note.rel_path, &note.content);
+                    self.index.upsert_content(&note.rel_path, &note.content);
+                    created += 1;
+                }
+                Err(e) => failures.push(format!("{}：{e}", note.rel_path)),
+            }
+        }
+        let mut text = format!("已导入 {created} 篇笔记");
+        if !report.skipped.is_empty() {
+            text.push_str(&format!(
+                "，跳过 {} 行（{}）",
+                report.skipped.len(),
+                report
+                    .skipped
+                    .iter()
+                    .take(3)
+                    .map(|(row, why)| format!("第{row}行 {why}"))
+                    .collect::<Vec<_>>()
+                    .join("；")
+            ));
+        }
+        if !failures.is_empty() {
+            text.push_str(&format!("，失败：{}", failures.join("；")));
+        }
+        if let Some(csv) = &mut self.csv {
+            csv.report = Some(text.clone());
+        }
+        self.status_msg = text;
+    }
+
+    pub fn render_csv_dialog(
+        &self,
+        win_w: f32,
+        win_h: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let csv = self.csv.as_ref()?;
+        let t = self.theme();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .p(px(20.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(icon("upload", 18., c(t.accent)))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(t.text))
+                            .child("导入 CSV"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("csv-close")
+                            .cursor_pointer()
+                            .child(icon("x", 16., c(t.text_muted)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.csv = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(c(t.text_muted))
+                    .child("每行生成一篇笔记：标题列作文件名，属性列写入 frontmatter，正文列作正文。"),
+            );
+        // Path row
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(self.csv_input("csv-path", &csv.path, "CSV 文件路径（或用选择文件）", csv.focus == CsvFocus::Path, cx, CsvFocus::Path))
+                .child(self.data_button("csv-pick", "选择文件…", false, cx, |this, cx| {
+                    this.open_csv_import(cx);
+                    cx.notify();
+                }))
+                .child(self.data_button("csv-preview", "预览", false, cx, |this, cx| {
+                    this.csv_load_preview();
+                    cx.notify();
+                })),
+        );
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .w(px(84.))
+                        .flex_none()
+                        .text_size(px(12.5))
+                        .text_color(c(t.text_muted))
+                        .child("目标文件夹"),
+                )
+                .child(self.csv_input("csv-folder", &csv.folder, "留空 = Vault 根目录", csv.focus == CsvFocus::Folder, cx, CsvFocus::Folder)),
+        );
+        if let Some(err) = &csv.error {
+            body = body.child(
+                div()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(6.))
+                    .bg(rgb(0xe5534b).opacity(0.12))
+                    .text_size(px(12.5))
+                    .text_color(c(0xe5534b))
+                    .child(err.clone()),
+            );
+        }
+        if let Some(table) = &csv.table {
+            body = body.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(c(t.text_muted))
+                    .child(format!(
+                        "共 {} 行、{} 列。点击每列右侧按钮切换映射：",
+                        table.rows.len(),
+                        table.headers.len()
+                    )),
+            );
+            let mut mapping = div().flex().flex_col().gap(px(4.));
+            for (i, header) in table.headers.iter().enumerate() {
+                let role_label = match csv.roles.get(i) {
+                    Some(ColumnRole::Title) => "标题".to_string(),
+                    Some(ColumnRole::Body) => "正文".to_string(),
+                    Some(ColumnRole::Ignore) => "忽略".to_string(),
+                    Some(ColumnRole::Property(name)) => format!("属性 · {name}"),
+                    None => "属性".to_string(),
+                };
+                let sample = table
+                    .rows
+                    .first()
+                    .and_then(|r| r.get(i))
+                    .cloned()
+                    .unwrap_or_default();
+                mapping = mapping.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded(px(6.))
+                        .bg(c(t.bg_secondary))
+                        .child(
+                            div()
+                                .w(px(130.))
+                                .flex_none()
+                                .text_size(px(13.))
+                                .text_color(c(t.text))
+                                .child(header.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(12.))
+                                .text_color(c(t.text_faint))
+                                .child(sample),
+                        )
+                        .child(self.data_button(
+                            &format!("csv-role-{i}"),
+                            &role_label,
+                            false,
+                            cx,
+                            move |this, cx| {
+                                if let Some(csv) = &mut this.csv {
+                                    if let Some(role) = csv.roles.get_mut(i) {
+                                        *role = match role {
+                                            ColumnRole::Title => {
+                                                ColumnRole::Property(
+                                                    csv.table
+                                                        .as_ref()
+                                                        .and_then(|t| t.headers.get(i).cloned())
+                                                        .unwrap_or_default(),
+                                                )
+                                            }
+                                            ColumnRole::Property(_) => ColumnRole::Body,
+                                            ColumnRole::Body => ColumnRole::Ignore,
+                                            ColumnRole::Ignore => ColumnRole::Title,
+                                        };
+                                    }
+                                }
+                                cx.notify();
+                            },
+                        )),
+                );
+            }
+            body = body.child(mapping);
+            body = body.child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(self.data_button("csv-cancel", "取消", false, cx, |this, cx| {
+                        this.csv = None;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .id("csv-import-run")
+                            .px(px(14.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .bg(c(t.accent_deep))
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.88))
+                            .text_size(px(13.))
+                            .text_color(c(0xffffff))
+                            .child(format!("导入 {} 行", table.rows.len()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.csv_run_import();
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        if let Some(report) = &csv.report {
+            body = body.child(
+                div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(6.))
+                    .bg(rgb(t.accent).opacity(0.12))
+                    .text_size(px(12.5))
+                    .text_color(c(t.text))
+                    .child(report.clone()),
+            );
+        }
+        Some(
+            div()
+                .absolute()
+                .left(px(0.))
+                .top(px(0.))
+                .w(px(win_w))
+                .h(px(win_h))
+                .bg(rgb(0x000000).opacity(t.scrim))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id("csv-dialog")
+                        .w(px(560.))
+                        .max_h(px(win_h - 80.))
+                        .overflow_y_scroll()
+                        .rounded(px(12.))
+                        .bg(c(t.modal_bg))
+                        .border_1()
+                        .border_color(c(t.modal_border))
+                        .shadow_lg()
+                        .child(body),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn csv_input(
+        &self,
+        id: &str,
+        value: &str,
+        placeholder: &str,
+        focused: bool,
+        cx: &mut Context<Self>,
+        focus: CsvFocus,
+    ) -> Stateful<Div> {
+        let t = self.theme();
+        div()
+            .id(SharedString::from(id.to_string()))
+            .flex_1()
+            .min_w(px(0.))
+            .px(px(9.))
+            .py(px(6.))
+            .rounded(px(6.))
+            .bg(c(t.bg_secondary))
+            .border_1()
+            .border_color(c(if focused { t.accent } else { t.border }))
+            .cursor_pointer()
+            .text_size(px(13.))
+            .text_color(c(if value.is_empty() { t.text_faint } else { t.text }))
+            .child(if value.is_empty() {
+                placeholder.to_string()
+            } else if focused {
+                format!("{value}▏")
+            } else {
+                value.to_string()
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(csv) = &mut this.csv {
+                    csv.focus = focus;
+                }
+                cx.notify();
+            }))
+    }
+}
+
+impl AppView {
+    // ---------------------------------------------------------------
+    // Embeds, paste/drop attachments, new base
+    // ---------------------------------------------------------------
+
+    /// Render a standalone embed/image block in reading view.
+    pub fn render_embed(
+        &mut self,
+        target: &str,
+        width: Option<f32>,
+        from_rel: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = self.theme();
+        if target.starts_with("http://") || target.starts_with("https://") {
+            return div()
+                .mb(px(14.))
+                .text_size(px(13.))
+                .text_color(c(t.accent))
+                .child(target.to_string());
+        }
+        let Some(resolved) = self.index.resolve_asset(target, from_rel) else {
+            // Note embed or missing file.
+            if let Some(note_rel) = self.index.resolve_link(target, from_rel) {
+                let title = index::title_of(&note_rel);
+                return div()
+                    .mb(px(14.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(c(t.border))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("embed-note-{note_rel}")))
+                            .text_size(px(13.5))
+                            .text_color(c(t.accent))
+                            .cursor_pointer()
+                            .child(format!("嵌入笔记：{title}"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_note(&note_rel);
+                                cx.notify();
+                            })),
+                    );
+            }
+            return div()
+                .mb(px(14.))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(c(t.border))
+                .text_size(px(13.))
+                .text_color(c(t.text_faint))
+                .child(format!("找不到嵌入文件：{target}"));
+        };
+        if resolved.ends_with(".base") {
+            return self.render_embedded_base(&resolved, cx);
+        }
+        if AssetKind::from_path(&resolved) == AssetKind::Image {
+            let w = width.unwrap_or(640.).min(760.);
+            return div()
+                .mb(px(14.))
+                .child(
+                    img(self.index.root.join(&resolved))
+                        .w(px(w))
+                        .max_w_full()
+                        .rounded(px(8.)),
+                );
+        }
+        let rel_open = resolved.clone();
+        div()
+            .mb(px(14.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(14.))
+            .py(px(10.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(c(t.border))
+            .child(icon("paperclip", 16., c(t.text_muted)))
+            .child(
+                div()
+                    .id(SharedString::from(format!("embed-file-{resolved}")))
+                    .text_size(px(13.5))
+                    .text_color(c(t.accent))
+                    .cursor_pointer()
+                    .child(resolved.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_note(&rel_open);
+                        cx.notify();
+                    })),
+            )
+    }
+
+    /// Save pasted/dropped image bytes into the attachment folder and
+    /// insert the embed link at the cursor. Returns true if handled.
+    pub fn insert_attachment_bytes(&mut self, bytes: &[u8], ext: &str) -> bool {
+        let folder = self
+            .settings
+            .attachment_folder
+            .trim()
+            .trim_matches('/')
+            .to_string();
+        let folder = if folder.is_empty() {
+            "附件".to_string()
+        } else {
+            folder
+        };
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let name = crate::assets::pasted_image_name(secs, ext);
+        // pasted_image_name includes its own attachments/ prefix; keep
+        // only the file name and use the configured folder.
+        let file = name.rsplit('/').next().unwrap_or(&name).to_string();
+        let mut rel = format!("{folder}/{file}");
+        let mut n = 1;
+        while self.index.root.join(&rel).exists() {
+            n += 1;
+            let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(&file);
+            rel = format!("{folder}/{stem} {n}.{ext}");
+        }
+        if let Err(e) = vaultfs::atomic_write(&self.index.root, &rel, bytes) {
+            self.status_msg = format!("保存附件失败：{e}");
+            return false;
+        }
+        self.index.upsert_other_file(&rel);
+        let link = format!("![[{}]]", rel.rsplit('/').next().unwrap_or(&rel));
+        self.insert_text_at_cursor(&link);
+        self.status_msg = format!("已存入附件 {rel}");
+        true
+    }
+
+    pub fn insert_text_at_cursor(&mut self, text: &str) {
+        let Some(rel) = self.active_rel() else { return };
+        if !rel.ends_with(".md") {
+            return;
+        }
+        let leaf = self.focused_leaf;
+        if self.mode_of(leaf) == EditorMode::Reading {
+            self.set_mode(leaf, EditorMode::LivePreview);
+        }
+        self.ensure_editor(leaf, &rel);
+        if let Some(ed) = self.editors.get_mut(&(leaf, rel.clone())) {
+            ed.insert_text(text);
+        }
+    }
+
+    /// Dropped external files: copy into attachment folder + link.
+    pub fn handle_dropped_files(&mut self, paths: &[std::path::PathBuf]) {
+        let mut inserted = 0;
+        for path in paths {
+            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned())
+            else {
+                continue;
+            };
+            if name.ends_with(".md") {
+                // Dropped note: copy into vault root and open.
+                if let Ok(bytes) = std::fs::read(path) {
+                    if vaultfs::atomic_write(&self.index.root, &name, &bytes).is_ok() {
+                        let content = String::from_utf8_lossy(&bytes).into_owned();
+                        self.index.upsert_content(&name, &content);
+                        self.open_note(&name);
+                        inserted += 1;
+                    }
+                }
+                continue;
+            }
+            let ext = name.rsplit_once('.').map(|(_, e)| e.to_string()).unwrap_or_default();
+            if let Ok(bytes) = std::fs::read(path) {
+                let folder = self
+                    .settings
+                    .attachment_folder
+                    .trim()
+                    .trim_matches('/')
+                    .to_string();
+                let folder = if folder.is_empty() { "附件".into() } else { folder };
+                let mut rel = format!("{folder}/{name}");
+                let mut n = 1;
+                while self.index.root.join(&rel).exists() {
+                    n += 1;
+                    let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
+                    rel = format!("{folder}/{stem} {n}.{ext}");
+                }
+                if vaultfs::atomic_write(&self.index.root, &rel, &bytes).is_ok() {
+                    self.index.upsert_other_file(&rel);
+                    let link = format!("![[{}]]", rel.rsplit('/').next().unwrap_or(&rel));
+                    self.insert_text_at_cursor(&link);
+                    inserted += 1;
+                }
+            }
+        }
+        if inserted > 0 {
+            self.status_msg = format!("已导入 {inserted} 个文件");
+        }
+    }
+
+    pub fn new_base(&mut self) {
+        let mut n = 1;
+        let mut rel = "未命名数据库.base".to_string();
+        while self.index.root.join(&rel).exists() {
+            n += 1;
+            rel = format!("未命名数据库 {n}.base");
+        }
+        match vaultfs::atomic_write(
+            &self.index.root,
+            &rel,
+            base::sample_base_yaml().as_bytes(),
+        ) {
+            Ok(()) => {
+                self.index.upsert_other_file(&rel);
+                self.open_note(&rel);
+                self.status_msg = format!("已新建数据库 {rel}");
+            }
+            Err(e) => self.status_msg = e,
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // Keyboard for inline data editors. Returns true when consumed.
+    // ---------------------------------------------------------------
+
+    pub fn data_key(&mut self, ks: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
+        let secondary = ks.modifiers.control || ks.modifiers.platform;
+        // CSV dialog inputs
+        if self.csv.is_some() {
+            match ks.key.as_str() {
+                "escape" => self.csv = None,
+                "enter" => {
+                    let has_table = self.csv.as_ref().map(|c| c.table.is_some()).unwrap_or(false);
+                    if has_table {
+                        self.csv_run_import();
+                    } else {
+                        self.csv_load_preview();
+                    }
+                }
+                "tab" => {
+                    if let Some(csv) = &mut self.csv {
+                        csv.focus = match csv.focus {
+                            CsvFocus::Path => CsvFocus::Folder,
+                            CsvFocus::Folder => CsvFocus::Path,
+                        };
+                    }
+                }
+                "backspace" => {
+                    if let Some(csv) = &mut self.csv {
+                        match csv.focus {
+                            CsvFocus::Path => {
+                                csv.path.pop();
+                            }
+                            CsvFocus::Folder => {
+                                csv.folder.pop();
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if !secondary {
+                        if let Some(ch) = &ks.key_char {
+                            if let Some(csv) = &mut self.csv {
+                                match csv.focus {
+                                    CsvFocus::Path => csv.path.push_str(ch),
+                                    CsvFocus::Folder => csv.folder.push_str(ch),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cx.notify();
+            return true;
+        }
+        // Attachment rename
+        if self.asset_edit.is_some() {
+            match ks.key.as_str() {
+                "escape" => self.asset_edit = None,
+                "enter" => {
+                    if let Some((rel, buffer)) = self.asset_edit.take() {
+                        self.rename_asset(&rel, &buffer);
+                    }
+                }
+                "backspace" => {
+                    if let Some((_, buffer)) = &mut self.asset_edit {
+                        buffer.pop();
+                    }
+                }
+                _ => {
+                    if !secondary {
+                        if let Some(ch) = &ks.key_char {
+                            if let Some((_, buffer)) = &mut self.asset_edit {
+                                buffer.push_str(ch);
+                            }
+                        }
+                    }
+                }
+            }
+            cx.notify();
+            return true;
+        }
+        // Property inline edit
+        if self.prop_edit.is_some() {
+            match ks.key.as_str() {
+                "escape" => self.prop_edit = None,
+                "enter" => self.commit_prop_edit(),
+                "backspace" => {
+                    if let Some(edit) = &mut self.prop_edit {
+                        if edit.editing_key {
+                            edit.key.pop();
+                        } else {
+                            edit.buffer.pop();
+                        }
+                    }
+                }
+                _ => {
+                    if !secondary {
+                        if let Some(ch) = &ks.key_char {
+                            if let Some(edit) = &mut self.prop_edit {
+                                if edit.editing_key {
+                                    edit.key.push_str(ch);
+                                } else {
+                                    edit.buffer.push_str(ch);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cx.notify();
+            return true;
+        }
+        // Base cell edit / filter
+        let focused_base = self
+            .base_states
+            .iter()
+            .find(|(_, s)| s.editing.is_some() || s.filter_focused)
+            .map(|(rel, _)| rel.clone());
+        if let Some(base_rel) = focused_base {
+            let editing = self
+                .base_states
+                .get(&base_rel)
+                .map(|s| s.editing.is_some())
+                .unwrap_or(false);
+            match ks.key.as_str() {
+                "escape" => {
+                    if let Some(s) = self.base_states.get_mut(&base_rel) {
+                        s.editing = None;
+                        s.filter_focused = false;
+                    }
+                }
+                "enter" => {
+                    if editing {
+                        self.commit_cell_edit(&base_rel);
+                    } else if let Some(s) = self.base_states.get_mut(&base_rel) {
+                        s.filter_focused = false;
+                    }
+                }
+                "backspace" => {
+                    if let Some(s) = self.base_states.get_mut(&base_rel) {
+                        if let Some(edit) = &mut s.editing {
+                            edit.buffer.pop();
+                        } else {
+                            s.filter.pop();
+                        }
+                    }
+                }
+                _ => {
+                    if !secondary {
+                        if let Some(ch) = &ks.key_char {
+                            if let Some(s) = self.base_states.get_mut(&base_rel) {
+                                if let Some(edit) = &mut s.editing {
+                                    edit.buffer.push_str(ch);
+                                } else {
+                                    s.filter.push_str(ch);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn commit_prop_edit(&mut self) {
+        let Some(edit) = self.prop_edit.take() else { return };
+        if edit.editing_key {
+            let key = edit.key.trim().to_string();
+            if key.is_empty() {
+                return;
+            }
+            // Existing property: jump to editing its value.
+            let existing = self
+                .note_content(&edit.rel)
+                .map(|c| properties::parse_properties(&c))
+                .and_then(|p| {
+                    p.properties
+                        .into_iter()
+                        .find(|prop| prop.key == key)
+                        .map(|prop| prop.value.display())
+                });
+            self.prop_edit = Some(PropEdit {
+                rel: edit.rel,
+                key,
+                buffer: existing.unwrap_or_default(),
+                editing_key: false,
+            });
+            return;
+        }
+        let ty = {
+            let inferred = self
+                .note_content(&edit.rel)
+                .map(|c| properties::parse_properties(&c))
+                .and_then(|p| {
+                    p.properties
+                        .into_iter()
+                        .find(|prop| prop.key == edit.key)
+                        .map(|prop| prop.ty)
+                })
+                .unwrap_or_else(|| properties::infer_type(&edit.key, &edit.buffer));
+            self.effective_prop_type(&edit.key, inferred)
+        };
+        match self.write_property(&edit.rel, &edit.key, ty, &edit.buffer) {
+            Ok(()) => self.status_msg = format!("已更新属性 {}", edit.key),
+            Err(e) => {
+                self.status_msg = e;
+                self.prop_edit = Some(edit);
+            }
+        }
+    }
+
+    fn commit_cell_edit(&mut self, base_rel: &str) {
+        let edit = self
+            .base_states
+            .get_mut(base_rel)
+            .and_then(|s| s.editing.take());
+        let Some(edit) = edit else { return };
+        let ty = {
+            let inferred = self
+                .index
+                .note(&edit.rel)
+                .and_then(|n| n.props.get(&edit.column))
+                .map(|v| match v {
+                    PropValue::Number(_) => PropType::Number,
+                    PropValue::Bool(_) => PropType::Checkbox,
+                    PropValue::Date(_) => PropType::Date,
+                    PropValue::DateTime(_) => PropType::Datetime,
+                    PropValue::List(_) => {
+                        if edit.column == "tags" {
+                            PropType::Tags
+                        } else {
+                            PropType::List
+                        }
+                    }
+                    PropValue::Link(_) => PropType::Link,
+                    _ => PropType::Text,
+                })
+                .unwrap_or_else(|| properties::infer_type(&edit.column, &edit.buffer));
+            self.effective_prop_type(&edit.column, inferred)
+        };
+        match self.write_property(&edit.rel, &edit.column, ty, &edit.buffer) {
+            Ok(()) => {}
+            Err(e) => self.status_msg = e,
+        }
+    }
+}

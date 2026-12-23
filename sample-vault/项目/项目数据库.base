@@ -1,0 +1,24 @@
+# ObNote 数据库视图（Bases 兼容子集，见 README）
+filters:
+  and:
+    - file.inFolder("项目")
+formulas:
+  剩余天数: date(due) - today()
+properties:
+  status:
+    displayName: 状态
+  priority:
+    displayName: 优先级
+  due:
+    displayName: 截止
+views:
+  - type: table
+    name: 表格
+    order: [file.name, status, priority, due, formula.剩余天数, done]
+    sort:
+      - property: priority
+        direction: ASC
+  - type: board
+    name: 看板
+    groupBy: status
+    order: [file.name, priority, due]

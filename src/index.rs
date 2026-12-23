@@ -21,6 +21,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::assets::{AssetKind, Attachment};
+use crate::properties::{property_map, PropValue};
 use crate::vault::{extract_headings, extract_tags, split_frontmatter, word_count, Heading, TreeNode};
 use crate::vaultfs::content_hash;
 
@@ -51,6 +53,8 @@ pub struct NoteEntry {
     /// Raw frontmatter pairs (P2 Properties UI reads these).
     #[allow(dead_code)]
     pub frontmatter: Vec<(String, String)>,
+    /// Typed properties parsed conservatively (P2 data layer).
+    pub props: BTreeMap<String, PropValue>,
     pub aliases: Vec<String>,
     /// Deduped, order of first appearance (frontmatter tags first).
     pub tags: Vec<String>,
@@ -111,6 +115,10 @@ pub struct VaultIndex {
     pub tree: Vec<TreeNode>,
     /// rel_path -> entry, sorted by path.
     pub entries: BTreeMap<String, NoteEntry>,
+    /// Non-Markdown files (images/PDF/audio/video/other), P2 assets.
+    pub attachments: Vec<Attachment>,
+    /// `.base` database definition files (rel paths).
+    pub bases: BTreeSet<String>,
     /// All folders (rel paths), including empty ones, for the file tree.
     pub dirs: BTreeSet<String>,
     /// False while the background build is still running (stub entries).
@@ -133,6 +141,8 @@ impl VaultIndex {
             name: vault_name(root),
             tree: Vec::new(),
             entries: BTreeMap::new(),
+            attachments: Vec::new(),
+            bases: BTreeSet::new(),
             dirs: BTreeSet::new(),
             ready: false,
             generation: 0,
@@ -150,7 +160,9 @@ impl VaultIndex {
     pub fn scan_paths(root: &Path) -> VaultIndex {
         let mut index = VaultIndex::empty(root);
         let mut rels = Vec::new();
-        walk_vault(root, root, &mut index.dirs, &mut rels);
+        let mut others = Vec::new();
+        walk_vault(root, root, &mut index.dirs, &mut rels, &mut others);
+        index.set_other_files(&others);
         for rel in rels {
             let meta = std::fs::metadata(root.join(&rel)).ok();
             index.entries.insert(
@@ -159,6 +171,7 @@ impl VaultIndex {
                     title: title_of(&rel),
                     rel_path: rel,
                     frontmatter: Vec::new(),
+                    props: BTreeMap::new(),
                     aliases: Vec::new(),
                     tags: Vec::new(),
                     outlinks: Vec::new(),
@@ -181,7 +194,9 @@ impl VaultIndex {
     pub fn build(root: &Path) -> VaultIndex {
         let mut index = VaultIndex::empty(root);
         let mut rels = Vec::new();
-        walk_vault(root, root, &mut index.dirs, &mut rels);
+        let mut others = Vec::new();
+        walk_vault(root, root, &mut index.dirs, &mut rels, &mut others);
+        index.set_other_files(&others);
         for rel in rels {
             if let Some(entry) = read_entry(root, &rel) {
                 index.entries.insert(rel, entry);
@@ -199,6 +214,89 @@ impl VaultIndex {
 
     pub fn contains(&self, rel: &str) -> bool {
         self.entries.contains_key(rel)
+    }
+
+    /// Any indexed file (note, .base, attachment) — tab retention.
+    pub fn contains_file(&self, rel: &str) -> bool {
+        self.entries.contains_key(rel)
+            || self.bases.contains(rel)
+            || self.attachments.iter().any(|a| a.rel_path == rel)
+    }
+
+    fn set_other_files(&mut self, others: &[String]) {
+        self.attachments.clear();
+        self.bases.clear();
+        for rel in others {
+            self.upsert_other_file(rel);
+        }
+    }
+
+    /// Register/refresh one non-Markdown file (.base or attachment).
+    pub fn upsert_other_file(&mut self, rel: &str) {
+        if rel.ends_with(".base") {
+            self.bases.insert(rel.to_string());
+            self.note_parent_dirs(rel);
+            return;
+        }
+        if !AssetKind::is_attachment(rel) {
+            return;
+        }
+        let meta = std::fs::metadata(self.root.join(rel)).ok();
+        let att = Attachment {
+            rel_path: rel.to_string(),
+            name: rel.rsplit('/').next().unwrap_or(rel).to_string(),
+            kind: AssetKind::from_path(rel),
+            size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+            mtime: meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64),
+        };
+        match self.attachments.iter_mut().find(|a| a.rel_path == rel) {
+            Some(slot) => *slot = att,
+            None => {
+                self.attachments.push(att);
+                self.attachments.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+            }
+        }
+        self.note_parent_dirs(rel);
+    }
+
+    pub fn remove_other_file(&mut self, rel: &str) -> bool {
+        let before = self.attachments.len();
+        self.attachments.retain(|a| a.rel_path != rel);
+        self.attachments.len() != before || self.bases.remove(rel)
+    }
+
+    /// Resolve an attachment/.base embed target: exact path, then
+    /// relative to the linking note's folder, then shortest basename.
+    pub fn resolve_asset(&self, target: &str, from_rel: Option<&str>) -> Option<String> {
+        let target = target.trim().trim_start_matches('/');
+        if target.is_empty() {
+            return None;
+        }
+        if self.contains_file(target) {
+            return Some(target.to_string());
+        }
+        if let Some(from) = from_rel {
+            if let Some((dir, _)) = from.rsplit_once('/') {
+                let cand = format!("{dir}/{target}");
+                if self.contains_file(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+        let base = target.rsplit('/').next().unwrap_or(target);
+        let mut cands: Vec<&str> = self
+            .attachments
+            .iter()
+            .map(|a| a.rel_path.as_str())
+            .chain(self.bases.iter().map(|b| b.as_str()))
+            .filter(|rel| rel.rsplit('/').next() == Some(base))
+            .collect();
+        cands.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
+        cands.first().map(|s| s.to_string())
     }
 
     pub fn note(&self, rel: &str) -> Option<&NoteEntry> {
@@ -281,7 +379,11 @@ impl VaultIndex {
                 // walk just that subtree.
                 let mut sub_dirs = BTreeSet::new();
                 let mut sub_notes = Vec::new();
-                walk_vault(&self.root, &abs, &mut sub_dirs, &mut sub_notes);
+                let mut sub_others = Vec::new();
+                walk_vault(&self.root, &abs, &mut sub_dirs, &mut sub_notes, &mut sub_others);
+                for o in sub_others {
+                    self.upsert_other_file(&o);
+                }
                 for d in sub_dirs {
                     if self.dirs.insert(d) {
                         report.dirs_changed = true;
@@ -295,6 +397,19 @@ impl VaultIndex {
                 continue;
             }
             if !rel.ends_with(".md") {
+                if abs.is_file() {
+                    // .base / attachment created or modified.
+                    let known = self.contains_file(&rel);
+                    self.upsert_other_file(&rel);
+                    if !known {
+                        report.dirs_changed = true;
+                    }
+                    continue;
+                }
+                if !abs.exists() && self.remove_other_file(&rel) {
+                    report.dirs_changed = true;
+                    continue;
+                }
                 // A vanished folder shows up as a missing non-md path.
                 if !abs.exists() && self.dirs.remove(&rel) {
                     report.dirs_changed = true;
@@ -312,6 +427,8 @@ impl VaultIndex {
                         }
                     }
                     self.dirs.retain(|d| !d.starts_with(&prefix));
+                    self.attachments.retain(|a| !a.rel_path.starts_with(&prefix));
+                    self.bases.retain(|b| !b.starts_with(&prefix));
                 }
                 continue;
             }
@@ -620,7 +737,9 @@ impl VaultIndex {
     }
 
     fn rebuild_tree(&mut self) {
-        self.tree = build_tree(&self.dirs, &self.entries);
+        let mut files: Vec<String> = self.bases.iter().cloned().collect();
+        files.extend(self.attachments.iter().map(|a| a.rel_path.clone()));
+        self.tree = build_tree(&self.dirs, &self.entries, &files);
     }
 }
 
@@ -631,12 +750,13 @@ fn vault_name(root: &Path) -> String {
 }
 
 pub fn title_of(rel: &str) -> String {
-    rel.rsplit('/')
-        .next()
-        .unwrap_or(rel)
-        .strip_suffix(".md")
-        .unwrap_or(rel)
-        .to_string()
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    for ext in [".md", ".base", ".canvas"] {
+        if let Some(stripped) = name.strip_suffix(ext) {
+            return stripped.to_string();
+        }
+    }
+    name.to_string()
 }
 
 /// Hidden paths (`.obnote/`, `.obsidian/`, `.git/`, dotfiles) never enter
@@ -645,7 +765,7 @@ pub fn is_ignored_rel(rel: &str) -> bool {
     rel.split('/').any(|p| p.starts_with('.'))
 }
 
-fn walk_vault(root: &Path, dir: &Path, dirs: &mut BTreeSet<String>, notes: &mut Vec<String>) {
+fn walk_vault(root: &Path, dir: &Path, dirs: &mut BTreeSet<String>, notes: &mut Vec<String>, others: &mut Vec<String>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
     entries.sort_by_key(|e| e.file_name());
@@ -663,9 +783,11 @@ fn walk_vault(root: &Path, dir: &Path, dirs: &mut BTreeSet<String>, notes: &mut 
         }
         if ft.is_dir() {
             dirs.insert(rel);
-            walk_vault(root, &path, dirs, notes);
+            walk_vault(root, &path, dirs, notes, others);
         } else if name.ends_with(".md") {
             notes.push(rel);
+        } else {
+            others.push(rel);
         }
     }
 }
@@ -683,6 +805,7 @@ fn read_entry(root: &Path, rel: &str) -> Option<NoteEntry> {
             rel_path: rel.to_string(),
             title: title_of(rel),
             frontmatter: Vec::new(),
+            props: BTreeMap::new(),
             aliases: Vec::new(),
             tags: Vec::new(),
             outlinks: Vec::new(),
@@ -726,6 +849,7 @@ pub fn parse_entry(
     NoteEntry {
         rel_path: rel.to_string(),
         title: title_of(rel),
+        props: property_map(&content),
         frontmatter,
         aliases,
         tags,
@@ -1033,11 +1157,12 @@ fn make_snippet(content: &str, lower: &str, query_lower: &str) -> String {
     snippet
 }
 
-fn build_tree(dirs: &BTreeSet<String>, entries: &BTreeMap<String, NoteEntry>) -> Vec<TreeNode> {
+fn build_tree(dirs: &BTreeSet<String>, entries: &BTreeMap<String, NoteEntry>, files: &[String]) -> Vec<TreeNode> {
     fn level(
         prefix: &str,
         dirs: &BTreeSet<String>,
         entries: &BTreeMap<String, NoteEntry>,
+        files: &[String],
     ) -> Vec<TreeNode> {
         let mut nodes = Vec::new();
         // Folders first (Obsidian default), then notes, each name-sorted.
@@ -1051,7 +1176,7 @@ fn build_tree(dirs: &BTreeSet<String>, entries: &BTreeMap<String, NoteEntry>) ->
                 name: dir.rsplit('/').next().unwrap_or(dir).to_string(),
                 rel_path: dir.clone(),
                 is_dir: true,
-                children: level(dir, dirs, entries),
+                children: level(dir, dirs, entries, files),
             });
         }
         let mut child_notes: Vec<&NoteEntry> = entries
@@ -1067,9 +1192,22 @@ fn build_tree(dirs: &BTreeSet<String>, entries: &BTreeMap<String, NoteEntry>) ->
                 children: Vec::new(),
             });
         }
+        let mut child_files: Vec<&String> = files
+            .iter()
+            .filter(|f| parent_of(f) == prefix)
+            .collect();
+        child_files.sort();
+        for file in child_files {
+            nodes.push(TreeNode {
+                name: file.rsplit('/').next().unwrap_or(file).to_string(),
+                rel_path: file.clone(),
+                is_dir: false,
+                children: Vec::new(),
+            });
+        }
         nodes
     }
-    level("", dirs, entries)
+    level("", dirs, entries, files)
 }
 
 fn parent_of(rel: &str) -> &str {
@@ -1105,7 +1243,7 @@ pub(crate) mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("sample-vault");
         let index = VaultIndex::build(&root);
         assert!(index.ready);
-        assert_eq!(index.len(), 8);
+        assert_eq!(index.len(), 10);
         let welcome = index.note("欢迎使用 obnote.md").unwrap();
         assert!(welcome.tags.contains(&"入门".to_string()));
         assert!(welcome.aliases.contains(&"首页".to_string()));

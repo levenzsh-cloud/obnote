@@ -59,6 +59,9 @@ pub struct Settings {
     pub new_note_folder: String,
     pub attachment_folder: String,
     pub link_format: LinkFormat,
+    /// Show non-Markdown attachments in the file tree (P2).
+    #[serde(default = "default_true")]
+    pub show_attachments: bool,
     // Plugins
     pub inspiration_enabled: bool,
     pub core_graph_enabled: bool,
@@ -67,6 +70,10 @@ pub struct Settings {
     /// vault trust + permission approval (outside the vault) gate loads.
     #[serde(default)]
     pub enabled_plugins: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -85,6 +92,7 @@ impl Default for Settings {
             new_note_folder: String::new(),
             attachment_folder: "附件".to_string(),
             link_format: LinkFormat::Wikilink,
+            show_attachments: true,
             inspiration_enabled: true,
             core_graph_enabled: true,
             core_daily_enabled: true,

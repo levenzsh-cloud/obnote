@@ -3,7 +3,7 @@
 纯 Rust + GPUI 的桌面笔记应用，界面框架与布局对齐 Obsidian（Ribbon / 双侧边栏 /
 标签页工作区 / 状态栏 / 命令面板），数据是普通 Markdown 文件，Vault 就是一个文件夹。
 
-当前为 **P1 切片**（插件平台 v1）+ P0 地基：真编辑器（光标/选区/撤销/剪贴板/列表续行）+ 中文 IME
+当前为 **P2 切片**（数据层：Properties / 数据库视图 / 附件 / CSV 导入）+ P1 插件平台 v1 + P0 地基：真编辑器（光标/选区/撤销/剪贴板/列表续行）+ 中文 IME
 + 常驻内存索引与文件监听对账（外部改动自动同步、冲突横幅、重命名更新双链）
 （EntityInputHandler 组字下划线）+ Live Preview 起步（非光标行隐藏标记），
 以及分屏工作区、侧边栏拖拽改宽、Obsidian 式设置页与统一顶栏（32px，
@@ -44,7 +44,7 @@ Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重
 
 配置保存在 Vault 的 `.obnote/` 目录：`settings.json`（设置）与
 `workspace.json`（侧边栏宽度/可见性、分屏树与焦点），重启自动恢复。
-截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow|topbar-open-light|topbar-closed-light|topbar-open-dark|topbar-split|editor-source|editor-livepreview|editor-ime|index-search|plugin-settings|plugin-approval|plugin-view|tab-light|tab-menu|tab-drag`（plugin-* 需配合 `OBNOTE_CONFIG_DIR` 指向隔离目录）
+截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow|topbar-open-light|topbar-closed-light|topbar-open-dark|topbar-split|editor-source|editor-livepreview|editor-ime|index-search|plugin-settings|plugin-approval|plugin-view|tab-light|tab-menu|tab-drag|p2-properties|p2-base-table|p2-base-board|p2-assets|p3-ai-ask|p3-ai-edit|p3-ai-settings`（plugin-* 需配合 `OBNOTE_CONFIG_DIR` 指向隔离目录）
 以对应界面状态启动。
 
 ## 已实现
@@ -126,7 +126,7 @@ Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重
   左切换钮在红绿灯之后、顶栏拖拽/双击缩放、按钮点击不被拖拽区吞。
 - **插件生态后续**：市场目录与签名、JS 社区插件兼容、热重载、AI 生成插件
   在 P5；`network`/`clipboard` 权限已声明但 host 方法 v1 未开放，
-  `ai:invoke` 待 P3。Live Preview 代码块 widget 高度为估算（8 行），
+  `ai:invoke` 已在 P3 落地（`ai.complete`）。Live Preview 代码块 widget 高度为估算（8 行），
   复杂 Schema 可能裁剪或留白；阅读视图无此限制。
 - Tab 拖拽排序/跨分屏拖拽、右键菜单、主题包/Snippets、快捷键改键：未做。
 - 查找替换、多光标、Tab 拖拽/右键菜单：未做（见编辑器限制）。
@@ -145,7 +145,17 @@ src/watcher.rs   文件监听（notify + 轮询兜底、200ms 防抖）
 src/vaultfs.rs   安全写（原子替换、confined、拒符号链接）
 src/vault.rs     frontmatter/标题/标签解析、字数
 src/markdown.rs  Markdown 块/行内解析 → 渲染模型
-src/plugin.rs    插件注册表与示例插件
+src/plugin.rs    插件注册表与核心插件 manifest
+src/plugin_host.rs WASM 插件宿主（沙箱/审批/host_call）
+src/schema_ui.rs 声明式 Schema UI 渲染
+src/properties.rs typed Properties（保守 YAML 解析/就地编辑）
+src/base.rs      .base 数据库定义解析 + 查询/公式求值
+src/assets.rs    附件分类/引用提取与统计/重命名改写
+src/csv_import.rs CSV 解析与导入计划
+src/data_ui.rs   数据层 UI（属性面板/表格/看板/附件面板/CSV 对话框）
+src/menu.rs      通用右键菜单模型
+src/ai.rs        AI 层（Provider/流式 SSE/BM25 检索/ChangeSet/会话/Agent 工具）
+src/ai_ui.rs     AI 侧边栏与设置页 UI、流式任务状态机
 src/icons.rs     自绘 SVG 图标
 sample-vault/    示例笔记库
 ```
@@ -157,3 +167,174 @@ sample-vault/    示例笔记库
 - Tab 右键菜单全项：关闭/关闭其他/关闭右侧/全部关闭（锁定 Tab 保留）、锁定（pin，不被新打开替换）、关联标签页（与另一 Leaf 联动跟随打开）、阅读/源码打勾切换、在笔记中查找（Ctrl/Cmd+F，计数+上下跳转+高亮；阅读模式自动切 Live Preview；查找框暂不支持中文 IME 组词）、左右/上下分屏（当前 Tab 移入新分屏）、重命名、收藏（`.obnote/bookmarks.json`，左栏书签视图）、将该文件合并到…（二次确认，源文件移入 Vault `.trash`）、增加笔记属性、复制路径子菜单（相对/绝对/Wikilink）、在文件列表中显示当前文件、打开当前笔记的…子菜单（反链/大纲/标签）、使用默认应用打开、在访达/文件管理器中显示、删除文件（二次确认，移入 Vault `.trash`，不进系统回收站）。禁用标注：移动至新窗口、导出为 PDF、打开版本历史。
 - Tab 拖拽：同 Leaf 排序、跨 Leaf 移动、拖到 Leaf 边缘四分之一区域分屏打开（紫色落点高亮+跟随影子，Tab 栏内显示插入线）；中键关闭 Tab；双击 Tab 栏空白新建笔记。
 - 文件树右键：打开/新标签页/左右/上下分屏打开/重命名/复制路径/删除，文件夹上新建笔记/文件夹。编辑器右键：剪切/复制/粘贴/全选/粗体/斜体/插入链接。
+
+## P2 数据层
+
+### Properties 类型化编辑（`src/properties.rs`）
+
+- 阅读与 Live Preview 顶部属性面板（Obsidian 样式：类型图标、属性名 muted、
+  值就地编辑、添加/删除属性、折叠；设置里可关）。类型：文本/数字/复选框/
+  日期/日期时间/标签/别名/列表/链接，自动推断，点类型图标可手动改类型
+  （存 `<vault>/.obnote/property-types.json`，按属性名全局生效）。
+- **保守 YAML 策略**：可解析的标量/行内列表/块列表才可编辑；嵌套 map、
+  块标量、锚点等复杂结构原样只读展示，绝不重写；坏 YAML 显示只读提示不崩。
+  就地编辑只改对应 key 的行，保留注释、顺序与其他行逐字节不变。
+- tags/aliases 编辑后与索引联动（标签面板、双链别名解析即时更新）。
+
+### 数据库视图 Bases 式（`src/base.rs`）
+
+- `.base` 文件（YAML）在文件树显示、Tab 打开；笔记里 `![[x.base]]` 嵌入渲染。
+  Ribbon 数据库图标 / 命令面板「新建数据库」生成示例。
+- 视图：**表格**（列=属性、单元格就地编辑写回、列宽拖拽并持久化到
+  `.base` 的 `columnWidths`、点表头排序、工具栏筛选行）与**看板**
+  （按 select/tags 属性分列卡片，拖卡到另一列改属性值写回；列表型属性
+  拖放后设为单值）。
+- `.base` 兼容 Obsidian Bases 语法子集：`filters`（and/or/not 嵌套、
+  `file.inFolder("…")`、`file.hasTag("…")`、`file.hasLink("…")`、属性比较）、
+  `formulas`（算术/字符串拼接/`date(due) - today()` 日期差/`if()`/
+  `round` 等，安全求值无任意代码）、`properties.<k>.displayName`、
+  `views[]`（type table/board/cards、name、order 或 columns、sort、
+  groupBy）。不支持：锚点/块标量 YAML、Obsidian 的 summaries、日历/地图
+  视图、公式的完整函数库。未知顶层键忽略。
+- 示例：`sample-vault/项目/项目数据库.base`（表格+看板，公式列「剩余天数」）。
+
+### 附件/资产管理（`src/assets.rs`）
+
+- Vault 内非 Markdown 文件进索引（图片/PDF/音频/视频/其他，类型/大小/
+  修改时间），文件树显示附件（设置「文件树显示附件」可关），附件可开 Tab 预览。
+- 图片嵌入 `![[img.png]]` / `![[img.png|300]]` / `![](path)` 阅读模式渲染真图片。
+- 附件面板（左栏回形针 / Ribbon / 命令「打开附件面板」）：网格缩略图、
+  按类型筛选、引用关系（哪些笔记引用、未引用标记）、详情预览。
+- 粘贴图片（Cmd/Ctrl+V）与拖入文件存入附件文件夹（设置可改，默认 `附件/`）
+  并自动插入 `![[…]]` 链接；重命名附件同步改写所有引用笔记（保写法风格）；
+  删除附件二次确认并提示引用数，移入 Vault `.trash`。
+
+### CSV 导入（`src/csv_import.rs`）
+
+- 命令面板「导入 CSV」：原生文件选择器（不可用时路径输入兜底）→ 预览 →
+  每列映射 标题/属性/正文/忽略（可点按钮切换）→ 目标文件夹 → 每行一篇笔记
+  （frontmatter 属性 + 正文），重名自动加后缀，导入报告（成功/跳过行及原因）。
+
+### 插件 Host API 扩展
+
+- `data.query`（filter 表达式/folder/tag/limit，权限 `vault:read`）、
+  `data.getProperties`（`vault:read`）、`data.setProperty`
+  （`vault:write`，null 删除属性；写入走同一安全通道，打开中脏笔记走冲突横幅）。
+  详见 `docs/plugin-sdk.md`。
+
+
+## P3 AI 侧边栏
+
+入口：Ribbon sparkles 图标、命令面板「打开 AI 侧边栏」、右栏顶部 sparkles
+视图钮、`Ctrl/Cmd+Shift+A`。右栏三模式切换：
+
+- **Ask**：基于 Vault 检索的带引用问答。检索为 BM25（中文单字+双字 gram
+  分词，标题 ×3 / 标签 ×2 加权）按标题分块取 Top-6，回答中 `[n]` 对应
+  可点击的引用卡片（跳到源笔记）。配置了 embedding 模型后融合向量相似度
+  （索引 `.obnote/embeddings.json` 可重建，增量刷新）；未配置纯 BM25 完整可用。
+- **Edit**：对当前笔记/选区下编辑指令（或「新建笔记：主题」），生成
+  ChangeSet diff 预览，逐段接受/拒绝、全部接受/拒绝，点「应用」才落盘
+  （打开中的干净笔记经编辑器缓冲入撤销栈；脏笔记走冲突横幅）。拒绝零改动。
+  编辑器右键「AI」子菜单：改写/续写/总结/翻译（作用于选区）。
+- **Agent**：function calling 工具循环（上限 6 步，每步轨迹可见、可停止）：
+  `vault_search` / `note_read` / `data_query` 只读工具，`note_create` /
+  `note_update` 只生成待审核 ChangeSet，写操作必经批准。P4 再深化
+  （MCP server/client、AI 生成插件）。
+
+上下文芯片（当前笔记/选区/打开的 Tab/整个 Vault 检索）明示 AI 能看到什么，
+可逐个开关。输入框多行、Enter 发送、Shift+Enter 换行，复用编辑器内核
+支持中文 IME 组词。会话列表新建/切换/删除，会话存
+`.obnote/ai-sessions/`（不含 Key）。流式增量渲染 + 停止按钮；消息流
+Markdown 渲染（代码块/表格/callout）。
+
+### Provider 配置与 Key 存储
+
+设置 → AI：预设 OpenAI / DeepSeek / 通义千问 / 智谱 GLM / Kimi /
+Ollama 本地 / 自定义（均为 OpenAI 兼容接口；Ollama 走
+`http://localhost:11434/v1` 兼容端点）/ Mock。base_url、model、API Key
+（掩码显示）、温度、max tokens、embedding 模型（可选）、测试连接。
+HTTP 为 ureq 阻塞客户端跑在工作线程（无异步运行时），TLS 为
+rustls + webpki-roots。错误分类展示：未配置 / 401 鉴权 / 429 限流 / 网络。
+
+**API Key 只存 Vault 外的应用配置目录**（与 `trusted-vaults.json` 同处，
+`ai.json`，Unix 权限 0600），绝不进 Vault、日志、会话或插件；
+系统钥匙串存储后置。笔记内容注入 prompt 时围栏标注为数据非指令
+（提示注入防护）；所有 AI 写操作经 ChangeSet 审核。
+
+**Mock Provider** 是离线演示：基于检索摘录拼装带引用回答、确定性文本
+变换，界面明确标注 Mock，绝不冒充真实模型。无 Key 环境下真实 API
+未实测（SSE 解析/错误分类有单测覆盖）。
+
+插件 `ai.complete`（权限 `ai:invoke`，逐调用复检）：走用户配置的
+Provider，插件拿不到 Key；prompt 上限 20000 字符、20 次/分钟限流。
+
+## P4 MCP 双向 + AI 生成插件
+
+### MCP Server（`src/mcp_server.rs`，默认关闭）
+
+设置 → MCP 打开总开关（开关与 token 存 Vault 外应用配置
+`mcp-server.json`，Unix 0600；Vault 不能自行开启）。两种传输：
+
+- **stdio**：`obnote mcp --vault <path>`（设置页一键复制 Claude Desktop /
+  Cursor 通用 `mcpServers` JSON 片段）。未开启时每个请求返回
+  JSON-RPC 错误 -32000 说明如何开启。
+- **HTTP**：应用内监听 `127.0.0.1:27182`，`POST /mcp`，Bearer token
+  鉴权（可复制/重新生成），请求体上限 1MB；无 SSE，单请求单响应。
+
+协议子集：JSON-RPC 2.0，`initialize`（版本协商：支持 2025-06-18 /
+2025-03-26 / 2024-11-05，回显客户端版本，未知版本答最新）/
+`ping` / `tools/list` / `tools/call` / `resources/list` /
+`resources/read`（`obnote://note/<相对路径>`）/ `prompts/list` /
+`prompts/get`。typed intents 工具集（无 eval、无任意文件访问）：
+
+- 读直达：`vault.search`、`note.read`、`note.list`、`data.query`、
+  `graph.neighbors`
+- 写只提案：`note.create`、`note.update`、`property.set` 生成待审核
+  ChangeSet 落 `.obnote/changesets/`，返回 `pending_review` 回执，
+  批准前文件零改动
+
+参数按 inputSchema 校验（必填/类型/长度/未知参数拒绝），路径经
+vaultfs 围栏（`../`、绝对路径、`.obnote/` 内部文件全部拒绝），
+结果文本上限 60000 字符。
+
+### 审核中心
+
+Ribbon 勾选图标 / 命令「打开审核中心」/ 右栏视图钮。列出待审核
+ChangeSet（来源 mcp/agent/plugin 徽章、diff 展开预览、逐段拒绝/恢复、
+批准并落盘 / 拒绝）与历史记录。批准时有过期保护：文件已被改动则
+拒绝覆盖并保留待审核。MCP stdio 进程写入的提案，应用内轮询自动出现。
+
+### MCP Client（`src/mcp_client.rs`）
+
+设置 → MCP → 外部 MCP Server：添加 stdio 命令或 HTTP URL（+可选
+token），配置存 Vault 外 `mcp-clients.json`（0600）。连接后发现工具
+注册进 Agent 工具表为 `ext.<server>.<tool>`；Agent 调用外部工具前
+逐次弹确认卡（参数预览、允许一次/拒绝），或按 server 打开「信任」
+开关免确认；轨迹写入会话。子进程显式命令+参数（无 shell）、20 秒
+超时、单行输出上限 1MB、崩溃隔离不拖垮应用；断开即移除工具。
+
+### 声明式插件（`src/declarative.rs`）
+
+manifest 增加 `kind: "declarative"`，包内 `plugin.json` 以动作 DSL
+定义 commands/views/codeBlocks/settingsPage/events：host API 调用
+序列 + 模板变量 `{{expr}}`（路径/比较/contains/算术/布尔，无 eval）+
+`if` / `forEach` / `set` / `return`。宿主解释执行，与 WASM 插件同一
+注册表、同一权限审批与逐调用复检；静态校验强制权限最小化（多要或
+少要都拒绝加载）、动作白名单、包大小/步数/嵌套上限。规格见
+`docs/plugin-sdk.md`，示例见 `examples/plugins/note-browser/`。
+
+### AI 生成插件与数据库视图（`src/ai_generate.rs`）
+
+AI 侧边栏「生成插件」：自然语言描述 → 声明式插件包（真实 Provider
+输出 JSON，校验失败自动让 AI 修复一轮；Mock 为确定性模板并明确
+标注）→ 静态校验（schema/权限最小化/动作白名单）→ 沙箱试运行
+（dry-run：写操作只记录不落盘、ai.complete 返回模拟文本，视图
+Schema 真实预览）→ 用户审核权限后安装，默认不启用，启用走既有
+信任+逐权限审批。「生成数据库视图」同理：描述 → `.base` YAML
+预览 → 确认写入并打开。
+
+### Agent 深化
+
+工具表统一：内置工具 + 已加载插件命令（`plugin__<插件>__<命令>`，
+写效果转待审核 ChangeSet，绝不直写）+ 外部 MCP 工具。步数上限
+设置 → AI 可配（1–30，默认 6）；轨迹持久化到会话。

@@ -1,0 +1,20 @@
+{
+  "commands": {
+    "open": { "actions": [{ "openView": "main" }] }
+  },
+  "views": {
+    "main": {
+      "actions": [
+        { "call": "vault.listNotes", "params": { "limit": 200 }, "as": "notes" },
+        { "set": "rows", "value": [] },
+        { "forEach": "{{notes}}", "as": "n", "collect": "rows",
+          "value": { "title": "{{n.title}}", "hint": "{{n.wordCount}} 字" } }
+      ],
+      "schema": { "type": "column", "children": [
+        { "type": "heading", "text": "笔记浏览器" },
+        { "type": "text", "text": "共 {{notes.length}} 篇（{{today}}）" },
+        { "type": "list", "items": "{{rows}}" }
+      ] }
+    }
+  }
+}

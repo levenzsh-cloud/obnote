@@ -1,24 +1,32 @@
 # ObNote 插件 SDK v1
 
-第三方插件是 **WASM 沙箱模块**：无 WASI、无文件/网络直通，唯一能力面是宿主
-`env.host_call`，每次调用按用户批准的权限复检。UI 走声明式 Schema，宿主用
-原生组件渲染并跟随主题。示例：`examples/plugins/word-stats/`（Rust，零依赖，
-展示原始 ABI；正式开发建议用 serde_json）。示例的预编译模块以 base64 文本
-`main.wasm.b64` 随仓（仓库不放二进制），`build.sh` 构建后可再生该文件，
-应用内「安装示例插件」时解码写出真 `main.wasm`。
+第三方插件有两种形态，同一注册表、同一权限审批与逐调用复检：
+
+- **WASM 沙箱模块**（`kind` 缺省或 `"wasm"`）：无 WASI、无文件/网络直通，
+  唯一能力面是宿主 `env.host_call`。示例：`examples/plugins/word-stats/`
+  （Rust，零依赖，展示原始 ABI；正式开发建议用 serde_json）。示例的预编译
+  模块以 base64 文本 `main.wasm.b64` 随仓（仓库不放二进制），`build.sh`
+  构建后可再生该文件，应用内「安装示例插件」时解码写出真 `main.wasm`。
+- **声明式插件**（`kind: "declarative"`，P4）：无任意代码，`plugin.json`
+  动作 DSL 由宿主解释执行，见文末「声明式插件」节。AI 生成插件产出的
+  就是这种形态。示例：`examples/plugins/note-browser/`。
+
+UI 均走声明式 Schema，宿主用原生组件渲染并跟随主题。
 
 ## 插件包
 
 ```
 <vault>/.obnote/plugins/<id>/
 ├── manifest.json   # 必需
-├── main.wasm       # 必需，wasm32 核心模块（非 component）
+├── main.wasm       # WASM 插件必需，wasm32 核心模块（非 component）
+├── plugin.json     # 声明式插件必需（kind: "declarative"）
 ├── README.md       # 可选
 └── data.json       # 宿主维护：storage.get/set 的插件私有 KV
 ```
 
-启动时扫描发现；坏 manifest、缺 `main.wasm`、id 与文件夹不一致、未知权限、
-`minAppVersion` 过高都会在「设置 → 第三方插件」灰显并给出原因，不会崩溃。
+启动时扫描发现；坏 manifest、缺 `main.wasm`/`plugin.json`、id 与文件夹
+不一致、未知权限、`minAppVersion` 过高、声明式包静态校验不过（见下）
+都会在「设置 → 第三方插件」灰显并给出原因，不会崩溃。
 
 **受限模式**：每 Vault 默认不运行第三方插件代码。信任开关存在 Vault 之外
 （`~/.config/obnote/trusted-vaults.json`，macOS 为
@@ -61,13 +69,13 @@ Vault 不能自行开启。安装不自动启用；启用时逐项审批权限�
 
 | 权限 | 含义 | 对应 host 方法 |
 |---|---|---|
-| `vault:read` | 列出并读取笔记 | `vault.listNotes`、`vault.readNote` |
-| `vault:write` | 新建/修改笔记（安全写通道） | `vault.createNote`、`vault.updateNote` |
+| `vault:read` | 列出并读取笔记 | `vault.listNotes`、`vault.readNote`、`data.query`、`data.getProperties` |
+| `vault:write` | 新建/修改笔记（安全写通道） | `vault.createNote`、`vault.updateNote`、`data.setProperty` |
 | `editor:read` | 当前笔记与选区 | `editor.getActiveNote`、`editor.getSelection` |
 | `editor:write` | 向当前笔记插入文本 | `editor.insertText` |
 | `network` | 网络（宿主代理，v1 未开放） | `network.fetch` |
 | `clipboard` | 剪贴板（v1 未开放） | `clipboard.read/write` |
-| `ai:invoke` | 调用大模型（P3 起） | `ai.invoke` |
+| `ai:invoke` | 通过宿主调用用户配置的大模型（拿不到 Key） | `ai.complete` |
 
 未知权限字符串会使 manifest 解析失败并拒绝加载。无权限方法：`ui.notice`、
 `ui.setStatusBar`、`storage.get`、`storage.set`、`log`。
@@ -99,7 +107,7 @@ JSON 进出约定：宿主把入参 JSON 写入 `obnote_alloc` 的内存后调�
 `{"method": "vault.listNotes", "params": {...}}`，响应信封
 `{"ok": true, "result": ...}` 或
 `{"ok": false, "error": {"code": "...", "message": "..."}}`
-（code：`permission_denied` / `invalid_path` / `not_found` /
+（code：`permission_denied` / `invalid_path` / `invalid_property` / `not_found` /
 `not_implemented` / `unknown_method` / `bad_request` / `io`）。
 
 资源限额：每次入口调用有 fuel 上限（超时 trap 并停用插件、设置页显示
@@ -121,6 +129,10 @@ JSON 进出约定：宿主把入参 JSON 写入 `obnote_alloc` 的内存后调�
 | `storage.get` | `{"key": "..."}` | `{"value": ...}`（无则 null） |
 | `storage.set` | `{"key": "...", "value": ...}` | 存入插件目录 `data.json` |
 | `log` | `{"message": "..."}` | 写宿主日志 |
+| `data.query` | `{"filter"?: "status == \"进行中\"", "folder"?: "项目", "tag"?: "x", "limit"?: 100}` | `{"notes": [{"path","title","tags","properties"}]}`（P2；filter 为 .base 表达式语言） |
+| `data.getProperties` | `{"path": "文件夹/笔记.md"}` | `{"path", "properties": {...}}`（P2） |
+| `data.setProperty` | `{"path", "key", "value"}` | `{"path","key","queued": true}`（P2；value 类型决定属性类型，`null` 删除属性；只改该 key 的 frontmatter 行，复杂 YAML 拒绝） |
+| `ai.complete` | `{"prompt", "system"?, "maxTokens"?}` | `{"text", "model", "provider"}`（P3；权限 `ai:invoke` 逐调用复检；走用户配置的 Provider，Key 不出宿主；prompt ≤20000 字符、20 次/分钟限流，超限 `rate_limited`/`too_large`，未配置 `not_configured`） |
 
 路径规则：必须是 Vault 相对 `.md` 路径，`..` 逃逸、绝对路径、配置目录
 （`.obnote/`、`.obsidian/`）一律拒绝。写操作经宿主原子写 + 索引增量更新。
@@ -161,7 +173,59 @@ cargo run
 # 打开「项目/插件系统设计」看 wordstats 代码块渲染。
 ```
 
+## 声明式插件（kind: "declarative"，P4）
+
+manifest 与 WASM 插件相同，仅多 `"kind": "declarative"`，包内以
+`plugin.json` 代替 `main.wasm`。`contributes` 声明的每个
+command/view/codeBlockProcessor/settingsPage 必须在 `plugin.json`
+有对应定义，否则拒绝加载。
+
+```json
+{
+  "commands":   { "<commandId>": { "actions": [ ... ] } },
+  "views":      { "<viewId>":    { "actions": [ ... ], "schema": { ... } } },
+  "codeBlocks": { "<language>":  { "actions": [ ... ], "schema": { ... } } },
+  "settingsPage": { "actions": [ ... ], "schema": { ... } },
+  "events":     { "<eventId>":   { "actions": [ ... ], "schema": { ... } } }
+}
+```
+
+入口执行顺序：先跑 `actions`，再以变量表渲染 `schema` 模板（视图/
+设置页/代码块）。事件：Schema 控件事件带 `payload` 变量进入
+`events[<eventId>]`；未定义该事件时重跑当前视图（表单提交语义）。
+
+### 动作 DSL
+
+| 动作 | 形状 | 说明 |
+|---|---|---|
+| host 调用 | `{"call": "vault.listNotes", "params": {...}, "as": "notes"}` | 白名单方法见下；`"optional": true` 时失败置 null 不中断 |
+| 赋值 | `{"set": "x", "value": <模板>}` | |
+| 通知 | `{"notice": "文本 {{x}}"}` | |
+| 打开视图 | `{"openView": "<viewId>"}` | |
+| 条件 | `{"if": "{{n > 0}}", "then": [...], "else": [...]}` | |
+| 循环 | `{"forEach": "{{notes}}", "as": "n", "do": [...], "collect": "rows", "value": {...}}` | `index` 变量可用；collect 收集每轮 value |
+| 返回 | `{"return": <模板>}` | 命令返回值 |
+
+模板 `{{expr}}`：变量路径（`a.b.0`、`a.length`）、字面量、`!`、
+比较 `== != > < >= <=`、`contains`、算术 `+ - * /`（`+` 可拼字符串）、
+布尔 `&& ||`、括号。整串模板保留 JSON 类型，嵌入字符串时转文本。
+内置变量 `today`（UTC 日期 `YYYY-MM-DD`）。无 eval、无函数调用。
+
+host 方法白名单（与权限映射同 WASM 插件）：`vault.listNotes/readNote/
+createNote/updateNote`、`data.query/getProperties/setProperty`、
+`editor.getActiveNote/getSelection/insertText`、`ui.notice/setStatusBar`、
+`storage.get/set`、`ai.complete`、`log`。`network`/`clipboard` 未开放。
+
+**权限最小化（静态校验）**：manifest `permissions` 必须恰好等于动作
+实际用到的权限集合，多要或少要都拒绝加载并说明。运行时每次 host
+调用仍按批准权限复检。上限：包 ≤512KB、动作步数 ≤500、嵌套深度 ≤8、
+Schema 深度 ≤16、forEach ≤500 项。
+
+**沙箱试运行（dry-run）**：AI 生成插件安装前在 dry-run 模式执行全部
+入口——写操作只记录为待应用效果不落盘，`storage.set` 不持久化，
+`ai.complete` 返回模拟文本；视图 Schema 真实预览。试运行通过也仍需
+用户审核权限、安装后默认不启用。
+
 ## 后续（P5）
 
-插件市场目录与 Ed25519 签名、JS 社区插件兼容层、热重载、AI 生成插件
-（聊天生成 → 静态检查 → 沙箱试运行 → 能力审批 → 热安装）。
+插件市场目录与 Ed25519 签名、JS 社区插件兼容层、热重载。

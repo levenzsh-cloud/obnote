@@ -51,6 +51,11 @@ pub enum Block {
         rows: Vec<Vec<String>>,
     },
     Rule,
+    /// Standalone embed line: `![[target]]` or `![[target|300]]`
+    /// (image / .base / note embed; width from the `|N` suffix).
+    Embed { target: String, width: Option<f32> },
+    /// Standalone Markdown image line: `![alt](src)`.
+    Image { alt: String, src: String },
 }
 
 pub fn parse(content: &str) -> Vec<Block> {
@@ -83,6 +88,12 @@ pub fn parse(content: &str) -> Vec<Block> {
                 lang,
                 text: text.trim_end_matches('\n').to_string(),
             });
+            continue;
+        }
+        // standalone embed / image line
+        if let Some(block) = parse_embed_line(trimmed) {
+            blocks.push(block);
+            i += 1;
             continue;
         }
         // heading
@@ -174,6 +185,38 @@ pub fn parse(content: &str) -> Vec<Block> {
         blocks.push(Block::Paragraph(parse_inline(&para.join(""))));
     }
     blocks
+}
+
+fn parse_embed_line(trimmed: &str) -> Option<Block> {
+    if let Some(rest) = trimmed.strip_prefix("![[") {
+        let inner = rest.strip_suffix("]]")?;
+        let (target, width) = match inner.split_once('|') {
+            Some((t, w)) => (t.trim().to_string(), w.trim().parse::<f32>().ok()),
+            None => (inner.trim().to_string(), None),
+        };
+        if target.is_empty() {
+            return None;
+        }
+        return Some(Block::Embed { target, width });
+    }
+    if let Some(rest) = trimmed.strip_prefix("![") {
+        let (alt, rest) = rest.split_once("](")?;
+        let src = rest.strip_suffix(')')?.trim();
+        let src = src
+            .strip_prefix('<')
+            .and_then(|s| s.strip_suffix('>'))
+            .unwrap_or(src);
+        // Drop an optional "title" part.
+        let src = src.split_whitespace().next().unwrap_or("");
+        if src.is_empty() {
+            return None;
+        }
+        return Some(Block::Image {
+            alt: alt.to_string(),
+            src: src.to_string(),
+        });
+    }
+    None
 }
 
 fn split_row(row: &str) -> Vec<String> {

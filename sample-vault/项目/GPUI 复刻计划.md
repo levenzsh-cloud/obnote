@@ -1,6 +1,10 @@
 ---
 tags: [项目, GPUI]
 status: 进行中
+priority: 1
+due: 2026-12-31
+owner: "[[欢迎使用 obnote]]"
+done: false
 ---
 
 # GPUI 复刻计划

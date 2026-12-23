@@ -223,7 +223,7 @@ mod tests {
         let root = temp_vault("external");
         copy_dir(&src, &root);
         let mut index = VaultIndex::build(&root);
-        assert_eq!(index.len(), 8);
+        assert_eq!(index.len(), 10);
         let no_self: HashMap<String, u64> = HashMap::new();
 
         // External modify.

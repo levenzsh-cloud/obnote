@@ -6,13 +6,26 @@
 //! Set OBNOTE_DEMO=palette to start with the command palette open
 //! (used for screenshot verification).
 
+mod ai;
+mod ai_generate;
+mod ai_ui;
+mod changeset_store;
+mod declarative;
+mod assets;
+mod base;
+mod csv_import;
+mod data_ui;
 mod editor;
 mod icons;
 mod index;
 mod markdown;
+mod mcp_client;
+mod mcp_server;
+mod mcp_ui;
 mod menu;
 mod plugin;
 mod plugin_host;
+mod properties;
 mod schema_ui;
 mod settings;
 mod vault;
@@ -42,7 +55,7 @@ use editor::{display_line, EditorMode, EditorState, SpanKind};
 use icons::icon;
 use markdown::{Block, Span};
 use plugin::{CommandAction, PluginOptions, Registry, ViewPlacement};
-use plugin_host::{DiscoveredPlugin, Effect, HostContext, LoadedPlugin, PluginHost, TrustStore};
+use plugin_host::{DiscoveredPlugin, Effect, HostContext, PluginHost, PluginRuntime, TrustStore};
 use settings::{DefaultMode, LinkFormat, Settings, ThemeKind, WorkspaceState};
 use workspace::{Leaf, Node, SplitDir};
 use index::{NoteEntry, VaultIndex};
@@ -130,6 +143,7 @@ enum LeftView {
     Files,
     Search,
     Bookmarks,
+    Assets,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -137,6 +151,8 @@ enum RightView {
     Outline,
     Links,
     Tags,
+    Ai,
+    Review,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -155,6 +171,8 @@ enum SettingsPage {
     Hotkeys,
     CorePlugins,
     CommunityPlugins,
+    Ai,
+    Mcp,
     About,
 }
 
@@ -163,6 +181,18 @@ enum TextField {
     NewNoteFolder,
     AttachmentFolder,
     HotkeySearch,
+    AiBaseUrl,
+    AiModel,
+    AiApiKey,
+    AiEmbedding,
+    AiTemperature,
+    AiMaxTokens,
+    AiAgentSteps,
+    McpClientName,
+    McpClientCommand,
+    McpClientArgs,
+    McpClientUrl,
+    McpClientToken,
 }
 
 /// An in-progress mouse drag: sidebar resize, split divider, or a
@@ -226,6 +256,9 @@ enum MenuAction {
     MoreCloseTab { leaf: u64 },
     MoreRename { leaf: u64 },
     MoreSettings,
+    PropSetType { key: String, ty: properties::PropType },
+    PropDelete { rel: String, key: String },
+    AiInline { action: String },
 }
 
 struct OpenMenu {
@@ -241,6 +274,7 @@ struct OpenMenu {
 #[derive(Clone)]
 enum ConfirmAction {
     DeleteNote(String),
+    DeleteAsset(String),
     Merge { source: String, target: String },
 }
 
@@ -393,7 +427,7 @@ struct AppView {
     plugin_host: Option<PluginHost>,
     discovered_plugins: Vec<DiscoveredPlugin>,
     trust_store: TrustStore,
-    loaded_plugins: HashMap<String, LoadedPlugin>,
+    loaded_plugins: HashMap<String, PluginRuntime>,
     plugin_errors: HashMap<String, String>,
     approval_pending: Option<String>,
     uninstall_pending: Option<String>,
@@ -407,6 +441,18 @@ struct AppView {
     /// (plugin, view) owning the focused schema input.
     plugin_input_target: Option<(String, String)>,
     plugin_status: HashMap<String, String>,
+    // --- P2 data layer state ---
+    prop_types: std::collections::BTreeMap<String, properties::PropType>,
+    props_collapsed: HashSet<String>,
+    prop_edit: Option<data_ui::PropEdit>,
+    base_states: HashMap<String, data_ui::BaseUiState>,
+    base_col_widths: HashMap<String, std::collections::BTreeMap<String, f64>>,
+    asset_filter: Option<assets::AssetKind>,
+    asset_selected: Option<String>,
+    asset_edit: Option<(String, String)>,
+    csv: Option<data_ui::CsvUi>,
+    ai: ai_ui::AiState,
+    mcp: mcp_ui::McpUiState,
     focus: FocusHandle,
 }
 
@@ -507,7 +553,7 @@ impl AppView {
             }
             Node::Leaf(Leaf::new(1, tabs))
         });
-        layout.retain_tabs(&|t| index.contains(t));
+        layout.retain_tabs(&|t| index.contains_file(t));
         let focused_leaf = if layout.leaf(ws.focused_leaf).is_some() {
             ws.focused_leaf
         } else {
@@ -516,6 +562,7 @@ impl AppView {
         let next_id = layout.max_id() + 1;
 
         let demo = std::env::var("OBNOTE_DEMO").unwrap_or_default();
+        let ai_state = ai_ui::AiState::new(&index.root);
         let bookmarks = load_bookmarks(&index.root);
         let mut view = AppView {
             index,
@@ -586,8 +633,20 @@ impl AppView {
             plugin_input: schema_ui::SchemaInputState::default(),
             plugin_input_target: None,
             plugin_status: HashMap::new(),
+            prop_types: std::collections::BTreeMap::new(),
+            props_collapsed: HashSet::new(),
+            prop_edit: None,
+            base_states: HashMap::new(),
+            base_col_widths: HashMap::new(),
+            asset_filter: None,
+            asset_selected: None,
+            asset_edit: None,
+            csv: None,
+            ai: ai_state,
+            mcp: mcp_ui::McpUiState::new(),
             focus: cx.focus_handle(),
         };
+        view.load_prop_types();
         // Screenshot states for the topbar slice (theme/sidebar overrides
         // are in-memory only, never persisted).
         if demo.contains("light") {
@@ -690,6 +749,46 @@ impl AppView {
                 }
             }
         }
+        if demo.starts_with("p2-") {
+            // Screenshot states for the P2 data layer.
+            view.left_visible = true;
+            view.right_visible = true;
+            match demo.as_str() {
+                "p2-properties" => {
+                    view.layout = Node::Leaf(Leaf::new(
+                        1,
+                        vec!["项目/GPUI 复刻计划.md".to_string()],
+                    ));
+                    view.focused_leaf = 1;
+                    view.next_id = 2;
+                }
+                "p2-base-table" | "p2-base-board" => {
+                    view.layout = Node::Leaf(Leaf::new(
+                        1,
+                        vec!["项目/项目数据库.base".to_string()],
+                    ));
+                    view.focused_leaf = 1;
+                    view.next_id = 2;
+                    if demo == "p2-base-board" {
+                        view.base_states
+                            .entry("项目/项目数据库.base".to_string())
+                            .or_default()
+                            .view_idx = 1;
+                    }
+                }
+                "p2-assets" => {
+                    view.left_view = LeftView::Assets;
+                    view.asset_selected = Some("附件/架构图.svg".to_string());
+                    view.layout = Node::Leaf(Leaf::new(
+                        1,
+                        vec!["项目/数据层设计.md".to_string()],
+                    ));
+                    view.focused_leaf = 1;
+                    view.next_id = 2;
+                }
+                _ => {}
+            }
+        }
         if demo.starts_with("tab-") {
             // Screenshot states for the tab 1:1 slice.
             view.settings.theme = ThemeKind::Light;
@@ -734,6 +833,112 @@ impl AppView {
         }
         if !demo.starts_with("plugin-") {
             view.reload_plugins();
+        }
+        if demo.starts_with("p3-") {
+            // Screenshot states for the P3 AI sidebar (Mock provider,
+            // isolated config dir via OBNOTE_CONFIG_DIR).
+            view.right_visible = true;
+            view.right_width = 380.;
+            view.ai.config = ai::AiConfig::default();
+            match demo.as_str() {
+                "p3-ai-settings" => {
+                    view.settings_open = true;
+                    view.settings_page = SettingsPage::Ai;
+                }
+                "p3-ai-edit" => {
+                    view.layout = Node::Leaf(Leaf::new(
+                        1,
+                        vec!["项目/插件系统设计.md".to_string()],
+                    ));
+                    view.focused_leaf = 1;
+                    view.next_id = 2;
+                    view.open_ai_sidebar(Some(ai::AiMode::Edit));
+                    // Demo selection: first paragraph of the note.
+                    view.ensure_editor(1, "项目/插件系统设计.md");
+                    if let Some(ed) =
+                        view.editors.get_mut(&(1, "项目/插件系统设计.md".to_string()))
+                    {
+                        if let (Some(a), Some(b)) =
+                            (ed.text.find("插件通过注册表"), ed.text.find("吃自己的狗粮。"))
+                        {
+                            ed.anchor = a;
+                            ed.head = b + "吃自己的狗粮。".len();
+                        }
+                    }
+                    view.ai.demo_pending =
+                        Some("总结以下文本为简洁要点".to_string());
+                }
+                _ => {
+                    view.open_ai_sidebar(Some(ai::AiMode::Ask));
+                    view.ai.demo_pending =
+                        Some("插件系统如何做沙箱隔离和权限审批？".to_string());
+                }
+            }
+        }
+        if demo.starts_with("p4-") {
+            // Screenshot states for P4 (isolated config/vault copies).
+            view.right_visible = true;
+            match demo.as_str() {
+                "p4-mcp-settings" => {
+                    view.settings_open = true;
+                    view.settings_page = SettingsPage::Mcp;
+                    view.mcp.server.enabled = true;
+                    view.mcp.server.ensure_token();
+                    view.mcp.clients_file.servers.push(mcp_client::McpClientConfig {
+                        name: "weather".into(),
+                        transport: mcp_client::McpTransport::Stdio,
+                        command: "npx".into(),
+                        args: vec!["-y".into(), "weather-mcp".into()],
+                        ..Default::default()
+                    });
+                }
+                "p4-review" => {
+                    view.right_width = 400.;
+                    let root = view.index.root.clone();
+                    let before = std::fs::read_to_string(
+                        root.join("项目/插件系统设计.md"),
+                    )
+                    .unwrap_or_default();
+                    let after = before.replace(
+                        "吃自己的狗粮。",
+                        "吃自己的狗粮。P4 起声明式插件与 AI 生成插件走同一注册表。",
+                    );
+                    let _ = changeset_store::submit(
+                        &root,
+                        "mcp",
+                        "MCP 修改 项目/插件系统设计.md",
+                        ai::ChangeSet::single(
+                            "项目/插件系统设计.md",
+                            "MCP 修改",
+                            &before,
+                            &after,
+                        ),
+                    );
+                    let _ = changeset_store::submit(
+                        &root,
+                        "agent",
+                        "Agent 新建 周回顾.md",
+                        ai::ChangeSet::single(
+                            "周回顾.md",
+                            "新建",
+                            "",
+                            "# 周回顾\n\n- P4 MCP 双向完成\n",
+                        ),
+                    );
+                    view.open_review_center();
+                    if let Some(first) = view.mcp.review_items.first() {
+                        view.mcp.review_expanded = Some(first.id.clone());
+                    }
+                }
+                _ => {
+                    // p4-ai-plugin
+                    view.right_width = 400.;
+                    view.ai.config = ai::AiConfig::default();
+                    view.open_generate(mcp_ui::GenerateKind::Plugin);
+                    view.mcp.demo_generate =
+                        Some("统计 Vault 字数并列出每篇".into());
+                }
+            }
         }
         view.start_index_and_watcher(cx);
         // Caret blink loop (only repaints; rendering checks focus/mode).
@@ -802,7 +1007,7 @@ impl AppView {
                 .await;
             if this
                 .update(cx, |this, cx| {
-                    if this.poll_external() {
+                    if this.poll_external(cx) {
                         cx.notify();
                     }
                 })
@@ -823,7 +1028,7 @@ impl AppView {
 
     /// Drain background build + watcher batches. Returns true if the UI
     /// should repaint.
-    fn poll_external(&mut self) -> bool {
+    fn poll_external(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
         if let Some(rx) = &self.index_rx {
             if let Ok(built) = rx.try_recv() {
@@ -856,7 +1061,20 @@ impl AppView {
                     self.refresh_plugin_view(&pid, &vid);
                 }
                 changed = true;
+                if let Some(prompt) = self.ai.demo_pending.take() {
+                    self.ai_send_prompt(prompt, cx);
+                }
+                if let Some(desc) = self.mcp.demo_generate.take() {
+                    self.ai.input = editor::EditorState::new(desc);
+                    self.generate_submit(cx);
+                }
             }
+        }
+        if self.ai_poll(cx) {
+            changed = true;
+        }
+        if self.mcp_poll(cx) {
+            changed = true;
         }
         let batches: Vec<Vec<PathBuf>> = match &self.watcher {
             Some(w) => {
@@ -1372,6 +1590,21 @@ impl AppView {
                 self.settings_open = true;
                 self.editing_field = None;
             }
+            CommandAction::NewBase => self.new_base(),
+            CommandAction::OpenAssets => {
+                self.left_visible = true;
+                self.left_view = LeftView::Assets;
+            }
+            CommandAction::ImportCsv => self.open_csv_import(cx),
+            CommandAction::OpenAi => self.open_ai_sidebar(None),
+            CommandAction::OpenReviewCenter => self.open_review_center(),
+            CommandAction::OpenMcpSettings => {
+                self.settings_open = true;
+                self.settings_page = SettingsPage::Mcp;
+            }
+            CommandAction::GeneratePlugin => {
+                self.open_generate(mcp_ui::GenerateKind::Plugin)
+            }
             CommandAction::InsertInspiration => {
                 if let Some(note) = self.active_note() {
                     let rel = note.rel_path.clone();
@@ -1651,7 +1884,7 @@ impl AppView {
         let manifests: Vec<plugin::Manifest> = self
             .loaded_plugins
             .values()
-            .map(|p| p.manifest.clone())
+            .map(|p| p.manifest().clone())
             .collect();
         self.registry = plugin::build_registry_with(
             PluginOptions {
@@ -1670,6 +1903,39 @@ impl AppView {
                 self.settings.attachment_folder.push_str(ch)
             }
             Some(TextField::HotkeySearch) => self.hotkey_query.push_str(ch),
+            Some(TextField::AiBaseUrl) => { self.ai.config.base_url.push_str(ch); self.ai_save_config(); }
+            Some(TextField::AiModel) => { self.ai.config.model.push_str(ch); self.ai_save_config(); }
+            Some(TextField::AiApiKey) => { self.ai.config.api_key.push_str(ch); self.ai_save_config(); }
+            Some(TextField::AiEmbedding) => { self.ai.config.embedding_model.push_str(ch); self.ai_save_config(); }
+            Some(TextField::AiTemperature) => {
+                let mut v = format!("{}", self.ai.config.temperature);
+                v.push_str(ch);
+                if let Ok(parsed) = v.parse::<f32>() {
+                    self.ai.config.temperature = parsed.clamp(0., 2.);
+                    self.ai_save_config();
+                }
+            }
+            Some(TextField::AiMaxTokens) => {
+                let mut v = format!("{}", self.ai.config.max_tokens);
+                v.push_str(ch);
+                if let Ok(parsed) = v.parse::<u32>() {
+                    self.ai.config.max_tokens = parsed.clamp(64, 128000);
+                    self.ai_save_config();
+                }
+            }
+            Some(TextField::AiAgentSteps) => {
+                let mut v = format!("{}", self.ai.config.agent_max_steps);
+                v.push_str(ch);
+                if let Ok(parsed) = v.parse::<usize>() {
+                    self.ai.config.agent_max_steps = parsed.clamp(1, 30);
+                    self.ai_save_config();
+                }
+            }
+            Some(TextField::McpClientName) => self.mcp.draft_name.push_str(ch),
+            Some(TextField::McpClientCommand) => self.mcp.draft_command.push_str(ch),
+            Some(TextField::McpClientArgs) => self.mcp.draft_args.push_str(ch),
+            Some(TextField::McpClientUrl) => self.mcp.draft_url.push_str(ch),
+            Some(TextField::McpClientToken) => self.mcp.draft_token.push_str(ch),
             None => {
                 if self.settings_page == SettingsPage::Hotkeys {
                     self.hotkey_query.push_str(ch);
@@ -1689,6 +1955,31 @@ impl AppView {
             Some(TextField::HotkeySearch) => {
                 self.hotkey_query.pop();
             }
+            Some(TextField::AiBaseUrl) => { self.ai.config.base_url.pop(); self.ai_save_config(); }
+            Some(TextField::AiModel) => { self.ai.config.model.pop(); self.ai_save_config(); }
+            Some(TextField::AiApiKey) => { self.ai.config.api_key.pop(); self.ai_save_config(); }
+            Some(TextField::AiEmbedding) => { self.ai.config.embedding_model.pop(); self.ai_save_config(); }
+            Some(TextField::AiTemperature) => {
+                self.ai.config.temperature = 0.7;
+                self.ai_save_config();
+            }
+            Some(TextField::AiMaxTokens) => {
+                let mut v = format!("{}", self.ai.config.max_tokens);
+                v.pop();
+                self.ai.config.max_tokens = v.parse().unwrap_or(2048);
+                self.ai_save_config();
+            }
+            Some(TextField::AiAgentSteps) => {
+                let mut v = format!("{}", self.ai.config.agent_max_steps);
+                v.pop();
+                self.ai.config.agent_max_steps = v.parse().unwrap_or(6).clamp(1, 30);
+                self.ai_save_config();
+            }
+            Some(TextField::McpClientName) => { self.mcp.draft_name.pop(); }
+            Some(TextField::McpClientCommand) => { self.mcp.draft_command.pop(); }
+            Some(TextField::McpClientArgs) => { self.mcp.draft_args.pop(); }
+            Some(TextField::McpClientUrl) => { self.mcp.draft_url.pop(); }
+            Some(TextField::McpClientToken) => { self.mcp.draft_token.pop(); }
             None => {
                 if self.settings_page == SettingsPage::Hotkeys {
                     self.hotkey_query.pop();
@@ -1904,6 +2195,10 @@ impl AppView {
             ("bold", MenuAction::EditorBold),
             ("italic", MenuAction::EditorItalic),
             ("insert-link", MenuAction::EditorInsertLink),
+            ("ai-rewrite", MenuAction::AiInline { action: "rewrite".into() }),
+            ("ai-continue", MenuAction::AiInline { action: "continue".into() }),
+            ("ai-summarize", MenuAction::AiInline { action: "summarize".into() }),
+            ("ai-translate", MenuAction::AiInline { action: "translate".into() }),
         ] {
             a.insert(id.to_string(), action);
         }
@@ -1915,6 +2210,12 @@ impl AppView {
             M::new("bold", "粗体").sep().shortcut("⌘B"),
             M::new("italic", "斜体").shortcut("⌘I"),
             M::new("insert-link", "插入链接"),
+            M::new("ai", "AI").sep().submenu(vec![
+                M::new("ai-rewrite", "AI 改写"),
+                M::new("ai-continue", "AI 续写"),
+                M::new("ai-summarize", "AI 总结"),
+                M::new("ai-translate", "AI 翻译"),
+            ]),
         ];
         self.open_menu(x, y, items, a);
     }
@@ -2344,6 +2645,20 @@ impl AppView {
                 self.settings_open = true;
                 self.editing_field = None;
             }
+            MenuAction::PropSetType { key, ty } => {
+                self.prop_types.insert(key.clone(), ty);
+                self.save_prop_types();
+                self.status_msg = format!("属性 {key} 类型设为{}", ty.label_cn());
+            }
+            MenuAction::AiInline { action } => {
+                self.ai_inline(&action, cx);
+            }
+            MenuAction::PropDelete { rel, key } => {
+                match self.delete_property(&rel, &key) {
+                    Ok(()) => self.status_msg = format!("已删除属性 {key}"),
+                    Err(e) => self.status_msg = e,
+                }
+            }
         }
         cx.notify();
     }
@@ -2352,6 +2667,7 @@ impl AppView {
         if let Some(confirm) = self.confirm.take() {
             match confirm.action {
                 ConfirmAction::DeleteNote(rel) => self.delete_note(&rel),
+                ConfirmAction::DeleteAsset(rel) => self.delete_asset(&rel),
                 ConfirmAction::Merge { source, target } => self.merge_notes(&source, &target),
             }
         }
@@ -2811,6 +3127,11 @@ impl AppView {
             self.run_action(CommandAction::OpenQuickSwitcher, cx);
             return;
         }
+        if secondary && ks.modifiers.shift && ks.key == "a" {
+            self.open_ai_sidebar(None);
+            cx.notify();
+            return;
+        }
         if secondary && ks.key == "," {
             self.settings_open = !self.settings_open;
             self.editing_field = None;
@@ -2853,9 +3174,59 @@ impl AppView {
             cx.notify();
             return;
         }
+        // AI chat input owns the keyboard while focused (text itself
+        // arrives via EntityInputHandler for IME; control keys here).
+        if self.ai.input_focused
+            && self.right_visible
+            && self.right_view == RightView::Ai
+            && !self.palette_open
+            && !self.settings_open
+            && !self.ai.input.is_composing()
+        {
+            match ks.key.as_str() {
+                "escape" => self.ai.input_focused = false,
+                "enter" if ks.modifiers.shift => {
+                    self.ai.input.insert_text("\n");
+                }
+                "enter" => {
+                    self.ai_send(cx);
+                }
+                "backspace" => self.ai.input.backspace(),
+                "delete" => self.ai.input.delete_forward(),
+                "left" => self.ai.input.move_left(ks.modifiers.shift),
+                "right" => self.ai.input.move_right(ks.modifiers.shift),
+                "up" => self.ai.input.move_line_start(ks.modifiers.shift),
+                "down" => self.ai.input.move_line_end(ks.modifiers.shift),
+                "a" if secondary => self.ai.input.select_all(),
+                "c" if secondary => {
+                    let text = self.ai.input.selected_text().to_string();
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                }
+                "v" if secondary => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                        self.ai.input.insert_text(&text);
+                    }
+                }
+                "x" if secondary => {
+                    let text = self.ai.input.selected_text().to_string();
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        self.ai.input.insert_text("");
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
         if secondary && ks.key == "f" {
             let leaf = self.focused_leaf;
             self.run_menu_action(MenuAction::TabFind { leaf }, cx);
+            return;
+        }
+        if !self.palette_open && !self.settings_open && self.data_key(ks, cx) {
             return;
         }
         if self.find.is_some() && !self.palette_open && !self.settings_open {
@@ -3082,7 +3453,26 @@ impl AppView {
                     }
                 }
                 "v" if secondary => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    let item = cx.read_from_clipboard();
+                    let image = item.as_ref().and_then(|i| {
+                        i.entries().iter().find_map(|e| match e {
+                            gpui::ClipboardEntry::Image(img) => Some(img.clone()),
+                            _ => None,
+                        })
+                    });
+                    if let Some(img) = image {
+                        let ext = match img.format {
+                            gpui::ImageFormat::Png => "png",
+                            gpui::ImageFormat::Jpeg => "jpg",
+                            gpui::ImageFormat::Webp => "webp",
+                            gpui::ImageFormat::Gif => "gif",
+                            gpui::ImageFormat::Svg => "svg",
+                            _ => "png",
+                        };
+                        if self.insert_attachment_bytes(&img.bytes, ext) {
+                            edited = true;
+                        }
+                    } else if let Some(text) = item.and_then(|i| i.text()) {
                         if let Some((ed, _)) = self.focused_editor() {
                             ed.insert_text(&text);
                         }
@@ -3420,10 +3810,21 @@ impl AppView {
                     out.extend(self.render_tree_nodes(&node.children, depth + 1, cx));
                 }
             } else {
+                let is_note = node.rel_path.ends_with(".md");
+                let is_base = node.rel_path.ends_with(".base");
+                if !is_note && !is_base && !self.settings.show_attachments {
+                    continue;
+                }
                 let is_active =
                     active.as_deref() == Some(node.rel_path.as_str()) && !self.graph_open();
                 let rel = node.rel_path.clone();
-                let title = node.name.trim_end_matches(".md").to_string();
+                let title = if is_note {
+                    node.name.trim_end_matches(".md").to_string()
+                } else if is_base {
+                    node.name.trim_end_matches(".base").to_string()
+                } else {
+                    node.name.clone()
+                };
                 out.push(
                     div()
                         .id(SharedString::from(format!("file-{}", node.rel_path)))
@@ -3438,6 +3839,23 @@ impl AppView {
                         .cursor_pointer()
                         .when(is_active, |d| d.bg(c(self.theme().bg_active)))
                         .hover(|s| s.bg(c(self.theme().bg_hover)))
+                        .when(!is_note, |d| {
+                            d.child(icon(
+                                if is_base {
+                                    "table"
+                                } else {
+                                    match assets::AssetKind::from_path(&node.rel_path) {
+                                        assets::AssetKind::Image => "image",
+                                        assets::AssetKind::Pdf => "file",
+                                        assets::AssetKind::Audio => "music",
+                                        assets::AssetKind::Video => "video",
+                                        assets::AssetKind::Other => "paperclip",
+                                    }
+                                },
+                                14.,
+                                c(self.theme().text_faint),
+                            ))
+                        })
                         .child(
                             div()
                                 .text_size(px(13.))
@@ -3699,6 +4117,7 @@ impl AppView {
                     )
                     .into_any_element()
             }
+            LeftView::Assets => self.render_assets_panel(cx),
             LeftView::Bookmarks => {
                 let mut items = Vec::new();
                 if self.bookmarks.is_empty() {
@@ -4504,6 +4923,16 @@ impl AppView {
                 table
             }
             Block::Rule => div().my(px(18.)).h(px(1.)).bg(c(self.theme().border)),
+            Block::Embed { target, .. } => div()
+                .mb(px(14.))
+                .text_size(px(13.))
+                .text_color(c(self.theme().text_faint))
+                .child(format!("嵌入：{target}")),
+            Block::Image { src, .. } => div()
+                .mb(px(14.))
+                .text_size(px(13.))
+                .text_color(c(self.theme().text_faint))
+                .child(format!("图片：{src}")),
         }
     }
 
@@ -5061,8 +5490,49 @@ impl AppView {
                         }),
                 )
                 .into_any_element()
+        } else if leaf
+            .active_tab()
+            .map(|rel| rel.ends_with(".base"))
+            .unwrap_or(false)
+        {
+            let rel = leaf.active_tab().unwrap().to_string();
+            self.render_base_view(&rel, cx)
+        } else if leaf
+            .active_tab()
+            .map(|rel| !rel.ends_with(".md") && !rel.starts_with("plugin:"))
+            .unwrap_or(false)
+        {
+            let rel = leaf.active_tab().unwrap().to_string();
+            self.render_asset_tab(&rel, cx)
         } else if mode != EditorMode::Reading && leaf.active_tab().is_some() {
-            self.render_editor(leaf, rect, top, window, cx)
+            let editor = self.render_editor(leaf, rect, top, window, cx);
+            if mode == EditorMode::LivePreview {
+                if let Some(rel) = leaf.active_tab().map(|r| r.to_string()) {
+                    let panel = self.render_properties_panel(&rel, cx);
+                    div()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .w_full()
+                                .when(self.settings.readable_line_length, |d| {
+                                    d.max_w(px(self.settings.line_width + 48.)).mx_auto()
+                                })
+                                .px(px(24.))
+                                .pt(px(12.))
+                                .flex_none()
+                                .child(panel),
+                        )
+                        .child(editor)
+                        .into_any_element()
+                } else {
+                    editor
+                }
+            } else {
+                editor
+            }
         } else if let Some(text) = leaf.active_tab().and_then(|rel| {
             self.index
                 .note(rel)
@@ -5076,6 +5546,41 @@ impl AppView {
         }) {
             self.fill_code_block_cache(&text);
             let blocks = markdown::parse(&text);
+            let active_rel = leaf.active_tab().map(|r| r.to_string());
+            let mut rendered: Vec<AnyElement> = Vec::new();
+            for block in &blocks {
+                match block {
+                    Block::Properties(_) => {
+                        if let Some(rel) = &active_rel {
+                            rendered.push(
+                                self.render_properties_panel(rel, cx).into_any_element(),
+                            );
+                        }
+                    }
+                    Block::Embed { target, width } => {
+                        rendered.push(
+                            self.render_embed(target, *width, active_rel.as_deref(), cx)
+                                .into_any_element(),
+                        );
+                    }
+                    Block::Image { alt: _, src } => {
+                        rendered.push(
+                            self.render_embed(src, None, active_rel.as_deref(), cx)
+                                .into_any_element(),
+                        );
+                    }
+                    other => rendered.push(self.render_block(other, cx).into_any_element()),
+                }
+            }
+            // Notes without frontmatter still get the add-property entry.
+            if !blocks.iter().any(|b| matches!(b, Block::Properties(_))) {
+                if let Some(rel) = &active_rel {
+                    rendered.insert(
+                        0,
+                        self.render_properties_panel(rel, cx).into_any_element(),
+                    );
+                }
+            }
             div()
                 .id(SharedString::from(format!("editor-reading-{leaf_id}")))
                 .flex_1()
@@ -5089,7 +5594,7 @@ impl AppView {
                         })
                         .px(px(24.))
                         .py(px(16.))
-                        .children(blocks.iter().map(|b| self.render_block(b, cx))),
+                        .children(rendered),
                 )
                 .into_any_element()
         } else {
@@ -5445,6 +5950,12 @@ impl AppView {
                         }),
                 );
         }
+        if self.right_view == RightView::Ai {
+            return self.render_ai_sidebar(cx);
+        }
+        if self.right_view == RightView::Review {
+            return self.render_review_center(cx);
+        }
         // View switchers live in the topbar; the panel shows one view.
         let mut scroll = div()
             .id("right-scroll")
@@ -5649,10 +6160,11 @@ impl AppView {
             .pr(px(6.));
         if self.left_visible {
             left_seg = left_seg.pl(px(ribbon_w.max(traffic_pad) + 4.));
-            let tabs: [(&str, &str, LeftView); 3] = [
+            let tabs: [(&str, &str, LeftView); 4] = [
                 ("top-left-files", "folder", LeftView::Files),
                 ("top-left-search", "search", LeftView::Search),
                 ("top-left-bookmarks", "bookmark", LeftView::Bookmarks),
+                ("top-left-assets", "paperclip", LeftView::Assets),
             ];
             for (id, name, view) in tabs {
                 left_seg = left_seg.child(
@@ -5716,10 +6228,12 @@ impl AppView {
             .gap(px(2.))
             .px(px(6.));
         if self.right_visible {
-            let tabs: [(&str, &str, RightView); 3] = [
+            let tabs: [(&str, &str, RightView); 5] = [
                 ("top-right-outline", "list", RightView::Outline),
                 ("top-right-links", "link", RightView::Links),
                 ("top-right-tags", "tag", RightView::Tags),
+                ("top-right-ai", "sparkles", RightView::Ai),
+                ("top-right-review", "square-check", RightView::Review),
             ];
             for (id, name, view) in tabs {
                 right_seg = right_seg.child(
@@ -6186,6 +6700,7 @@ impl AppView {
         match which {
             "readable" => self.settings.readable_line_length = !self.settings.readable_line_length,
             "properties" => self.settings.show_properties = !self.settings.show_properties,
+            "attachments" => self.settings.show_attachments = !self.settings.show_attachments,
             "ribbon" => self.settings.show_ribbon = !self.settings.show_ribbon,
             "status" => self.settings.show_status_bar = !self.settings.show_status_bar,
             "inspiration" => {
@@ -6593,7 +7108,7 @@ impl AppView {
                 ))
                 .child(self.setting_row(
                     "附件文件夹",
-                    "粘贴或拖入附件时的存放位置（附件导入尚未实现，先保存配置）。",
+                    "粘贴或拖入图片/文件时的存放位置，链接自动插入当前笔记。",
                     self.text_field_control(
                         TextField::AttachmentFolder,
                         &s.attachment_folder,
@@ -6601,6 +7116,12 @@ impl AppView {
                         cx,
                     )
                     .into_any_element(),
+                ))
+                .child(self.setting_row(
+                    "文件树显示附件",
+                    "在左侧文件树中显示图片、PDF 等非 Markdown 文件。",
+                    self.toggle_control("attachments", s.show_attachments, cx)
+                        .into_any_element(),
                 ))
                 .child(self.setting_row(
                     "链接格式",
@@ -6726,6 +7247,8 @@ impl AppView {
             ),
             SettingsPage::CommunityPlugins =>
                 ("第三方插件".into(), self.community_plugins_page(cx)),
+            SettingsPage::Ai => self.ai_settings_content(cx),
+            SettingsPage::Mcp => self.mcp_settings_content(cx),
             SettingsPage::About => (
                 "关于".into(),
                 body.child(self.setting_row(
@@ -6936,7 +7459,7 @@ impl AppView {
                             .line_height(px(20.))
                             .text_color(c(t.text_faint))
                             .child(
-                                "把插件放进 Vault 的 .obnote/plugins/<id>/（manifest.json + main.wasm），或先安装内置示例插件体验完整链路。",
+                                "把插件放进 Vault 的 .obnote/plugins/<id>/（WASM：manifest.json + main.wasm；声明式：manifest.json + plugin.json），或先安装内置示例插件、或用 AI 生成一个。",
                             ),
                     )
                     .child(self.small_button(
@@ -6962,8 +7485,9 @@ impl AppView {
                 Some(m) => (
                     m.name.clone(),
                     format!(
-                        "v{}{}",
+                        "v{} · {}{}",
                         m.version,
+                        m.kind.label(),
                         if m.author.is_empty() {
                             String::new()
                         } else {
@@ -7449,6 +7973,8 @@ impl AppView {
             .child(nav_item("文件与链接", "link", SettingsPage::FilesLinks, cx))
             .child(nav_item("外观", "palette", SettingsPage::Appearance, cx))
             .child(nav_item("快捷键", "keyboard", SettingsPage::Hotkeys, cx))
+            .child(nav_item("AI", "sparkles", SettingsPage::Ai, cx))
+            .child(nav_item("MCP", "puzzle", SettingsPage::Mcp, cx))
             .child(nav_header("插件"))
             .child(nav_item("核心插件", "sliders", SettingsPage::CorePlugins, cx))
             .child(nav_item(
@@ -7707,8 +8233,24 @@ fn section_title(t: &Theme, text: &str) -> Div {
 
 /// IME / text-input bridge for the focused leaf's editor. All platform
 /// ranges are UTF-16 code units; the editor core speaks UTF-8 bytes.
+impl AppView {
+    /// AI chat input is the text-input target (IME included).
+    fn ai_input_active(&self) -> bool {
+        self.ai.input_focused
+            && self.right_visible
+            && self.right_view == RightView::Ai
+            && !self.palette_open
+            && !self.settings_open
+            && self.context_menu.is_none()
+            && self.confirm.is_none()
+    }
+}
+
 impl EntityInputHandler for AppView {
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        if self.ai_input_active() {
+            return true;
+        }
         !self.palette_open
             && !self.settings_open
             && self.find.is_none()
@@ -7725,6 +8267,11 @@ impl EntityInputHandler for AppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        if self.ai_input_active() {
+            let text = self.ai.input.text_for_utf16_range(range.clone())?;
+            *adjusted_range = Some(range);
+            return Some(text);
+        }
         let (ed, _) = self.focused_editor()?;
         let text = ed.text_for_utf16_range(range.clone())?;
         *adjusted_range = Some(range);
@@ -7737,6 +8284,14 @@ impl EntityInputHandler for AppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if self.ai_input_active() {
+            let ed = &self.ai.input;
+            let sel = ed.selection();
+            return Some(UTF16Selection {
+                range: ed.byte_to_utf16(sel.start)..ed.byte_to_utf16(sel.end),
+                reversed: ed.anchor > ed.head,
+            });
+        }
         let (ed, _) = self.focused_editor()?;
         let sel = ed.selection();
         Some(UTF16Selection {
@@ -7750,6 +8305,13 @@ impl EntityInputHandler for AppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
+        if self.ai_input_active() {
+            let ed = &self.ai.input;
+            return ed
+                .marked
+                .as_ref()
+                .map(|m| ed.byte_to_utf16(m.start)..ed.byte_to_utf16(m.end));
+        }
         let rel = self.active_rel()?;
         let ed = self.editors.get(&(self.focused_leaf, rel))?;
         ed.marked
@@ -7758,6 +8320,11 @@ impl EntityInputHandler for AppView {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_input_active() {
+            self.ai.input.unmark();
+            cx.notify();
+            return;
+        }
         if let Some((ed, _)) = self.focused_editor() {
             ed.unmark();
         }
@@ -7772,6 +8339,14 @@ impl EntityInputHandler for AppView {
         cx: &mut Context<Self>,
     ) {
         if !self.accepts_text_input(_window, cx) {
+            return;
+        }
+        if self.ai_input_active() {
+            let byte_range = range.map(|r| {
+                self.ai.input.utf16_to_byte(r.start)..self.ai.input.utf16_to_byte(r.end)
+            });
+            self.ai.input.commit_text(byte_range, text);
+            cx.notify();
             return;
         }
         // Convert UTF-16 range to bytes before borrowing mutably twice.
@@ -7797,6 +8372,31 @@ impl EntityInputHandler for AppView {
         cx: &mut Context<Self>,
     ) {
         if !self.accepts_text_input(_window, cx) {
+            return;
+        }
+        if self.ai_input_active() {
+            let byte_range = range.map(|r| {
+                self.ai.input.utf16_to_byte(r.start)..self.ai.input.utf16_to_byte(r.end)
+            });
+            let selected = new_selected_range.map(|r| {
+                let conv = |u: usize| {
+                    let mut units = 0usize;
+                    for (i, ch) in new_text.char_indices() {
+                        if units >= u {
+                            return i;
+                        }
+                        units += ch.len_utf16();
+                    }
+                    new_text.len()
+                };
+                conv(r.start)..conv(r.end)
+            });
+            if new_text.is_empty() {
+                self.ai.input.cancel_marked();
+            } else {
+                self.ai.input.set_marked(byte_range, new_text, selected);
+            }
+            cx.notify();
             return;
         }
         let byte_range = match (range, self.active_rel()) {
@@ -7839,6 +8439,13 @@ impl EntityInputHandler for AppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.ai_input_active() {
+            let (x, y, w, h) = *self.ai.input_rect.borrow();
+            return Some(Bounds {
+                origin: point(px(x), px(y)),
+                size: size(px(w.max(2.)), px(h.max(18.))),
+            });
+        }
         let rel = self.active_rel()?;
         let ed = self.editors.get(&(self.focused_leaf, rel))?;
         let start = ed.utf16_to_byte(range_utf16.start);
@@ -7857,6 +8464,9 @@ impl EntityInputHandler for AppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if self.ai_input_active() {
+            return Some(self.ai.input.byte_to_utf16(self.ai.input.head));
+        }
         let offset = self.offset_for_point(
             self.focused_leaf,
             f32::from(point.x),
@@ -7873,6 +8483,12 @@ impl EntityInputHandler for AppView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.ai_input_active() {
+            self.ai.input.anchor = self.ai.input.utf16_to_byte(range_utf16.start);
+            self.ai.input.head = self.ai.input.utf16_to_byte(range_utf16.end);
+            cx.notify();
+            return;
+        }
         let byte_range = match self.active_rel() {
             Some(rel) => self
                 .editors
@@ -7888,6 +8504,9 @@ impl EntityInputHandler for AppView {
     }
 
     fn text_length_utf16(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
+        if self.ai_input_active() {
+            return Some(self.ai.input.byte_to_utf16(self.ai.input.text.len()));
+        }
         let (ed, _) = self.focused_editor()?;
         Some(ed.byte_to_utf16(ed.text.len()))
     }
@@ -7990,18 +8609,16 @@ impl AppView {
                 }
                 continue;
             }
-            match &self.plugin_host {
-                Some(host) => match host.load(&self.index.root, entry) {
-                    Ok(plugin) => {
-                        self.loaded_plugins.insert(manifest.id.clone(), plugin);
-                    }
-                    Err(err) => {
-                        self.plugin_errors.insert(manifest.id.clone(), err);
-                    }
-                },
-                None => {
-                    self.plugin_errors
-                        .insert(manifest.id.clone(), "WASM 运行时初始化失败".into());
+            match plugin_host::load_plugin(
+                self.plugin_host.as_ref(),
+                &self.index.root,
+                entry,
+            ) {
+                Ok(plugin) => {
+                    self.loaded_plugins.insert(manifest.id.clone(), plugin);
+                }
+                Err(err) => {
+                    self.plugin_errors.insert(manifest.id.clone(), err);
                 }
             }
         }
@@ -8110,6 +8727,8 @@ impl AppView {
             notes,
             contents,
             active,
+            data_notes: self.note_data_all(),
+            ai_config: Some(self.ai.config.clone()),
         }
     }
 
@@ -8515,6 +9134,12 @@ impl Render for AppView {
                 d.child(self.render_settings(win_w, win_h, cx))
             })
             .children(self.render_approval_modal(cx))
+            .children(self.render_csv_dialog(win_w, win_h, cx))
+            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
+                let paths: Vec<PathBuf> = paths.paths().to_vec();
+                this.handle_dropped_files(&paths);
+                cx.notify();
+            }))
     }
 }
 
@@ -8561,6 +9186,36 @@ fn offset_of_line_col(text: &str, line: usize, col: usize) -> usize {
 }
 
 fn main() {
+    // MCP stdio server subcommand: `obnote mcp --vault <path>`.
+    // Headless: no GPUI, JSON-RPC on stdin/stdout. Default off —
+    // run_stdio refuses until the user enables MCP in settings.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|a| a.as_str()) == Some("mcp") {
+        let mut vault: Option<PathBuf> = None;
+        let mut i = 2;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--vault" => {
+                    vault = args.get(i + 1).map(PathBuf::from);
+                    i += 2;
+                }
+                other if other.starts_with("--vault=") => {
+                    vault = Some(PathBuf::from(&other["--vault=".len()..]));
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        let Some(vault) = vault else {
+            eprintln!("usage: obnote mcp --vault <path>");
+            std::process::exit(2);
+        };
+        if !vault.is_dir() {
+            eprintln!("obnote mcp: vault 不存在：{}", vault.display());
+            std::process::exit(2);
+        }
+        std::process::exit(mcp_server::run_stdio(&vault));
+    }
     let vault_path = std::env::args()
         .nth(1)
         .map(PathBuf::from)

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">
+  <rect width="640" height="360" fill="#262626"/>
+  <rect x="40" y="40" width="560" height="70" rx="10" fill="#7c3aed"/>
+  <text x="320" y="84" font-size="26" fill="#ffffff" text-anchor="middle" font-family="sans-serif">ObNote 架构</text>
+  <rect x="40" y="140" width="170" height="160" rx="10" fill="#363636"/>
+  <rect x="235" y="140" width="170" height="160" rx="10" fill="#363636"/>
+  <rect x="430" y="140" width="170" height="160" rx="10" fill="#363636"/>
+  <text x="125" y="228" font-size="22" fill="#dadada" text-anchor="middle" font-family="sans-serif">插件沙箱</text>
+  <text x="320" y="228" font-size="22" fill="#dadada" text-anchor="middle" font-family="sans-serif">数据层</text>
+  <text x="515" y="228" font-size="22" fill="#dadada" text-anchor="middle" font-family="sans-serif">AI 原生</text>
+</svg>

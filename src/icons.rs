@@ -99,6 +99,41 @@ pub fn icon(name: &str, size: f32, color: Hsla) -> impl IntoElement {
         "pin" => {
             r#"<path d="M12 17v5M9 3h6l1 7 3 3H5l3-3z"/>"#
         }
+        "hash" => r#"<path d="M4 9h16M4 15h16M10 3 8 21M16 3l-2 18"/>"#,
+        "square-check" => {
+            r#"<rect x="3" y="3" width="18" height="18" rx="3"/><path d="m8.5 12.5 2.5 2.5 5-6"/>"#
+        }
+        "image" => {
+            r#"<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-4.5-4.5L6 21"/>"#
+        }
+        "paperclip" => {
+            r#"<path d="m21.4 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>"#
+        }
+        "database" => {
+            r#"<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>"#
+        }
+        "layout-grid" => {
+            r#"<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>"#
+        }
+        "trash" => {
+            r#"<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>"#
+        }
+        "filter" => r#"<path d="M4 5h16l-6 7v5l-4 2v-7z"/>"#,
+        "arrow-up" => r#"<path d="M12 19V5M5 12l7-7 7 7"/>"#,
+        "arrow-down" => r#"<path d="M12 5v14M19 12l-7 7-7-7"/>"#,
+        "sigma" => r#"<path d="M18 5H7l7 7-7 7h11"/>"#,
+        "clock" => {
+            r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>"#
+        }
+        "upload" => {
+            r#"<path d="M12 16V4M6 10l6-6 6 6"/><path d="M4 20h16"/>"#
+        }
+        "music" => {
+            r#"<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>"#
+        }
+        "video" => {
+            r#"<rect x="2" y="5" width="14" height="14" rx="2"/><path d="m16 10 6-3v10l-6-3"/>"#
+        }
         _ => r#"<circle cx="12" cy="12" r="9"/>"#,
     };
     let data = icon_svg(paths);

@@ -2,6 +2,7 @@
 tags: [入门, obnote]
 created: 2026-12-23
 aliases: [首页]
+rating: 5
 ---
 
 # 欢迎使用 obnote
