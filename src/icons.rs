@@ -32,8 +32,24 @@ pub fn icon(name: &str, size: f32, color: Hsla) -> impl IntoElement {
         "settings" => {
             r#"<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1"/>"#
         }
-        "panel-left" => r#"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/>"#,
-        "panel-right" => r#"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/>"#,
+        "panel-left" => r#"<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9.5 4v16"/>"#,
+        "panel-right" => r#"<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M14.5 4v16"/>"#,
+        "square-pen" => {
+            r#"<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.4 2.6a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4Z"/>"#
+        }
+        "folder-plus" => {
+            r#"<path d="M12 10v6M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>"#
+        }
+        "arrow-down-up" => r#"<path d="m3 16 4 4 4-4M7 20V4M21 8l-4-4-4 4M17 4v16"/>"#,
+        "fold" => {
+            r#"<path d="m7 15 5 5 5-5M7 9l5-5 5 5"/>"#
+        }
+        "arrow-left" => r#"<path d="M19 12H5M12 19l-7-7 7-7"/>"#,
+        "arrow-right" => r#"<path d="M5 12h14M12 5l7 7-7 7"/>"#,
+        "ellipsis" => r##"<circle cx="5" cy="12" r=".6" fill="#ffffff"/><circle cx="12" cy="12" r=".6" fill="#ffffff"/><circle cx="19" cy="12" r=".6" fill="#ffffff"/>"##,
+        "book-open" => {
+            r#"<path d="M2 4h6a4 4 0 0 1 4 4v12a3 3 0 0 0-3-3H2Z"/><path d="M22 4h-6a4 4 0 0 0-4 4v12a3 3 0 0 1 3-3h7Z"/>"#
+        }
         "x" => r#"<path d="M18 6 6 18M6 6l12 12"/>"#,
         "chevron-down" => r#"<path d="m6 9 6 6 6-6"/>"#,
         "chevron-right" => r#"<path d="m9 18 6-6-6-6"/>"#,

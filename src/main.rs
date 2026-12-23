@@ -38,6 +38,7 @@ struct Theme {
     bg_primary: u32,
     bg_primary_alt: u32,
     bg_secondary: u32,
+    header_bg: u32,
     bg_hover: u32,
     bg_active: u32,
     border: u32,
@@ -61,6 +62,7 @@ impl Theme {
             bg_primary: 0x1e1e1e,
             bg_primary_alt: 0x1a1a1a,
             bg_secondary: 0x262626,
+            header_bg: 0x262626,
             bg_hover: 0x2e2e2e,
             bg_active: 0x363636,
             border: 0x333333,
@@ -84,6 +86,7 @@ impl Theme {
             bg_primary: 0xffffff,
             bg_primary_alt: 0xf2f2f2,
             bg_secondary: 0xf6f6f6,
+            header_bg: 0xf2f2f2,
             bg_hover: 0xececec,
             bg_active: 0xe2e2e2,
             border: 0xdedede,
@@ -110,6 +113,13 @@ enum LeftView {
     Files,
     Search,
     Bookmarks,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RightView {
+    Outline,
+    Links,
+    Tags,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -167,6 +177,12 @@ struct AppView {
     left_visible: bool,
     right_visible: bool,
     left_view: LeftView,
+    right_view: RightView,
+    sort_by_mtime: bool,
+    /// Open tab-list dropdown: (leaf id, anchor x, anchor y).
+    tab_menu: Option<(u64, f32, f32)>,
+    /// Open view-header "…" menu: (leaf id, anchor x, anchor y).
+    more_menu: Option<(u64, f32, f32)>,
     search_query: String,
     palette_open: bool,
     palette_mode: PaletteMode,
@@ -235,6 +251,10 @@ impl AppView {
             left_visible: ws.left_visible,
             right_visible: ws.right_visible,
             left_view: LeftView::Files,
+            right_view: RightView::Outline,
+            sort_by_mtime: false,
+            tab_menu: None,
+            more_menu: None,
             search_query: String::new(),
             palette_open: demo == "palette",
             palette_mode: PaletteMode::Commands,
@@ -256,7 +276,32 @@ impl AppView {
             status_msg: String::new(),
             focus: cx.focus_handle(),
         };
-        if demo == "split" {
+        // Screenshot states for the topbar slice (theme/sidebar overrides
+        // are in-memory only, never persisted).
+        if demo.contains("light") {
+            view.settings.theme = ThemeKind::Light;
+        }
+        if demo.contains("dark") {
+            view.settings.theme = ThemeKind::Dark;
+        }
+        if demo.starts_with("topbar") {
+            view.left_visible = !demo.contains("closed");
+            view.right_visible = !demo.contains("closed");
+            let mut tabs: Vec<String> = Vec::new();
+            for candidate in [
+                "欢迎使用 obnote.md",
+                "项目/GPUI 复刻计划.md",
+                "知识库/双链与图谱.md",
+            ] {
+                if view.vault.notes.contains_key(candidate) {
+                    tabs.push(candidate.to_string());
+                }
+            }
+            view.layout = Node::Leaf(Leaf::new(1, tabs));
+            view.focused_leaf = 1;
+            view.next_id = 2;
+        }
+        if demo == "split" || demo == "topbar-split" {
             // Screenshot state: a right split showing the second note.
             let tab = view
                 .vault
@@ -694,6 +739,12 @@ impl AppView {
                 _ => {}
             }
         }
+        if ks.key == "escape" && (self.tab_menu.is_some() || self.more_menu.is_some()) {
+            self.tab_menu = None;
+            self.more_menu = None;
+            cx.notify();
+            return;
+        }
         if self.settings_open {
             match ks.key.as_str() {
                 "escape" => {
@@ -805,6 +856,43 @@ fn c(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
+fn collect_dirs(nodes: &[TreeNode], out: &mut Vec<String>) {
+    for node in nodes {
+        if node.is_dir {
+            out.push(node.rel_path.clone());
+            collect_dirs(&node.children, out);
+        }
+    }
+}
+
+/// File-tree order: folders first; then by name, or by modification time
+/// (newest first) when the sort toggle is on.
+fn sort_tree(nodes: &[TreeNode], by_mtime: bool, root: &std::path::Path) -> Vec<TreeNode> {
+    let mut out: Vec<TreeNode> = nodes
+        .iter()
+        .map(|n| TreeNode {
+            children: sort_tree(&n.children, by_mtime, root),
+            ..n.clone()
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            if by_mtime && !a.is_dir && !b.is_dir {
+                let ma = std::fs::metadata(root.join(&a.rel_path))
+                    .and_then(|m| m.modified())
+                    .ok();
+                let mb = std::fs::metadata(root.join(&b.rel_path))
+                    .and_then(|m| m.modified())
+                    .ok();
+                mb.cmp(&ma).then(a.name.cmp(&b.name))
+            } else {
+                a.name.cmp(&b.name)
+            }
+        })
+    });
+    out
+}
+
 fn icon_button(t: &Theme, id: impl Into<SharedString>, name: &'static str, active: bool) -> Stateful<Div> {
     div()
         .id(id.into())
@@ -872,7 +960,7 @@ impl AppView {
             .items_center()
             .py(px(8.))
             .gap(px(4.))
-            .bg(c(self.theme().bg_primary_alt))
+            .bg(c(self.theme().bg_secondary))
             .border_r_1()
             .border_color(c(self.theme().border));
 
@@ -915,26 +1003,9 @@ impl AppView {
             );
         }
 
+        // Sidebar toggles live in the topbar (Obsidian placement), not here.
         ribbon
             .child(div().flex_1())
-            .child(
-                icon_button(&self.theme(), "ribbon-left", "panel-left", self.left_visible).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.left_visible = !this.left_visible;
-                        this.persist_workspace();
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
-                icon_button(&self.theme(), "ribbon-right", "panel-right", self.right_visible).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.right_visible = !this.right_visible;
-                        this.persist_workspace();
-                        cx.notify();
-                    }),
-                ),
-            )
             .child(
                 icon_button(&self.theme(), "ribbon-settings", "settings", self.settings_open)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1031,32 +1102,72 @@ impl AppView {
         out
     }
 
+    fn new_folder(&mut self) {
+        let mut n = 1;
+        let mut name = "未命名文件夹".to_string();
+        while self.vault.root.join(&name).exists() {
+            n += 1;
+            name = format!("未命名文件夹 {n}");
+        }
+        if std::fs::create_dir_all(self.vault.root.join(&name)).is_ok() {
+            let root = self.vault.root.clone();
+            self.vault = Vault::load(&root);
+            self.status_msg = format!("已新建文件夹 {name}");
+        }
+    }
+
     fn render_left(&self, cx: &mut Context<Self>) -> Div {
-        let tabs: [(&str, &str, LeftView); 3] = [
-            ("left-files", "folder", LeftView::Files),
-            ("left-search", "search", LeftView::Search),
-            ("left-bookmarks", "bookmark", LeftView::Bookmarks),
-        ];
-        let mut header = div()
+        // View switchers live in the topbar; below it sits the file-tree
+        // tool row (new note / new folder / sort / collapse all).
+        let t = self.theme();
+        let tool_row = div()
             .flex()
             .items_center()
             .gap(px(2.))
             .px(px(8.))
-            .h(px(40.))
-            .flex_none();
-        for (id, name, view) in tabs {
-            header = header.child(icon_button(&self.theme(), id, name, self.left_view == view).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    this.left_view = view;
-                    cx.notify();
-                }),
-            ));
-        }
-        header = header.child(div().flex_1()).child(
-            icon_button(&self.theme(), "left-new", "plus", false).on_click(cx.listener(|this, _, _, cx| {
-                this.run_action(CommandAction::NewNote, cx);
-            })),
-        );
+            .pt(px(6.))
+            .pb(px(2.))
+            .flex_none()
+            .child(
+                icon_button(&t, "tool-new-note", "square-pen", false).on_click(
+                    cx.listener(|this, _, _, cx| this.run_action(CommandAction::NewNote, cx)),
+                ),
+            )
+            .child(
+                icon_button(&t, "tool-new-folder", "folder-plus", false).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.new_folder();
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                icon_button(&t, "tool-sort", "arrow-down-up", self.sort_by_mtime).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.sort_by_mtime = !this.sort_by_mtime;
+                        this.status_msg = if this.sort_by_mtime {
+                            "按修改时间排序".into()
+                        } else {
+                            "按名称排序".into()
+                        };
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                icon_button(&t, "tool-collapse", "fold", false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        let mut dirs = Vec::new();
+                        collect_dirs(&this.vault.tree, &mut dirs);
+                        if dirs.iter().all(|d| this.collapsed_dirs.contains(d)) {
+                            this.collapsed_dirs.clear();
+                        } else {
+                            this.collapsed_dirs.extend(dirs);
+                        }
+                        cx.notify();
+                    },
+                )),
+            );
 
         let body = match self.left_view {
             LeftView::Files => div()
@@ -1066,7 +1177,11 @@ impl AppView {
                 .overflow_y_scroll()
                 .px(px(4.))
                 .pb(px(12.))
-                .children(self.render_tree_nodes(&self.vault.tree.clone(), 0, cx))
+                .children(self.render_tree_nodes(
+                    &sort_tree(&self.vault.tree, self.sort_by_mtime, &self.vault.root),
+                    0,
+                    cx,
+                ))
                 .into_any_element(),
             LeftView::Search => {
                 let q = self.search_query.to_lowercase();
@@ -1197,7 +1312,10 @@ impl AppView {
             .bg(c(self.theme().bg_secondary))
             .border_r_1()
             .border_color(c(self.theme().border))
-            .child(header)
+            .when(self.left_view == LeftView::Files, |d| d.child(tool_row))
+            .when(self.left_view != LeftView::Files, |d| {
+                d.child(div().h(px(8.)).flex_none())
+            })
             .child(body)
             .child(
                 div()
@@ -1229,25 +1347,116 @@ impl AppView {
             )
     }
 
+    /// Tab bar, Obsidian style: the active tab is editor-colored with
+    /// rounded top corners and merges into the editor below (it covers
+    /// the header's bottom border); inactive tabs are transparent with
+    /// muted text and a hover pill. A "+" new-tab button follows the
+    /// tabs and a chevron at the right end lists all tabs.
     fn render_tabs(&self, leaf: &Leaf, cx: &mut Context<Self>) -> Div {
         let focused = leaf.id == self.focused_leaf;
         let t = self.theme();
+        let leaf_id = leaf.id;
         let mut bar = div()
             .flex()
             .items_end()
             .gap(px(2.))
-            .px(px(8.))
-            .pt(px(6.))
+            .pl(px(6.))
+            .pr(px(4.))
             .h(px(40.))
             .flex_none()
-            .overflow_hidden()
-            .bg(c(if focused {
-                t.bg_primary_alt
+            .overflow_hidden();
+
+        let tab_el = |title: String,
+                      icon_name: &'static str,
+                      is_active: bool,
+                      index: Option<usize>,
+                      cx: &mut Context<Self>| {
+            let group = format!("tab-group-{leaf_id}-{}", index.map(|i| i.to_string()).unwrap_or_else(|| "graph".into()));
+            let mut tab = div()
+                .id(SharedString::from(format!("tab-{leaf_id}-{group}")))
+                .group(group.clone())
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .flex_1()
+                .min_w(px(72.))
+                .max_w(px(232.))
+                .pl(px(9.))
+                .pr(px(4.))
+                .cursor_pointer();
+            if is_active {
+                // 36px tall starting 5px from the top: the extra 1px
+                // covers the header border so tab and editor connect.
+                tab = tab
+                    .h(px(36.))
+                    .mb(px(-1.))
+                    .rounded_t(px(8.))
+                    .bg(c(t.bg_primary))
+                    .border_t_1()
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(c(t.border));
             } else {
-                t.bg_secondary
-            }))
-            .border_b_1()
-            .border_color(c(t.border));
+                tab = tab
+                    .h(px(31.))
+                    .mb(px(4.))
+                    .rounded(px(6.))
+                    .hover(|s| s.bg(c(t.bg_hover)));
+            }
+            tab.child(icon(
+                icon_name,
+                14.,
+                c(if is_active && focused { t.accent } else { t.text_faint }),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(self.settings.ui_font_size))
+                    .text_color(c(if is_active && focused {
+                        t.text
+                    } else if is_active {
+                        t.text_muted
+                    } else {
+                        t.text_muted
+                    }))
+                    .child(title),
+            )
+            .when_some(index, |d, i| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("tab-close-{leaf_id}-{i}")))
+                        .size(px(18.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .opacity(if is_active { 1. } else { 0. })
+                        .group_hover(group, |s| s.opacity(1.))
+                        .hover(|s| s.bg(c(t.bg_active)))
+                        .child(icon("x", 12., c(t.text_muted)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_focus(leaf_id);
+                            this.close_tab(leaf_id, i);
+                            cx.notify();
+                        })),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_focus(leaf_id);
+                    if let Some(l) = this.layout.leaf_mut(leaf_id) {
+                        l.active = i;
+                        l.graph = false;
+                    }
+                    this.edit_mode = false;
+                    this.tab_menu = None;
+                    this.persist_workspace();
+                    cx.notify();
+                }))
+            })
+        };
+
         for (i, rel) in leaf.tabs.iter().enumerate() {
             let title = self
                 .vault
@@ -1256,128 +1465,138 @@ impl AppView {
                 .map(|n| n.title.clone())
                 .unwrap_or_else(|| rel.clone());
             let is_active = i == leaf.active && !leaf.graph;
-            let leaf_id = leaf.id;
-            bar = bar.child(
-                div()
-                    .id(SharedString::from(format!("tab-{leaf_id}-{i}-{rel}")))
-                    .group(format!("tab-group-{leaf_id}-{i}"))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .px(px(10.))
-                    .py(px(6.))
-                    .rounded_t(px(6.))
-                    .cursor_pointer()
-                    .when(is_active, |d| d.bg(c(t.bg_primary)))
-                    .hover(|s| s.bg(c(t.bg_hover)))
-                    .child(icon(
-                        "file",
-                        14.,
-                        c(if is_active && focused {
-                            t.accent
-                        } else {
-                            t.text_faint
-                        }),
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(self.settings.ui_font_size))
-                            .text_color(c(if is_active && focused {
-                                t.text
-                            } else if is_active {
-                                t.text_muted
-                            } else {
-                                t.text_faint
-                            }))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("tab-close-{leaf_id}-{i}")))
-                            .size(px(16.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(4.))
-                            .opacity(if is_active { 1. } else { 0. })
-                            .group_hover(format!("tab-group-{leaf_id}-{i}"), |s| s.opacity(1.))
-                            .hover(|s| s.bg(c(t.bg_active)))
-                            .child(icon("x", 11., c(t.text_faint)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_focus(leaf_id);
-                                this.close_tab(leaf_id, i);
-                                cx.notify();
-                            })),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_focus(leaf_id);
-                        if let Some(l) = this.layout.leaf_mut(leaf_id) {
-                            l.active = i;
-                            l.graph = false;
-                        }
-                        this.edit_mode = false;
-                        this.persist_workspace();
-                        cx.notify();
-                    })),
-            );
+            bar = bar.child(tab_el(title, "file", is_active, Some(i), cx));
         }
         if leaf.graph {
-            bar = bar.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .px(px(10.))
-                    .py(px(6.))
-                    .rounded_t(px(6.))
-                    .bg(c(t.bg_primary))
-                    .child(icon("graph", 14., c(t.accent)))
-                    .child(
-                        div()
-                            .text_size(px(self.settings.ui_font_size))
-                            .text_color(c(t.text))
-                            .child("图谱"),
-                    ),
-            );
+            bar = bar.child(tab_el("图谱".into(), "graph", true, None, cx));
         }
+        bar.child(
+            div()
+                .id(SharedString::from(format!("tab-new-{leaf_id}")))
+                .size(px(28.))
+                .flex_none()
+                .mb(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.bg(c(t.bg_hover)))
+                .child(icon("plus", 16., c(t.text_muted)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_focus(leaf_id);
+                    this.run_action(CommandAction::NewNote, cx);
+                })),
+        )
+        .child(div().flex_1().min_w(px(4.)))
+        .child(
+            div()
+                .id(SharedString::from(format!("tab-list-{leaf_id}")))
+                .size(px(28.))
+                .flex_none()
+                .mb(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(self.tab_menu.map(|m| m.0) == Some(leaf_id), |d| {
+                    d.bg(c(t.bg_active))
+                })
+                .hover(|s| s.bg(c(t.bg_hover)))
+                .child(icon("chevron-down", 16., c(t.text_muted)))
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    let pos = event.position();
+                    this.tab_menu = if this.tab_menu.map(|m| m.0) == Some(leaf_id) {
+                        None
+                    } else {
+                        Some((leaf_id, f32::from(pos.x), f32::from(pos.y)))
+                    };
+                    this.more_menu = None;
+                    cx.notify();
+                })),
+        )
+    }
+
+    /// Second header row inside a leaf (Obsidian view header):
+    /// back/forward (disabled, no history yet), breadcrumb title,
+    /// reading/editing toggle and the "…" menu.
+    fn render_view_header(&self, leaf: &Leaf, cx: &mut Context<Self>) -> Div {
+        let t = self.theme();
         let leaf_id = leaf.id;
-        bar.child(div().flex_1())
-            .when(focused, |d| {
-                d.child(
-                    icon_button(
-                        &t,
-                        format!("split-right-{leaf_id}"),
-                        "columns",
-                        false,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+        let focused = leaf_id == self.focused_leaf;
+        let crumb = if leaf.graph {
+            "图谱".to_string()
+        } else if let Some(rel) = leaf.active_tab() {
+            let title = self
+                .vault
+                .notes
+                .get(rel)
+                .map(|n| n.title.clone())
+                .unwrap_or_else(|| rel.to_string());
+            match rel.rsplit_once('/') {
+                Some((folder, _)) => format!("{folder} / {title}"),
+                None => title,
+            }
+        } else {
+            String::new()
+        };
+        let nav_btn = |id: &'static str, name: &'static str| {
+            div()
+                .id(id)
+                .size(px(28.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .child(icon(name, 16., c(t.text_faint)))
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .px(px(10.))
+            .h(px(40.))
+            .flex_none()
+            .child(nav_btn("nav-back", "arrow-left"))
+            .child(nav_btn("nav-forward", "arrow-right"))
+            .child(
+                div()
+                    .ml(px(6.))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(13.))
+                    .text_color(c(t.text_muted))
+                    .child(crumb),
+            )
+            .child(
+                icon_button(
+                    &t,
+                    format!("view-mode-{leaf_id}"),
+                    if focused && self.edit_mode { "pen" } else { "book-open" },
+                    focused && self.edit_mode,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_focus(leaf_id);
+                    this.toggle_edit();
+                    cx.notify();
+                })),
+            )
+            .child(
+                icon_button(&t, format!("view-more-{leaf_id}"), "ellipsis", self.more_menu.map(|m| m.0) == Some(leaf_id))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        let pos = event.position();
                         this.set_focus(leaf_id);
-                        this.split_focused(SplitDir::Vertical, None);
+                        this.more_menu = if this.more_menu.map(|m| m.0) == Some(leaf_id) {
+                            None
+                        } else {
+                            Some((leaf_id, f32::from(pos.x), f32::from(pos.y)))
+                        };
+                        this.tab_menu = None;
                         cx.notify();
                     })),
-                )
-                .child(
-                    icon_button(&t, format!("split-down-{leaf_id}"), "rows", false).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.set_focus(leaf_id);
-                            this.split_focused(SplitDir::Horizontal, None);
-                            cx.notify();
-                        }),
-                    ),
-                )
-                .child(
-                    icon_button(
-                        &t,
-                        "toggle-edit",
-                        if self.edit_mode { "eye" } else { "pen" },
-                        self.edit_mode,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_edit();
-                        cx.notify();
-                    })),
-                )
-            })
+            )
     }
 
     fn render_block(&self, block: &Block) -> Div {
@@ -1627,7 +1846,7 @@ impl AppView {
 
     /// Render one leaf (tab group + content). `rect` is its window-space
     /// rectangle, used to position split-divider drags precisely.
-    fn render_leaf(&self, leaf: &Leaf, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_leaf(&self, leaf: &Leaf, top: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let leaf_id = leaf.id;
         let focused = leaf_id == self.focused_leaf;
         let content = if leaf.graph {
@@ -1645,7 +1864,7 @@ impl AppView {
                             d.max_w(px(self.settings.line_width + 48.)).mx_auto()
                         })
                         .px(px(24.))
-                        .py(px(28.))
+                        .py(px(16.))
                         .font_family(FONT_MONO)
                         .text_size(px(14.))
                         .line_height(px(23.))
@@ -1670,7 +1889,7 @@ impl AppView {
                             d.max_w(px(self.settings.line_width + 48.)).mx_auto()
                         })
                         .px(px(24.))
-                        .py(px(28.))
+                        .py(px(16.))
                         .children(blocks.iter().map(|b| self.render_block(b))),
                 )
                 .into_any_element()
@@ -1703,14 +1922,17 @@ impl AppView {
                     }
                 }),
             )
-            .child(self.render_tabs(leaf, cx))
+            // Top-edge leaves keep their tab bar in the unified topbar;
+            // lower split leaves carry their own tab bar here.
+            .when(!top, |d| d.child(self.render_tabs(leaf, cx)))
+            .child(self.render_view_header(leaf, cx))
             .child(content)
     }
 
     /// Recursive workspace tree. `rect` = (x, y, w, h) in window space.
-    fn render_node(&self, node: &Node, rect: (f32, f32, f32, f32), cx: &mut Context<Self>) -> AnyElement {
+    fn render_node(&self, node: &Node, rect: (f32, f32, f32, f32), top: bool, cx: &mut Context<Self>) -> AnyElement {
         match node {
-            Node::Leaf(leaf) => self.render_leaf(leaf, cx).into_any_element(),
+            Node::Leaf(leaf) => self.render_leaf(leaf, top, cx).into_any_element(),
             Node::Split {
                 id,
                 dir,
@@ -1775,7 +1997,7 @@ impl AppView {
                                     .w(px(aw))
                                     .h_full()
                                     .flex_none()
-                                    .child(self.render_node(a, (x, y, aw, h), cx)),
+                                    .child(self.render_node(a, (x, y, aw, h), top, cx)),
                             )
                             .child(divider)
                             .child(
@@ -1783,7 +2005,7 @@ impl AppView {
                                     .w(px(bw))
                                     .h_full()
                                     .flex_none()
-                                    .child(self.render_node(b, (x + aw + 5., y, bw, h), cx)),
+                                    .child(self.render_node(b, (x + aw + 5., y, bw, h), top, cx)),
                             )
                             .into_any_element()
                     }
@@ -1799,7 +2021,7 @@ impl AppView {
                                     .h(px(ah))
                                     .w_full()
                                     .flex_none()
-                                    .child(self.render_node(a, (x, y, w, ah), cx)),
+                                    .child(self.render_node(a, (x, y, w, ah), top, cx)),
                             )
                             .child(divider)
                             .child(
@@ -1807,7 +2029,7 @@ impl AppView {
                                     .h(px(bh))
                                     .w_full()
                                     .flex_none()
-                                    .child(self.render_node(b, (x, y + ah + 5., w, bh), cx)),
+                                    .child(self.render_node(b, (x, y + ah + 5., w, bh), false, cx)),
                             )
                             .into_any_element()
                     }
@@ -1946,23 +2168,14 @@ impl AppView {
     }
 
     fn render_right(&self, cx: &mut Context<Self>) -> Div {
-        let header = div()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .px(px(8.))
-            .h(px(40.))
-            .flex_none()
-            .child(icon_button(&self.theme(), "right-outline", "list", true))
-            .child(icon_button(&self.theme(), "right-links", "link", false))
-            .child(icon_button(&self.theme(), "right-tags", "tag", false));
-
+        // View switchers live in the topbar; the panel shows one view.
         let mut scroll = div()
             .id("right-scroll")
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
             .px(px(14.))
+            .pt(px(12.))
             .pb(px(16.))
             .flex()
             .flex_col()
@@ -1982,7 +2195,9 @@ impl AppView {
                 );
             }
         }
-        scroll = scroll.child(outline);
+        if self.right_view == RightView::Outline {
+            scroll = scroll.child(outline);
+        }
 
         let mut backlinks = div()
             .flex()
@@ -2027,7 +2242,39 @@ impl AppView {
                 );
             }
         }
-        scroll = scroll.child(backlinks);
+        if self.right_view == RightView::Links {
+            // Outgoing links of the focused note, resolved to titles.
+            let mut outgoing = div()
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .child(section_title(&self.theme(), "出链"));
+            if let Some(note) = self.active_note() {
+                let mut seen = std::collections::HashSet::new();
+                for target in vault::extract_links(&note.content) {
+                    if !seen.insert(target.clone()) {
+                        continue;
+                    }
+                    if let Some(rel) = self.vault.resolve_link(&target) {
+                        let title = self.vault.notes.get(&rel).map(|n| n.title.clone()).unwrap_or(target);
+                        outgoing = outgoing.child(
+                            div()
+                                .id(SharedString::from(format!("outlink-{rel}")))
+                                .flex().items_center().gap(px(7.))
+                                .px(px(6.)).py(px(4.)).rounded(px(4.)).cursor_pointer()
+                                .hover(|s| s.bg(c(self.theme().bg_hover)))
+                                .child(icon("link", 13., c(self.theme().accent)))
+                                .child(div().text_size(px(13.)).text_color(c(self.theme().text_muted)).child(title))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_note(&rel);
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                }
+            }
+            scroll = scroll.child(backlinks).child(outgoing);
+        }
 
         let mut chips = div().flex().flex_wrap().gap(px(6.));
         for (tag, count) in self.vault.tag_counts() {
@@ -2054,14 +2301,16 @@ impl AppView {
                     ),
             );
         }
-        scroll = scroll.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(section_title(&self.theme(), "标签"))
-                .child(chips),
-        );
+        if self.right_view == RightView::Tags {
+            scroll = scroll.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(section_title(&self.theme(), "标签"))
+                    .child(chips),
+            );
+        }
 
         div()
             .w(px(self.right_width))
@@ -2071,8 +2320,287 @@ impl AppView {
             .bg(c(self.theme().bg_secondary))
             .border_l_1()
             .border_color(c(self.theme().border))
-            .child(header)
             .child(scroll)
+    }
+
+    /// Leaves touching the top edge, with their topbar segment widths.
+    /// Vertical splits share the topbar; a horizontal split's lower
+    /// leaf keeps its own tab bar inside the content area.
+    fn top_leaves(node: &Node, width: f32, out: &mut Vec<(Leaf, f32)>) {
+        match node {
+            Node::Leaf(leaf) => out.push((leaf.clone(), width)),
+            Node::Split { dir, ratio, a, b, .. } => match dir {
+                SplitDir::Vertical => {
+                    let aw = ((width - 5.) * ratio).max(120.);
+                    let bw = (width - 5. - aw).max(120.);
+                    Self::top_leaves(a, aw, out);
+                    Self::top_leaves(b, bw, out);
+                }
+                SplitDir::Horizontal => Self::top_leaves(a, width, out),
+            },
+        }
+    }
+
+    /// Unified 40px header across the whole window (Obsidian titlebar):
+    /// left view switchers + left sidebar toggle, the top leaves' tab
+    /// bars, right view switchers + right sidebar toggle. The toggles
+    /// migrate with sidebar state: open = at the sidebar's inner edge,
+    /// closed = at the window edge, so they are always reachable.
+    fn render_topbar(&self, win_w: f32, cx: &mut Context<Self>) -> Div {
+        let t = self.theme();
+        // macOS reserves ~72px for the native traffic lights (drawn by
+        // the OS, never faked); other platforms use a small inset.
+        let traffic_pad = if cfg!(target_os = "macos") { 72. } else { 0. };
+        let ribbon_w = if self.settings.show_ribbon { 44. } else { 0. };
+
+        let left_seg_w = if self.left_visible {
+            ribbon_w + self.left_width
+        } else {
+            traffic_pad + 44.
+        };
+        let right_seg_w = if self.right_visible {
+            self.right_width
+        } else {
+            44.
+        };
+        let center_w = (win_w - left_seg_w - right_seg_w).max(200.);
+
+        // --- left segment ---
+        let mut left_seg = div()
+            .w(px(left_seg_w))
+            .flex_none()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .pr(px(6.));
+        if self.left_visible {
+            left_seg = left_seg.pl(px(ribbon_w.max(traffic_pad) + 4.));
+            let tabs: [(&str, &str, LeftView); 3] = [
+                ("top-left-files", "folder", LeftView::Files),
+                ("top-left-search", "search", LeftView::Search),
+                ("top-left-bookmarks", "bookmark", LeftView::Bookmarks),
+            ];
+            for (id, name, view) in tabs {
+                left_seg = left_seg.child(
+                    icon_button(&t, id, name, self.left_view == view).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.left_view = view;
+                            cx.notify();
+                        },
+                    )),
+                );
+            }
+            left_seg = left_seg.child(div().flex_1());
+        } else {
+            left_seg = left_seg.pl(px(traffic_pad + 6.));
+        }
+        left_seg = left_seg.child(
+            icon_button(&t, "toggle-left", "panel-left", self.left_visible).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.left_visible = !this.left_visible;
+                    this.persist_workspace();
+                    cx.notify();
+                }),
+            ),
+        );
+
+        // --- center: top leaves' tab bars ---
+        let mut leaves = Vec::new();
+        Self::top_leaves(&self.layout, center_w, &mut leaves);
+        let mut center = div().flex_1().min_w(px(0.)).h_full().flex();
+        for (i, (leaf, w)) in leaves.iter().enumerate() {
+            if i > 0 {
+                center = center.child(
+                    div().w(px(5.)).flex_none().flex().justify_center().child(
+                        div().w(px(1.)).h_full().bg(c(t.border)),
+                    ),
+                );
+            }
+            center = center.child(
+                div()
+                    .w(px(*w))
+                    .flex_none()
+                    .h_full()
+                    .child(self.render_tabs(leaf, cx)),
+            );
+        }
+
+        // --- right segment ---
+        let mut right_seg = div()
+            .w(px(right_seg_w))
+            .flex_none()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .px(px(6.));
+        if self.right_visible {
+            let tabs: [(&str, &str, RightView); 3] = [
+                ("top-right-outline", "list", RightView::Outline),
+                ("top-right-links", "link", RightView::Links),
+                ("top-right-tags", "tag", RightView::Tags),
+            ];
+            for (id, name, view) in tabs {
+                right_seg = right_seg.child(
+                    icon_button(&t, id, name, self.right_view == view).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.right_view = view;
+                            cx.notify();
+                        },
+                    )),
+                );
+            }
+            right_seg = right_seg.child(div().flex_1());
+        }
+        right_seg = right_seg.child(
+            icon_button(&t, "toggle-right", "panel-right", self.right_visible).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.right_visible = !this.right_visible;
+                    this.persist_workspace();
+                    cx.notify();
+                }),
+            ),
+        );
+
+        div()
+            .h(px(40.))
+            .flex_none()
+            .flex()
+            .bg(c(t.header_bg))
+            .border_b_1()
+            .border_color(c(t.border))
+            .child(left_seg)
+            .child(center)
+            .child(right_seg)
+    }
+
+    /// Dropdown overlays for the tab-list chevron and the view-header
+    /// "…" menu, anchored at the click point, with a click-away scrim.
+    fn render_menus(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = self.theme();
+        let (leaf_id, ax, ay, is_tab_menu) = match (self.tab_menu, self.more_menu) {
+            (Some((id, x, y)), _) => (id, x, y, true),
+            (_, Some((id, x, y))) => (id, x, y, false),
+            _ => return None,
+        };
+        let leaf = self.layout.leaf(leaf_id)?.clone();
+        let menu_w = 248.;
+        let left = (ax - menu_w + 28.).max(8.);
+        let top = ay + 20.;
+
+        let item = |id: String, label: String, active: bool| {
+            div()
+                .id(SharedString::from(id))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(active, |d| d.bg(c(t.bg_active)))
+                .hover(|s| s.bg(c(t.bg_hover)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(13.))
+                        .text_color(c(t.text))
+                        .child(label),
+                )
+        };
+
+        let mut menu = div()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(menu_w))
+            .p(px(6.))
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .rounded(px(10.))
+            .bg(c(t.modal_bg))
+            .border_1()
+            .border_color(c(t.modal_border))
+            .shadow_lg();
+
+        if is_tab_menu {
+            for (i, rel) in leaf.tabs.iter().enumerate() {
+                let title = self
+                    .vault
+                    .notes
+                    .get(rel)
+                    .map(|n| n.title.clone())
+                    .unwrap_or_else(|| rel.clone());
+                menu = menu.child(
+                    item(
+                        format!("tab-menu-{leaf_id}-{i}"),
+                        title,
+                        i == leaf.active && !leaf.graph,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_focus(leaf_id);
+                        if let Some(l) = this.layout.leaf_mut(leaf_id) {
+                            l.active = i;
+                            l.graph = false;
+                        }
+                        this.edit_mode = false;
+                        this.tab_menu = None;
+                        this.persist_workspace();
+                        cx.notify();
+                    })),
+                );
+            }
+        } else {
+            let actions: [(&str, CommandAction); 4] = [
+                ("向右分屏", CommandAction::SplitRight),
+                ("向下分屏", CommandAction::SplitDown),
+                ("关闭当前分屏", CommandAction::CloseSplit),
+                ("打开设置", CommandAction::OpenSettings),
+            ];
+            for (label, action) in actions {
+                menu = menu.child(
+                    item(format!("more-{leaf_id}-{label}"), label.to_string(), false).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.more_menu = None;
+                            this.set_focus(leaf_id);
+                            this.run_action(action, cx);
+                        }),
+                    ),
+                );
+            }
+            let active_idx = leaf.active;
+            menu = menu.child(
+                item(format!("more-{leaf_id}-close-tab"), "关闭标签页".into(), false).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.more_menu = None;
+                        this.set_focus(leaf_id);
+                        this.close_tab(leaf_id, active_idx);
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        Some(
+            div()
+                .id("menu-scrim")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        this.tab_menu = None;
+                        this.more_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(menu)
+                .into_any_element(),
+        )
     }
 
     fn render_status_bar(&self) -> Div {
@@ -3038,9 +3566,9 @@ impl Render for AppView {
         let status_h = if self.settings.show_status_bar { 26. } else { 0. };
         let center_rect = (
             ribbon_w + left_w,
-            0.,
+            40.,
             (win_w - ribbon_w - left_w - right_w).max(200.),
-            (win_h - status_h).max(200.),
+            (win_h - status_h - 40.).max(200.),
         );
         let layout = self.layout.clone();
         div()
@@ -3065,6 +3593,7 @@ impl Render for AppView {
             .bg(c(self.theme().bg_primary))
             .font_family(FONT)
             .text_color(c(self.theme().text))
+            .child(self.render_topbar(win_w, cx))
             .child(
                 div()
                     .flex_1()
@@ -3080,7 +3609,7 @@ impl Render for AppView {
                             .flex_1()
                             .min_w(px(0.))
                             .h_full()
-                            .child(self.render_node(&layout, center_rect, cx)),
+                            .child(self.render_node(&layout, center_rect, true, cx)),
                     )
                     .when(self.right_visible, |d| {
                         d.child(self.render_resize_handle(false, cx))
@@ -3090,6 +3619,7 @@ impl Render for AppView {
             .when(self.settings.show_status_bar, |d| {
                 d.child(self.render_status_bar())
             })
+            .children(self.render_menus(cx))
             .when(self.palette_open, |d| d.child(self.render_palette(cx)))
             .when(self.settings_open, |d| {
                 d.child(self.render_settings(win_w, win_h, cx))

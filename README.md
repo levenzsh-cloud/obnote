@@ -3,8 +3,9 @@
 纯 Rust + GPUI 的桌面笔记应用，界面框架与布局对齐 Obsidian（Ribbon / 双侧边栏 /
 标签页工作区 / 状态栏 / 命令面板），数据是普通 Markdown 文件，Vault 就是一个文件夹。
 
-当前为 **S1 切片**：在 S0 布局骨架上增加了分屏工作区、侧边栏拖拽改宽与
-Obsidian 式设置页（深/浅主题、强调色、插件开关，全部即时生效并持久化）。
+当前为 **S1 切片**：分屏工作区、侧边栏拖拽改宽、Obsidian 式设置页（深/浅主题、
+强调色、插件开关，即时生效并持久化），以及与 Obsidian 对齐的统一顶栏（侧边栏
+切换按钮随状态迁移、激活 Tab 与编辑区连通、视图头面包屑与更多菜单）。
 
 ## 技术栈
 
@@ -36,7 +37,7 @@ cargo test             # 单元测试（Vault 扫描 / Markdown 解析 / 插件�
 
 配置保存在 Vault 的 `.obnote/` 目录：`settings.json`（设置）与
 `workspace.json`（侧边栏宽度/可见性、分屏树与焦点），重启自动恢复。
-截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow`
+截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow|topbar-open-light|topbar-closed-light|topbar-open-dark|topbar-split`
 以对应界面状态启动。
 
 ## 已实现
@@ -58,6 +59,14 @@ cargo test             # 单元测试（Vault 扫描 / Markdown 解析 / 插件�
   右栏大纲/反链跟随焦点笔记；布局序列化持久化
 - **侧边栏拖拽改宽**：左右边缘手柄 hover/拖拽 accent 高亮、左右拖拽光标、
   180–480px 钳制、双击恢复默认宽，宽度持久化
+- **统一顶栏**：全宽 40px header，左/右视图切换图标与侧边栏切换按钮（panel
+  图标，打开时在侧边栏内侧、关闭时贴窗口边缘）与中央 Tab 同行；Ribbon 从顶栏
+  下方开始。激活 Tab 编辑区底色、顶部圆角、底部与编辑区连通，非激活 Tab
+  hover pill、标题截断、关闭钮 hover 显；Tab 后「+」新建、右端 chevron 下拉
+  列全部 Tab。编辑区第二行视图头：后退/前进（暂禁用）、面包屑、阅读/编辑
+  切换、「…」菜单（分屏/关闭 Tab/设置）。左栏工具行：新建笔记/文件夹、
+  名称↔修改时间排序、全部折叠/展开。macOS 顶栏左侧预留 72px 给原生红绿灯
+  （不画假窗口按钮）
 - **设置页**：Obsidian 式弹窗（左导航分组 + 右内容滚动），编辑器（正文字号/
   可读行宽/行宽/默认模式/属性区）、外观（深/浅主题、强调色、界面字号、
   Ribbon/状态栏开关）、文件与链接（新建位置/附件文件夹/链接格式）、
