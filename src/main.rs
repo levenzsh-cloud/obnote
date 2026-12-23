@@ -7,6 +7,7 @@
 //! (used for screenshot verification).
 
 mod ai;
+mod anim;
 mod ai_generate;
 mod ai_ui;
 mod changeset_store;
@@ -16,6 +17,9 @@ mod base;
 mod csv_import;
 mod data_ui;
 mod editor;
+mod find_replace;
+mod hotkeys;
+mod fold;
 mod icons;
 mod index;
 mod markdown;
@@ -28,10 +32,14 @@ mod menu;
 mod plugin;
 mod plugin_host;
 mod properties;
+mod reading;
 mod release;
 mod schema_ui;
+mod scrollbar;
 mod settings;
+mod templates;
 mod theme;
+mod tree_select;
 mod vault;
 mod vaultfs;
 mod watcher;
@@ -66,7 +74,7 @@ use markdown::{Block, Span};
 use plugin::{CommandAction, PluginOptions, Registry, ViewPlacement};
 use plugin_host::{DiscoveredPlugin, Effect, HostContext, PluginHost, PluginRuntime, TrustStore};
 use settings::{DefaultMode, LinkFormat, Settings, ThemeKind, WorkspaceState};
-use workspace::{Leaf, Node, SplitDir, NavHistory, OpenMode};
+use workspace::{Leaf, Node, SplitDir, NavHistory, OpenMode, TabMode};
 use index::{NoteEntry, VaultIndex};
 use vault::TreeNode;
 
@@ -125,8 +133,55 @@ impl Theme {
     }
 }
 
-const FONT: &str = "Noto Sans CJK SC";
-const FONT_MONO: &str = "Noto Sans Mono CJK SC";
+/// System font stack (L3): platform UI font first (Obsidian's
+/// -apple-system / Segoe UI feel), CJK fallbacks after it so
+/// Chinese text never drops to a mismatched default. GPUI's
+/// ".SystemUIFont" names the macOS system font; on Linux the
+/// Noto CJK family leads, matching the previous look.
+pub(crate) fn ui_font() -> Font {
+    let (family, fallbacks): (&str, &[&str]) = if cfg!(target_os = "macos") {
+        (
+            ".SystemUIFont",
+            &["PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC"],
+        )
+    } else if cfg!(target_os = "windows") {
+        (
+            "Segoe UI",
+            &["Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC"],
+        )
+    } else {
+        (
+            "Noto Sans CJK SC",
+            &["Noto Sans", "PingFang SC", "Microsoft YaHei"],
+        )
+    };
+    let mut font = gpui::font(family);
+    font.fallbacks = Some(gpui::FontFallbacks::from_fonts(
+        fallbacks.iter().map(|f| f.to_string()).collect(),
+    ));
+    font
+}
+
+pub(crate) fn mono_font() -> Font {
+    let (family, fallbacks): (&str, &[&str]) = if cfg!(target_os = "macos") {
+        ("SF Mono", &["Menlo", "Noto Sans Mono CJK SC", "PingFang SC"])
+    } else if cfg!(target_os = "windows") {
+        (
+            "Consolas",
+            &["Microsoft YaHei UI", "Noto Sans Mono CJK SC"],
+        )
+    } else {
+        (
+            "Noto Sans Mono CJK SC",
+            &["DejaVu Sans Mono", "Noto Sans CJK SC"],
+        )
+    };
+    let mut font = gpui::font(family);
+    font.fallbacks = Some(gpui::FontFallbacks::from_fonts(
+        fallbacks.iter().map(|f| f.to_string()).collect(),
+    ));
+    font
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum LeftView {
@@ -134,6 +189,25 @@ enum LeftView {
     Search,
     Bookmarks,
     Assets,
+}
+
+impl LeftView {
+    fn as_str(&self) -> &'static str {
+        match self {
+            LeftView::Files => "files",
+            LeftView::Search => "search",
+            LeftView::Bookmarks => "bookmarks",
+            LeftView::Assets => "assets",
+        }
+    }
+    fn from_str(s: &str) -> LeftView {
+        match s {
+            "search" => LeftView::Search,
+            "bookmarks" => LeftView::Bookmarks,
+            "assets" => LeftView::Assets,
+            _ => LeftView::Files,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -145,12 +219,34 @@ enum RightView {
     Review,
 }
 
+impl RightView {
+    fn as_str(&self) -> &'static str {
+        match self {
+            RightView::Outline => "outline",
+            RightView::Links => "links",
+            RightView::Tags => "tags",
+            RightView::Ai => "ai",
+            RightView::Review => "review",
+        }
+    }
+    fn from_str(s: &str) -> RightView {
+        match s {
+            "links" => RightView::Links,
+            "tags" => RightView::Tags,
+            "ai" => RightView::Ai,
+            "review" => RightView::Review,
+            _ => RightView::Outline,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum PaletteMode {
     Commands,
     Notes,
     Rename,
     Merge,
+    Templates,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -171,6 +267,8 @@ enum TextField {
     NewNoteFolder,
     AttachmentFolder,
     HotkeySearch,
+    TemplateFolder,
+    DefaultTemplate,
     AiBaseUrl,
     AiModel,
     AiApiKey,
@@ -217,7 +315,7 @@ enum MenuAction {
     TabCloseRight { leaf: u64, idx: usize },
     TabCloseAll { leaf: u64 },
     TabPin { leaf: u64, idx: usize },
-    TabMode { leaf: u64, mode: EditorMode },
+    TabMode { leaf: u64, idx: usize, mode: EditorMode },
     TabFind { leaf: u64 },
     TabSplit { leaf: u64, idx: usize, dir: SplitDir },
     TabRename { leaf: u64, idx: usize },
@@ -257,6 +355,11 @@ enum MenuAction {
     TabLinkTo { leaf: u64, target: Option<u64> },
     ReadingCopy,
     ReadingSelectAll,
+    /// Move the current tree selection into `target` folder
+    /// ("" = vault root); sources come from the selection, which
+    /// right-click has already normalized to the clicked item(s).
+    MoveTreeItems { target: String },
+    DeleteTreeSelection,
     PropSetType { key: String, ty: properties::PropType },
     PropDelete { rel: String, key: String },
     AiInline { action: String },
@@ -276,6 +379,8 @@ struct OpenMenu {
 enum ConfirmAction {
     DeleteNote(String),
     DeleteFolder(String),
+    /// Batch delete from the tree: (rel, is_dir) items.
+    DeleteTreeItems(Vec<(String, bool)>),
     DeleteAsset(String),
     Merge { source: String, target: String },
 }
@@ -294,6 +399,32 @@ struct FindState {
     /// Keyboard owner while true; clicking elsewhere blurs the bar
     /// (it stays open, Obsidian-style) instead of hijacking typing.
     focused: bool,
+    /// Replace row (Ctrl/Cmd+H): replacement text, which field owns
+    /// typing (Tab switches), and the Aa / .* toggles.
+    replacement: String,
+    replace_open: bool,
+    focus_replace: bool,
+    case_sensitive: bool,
+    use_regex: bool,
+    /// Transient result message ("已替换 N 处" / "无匹配").
+    message: Option<String>,
+}
+
+impl FindState {
+    fn options(&self) -> find_replace::FindOptions {
+        find_replace::FindOptions {
+            case_sensitive: self.case_sensitive,
+            regex: self.use_regex,
+        }
+    }
+}
+
+/// In-progress scrollbar thumb drag (overlay scrollbar, L2).
+struct ScrollbarDrag {
+    id: String,
+    handle: ScrollHandle,
+    /// Pointer offset inside the thumb at grab time.
+    grab_dy: f32,
 }
 
 /// The single keyboard owner among inline text inputs. Exactly one
@@ -316,17 +447,26 @@ enum ActiveInput {
     AssetRename,
 }
 
-/// Reading-mode text selection inside one rendered block (byte
-/// offsets into the block's plain text). `block == usize::MAX`
-/// means select-all: `text` holds the whole note's plain text.
+/// Reading-mode text selection (L3 cross-block): anchor/head are
+/// (block index, byte offset into the block's plain text) points;
+/// block indices are markdown::parse indices. Select-all is just
+/// anchor=(0,0), head=(last block, end).
 #[derive(Clone)]
 struct ReadingSel {
     leaf: u64,
     rel: String,
-    block: usize,
-    anchor: usize,
-    head: usize,
-    text: String,
+    anchor: reading::SelPoint,
+    head: reading::SelPoint,
+}
+
+/// In-progress sidebar slide (L3): displayed width interpolates
+/// from `from` to `to` over anim::SIDEBAR_MS; content renders at
+/// its final width inside a clipped container (no reflow jitter).
+#[derive(Clone, Copy)]
+struct SidebarAnim {
+    from: f32,
+    to: f32,
+    start: Instant,
 }
 
 enum EditorHit {
@@ -337,7 +477,7 @@ enum EditorHit {
         range: Range<usize>,
         line: usize,
     },
-    Tag(String),
+    Tag { tag: String, line: usize },
 }
 
 /// Inline rename in the file tree (new note/folder, F2-style rename).
@@ -351,6 +491,23 @@ struct TreeRename {
 enum TabDrop {
     Reorder { leaf: u64, insert: usize },
     Split { leaf: u64, dir: SplitDir, before: bool },
+}
+
+/// In-progress file-tree drag (move selected items to a folder).
+/// `target` is the hovered destination folder ("" = vault root);
+/// validity is judged by tree_select::plan_move at render/drop.
+struct TreeDrag {
+    sources: Vec<String>,
+    start_x: f32,
+    start_y: f32,
+    x: f32,
+    y: f32,
+    active: bool,
+    target: Option<String>,
+    /// Pointer position of the last row hover, so the tree
+    /// container's own mouse-move (blank area = root) can tell
+    /// whether a row already claimed this move event.
+    hover_pos: Option<(f32, f32)>,
 }
 
 struct TabDrag {
@@ -472,6 +629,15 @@ struct AppView {
     /// consumed by InteractiveText's click (which lacks modifiers).
     pending_link_new_tab: bool,
     tree_rename: Option<TreeRename>,
+    /// File-tree selection model (multi-select / anchor / cursor).
+    tree_sel: tree_select::TreeSelection,
+    /// Tree owns arrow/Enter/F2/Delete keys while true (set by
+    /// folder/multi clicks and keyboard nav; plain file click opens
+    /// and hands the keyboard to the editor, Obsidian-style).
+    tree_focused: bool,
+    tree_focused_at: Instant,
+    tree_drag: Option<TreeDrag>,
+    suppress_tree_click: bool,
     /// OBNOTE_DEMO=tooltip screenshot state.
     demo_tooltip: bool,
     /// Leaves whose caret must be scrolled into view on next render
@@ -492,16 +658,49 @@ struct AppView {
     settings_open: bool,
     settings_page: SettingsPage,
     hotkey_query: String,
+    /// Rebindable hotkeys (overrides over defaults, hotkeys.rs).
+    hotkeys: hotkeys::Hotkeys,
+    /// Command id currently recording a new combination.
+    hotkey_recording: Option<String>,
+    /// Pending steal: (command id, binding, current owner title).
+    hotkey_conflict: Option<(String, hotkeys::Binding, String)>,
+    /// Inline error on the hotkeys page (fixed-key refusal).
+    hotkey_error: Option<String>,
+    settings_scroll: ScrollHandle,
+    plugin_scroll: ScrollHandle,
+    /// Sidebar slide state + last rendered widths (anim.rs).
+    left_anim: Option<SidebarAnim>,
+    right_anim: Option<SidebarAnim>,
+    left_shown_w: f32,
+    right_shown_w: f32,
+    anim_ticking: bool,
+    /// Freshly opened tab fade-in: (leaf, rel, opened at).
+    tab_fade: Option<(u64, String, Instant)>,
+    /// When the background index build started (spinner phase).
+    index_spin_start: Option<Instant>,
     editing_field: Option<TextField>,
     drag: Option<Drag>,
     /// Per-(leaf, note) editor state: independent caret/selection per
     /// leaf, text synced across leaves showing the same note.
     editors: HashMap<(u64, String), EditorState>,
-    leaf_modes: HashMap<u64, EditorMode>,
     editor_scrolls: HashMap<u64, ScrollHandle>,
     editor_layouts: RefCell<HashMap<u64, EditorLayout>>,
     editor_shape_cache: RefCell<HashMap<u64, Arc<WrappedLine>>>,
     editor_drag: Option<u64>,
+    /// Per-note folded header lines (heading/list folding, L2),
+    /// persisted to `.obnote/folds.json` — never into note text.
+    folds: HashMap<String, HashSet<usize>>,
+    /// OBNOTE_DEMO=folding: force fold arrows visible for the shot.
+    demo_fold_arrows: bool,
+    /// OBNOTE_DEMO=divider*: dividers forced accent (hover look)
+    /// for the full-height screenshot.
+    demo_divider: bool,
+    scrollbar_drag: Option<ScrollbarDrag>,
+    right_scroll: ScrollHandle,
+    bookmarks_scroll: ScrollHandle,
+    /// (leaf, rel, query, case, regex, text hash) -> matches/error,
+    /// so regex compile + scan run once per change, not per frame.
+    find_cache: RefCell<Option<FindCacheEntry>>,
     blink_on: bool,
     save_gen: u64,
     goal_x: Option<f32>,
@@ -579,6 +778,98 @@ fn is_empty_tab(rel: &str) -> bool {
     rel.starts_with("obnote:empty:")
 }
 
+/// EditorMode (UI) <-> TabMode (persisted per tab in workspace.json).
+fn tab_mode_of(mode: EditorMode) -> TabMode {
+    match mode {
+        EditorMode::Reading => TabMode::Reading,
+        EditorMode::LivePreview => TabMode::LivePreview,
+        EditorMode::Source => TabMode::Source,
+    }
+}
+
+fn editor_mode_of(mode: TabMode) -> EditorMode {
+    match mode {
+        TabMode::Reading => EditorMode::Reading,
+        TabMode::LivePreview => EditorMode::LivePreview,
+        TabMode::Source => EditorMode::Source,
+    }
+}
+
+/// Plain text of one parsed block, in the same offset space the
+/// reading view's InteractiveText uses (span text concatenated;
+/// callout = title + body lines). Blocks with no selectable text
+/// return "".
+fn block_plain_text(block: &Block) -> String {
+    fn spans_text(spans: &[Span]) -> String {
+        spans.iter().map(|s| s.text.as_str()).collect()
+    }
+    match block {
+        Block::Heading { spans, .. } => spans_text(spans),
+        Block::Paragraph(spans) | Block::Quote(spans) => spans_text(spans),
+        Block::ListItem { spans, .. } => spans_text(spans),
+        Block::Callout { title, body, .. } => {
+            let mut out = title.clone();
+            for line in body {
+                out.push('\n');
+                out.push_str(&spans_text(line));
+            }
+            out
+        }
+        Block::Code { text, .. } => text.clone(),
+        Block::Table { headers, rows } => {
+            let mut lines = vec![headers.join(" | ")];
+            for row in rows {
+                lines.push(row.join(" | "));
+            }
+            lines.join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
+/// Apply a selection background over span highlights, splitting
+/// ranges at the selection boundaries so StyledText receives
+/// disjoint, ordered runs (a partially selected plain span no
+/// longer highlights whole).
+fn apply_selection_bg(
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    sel: Range<usize>,
+    text_len: usize,
+    bg: Hsla,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let sel = sel.start.min(text_len)..sel.end.min(text_len);
+    if sel.start >= sel.end {
+        return highlights;
+    }
+    let mut bounds: Vec<usize> = vec![0, text_len, sel.start, sel.end];
+    for (range, _) in &highlights {
+        bounds.push(range.start.min(text_len));
+        bounds.push(range.end.min(text_len));
+    }
+    bounds.sort_unstable();
+    bounds.dedup();
+    let mut out = Vec::new();
+    for pair in bounds.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        if from >= to {
+            continue;
+        }
+        let mut style = highlights
+            .iter()
+            .find(|(range, _)| range.start <= from && to <= range.end)
+            .map(|(_, style)| *style)
+            .unwrap_or_default();
+        let in_sel = from >= sel.start && to <= sel.end;
+        if in_sel {
+            style.background_color = Some(bg);
+        }
+        if style != HighlightStyle::default() {
+            out.push((from..to, style));
+        }
+    }
+    out
+}
+
 /// Shortcut hint label for the platform modifier (menus/hotkey list).
 fn mod_hint(key: &str) -> String {
     if cfg!(target_os = "macos") {
@@ -588,78 +879,49 @@ fn mod_hint(key: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GlobalShortcut {
-    Palette,
-    QuickSwitcher,
-    Settings,
-    ToggleLeft,
-    AiSidebar,
-    SplitRight,
-    SplitDown,
-    CloseSplit,
-    NewNote,
-    NewTab,
-    CloseTab,
-    CycleTab(i32),
-    Graph,
-    ToggleEdit,
-    Find,
-    GlobalSearch,
-    InsertLink,
-    HistoryBack,
-    HistoryForward,
-}
-
-/// Pure global-shortcut routing: `secondary` is the platform
-/// modifier (Cmd on macOS, Ctrl elsewhere). Shift/Alt variants must
-/// not fall through to the unshifted binding (Ctrl+Shift+P is not
-/// the palette, Ctrl+Shift+F is global search, not find-in-note).
-fn global_shortcut(
-    key: &str,
-    secondary: bool,
-    shift: bool,
-    alt: bool,
-) -> Option<GlobalShortcut> {
-    if !secondary {
-        return None;
-    }
-    if alt {
-        if shift {
-            return None;
-        }
-        return match key {
-            "\\" => Some(GlobalShortcut::SplitRight),
-            "-" => Some(GlobalShortcut::SplitDown),
-            "w" => Some(GlobalShortcut::CloseSplit),
-            "left" => Some(GlobalShortcut::HistoryBack),
-            "right" => Some(GlobalShortcut::HistoryForward),
-            _ => None,
-        };
-    }
-    if shift {
-        return match key {
-            "a" => Some(GlobalShortcut::AiSidebar),
-            "f" => Some(GlobalShortcut::GlobalSearch),
-            "tab" => Some(GlobalShortcut::CycleTab(-1)),
-            _ => None,
-        };
-    }
-    match key {
-        "p" => Some(GlobalShortcut::Palette),
-        "o" => Some(GlobalShortcut::QuickSwitcher),
-        "," => Some(GlobalShortcut::Settings),
-        "\\" => Some(GlobalShortcut::ToggleLeft),
-        "n" => Some(GlobalShortcut::NewNote),
-        "t" => Some(GlobalShortcut::NewTab),
-        "w" => Some(GlobalShortcut::CloseTab),
-        "tab" => Some(GlobalShortcut::CycleTab(1)),
-        "g" => Some(GlobalShortcut::Graph),
-        "e" => Some(GlobalShortcut::ToggleEdit),
-        "f" => Some(GlobalShortcut::Find),
-        "k" => Some(GlobalShortcut::InsertLink),
+/// Hotkey command id for a registry command action, when the
+/// command is rebindable (palette shortcut column / settings page).
+fn hotkey_id_for_action(action: &CommandAction) -> Option<&'static str> {
+    match action {
+        CommandAction::NewNote => Some("new-note"),
+        CommandAction::ToggleLeftSidebar => Some("toggle-left"),
+        CommandAction::ToggleRightSidebar => Some("toggle-right"),
+        CommandAction::ToggleEditMode => Some("toggle-edit"),
+        CommandAction::OpenQuickSwitcher => Some("quick-switcher"),
+        CommandAction::SplitRight => Some("split-right"),
+        CommandAction::SplitDown => Some("split-down"),
+        CommandAction::CloseSplit => Some("close-split"),
+        CommandAction::OpenSettings => Some("settings"),
+        CommandAction::OpenGraph => Some("graph"),
+        CommandAction::OpenAi => Some("ai-sidebar"),
+        CommandAction::InsertTemplate => Some("insert-template"),
         _ => None,
     }
+}
+
+type FindCacheEntry = (
+    u64,
+    String,
+    String,
+    bool,
+    bool,
+    u64,
+    Result<Vec<find_replace::Match>, String>,
+);
+
+/// Fold state file: rel -> folded header line numbers.
+fn load_folds(root: &std::path::Path) -> HashMap<String, HashSet<usize>> {
+    std::fs::read_to_string(root.join(".obnote").join("folds.json"))
+        .ok()
+        .and_then(|s| {
+            serde_json::from_str::<HashMap<String, Vec<usize>>>(&s).ok()
+        })
+        .map(|m| {
+            m.into_iter()
+                .map(|(rel, lines)| (rel, lines.into_iter().collect()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn bookmarks_path(root: &std::path::Path) -> PathBuf {
@@ -808,6 +1070,7 @@ impl AppView {
                 inspiration: settings.inspiration_enabled,
                 graph: settings.core_graph_enabled,
                 daily: settings.core_daily_enabled,
+                templates: settings.core_templates_enabled,
             },
             &[],
         );
@@ -845,6 +1108,21 @@ impl AppView {
         let custom_themes = theme::load_custom_themes(&index.root);
         let custom_snippets = theme::load_custom_snippets(&index.root);
         let bookmarks = load_bookmarks(&index.root);
+        let hotkeys = hotkeys::Hotkeys::load(&index.root);
+        // Restore per-leaf history stacks for leaves that still exist.
+        let histories: HashMap<u64, NavHistory> = ws
+            .histories
+            .iter()
+            .filter_map(|(id, hist)| {
+                let id: u64 = id.parse().ok()?;
+                if layout.leaf(id).is_some() {
+                    Some((id, hist.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let folds = load_folds(&index.root);
         let mut view = AppView {
             index,
             registry,
@@ -854,12 +1132,12 @@ impl AppView {
             next_id,
             left_width: ws.left_width,
             right_width: ws.right_width,
-            collapsed_dirs: HashSet::new(),
+            collapsed_dirs: ws.collapsed_dirs.iter().cloned().collect(),
             left_visible: ws.left_visible,
             right_visible: ws.right_visible,
-            left_view: LeftView::Files,
-            right_view: RightView::Outline,
-            sort_by_mtime: false,
+            left_view: LeftView::from_str(&ws.left_view),
+            right_view: RightView::from_str(&ws.right_view),
+            sort_by_mtime: ws.sort_by_mtime,
             context_menu: None,
             confirm: None,
             find: None,
@@ -876,7 +1154,7 @@ impl AppView {
             search_focused: false,
             active_input: ActiveInput::None,
             active_input_at: Instant::now(),
-            histories: HashMap::new(),
+            histories,
             nav_suppress: false,
             recent_notes: Vec::new(),
             search_index: 0,
@@ -887,6 +1165,11 @@ impl AppView {
             editor_hover_link: None,
             pending_link_new_tab: false,
             tree_rename: None,
+            tree_sel: tree_select::TreeSelection::default(),
+            tree_focused: false,
+            tree_focused_at: Instant::now(),
+            tree_drag: None,
+            suppress_tree_click: false,
             demo_tooltip: demo == "tooltip",
             caret_follow: HashSet::new(),
             palette_scroll: ScrollHandle::new(),
@@ -900,18 +1183,39 @@ impl AppView {
             settings_open: demo.starts_with("settings"),
             settings_page: if demo == "settings-plugins" {
                 SettingsPage::CorePlugins
+            } else if demo.starts_with("settings-hotkeys") {
+                SettingsPage::Hotkeys
             } else {
                 SettingsPage::Appearance
             },
             hotkey_query: String::new(),
+            hotkeys,
+            hotkey_recording: None,
+            hotkey_conflict: None,
+            hotkey_error: None,
+            settings_scroll: ScrollHandle::new(),
+            plugin_scroll: ScrollHandle::new(),
+            left_anim: None,
+            right_anim: None,
+            left_shown_w: if ws.left_visible { ws.left_width } else { 0. },
+            right_shown_w: if ws.right_visible { ws.right_width } else { 0. },
+            anim_ticking: false,
+            tab_fade: None,
+            index_spin_start: None,
             editing_field: None,
             drag: None,
             editors: HashMap::new(),
-            leaf_modes: HashMap::new(),
             editor_scrolls: HashMap::new(),
             editor_layouts: RefCell::new(HashMap::new()),
             editor_shape_cache: RefCell::new(HashMap::new()),
             editor_drag: None,
+            folds,
+            demo_fold_arrows: demo == "folding",
+            demo_divider: demo.starts_with("divider"),
+            scrollbar_drag: None,
+            right_scroll: ScrollHandle::new(),
+            bookmarks_scroll: ScrollHandle::new(),
+            find_cache: RefCell::new(None),
             blink_on: true,
             save_gen: 0,
             goal_x: None,
@@ -1011,6 +1315,85 @@ impl AppView {
             view.left_view = LeftView::Search;
             view.search_query = "插件".to_string();
         }
+        if demo == "tree-multiselect" {
+            // Screenshot state: file-tree multi-selection highlight
+            // (Cmd/Ctrl+click toggles) with keyboard cursor row.
+            view.left_visible = true;
+            view.right_visible = true;
+            view.left_view = LeftView::Files;
+            view.collapsed_dirs.clear();
+            for rel in [
+                "知识库/双链与图谱.md",
+                "项目/GPUI 复刻计划.md",
+                "项目/插件系统设计.md",
+            ] {
+                if view.index.contains_file(rel) {
+                    view.tree_sel.toggle(rel);
+                }
+            }
+            view.tree_sel.cursor = Some("项目/插件系统设计.md".to_string());
+            view.tree_focused = true;
+        }
+        if demo.starts_with("divider") {
+            view.left_visible = true;
+            view.right_visible = true;
+        }
+        if demo == "folding" || demo == "replace" {
+            // Screenshot state: heading folded (+ list item when the
+            // note has nested items), fold arrows forced visible;
+            // "replace" additionally opens the replace bar.
+            view.left_visible = true;
+            view.right_visible = true;
+            view.layout = Node::Leaf(Leaf::new(
+                1,
+                vec!["欢迎使用 obnote.md".to_string()],
+            ));
+            view.focused_leaf = 1;
+            view.next_id = 2;
+            if let Some(leaf) = view.layout.leaf_mut(1) {
+                leaf.set_active_mode(tab_mode_of(EditorMode::LivePreview));
+            }
+            let rel = "欢迎使用 obnote.md".to_string();
+            view.ensure_editor(1, &rel);
+            if let Some(ed) = view.editors.get(&(1, rel.clone())) {
+                let text = ed.text.clone();
+                let ranges = fold::foldable_ranges(&text);
+                let mut set = HashSet::new();
+                for (i, line) in text.split('\n').enumerate() {
+                    let want = line.starts_with("## 本周计划")
+                        || line.contains("双向链接");
+                    if want && ranges.iter().any(|r| r.header == i) {
+                        set.insert(i);
+                    }
+                }
+                view.folds.insert(rel.clone(), set);
+                if let Some(ed) = view.editors.get_mut(&(1, rel.clone())) {
+                    let at = ed.text.find("核心概念").unwrap_or(0);
+                    ed.anchor = at;
+                    ed.head = at;
+                }
+            }
+            // Scroll so the folded 本周计划 heading is in frame.
+            view.editor_scrolls
+                .entry(1)
+                .or_insert_with(ScrollHandle::new)
+                .set_offset(point(px(0.), px(-330.)));
+            if demo == "replace" {
+                view.find = Some(FindState {
+                    leaf: 1,
+                    query: "插件".to_string(),
+                    current: 0,
+                    focused: true,
+                    replacement: "扩展".to_string(),
+                    replace_open: true,
+                    focus_replace: false,
+                    case_sensitive: false,
+                    use_regex: false,
+                    message: None,
+                });
+                view.active_input = ActiveInput::Find;
+            }
+        }
         // Screenshot states for the P1 plugin platform. The demo config
         // dir is isolated via OBNOTE_CONFIG_DIR by the screenshot script,
         // so trust/approval here never touches the user's real store.
@@ -1050,7 +1433,9 @@ impl AppView {
             } else {
                 EditorMode::LivePreview
             };
-            view.leaf_modes.insert(view.focused_leaf, mode);
+            if let Some(leaf) = view.layout.leaf_mut(view.focused_leaf) {
+                leaf.set_active_mode(tab_mode_of(mode));
+            }
             if let Some(rel) = view.active_rel() {
                 let leaf = view.focused_leaf;
                 view.ensure_editor(leaf, &rel);
@@ -1289,6 +1674,28 @@ impl AppView {
                 }
             }
         }
+        if demo == "settings-hotkeys" {
+            // Screenshot state: recording the palette binding while a
+            // steal-conflict prompt is open for the graph command.
+            view.hotkey_recording = Some("palette".to_string());
+            view.hotkey_conflict = Some((
+                "graph".to_string(),
+                hotkeys::parse_binding("mod+p").unwrap(),
+                "打开命令面板".to_string(),
+            ));
+            view.hotkey_error =
+                Some("Ctrl+C 是固定快捷键（复制），不能绑定。".to_string());
+        }
+        if !demo.is_empty() {
+            view.left_shown_w = if view.left_visible { view.left_width } else { 0. };
+            view.right_shown_w = if view.right_visible {
+                view.right_width
+            } else {
+                0.
+            };
+            view.left_anim = None;
+            view.right_anim = None;
+        }
         view.snapshot_plugin_mtimes();
         view.start_index_and_watcher(cx);
         // Caret blink loop (only repaints; rendering checks focus/mode).
@@ -1348,14 +1755,178 @@ impl AppView {
         self.settings.save(&self.index.root);
     }
 
+    /// Displayed sidebar widths for this frame (L3 animation).
+    /// Visibility/width changes start a ~150ms slide from the last
+    /// rendered width — centrally, so every toggle path (topbar,
+    /// hotkey, command, search-for-tag) animates the same way.
+    /// Divider drags snap (the pointer owns the width).
+    fn sidebar_widths(&mut self, cx: &mut Context<Self>) -> (f32, f32) {
+        fn step(
+            shown: &mut f32,
+            anim: &mut Option<SidebarAnim>,
+            target: f32,
+            dragging: bool,
+        ) -> f32 {
+            if dragging {
+                *anim = None;
+                *shown = target;
+                return target;
+            }
+            if let Some(a) = *anim {
+                if a.to != target {
+                    // Retarget mid-flight from the current width.
+                    *anim = Some(SidebarAnim {
+                        from: *shown,
+                        to: target,
+                        start: Instant::now(),
+                    });
+                } else if anim::finished(a.start.elapsed().as_millis(), anim::SIDEBAR_MS)
+                {
+                    *anim = None;
+                    *shown = target;
+                    return target;
+                }
+            } else if (*shown - target).abs() > 0.5 {
+                *anim = Some(SidebarAnim {
+                    from: *shown,
+                    to: target,
+                    start: Instant::now(),
+                });
+            }
+            if let Some(a) = *anim {
+                *shown = anim::width_at(
+                    a.from,
+                    a.to,
+                    a.start.elapsed().as_millis(),
+                    anim::SIDEBAR_MS,
+                );
+            }
+            *shown
+        }
+        let left_target = if self.left_visible { self.left_width } else { 0. };
+        let right_target = if self.right_visible {
+            self.right_width
+        } else {
+            0.
+        };
+        let left = step(
+            &mut self.left_shown_w,
+            &mut self.left_anim,
+            left_target,
+            matches!(self.drag, Some(Drag::LeftSidebar { .. })),
+        );
+        let right = step(
+            &mut self.right_shown_w,
+            &mut self.right_anim,
+            right_target,
+            matches!(self.drag, Some(Drag::RightSidebar { .. })),
+        );
+        self.ensure_anim_ticker(cx);
+        (left, right)
+    }
+
+    fn anim_active(&self) -> bool {
+        self.left_anim.is_some()
+            || self.right_anim.is_some()
+            || self
+                .tab_fade
+                .as_ref()
+                .map(|(_, _, at)| {
+                    !anim::finished(at.elapsed().as_millis(), anim::TAB_FADE_MS)
+                })
+                .unwrap_or(false)
+    }
+
+    /// 16ms GPUI-executor tick while a sidebar slide or tab fade
+    /// runs; stops itself when nothing is animating.
+    fn ensure_anim_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.anim_ticking || !self.anim_active() {
+            return;
+        }
+        self.anim_ticking = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(anim::TICK_MS))
+                .await;
+            let keep = this
+                .update(cx, |this, cx| {
+                    if this.anim_active() {
+                        cx.notify();
+                        true
+                    } else {
+                        this.anim_ticking = false;
+                        cx.notify();
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// Current binding label for a rebindable command ("" unbound);
+    /// menus/tooltips/palette all read through here so hints follow
+    /// rebinding immediately.
+    fn hotkey_label(&self, id: &str) -> String {
+        self.hotkeys.label(id, cfg!(target_os = "macos"))
+    }
+
+    /// " Ctrl+P"-style suffix, empty when unbound.
+    fn hotkey_suffix(&self, id: &str) -> String {
+        let label = self.hotkey_label(id);
+        if label.is_empty() {
+            String::new()
+        } else {
+            format!(" {label}")
+        }
+    }
+
+    fn apply_hotkey(&mut self, id: &str, binding: Option<hotkeys::Binding>) {
+        self.hotkeys.set(id, binding);
+        self.hotkeys.save(&self.index.root);
+    }
+
+    /// Interface font size (外观 → 界面字号 slider, truly wired:
+    /// chrome text sized 13px at the default scales with this).
+    pub(crate) fn ui_fs(&self) -> f32 {
+        self.settings.ui_font_size
+    }
+
     fn persist_workspace(&self) {
+        // Per-tab modes ride inside the layout leaves; prune stale
+        // keys first so direct tabs.retain sites cannot leak them.
+        let mut layout = self.layout.clone();
+        layout.prune_tab_modes();
+        let mut collapsed_dirs: Vec<String> =
+            self.collapsed_dirs.iter().cloned().collect();
+        collapsed_dirs.sort();
+        let histories = self
+            .histories
+            .iter()
+            .filter(|(id, h)| {
+                layout.leaf(**id).is_some() && (h.can_back() || h.can_forward())
+            })
+            .map(|(id, h)| {
+                let mut hist = h.clone();
+                hist.truncate();
+                (id.to_string(), hist)
+            })
+            .collect();
         WorkspaceState {
             left_width: self.left_width,
             right_width: self.right_width,
             left_visible: self.left_visible,
             right_visible: self.right_visible,
-            layout: Some(self.layout.clone()),
+            layout: Some(layout),
             focused_leaf: self.focused_leaf,
+            left_view: self.left_view.as_str().to_string(),
+            right_view: self.right_view.as_str().to_string(),
+            collapsed_dirs,
+            sort_by_mtime: self.sort_by_mtime,
+            histories,
         }
         .save(&self.index.root);
     }
@@ -1367,6 +1938,7 @@ impl AppView {
         let root = self.index.root.clone();
         let (tx, rx) = std::sync::mpsc::channel::<VaultIndex>();
         self.index_rx = Some(rx);
+        self.index_spin_start = Some(Instant::now());
         let build_root = root.clone();
         std::thread::Builder::new()
             .name("obnote-index-build".into())
@@ -1411,6 +1983,7 @@ impl AppView {
             if let Ok(built) = rx.try_recv() {
                 self.index = built;
                 self.index_rx = None;
+                self.index_spin_start = None;
                 // Edits/saves that raced the build win over its snapshot.
                 let dirty: Vec<(String, String)> = self
                     .editors
@@ -1477,7 +2050,22 @@ impl AppView {
                 changed = true;
             }
         }
-        changed
+        if changed {
+            // External creates/deletes: prune stale tree selection
+            // and collapsed folders that no longer exist.
+            let index = &self.index;
+            self.tree_sel.retain_existing(&|rel| {
+                index.entries.contains_key(rel)
+                    || index.dirs.contains(rel)
+                    || index.bases.contains(rel)
+                    || index.attachments.iter().any(|a| a.rel_path == rel)
+            });
+            self.collapsed_dirs
+                .retain(|d| self.index.dirs.contains(d));
+        }
+        // Keep repainting while the index builds so the status-bar
+        // spinner animates (120ms poll cadence).
+        changed || self.index_rx.is_some()
     }
 
     fn reconcile_batch(&mut self, batch: Vec<PathBuf>) -> bool {
@@ -1609,22 +2197,9 @@ impl AppView {
     }
 
     fn rename_open_refs(&mut self, old: &str, new: &str) {
-        fn walk(node: &mut Node, old: &str, new: &str) {
-            match node {
-                Node::Leaf(leaf) => {
-                    for tab in leaf.tabs.iter_mut() {
-                        if tab == old {
-                            *tab = new.to_string();
-                        }
-                    }
-                }
-                Node::Split { a, b, .. } => {
-                    walk(a, old, new);
-                    walk(b, old, new);
-                }
-            }
-        }
-        walk(&mut self.layout, old, new);
+        // Tabs + pinned + per-tab modes move with the note.
+        self.layout.rename_tab(old, new);
+        self.tree_sel.remap_prefix(old, new);
         let keys: Vec<(u64, String)> = self
             .editors
             .keys()
@@ -1690,6 +2265,77 @@ impl AppView {
         }
     }
 
+    /// After notes moved on disk (rename / folder rename / tree
+    /// drag-move): point tabs, editors, history, bookmarks and
+    /// recents at the new rels.
+    fn apply_renamed_pairs(&mut self, pairs: &[(String, String)]) {
+        for (old, new) in pairs {
+            self.rename_open_refs(old, new);
+            for hist in self.histories.values_mut() {
+                hist.rename(old, new);
+            }
+            for b in self.bookmarks.iter_mut() {
+                if b == old {
+                    *b = new.clone();
+                }
+            }
+            for r in self.recent_notes.iter_mut() {
+                if r == old {
+                    *r = new.clone();
+                }
+            }
+            self.deleted_open.remove(old);
+        }
+        if !pairs.is_empty() {
+            self.save_bookmarks();
+        }
+    }
+
+    /// Rewrite inbound wikilink/md links for moved notes (the same
+    /// pass rename uses). Returns how many notes were rewritten.
+    fn rewrite_links_for_pairs(&mut self, pairs: &[(String, String)]) -> usize {
+        let mut rewritten = 0usize;
+        for (old_rel, new_rel) in pairs {
+            let sources: Vec<(String, String)> = self
+                .index
+                .entries
+                .values()
+                .filter_map(|e| e.content.clone().map(|c| (e.rel_path.clone(), c)))
+                .collect();
+            for (rel, content) in sources {
+                if let Some(new_content) = index::rewrite_links_for_rename(
+                    &self.index,
+                    &rel,
+                    &content,
+                    old_rel,
+                    new_rel,
+                ) {
+                    if self.rel_is_dirty(&rel) {
+                        // Buffer wins; rewrite it and let autosave persist.
+                        for ((_, r), e) in self.editors.iter_mut() {
+                            if r == &rel {
+                                e.text = new_content.clone();
+                            }
+                        }
+                        self.index.upsert_content(&rel, &new_content);
+                    } else if vaultfs::atomic_write(
+                        &self.index.root,
+                        &rel,
+                        new_content.as_bytes(),
+                    )
+                    .is_ok()
+                    {
+                        self.record_self_write(&rel, &new_content);
+                        self.index.upsert_content(&rel, &new_content);
+                        self.refresh_editors(&rel, &new_content);
+                    }
+                    rewritten += 1;
+                }
+            }
+        }
+        rewritten
+    }
+
     /// In-app rename: move the file, then rewrite every wikilink/md link
     /// in the vault that resolved to it (alias/anchor preserved).
     fn rename_note(&mut self, old_rel: &str, new_title: &str) {
@@ -1717,56 +2363,9 @@ impl AppView {
         }
         self.index.remove(old_rel);
         self.index.upsert_from_disk(&new_rel);
-        self.rename_open_refs(old_rel, &new_rel);
-        for hist in self.histories.values_mut() {
-            hist.rename(old_rel, &new_rel);
-        }
-        for b in self.bookmarks.iter_mut() {
-            if b == old_rel {
-                *b = new_rel.clone();
-            }
-        }
-        self.save_bookmarks();
-        for r in self.recent_notes.iter_mut() {
-            if r == old_rel {
-                *r = new_rel.clone();
-            }
-        }
-        self.deleted_open.remove(old_rel);
-        // Rewrite inbound links across the vault.
-        let mut rewritten = 0usize;
-        let sources: Vec<(String, String)> = self
-            .index
-            .entries
-            .values()
-            .filter_map(|e| e.content.clone().map(|c| (e.rel_path.clone(), c)))
-            .collect();
-        for (rel, content) in sources {
-            if let Some(new_content) =
-                index::rewrite_links_for_rename(&self.index, &rel, &content, old_rel, &new_rel)
-            {
-                if self.rel_is_dirty(&rel) {
-                    // Buffer wins; rewrite it and let autosave persist.
-                    for ((_, r), e) in self.editors.iter_mut() {
-                        if r == &rel {
-                            e.text = new_content.clone();
-                        }
-                    }
-                    self.index.upsert_content(&rel, &new_content);
-                } else if vaultfs::atomic_write(
-                    &self.index.root,
-                    &rel,
-                    new_content.as_bytes(),
-                )
-                .is_ok()
-                {
-                    self.record_self_write(&rel, &new_content);
-                    self.index.upsert_content(&rel, &new_content);
-                    self.refresh_editors(&rel, &new_content);
-                }
-                rewritten += 1;
-            }
-        }
+        let pairs = vec![(old_rel.to_string(), new_rel.clone())];
+        self.apply_renamed_pairs(&pairs);
+        let rewritten = self.rewrite_links_for_pairs(&pairs);
         self.status_msg = format!(
             "已重命名为 {new_title}，更新 {rewritten} 篇笔记中的链接"
         );
@@ -1983,6 +2582,8 @@ impl AppView {
                             leaf.graph = false;
                         }
                         self.record_history(id, prev, rel_path);
+                        self.tab_fade =
+                            Some((id, rel_path.to_string(), Instant::now()));
                         self.touch_recent(rel_path);
                         self.caret_follow.insert(id);
                         self.persist_workspace();
@@ -1992,11 +2593,13 @@ impl AppView {
             }
         }
         let leaf_id = self.focused_leaf;
+        let default_mode = self.default_tab_mode();
         let prev = self
             .layout
             .leaf_mut(leaf_id)
-            .and_then(|leaf| leaf.open_with(rel_path, mode));
+            .and_then(|leaf| leaf.open_with(rel_path, mode, default_mode));
         self.record_history(leaf_id, prev, rel_path);
+        self.tab_fade = Some((leaf_id, rel_path.to_string(), Instant::now()));
         // Linked tabs (关联标签页): leaves linked to the focused leaf
         // follow it to the same note.
         let mut ids = Vec::new();
@@ -2006,7 +2609,7 @@ impl AppView {
                 && self.layout.leaf(id).and_then(|l| l.linked) == Some(leaf_id)
             {
                 if let Some(leaf) = self.layout.leaf_mut(id) {
-                    leaf.open_with(rel_path, OpenMode::Current);
+                    leaf.open_with(rel_path, OpenMode::Current, default_mode);
                 }
             }
         }
@@ -2092,8 +2695,12 @@ impl AppView {
                 leaf.active = 0;
                 leaf.graph = false;
             } else {
+                // Same tab navigating: its mode follows (per-tab).
                 let active = leaf.active.min(leaf.tabs.len() - 1);
-                leaf.tabs[active] = target.clone();
+                let old = std::mem::replace(&mut leaf.tabs[active], target.clone());
+                if let Some(m) = leaf.modes.remove(&old) {
+                    leaf.modes.insert(target.clone(), m);
+                }
                 leaf.active = active;
                 leaf.graph = false;
             }
@@ -2171,11 +2778,11 @@ impl AppView {
     /// it into view (editor caret-follow / reading scroll_to_item).
     fn jump_to_offset(&mut self, rel: &str, offset: usize) {
         let leaf_id = self.focused_leaf;
+        self.unfold_to_offset(rel, offset);
         self.ensure_editor(leaf_id, rel);
         if let Some(ed) = self.editors.get_mut(&(leaf_id, rel.to_string())) {
             let at = offset.min(ed.text.len());
-            ed.anchor = at;
-            ed.head = at;
+            ed.set_caret(at, false);
         }
         self.caret_follow.insert(leaf_id);
         self.blink_on = true;
@@ -2210,6 +2817,14 @@ impl AppView {
                 }
             }
         }
+    }
+
+    /// Source line the leaf's caret currently sits on, if an editor
+    /// exists for its active tab.
+    fn caret_line(&self, leaf_id: u64) -> Option<usize> {
+        let rel = self.layout.leaf(leaf_id)?.active_tab()?;
+        let ed = self.editors.get(&(leaf_id, rel.to_string()))?;
+        Some(line_col_of(&ed.text, ed.head).0)
     }
 
     /// What a click at `offset` in the editor hits: task checkbox,
@@ -2257,7 +2872,7 @@ impl AppView {
                 range: (line_start + hit.range.start)..(line_start + hit.range.end),
                 line: line_no,
             },
-            InlineTarget::Tag { tag } => EditorHit::Tag(tag),
+            InlineTarget::Tag { tag } => EditorHit::Tag { tag, line: line_no },
         })
     }
 
@@ -2290,11 +2905,26 @@ impl AppView {
 
     fn reading_selected_text(&self) -> Option<String> {
         let sel = self.reading_sel.as_ref()?;
-        if sel.block == usize::MAX {
-            return Some(sel.text.clone());
+        if !reading::is_dragged(sel.anchor, sel.head) {
+            return None;
         }
-        let (a, b) = (sel.anchor.min(sel.head), sel.anchor.max(sel.head));
-        sel.text.get(a..b).map(|s| s.to_string())
+        let text = self
+            .index
+            .note(&sel.rel)
+            .and_then(|n| n.content.clone())
+            .or_else(|| {
+                self.editors
+                    .get(&(sel.leaf, sel.rel.clone()))
+                    .map(|e| e.text.clone())
+            })?;
+        let block_texts: Vec<String> =
+            markdown::parse(&text).iter().map(block_plain_text).collect();
+        let copy = reading::assemble_copy(&block_texts, sel.anchor, sel.head);
+        if copy.is_empty() {
+            None
+        } else {
+            Some(copy)
+        }
     }
 
     fn reading_select_all(&mut self) {
@@ -2303,35 +2933,17 @@ impl AppView {
         let Some(text) = self.index.note(&rel).and_then(|n| n.content.clone()) else {
             return;
         };
-        let mut plain = String::new();
-        for block in markdown::parse(&text) {
-            let line = match &block {
-                Block::Heading { spans, .. }
-                | Block::Paragraph(spans)
-                | Block::Quote(spans) => spans.iter().map(|s| s.text.as_str()).collect::<String>(),
-                Block::ListItem { checked, spans, .. } => {
-                    let prefix = match checked {
-                        Some(true) => "- [x] ",
-                        Some(false) => "- [ ] ",
-                        None => "- ",
-                    };
-                    format!("{prefix}{}", spans.iter().map(|s| s.text.as_str()).collect::<String>())
-                }
-                Block::Code { text, .. } => text.clone(),
-                _ => continue,
-            };
-            if !plain.is_empty() {
-                plain.push_str("\n\n");
-            }
-            plain.push_str(&line);
+        let blocks = markdown::parse(&text);
+        if blocks.is_empty() {
+            return;
         }
+        let last = blocks.len() - 1;
+        let last_len = block_plain_text(&blocks[last]).len();
         self.reading_sel = Some(ReadingSel {
             leaf: leaf_id,
             rel,
-            block: usize::MAX,
-            anchor: 0,
-            head: plain.len(),
-            text: plain,
+            anchor: reading::SelPoint::new(0, 0),
+            head: reading::SelPoint::new(last, last_len),
         });
     }
 
@@ -2370,7 +2982,10 @@ impl AppView {
     fn new_empty_tab(&mut self) {
         let id = empty_tab_id(self.next_id);
         self.next_id += 1;
+        let default_mode = self.default_tab_mode();
+        self.tab_fade = Some((self.focused_leaf, id.clone(), Instant::now()));
         if let Some(leaf) = self.layout.leaf_mut(self.focused_leaf) {
+            leaf.modes.insert(id.clone(), default_mode);
             leaf.tabs.push(id);
             leaf.active = leaf.tabs.len() - 1;
             leaf.graph = false;
@@ -2436,8 +3051,10 @@ impl AppView {
             .split_leaf(self.focused_leaf, dir, tab, &mut next)
         {
             self.next_id = next;
-            // New leaf inherits the source leaf's mode, not the default.
-            self.leaf_modes.insert(new_leaf, mode);
+            // Split inherits the source tab's mode, not the default.
+            if let Some(leaf) = self.layout.leaf_mut(new_leaf) {
+                leaf.set_active_mode(tab_mode_of(mode));
+            }
             self.focused_leaf = new_leaf;
             self.persist_workspace();
         }
@@ -2491,10 +3108,12 @@ impl AppView {
                 self.settings_open = true;
                 self.editing_field = None;
             }
+            CommandAction::InsertTemplate => self.open_template_picker(),
             CommandAction::NewBase => self.new_base(),
             CommandAction::OpenAssets => {
                 self.left_visible = true;
                 self.left_view = LeftView::Assets;
+                self.persist_workspace();
             }
             CommandAction::ImportCsv => self.open_csv_import(cx),
             CommandAction::OpenAi => self.open_ai_sidebar(None),
@@ -2538,26 +3157,102 @@ impl AppView {
         cx.notify();
     }
 
-    fn mode_of(&self, leaf_id: u64) -> EditorMode {
-        self.leaf_modes.get(&leaf_id).copied().unwrap_or(
-            match self.settings.default_mode {
-                DefaultMode::Reading => EditorMode::Reading,
-                DefaultMode::LivePreview => EditorMode::LivePreview,
-                DefaultMode::Source => EditorMode::Source,
-            },
-        )
+    /// 插入模板 command: open the template picker (palette in
+    /// Templates mode), or explain why there is nothing to insert.
+    fn open_template_picker(&mut self) {
+        if !self.settings.core_templates_enabled {
+            self.status_msg = "模板核心插件未启用（设置 → 核心插件）".into();
+            return;
+        }
+        if self.active_rel().map(|r| is_empty_tab(&r)).unwrap_or(true) {
+            self.status_msg = "先打开一篇笔记，再插入模板".into();
+            return;
+        }
+        if templates::list_templates(&self.index.root, &self.settings.template_folder)
+            .is_empty()
+        {
+            self.status_msg = format!(
+                "模板文件夹「{}」里还没有模板（设置 → 核心插件 → 模板）",
+                self.settings.template_folder
+            );
+            return;
+        }
+        self.open_palette(PaletteMode::Templates);
     }
 
+    /// Insert template `rel` at the caret as one undo step,
+    /// replacing {{title}}/{{date}}/{{time}} variables.
+    fn insert_template(&mut self, rel: &str, cx: &mut Context<Self>) {
+        let Ok(raw) = std::fs::read_to_string(self.index.root.join(rel)) else {
+            self.status_msg = format!("读取模板失败：{rel}");
+            return;
+        };
+        let Some(note_rel) = self.active_rel() else {
+            self.status_msg = "先打开一篇笔记，再插入模板".into();
+            return;
+        };
+        if self.mode_of(self.focused_leaf) == EditorMode::Reading {
+            self.set_mode(self.focused_leaf, EditorMode::LivePreview);
+        }
+        let title = index::title_of(&note_rel);
+        let rendered = templates::render(&raw, &title, &templates::now_parts());
+        let leaf = self.focused_leaf;
+        self.ensure_editor(leaf, &note_rel);
+        if let Some(ed) = self.editors.get_mut(&(leaf, note_rel.clone())) {
+            ed.insert_text(&rendered);
+        }
+        self.after_edit(cx);
+        self.status_msg = format!("已插入模板 {}", index::title_of(rel));
+    }
+
+    /// Body for a newly created note: the configured default
+    /// template rendered with the new title, or empty.
+    fn new_note_content(&self, title: &str) -> String {
+        if !self.settings.core_templates_enabled
+            || !self.settings.template_on_new_note
+            || self.settings.default_template.trim().is_empty()
+        {
+            return String::new();
+        }
+        let rel = self.settings.default_template.trim();
+        match std::fs::read_to_string(self.index.root.join(rel)) {
+            Ok(raw) => templates::render(&raw, title, &templates::now_parts()),
+            Err(_) => String::new(),
+        }
+    }
+
+    /// Settings default as a TabMode (new tabs start here).
+    fn default_tab_mode(&self) -> TabMode {
+        match self.settings.default_mode {
+            DefaultMode::Reading => TabMode::Reading,
+            DefaultMode::LivePreview => TabMode::LivePreview,
+            DefaultMode::Source => TabMode::Source,
+        }
+    }
+
+    /// Mode of the leaf's active tab; tabs without a recorded mode
+    /// (legacy workspace, restored tabs) use the settings default.
+    fn mode_of(&self, leaf_id: u64) -> EditorMode {
+        self.layout
+            .leaf(leaf_id)
+            .and_then(|leaf| leaf.active_mode())
+            .map(editor_mode_of)
+            .unwrap_or_else(|| editor_mode_of(self.default_tab_mode()))
+    }
+
+    /// Set the active tab's mode (per-tab) and persist immediately
+    /// so a restart restores exactly this tab's mode.
     fn set_mode(&mut self, leaf_id: u64, mode: EditorMode) {
         if mode == EditorMode::Reading {
             self.save_leaf(leaf_id);
         }
-        self.leaf_modes.insert(leaf_id, mode);
         if let Some(leaf) = self.layout.leaf_mut(leaf_id) {
+            leaf.set_active_mode(tab_mode_of(mode));
             if mode != EditorMode::Reading {
                 leaf.graph = false;
             }
         }
+        self.persist_workspace();
     }
 
     fn toggle_edit(&mut self) {
@@ -2580,6 +3275,13 @@ impl AppView {
                     std::fs::read_to_string(self.index.root.join(rel)).ok()
                 })
                 .unwrap_or_default();
+            // Drop persisted fold headers that no longer name a
+            // foldable line in the current text.
+            if let Some(set) = self.folds.get_mut(rel) {
+                if fold::prune_stale(&content, set) {
+                    self.save_folds();
+                }
+            }
             self.editors
                 .insert((leaf_id, rel.to_string()), EditorState::new(content));
         }
@@ -2610,14 +3312,7 @@ impl AppView {
         for ((l, r), other) in self.editors.iter_mut() {
             if *r == rel && *l != leaf {
                 other.text = text.clone();
-                other.anchor = other.anchor.min(text.len());
-                other.head = other.head.min(text.len());
-                while other.anchor > 0 && !text.is_char_boundary(other.anchor) {
-                    other.anchor -= 1;
-                }
-                while other.head > 0 && !text.is_char_boundary(other.head) {
-                    other.head -= 1;
-                }
+                other.clamp_cursors();
             }
         }
         self.blink_on = true;
@@ -2774,17 +3469,41 @@ impl AppView {
     fn move_visual(&mut self, rows: i32, extend: bool) {
         let leaf = self.focused_leaf;
         let Some((ed, _)) = self.focused_editor() else { return };
-        let head = ed.head;
-        let Some((cx, cy, lh)) = self.caret_point(leaf, head) else {
-            return;
-        };
-        let goal = self.goal_x.unwrap_or(cx);
-        self.goal_x = Some(goal);
-        let target_y = cy + rows as f32 * lh + lh / 2.;
-        if let Some(offset) = self.offset_for_point(leaf, goal, target_y) {
-            if let Some((ed, _)) = self.focused_editor() {
-                ed.set_caret(offset, extend);
+        let cursors: Vec<(usize, usize)> = std::iter::once((ed.anchor, ed.head))
+            .chain(ed.extra.iter().copied())
+            .collect();
+        if cursors.len() == 1 {
+            let head = ed.head;
+            let Some((cx, cy, lh)) = self.caret_point(leaf, head) else {
+                return;
+            };
+            let goal = self.goal_x.unwrap_or(cx);
+            self.goal_x = Some(goal);
+            let target_y = cy + rows as f32 * lh + lh / 2.;
+            if let Some(offset) = self.offset_for_point(leaf, goal, target_y) {
+                if let Some((ed, _)) = self.focused_editor() {
+                    ed.set_caret(offset, extend);
+                }
             }
+            return;
+        }
+        // Multi-cursor: each cursor moves by visual rows from its
+        // own column (no shared goal column), then collisions merge.
+        // Hidden (folded) lines have no layout info, so movement
+        // lands on visible lines only.
+        let mut moved: Vec<(usize, usize)> = Vec::new();
+        for (anchor, head) in cursors {
+            let target = self.caret_point(leaf, head).and_then(|(cx, cy, lh)| {
+                self.offset_for_point(leaf, cx, cy + rows as f32 * lh + lh / 2.)
+            });
+            match target {
+                Some(offset) if extend => moved.push((anchor, offset)),
+                Some(offset) => moved.push((offset, offset)),
+                None => moved.push((anchor, head)),
+            }
+        }
+        if let Some((ed, _)) = self.focused_editor() {
+            ed.set_cursors(moved);
         }
     }
 
@@ -2799,6 +3518,7 @@ impl AppView {
                 inspiration: self.settings.inspiration_enabled,
                 graph: self.settings.core_graph_enabled,
                 daily: self.settings.core_daily_enabled,
+                templates: self.settings.core_templates_enabled,
             },
             &manifests,
         );
@@ -2811,6 +3531,12 @@ impl AppView {
                 self.settings.attachment_folder.push_str(ch)
             }
             Some(TextField::HotkeySearch) => self.hotkey_query.push_str(ch),
+            Some(TextField::TemplateFolder) => {
+                self.settings.template_folder.push_str(ch)
+            }
+            Some(TextField::DefaultTemplate) => {
+                self.settings.default_template.push_str(ch)
+            }
             Some(TextField::AiBaseUrl) => { self.ai.config.base_url.push_str(ch); self.ai_save_config(); }
             Some(TextField::AiModel) => { self.ai.config.model.push_str(ch); self.ai_save_config(); }
             Some(TextField::AiApiKey) => { self.ai.config.api_key.push_str(ch); self.ai_save_config(); }
@@ -2872,6 +3598,12 @@ impl AppView {
             }
             Some(TextField::HotkeySearch) => {
                 self.hotkey_query.pop();
+            }
+            Some(TextField::TemplateFolder) => {
+                self.settings.template_folder.pop();
+            }
+            Some(TextField::DefaultTemplate) => {
+                self.settings.default_template.pop();
             }
             Some(TextField::AiBaseUrl) => { self.ai.config.base_url.pop(); self.ai_save_config(); }
             Some(TextField::AiModel) => { self.ai.config.model.pop(); self.ai_save_config(); }
@@ -3033,7 +3765,12 @@ impl AppView {
         let is_md = rel.ends_with(".md");
         let pinned = leaf.is_pinned(&rel);
         let linked_to = leaf.linked;
-        let mode = self.mode_of(leaf_id);
+        // Checked state = this tab's own mode (per-tab), which may
+        // differ from the leaf's active tab.
+        let mode = leaf
+            .tab_mode(&rel)
+            .map(editor_mode_of)
+            .unwrap_or_else(|| editor_mode_of(self.default_tab_mode()));
         let bookmarked = self.bookmarks.iter().any(|b| b == &rel);
         let mut a: HashMap<String, MenuAction> = HashMap::new();
         let mut reg = |id: &str, action: MenuAction| {
@@ -3044,9 +3781,9 @@ impl AppView {
         reg("close-right", MenuAction::TabCloseRight { leaf: leaf_id, idx });
         reg("close-all", MenuAction::TabCloseAll { leaf: leaf_id });
         reg("pin", MenuAction::TabPin { leaf: leaf_id, idx });
-        reg("reading", MenuAction::TabMode { leaf: leaf_id, mode: EditorMode::Reading });
-        reg("live", MenuAction::TabMode { leaf: leaf_id, mode: EditorMode::LivePreview });
-        reg("source", MenuAction::TabMode { leaf: leaf_id, mode: EditorMode::Source });
+        reg("reading", MenuAction::TabMode { leaf: leaf_id, idx, mode: EditorMode::Reading });
+        reg("live", MenuAction::TabMode { leaf: leaf_id, idx, mode: EditorMode::LivePreview });
+        reg("source", MenuAction::TabMode { leaf: leaf_id, idx, mode: EditorMode::Source });
         reg("find", MenuAction::TabFind { leaf: leaf_id });
         reg("split-right", MenuAction::TabSplit { leaf: leaf_id, idx, dir: SplitDir::Vertical });
         reg("split-down", MenuAction::TabSplit { leaf: leaf_id, idx, dir: SplitDir::Horizontal });
@@ -3102,7 +3839,7 @@ impl AppView {
         let note_only = |item: M| if is_plugin { item.disabled() } else { item };
         let md_only = |item: M| if is_md { item } else { item.disabled() };
         let items = vec![
-            M::new("close", "关闭").icon("x").shortcut(&mod_hint("W")),
+            M::new("close", "关闭").icon("x").shortcut(&self.hotkey_label("close-tab")),
             M::new("close-others", "关闭其他标签页").icon("x"),
             M::new("close-right", "关闭右侧所有标签页").icon("x"),
             M::new("close-all", "全部关闭").icon("x"),
@@ -3126,7 +3863,7 @@ impl AppView {
             md_only(M::new("reading", "阅读").icon("book-open")).checked(mode == EditorMode::Reading),
             md_only(M::new("live", "实时预览").icon("pen").icon("pen")).checked(mode == EditorMode::LivePreview),
             md_only(M::new("source", "源码").icon("terminal")).checked(mode == EditorMode::Source),
-            md_only(M::new("find", "在笔记中查找").icon("search")).shortcut(&mod_hint("F")),
+            md_only(M::new("find", "在笔记中查找").icon("search")).shortcut(&self.hotkey_label("find")),
             M::new("move-window", "移动至新窗口").icon("external-link").sep().disabled(),
             M::new("split-right", "左右分屏").icon("columns"),
             M::new("split-down", "上下分屏").icon("rows"),
@@ -3168,10 +3905,12 @@ impl AppView {
             a.insert("copy-abs".into(), MenuAction::CopyPath { rel: rel.clone(), kind: CopyKind::Absolute });
             a.insert("reveal-os".into(), MenuAction::RevealOs { rel: rel.clone() });
             a.insert("delete".into(), MenuAction::FolderDelete { rel: rel.clone() });
+            let move_items = self.move_to_items(&[rel.clone()], &mut a);
             vec![
                 M::new("new-note", "新建笔记").icon("pen-line"),
                 M::new("new-folder", "新建文件夹").icon("folder-plus"),
                 M::new("rename", "重命名").icon("pen-line").sep(),
+                M::new("move-to", "移动到…").icon("folder-open").submenu(move_items),
                 M::new("copy-path", "复制路径").icon("copy").submenu(vec![
                     M::new("copy-rel", "相对路径").icon("copy"),
                     M::new("copy-abs", "绝对路径").icon("copy"),
@@ -3195,12 +3934,14 @@ impl AppView {
             a.insert("delete".into(), MenuAction::DeleteNote { rel: rel.clone() });
             let bookmarked = self.bookmarks.iter().any(|b| b == &rel);
             let rename_item = M::new("rename", "重命名").icon("pen-line").sep();
+            let move_items = self.move_to_items(&[rel.clone()], &mut a);
             vec![
                 M::new("open", "打开").icon("file"),
                 M::new("open-new", "在新标签页打开").icon("file-plus"),
                 M::new("split-right", "左右分屏打开").icon("columns").sep(),
                 M::new("split-down", "上下分屏打开").icon("rows"),
                 if is_md { rename_item } else { rename_item.disabled() },
+                M::new("move-to", "移动到…").icon("folder-open").submenu(move_items),
                 M::new("bookmark", if bookmarked { "取消收藏" } else { "收藏" })
                     .icon("bookmark")
                     .checked(bookmarked),
@@ -3215,6 +3956,432 @@ impl AppView {
             ]
         };
         self.open_menu(x, y, items, a);
+    }
+
+    /// Visible tree rows in render order (selection/keyboard model).
+    fn visible_tree_rows(&self) -> Vec<tree_select::TreeRow> {
+        let sorted = sort_tree(&self.index.tree, self.sort_by_mtime, &self.index);
+        tree_select::flatten_visible(
+            &sorted,
+            &self.collapsed_dirs,
+            self.settings.show_attachments,
+        )
+    }
+
+    fn focus_tree(&mut self) {
+        self.tree_focused = true;
+        self.tree_focused_at = Instant::now();
+    }
+
+    /// File-tree click semantics (Obsidian): plain click selects one
+    /// item and opens files / toggles folders; Cmd/Ctrl+click
+    /// toggles multi-selection without opening; Shift+click selects
+    /// the visible range from the anchor. (Ctrl/Cmd+click no longer
+    /// opens a new tab from the tree — middle click still does.)
+    fn tree_click(&mut self, rel: &str, is_dir: bool, secondary: bool, shift: bool) {
+        if self.suppress_tree_click {
+            self.suppress_tree_click = false;
+            return;
+        }
+        if self
+            .tree_rename
+            .as_ref()
+            .map(|r| r.rel == rel)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        self.clear_active_input();
+        if shift {
+            let rows = self.visible_tree_rows();
+            self.tree_sel.select_range(&rows, rel);
+            self.focus_tree();
+        } else if secondary {
+            self.tree_sel.toggle(rel);
+            self.focus_tree();
+        } else if is_dir {
+            self.tree_sel.select_single(rel);
+            if !self.collapsed_dirs.remove(rel) {
+                self.collapsed_dirs.insert(rel.to_string());
+            }
+            self.focus_tree();
+            self.persist_workspace();
+        } else {
+            self.tree_sel.select_single(rel);
+            // Opening hands the keyboard to the editor (Obsidian);
+            // selection/anchor stay for a later Shift+click.
+            self.tree_focused = false;
+            self.open_note(rel);
+        }
+    }
+
+    /// Right-click: an unselected item becomes the single selection
+    /// first (Obsidian); a multi-selection gets the batch menu.
+    fn tree_right_click(&mut self, rel: String, is_dir: bool, x: f32, y: f32) {
+        if !self.tree_sel.is_selected(&rel) {
+            self.tree_sel.select_single(&rel);
+        }
+        self.focus_tree();
+        if self.tree_sel.len() > 1 {
+            self.tree_selection_menu(x, y);
+        } else {
+            self.file_context_menu(rel, is_dir, x, y);
+        }
+    }
+
+    /// "移动到…" submenu: vault root + every folder, illegal
+    /// destinations disabled (itself/subtree/already there).
+    fn move_to_items(
+        &self,
+        sources: &[String],
+        actions: &mut HashMap<String, MenuAction>,
+    ) -> Vec<menu::MenuItem> {
+        use menu::MenuItem as M;
+        let mut dirs = Vec::new();
+        collect_dirs(&self.index.tree, &mut dirs);
+        dirs.sort();
+        let mut targets: Vec<(String, String)> =
+            vec![(String::new(), "Vault 根目录".to_string())];
+        for dir in dirs.iter().take(24) {
+            targets.push((dir.clone(), dir.clone()));
+        }
+        let mut items = Vec::new();
+        for (i, (target, label)) in targets.into_iter().enumerate() {
+            let id = format!("move-to-{i}");
+            let legal = tree_select::plan_move(sources, &target).is_ok();
+            actions.insert(id.clone(), MenuAction::MoveTreeItems { target });
+            let item = M::new(&id, &label).icon("folder");
+            items.push(if legal { item } else { item.disabled() });
+        }
+        if dirs.len() > 24 {
+            items.push(
+                M::new("move-to-more", &format!("…共 {} 个文件夹（拖拽移动其余）", dirs.len()))
+                    .icon("folder")
+                    .disabled(),
+            );
+        }
+        items
+    }
+
+    /// Batch menu for a multi-selection.
+    fn tree_selection_menu(&mut self, x: f32, y: f32) {
+        use menu::MenuItem as M;
+        let rows = self.visible_tree_rows();
+        let sources = self.tree_sel.ordered(&rows);
+        let n = sources.len();
+        let mut a: HashMap<String, MenuAction> = HashMap::new();
+        let move_items = self.move_to_items(&sources, &mut a);
+        a.insert("delete-sel".into(), MenuAction::DeleteTreeSelection);
+        let items = vec![
+            M::new("sel-count", &format!("已选 {n} 项"))
+                .icon("list-checks")
+                .disabled(),
+            M::new("move-to", "移动到…")
+                .icon("folder-open")
+                .submenu(move_items),
+            M::new("delete-sel", &format!("删除 {n} 项"))
+                .icon("trash")
+                .sep()
+                .danger()
+                .shortcut("Delete"),
+        ];
+        self.open_menu(x, y, items, a);
+    }
+
+    /// Confirm + batch-delete the current selection (or cursor).
+    fn confirm_delete_tree_selection(&mut self) {
+        let rows = self.visible_tree_rows();
+        let mut sources = self.tree_sel.ordered(&rows);
+        if sources.is_empty() {
+            if let Some(cursor) = self.tree_sel.cursor.clone() {
+                sources.push(cursor);
+            }
+        }
+        if sources.is_empty() {
+            return;
+        }
+        let items: Vec<(String, bool)> = tree_select::normalize_sources(&sources)
+            .into_iter()
+            .map(|rel| {
+                let is_dir = self.index.dirs.contains(&rel);
+                (rel, is_dir)
+            })
+            .collect();
+        let notes: usize = items
+            .iter()
+            .map(|(rel, is_dir)| {
+                if *is_dir {
+                    self.index
+                        .entries
+                        .keys()
+                        .filter(|k| k.starts_with(&format!("{rel}/")))
+                        .count()
+                } else if rel.ends_with(".md") {
+                    1
+                } else {
+                    0
+                }
+            })
+            .sum();
+        let names: Vec<String> = items
+            .iter()
+            .take(3)
+            .map(|(rel, _)| tree_select::base_name(rel).to_string())
+            .collect();
+        let mut body = format!(
+            "{} 项（{}）将移入 Vault 的 .trash，可手动恢复。",
+            items.len(),
+            names.join("、")
+        );
+        if items.len() > 3 {
+            body = format!(
+                "{} 项（{} 等）将移入 Vault 的 .trash，可手动恢复。",
+                items.len(),
+                names.join("、")
+            );
+        }
+        if notes > 0 {
+            body.push_str(&format!("其中包含 {notes} 篇笔记。"));
+        }
+        self.confirm = Some(ConfirmState {
+            title: "删除所选项？".into(),
+            body,
+            confirm_label: "移入 .trash".into(),
+            action: ConfirmAction::DeleteTreeItems(items),
+        });
+    }
+
+    fn delete_tree_items(&mut self, items: Vec<(String, bool)>) {
+        let n = items.len();
+        for (rel, is_dir) in &items {
+            if *is_dir {
+                self.delete_folder(rel);
+            } else {
+                self.delete_note(rel);
+            }
+        }
+        self.tree_sel.clear();
+        self.status_msg = format!("已将 {n} 项移入 .trash");
+        self.persist_workspace();
+    }
+
+    /// Move tree items into `target_dir` (drag-drop / 移动到…).
+    /// Reuses the rename machinery: index prefix remap, tab/editor/
+    /// history/bookmark refs, and inbound-link rewriting.
+    fn move_tree_items(&mut self, sources: &[String], target_dir: &str) {
+        let moves = match tree_select::plan_move(sources, target_dir) {
+            Ok(moves) => moves,
+            Err(tree_select::DropReject::IntoOwnSubtree) => {
+                self.status_msg = "不能移动到自身或其子文件夹".into();
+                return;
+            }
+            Err(tree_select::DropReject::AlreadyThere) => {
+                self.status_msg = "已在该文件夹中".into();
+                return;
+            }
+            Err(tree_select::DropReject::NameClash) => {
+                self.status_msg = "所选项中有同名文件，不能一起移动".into();
+                return;
+            }
+        };
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        let mut moved = 0usize;
+        let mut failures: Vec<String> = Vec::new();
+        for (src, dst) in &moves {
+            if self.index.root.join(dst).exists() {
+                failures.push(format!("已存在 {dst}"));
+                continue;
+            }
+            let is_dir = self.index.dirs.contains(src);
+            // Flush unsaved edits of everything being moved.
+            if is_dir {
+                let inside: Vec<String> = self
+                    .index
+                    .entries
+                    .keys()
+                    .filter(|k| k.starts_with(&format!("{src}/")))
+                    .cloned()
+                    .collect();
+                for rel in &inside {
+                    self.save_rel(rel);
+                }
+            } else {
+                self.save_rel(src);
+            }
+            if let Err(err) = vaultfs::rename(&self.index.root, src, dst) {
+                failures.push(err);
+                continue;
+            }
+            if is_dir {
+                pairs.extend(self.index.rename_prefix(src, dst));
+                self.collapsed_dirs = self
+                    .collapsed_dirs
+                    .iter()
+                    .map(|d| {
+                        if d == src {
+                            dst.clone()
+                        } else if let Some(rest) =
+                            d.strip_prefix(&format!("{src}/"))
+                        {
+                            format!("{dst}/{rest}")
+                        } else {
+                            d.clone()
+                        }
+                    })
+                    .collect();
+            } else if self.index.entries.contains_key(src) {
+                self.index.remove(src);
+                self.index.upsert_from_disk(dst);
+                pairs.push((src.clone(), dst.clone()));
+            } else {
+                // Attachment / .base: remap the index lists.
+                self.index.rename_prefix(src, dst);
+            }
+            self.tree_sel.remap_prefix(src, dst);
+            moved += 1;
+        }
+        if moved == 0 {
+            self.status_msg = failures
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "移动失败".into());
+            return;
+        }
+        self.apply_renamed_pairs(&pairs);
+        let rewritten = self.rewrite_links_for_pairs(&pairs);
+        // Reveal the destination folder.
+        if !target_dir.is_empty() {
+            self.collapsed_dirs.remove(target_dir);
+            self.expand_tree_ancestors(&format!("{target_dir}/x"));
+        }
+        self.focus_tree();
+        self.status_msg = if failures.is_empty() {
+            if rewritten > 0 {
+                format!("已移动 {moved} 项，更新 {rewritten} 篇笔记中的链接")
+            } else {
+                format!("已移动 {moved} 项")
+            }
+        } else {
+            format!("已移动 {moved} 项，{} 项失败：{}", failures.len(), failures[0])
+        };
+        self.persist_workspace();
+    }
+
+    /// Keyboard model while the tree is focused: arrows move the
+    /// cursor (Shift extends), Left/Right collapse/expand or jump
+    /// to parent/child, Enter opens (Cmd/Ctrl+Enter new tab), F2
+    /// renames, Delete batch-deletes with confirmation, Esc hands
+    /// the keyboard back to the editor.
+    fn tree_key(&mut self, key: &str, secondary: bool, shift: bool, alt: bool) -> bool {
+        let rows = self.visible_tree_rows();
+        match key {
+            "up" | "down" if !secondary && !alt => {
+                let delta = if key == "down" { 1 } else { -1 };
+                if let Some(idx) = self.tree_sel.move_cursor(&rows, delta, shift) {
+                    self.tree_scroll.scroll_to_item(idx);
+                }
+                true
+            }
+            "home" | "end" if !secondary && !alt => {
+                if let Some(row) = if key == "home" {
+                    rows.first()
+                } else {
+                    rows.last()
+                } {
+                    let rel = row.rel.clone();
+                    if shift {
+                        self.tree_sel.select_range(&rows, &rel);
+                    } else {
+                        self.tree_sel.select_single(&rel);
+                    }
+                    let idx = rows.iter().position(|r| r.rel == rel).unwrap_or(0);
+                    self.tree_scroll.scroll_to_item(idx);
+                }
+                true
+            }
+            "left" | "right" if !secondary && !alt && !shift => {
+                let Some(cursor) = self.tree_sel.cursor.clone() else {
+                    return true;
+                };
+                let Some(row) = rows.iter().find(|r| r.rel == cursor).cloned()
+                else {
+                    return true;
+                };
+                if key == "right" {
+                    if row.is_dir && self.collapsed_dirs.contains(&cursor) {
+                        self.collapsed_dirs.remove(&cursor);
+                        self.persist_workspace();
+                    } else if row.is_dir {
+                        // Already expanded: step into first child.
+                        if let Some(idx) =
+                            self.tree_sel.move_cursor(&rows, 1, false)
+                        {
+                            self.tree_scroll.scroll_to_item(idx);
+                        }
+                    }
+                } else if row.is_dir && !self.collapsed_dirs.contains(&cursor) {
+                    self.collapsed_dirs.insert(cursor);
+                    self.persist_workspace();
+                } else {
+                    // Jump to the parent folder row.
+                    let parent = tree_select::parent_dir(&cursor).to_string();
+                    if !parent.is_empty() {
+                        self.tree_sel.select_single(&parent);
+                        if let Some(idx) =
+                            rows.iter().position(|r| r.rel == parent)
+                        {
+                            self.tree_scroll.scroll_to_item(idx);
+                        }
+                    }
+                }
+                true
+            }
+            "enter" if !alt => {
+                let Some(cursor) = self.tree_sel.cursor.clone() else {
+                    return true;
+                };
+                let is_dir = self.index.dirs.contains(&cursor);
+                if is_dir {
+                    if !self.collapsed_dirs.remove(&cursor) {
+                        self.collapsed_dirs.insert(cursor);
+                    }
+                    self.persist_workspace();
+                } else if secondary {
+                    self.open_note_new_tab(&cursor);
+                } else {
+                    // Keep tree focus so navigation can continue;
+                    // Esc or clicking the editor hands keys back.
+                    self.open_note(&cursor);
+                    self.focus_tree();
+                }
+                true
+            }
+            "f2" if !secondary && !alt => {
+                if let Some(cursor) = self.tree_sel.cursor.clone() {
+                    let is_dir = self.index.dirs.contains(&cursor);
+                    if is_dir || cursor.ends_with(".md") {
+                        self.start_tree_rename(cursor, is_dir);
+                    } else {
+                        self.status_msg =
+                            "该文件类型不支持行内重命名".into();
+                    }
+                }
+                true
+            }
+            "delete" if !alt => {
+                self.confirm_delete_tree_selection();
+                true
+            }
+            "backspace" if secondary => {
+                self.confirm_delete_tree_selection();
+                true
+            }
+            "escape" => {
+                self.tree_focused = false;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Right-click on blank file-tree area.
@@ -3239,7 +4406,7 @@ impl AppView {
         let has_sel = self
             .reading_sel
             .as_ref()
-            .map(|sel| sel.anchor != sel.head || sel.block == usize::MAX)
+            .map(|sel| reading::is_dragged(sel.anchor, sel.head))
             .unwrap_or(false);
         let copy = M::new("copy", "复制").icon("copy").icon("copy").shortcut(&mod_hint("C"));
         let items = vec![
@@ -3274,7 +4441,7 @@ impl AppView {
             M::new("select-all", "全选").icon("list-checks").sep().shortcut(&mod_hint("A")),
             M::new("bold", "粗体").icon("bold").sep().shortcut(&mod_hint("B")),
             M::new("italic", "斜体").icon("italic").shortcut(&mod_hint("I")),
-            M::new("insert-link", "插入链接").icon("link").shortcut(&mod_hint("K")),
+            M::new("insert-link", "插入链接").icon("link").shortcut(&self.hotkey_label("insert-link")),
             M::new("ai", "AI").icon("sparkles").sep().submenu(vec![
                 M::new("ai-rewrite", "AI 改写").icon("pen-line"),
                 M::new("ai-continue", "AI 续写").icon("pen"),
@@ -3328,10 +4495,15 @@ impl AppView {
             }
         }
         if let Some(ed) = self.editors.remove(&(leaf_id, rel.clone())) {
-            self.editors.insert((new_leaf, rel), ed);
+            self.editors.insert((new_leaf, rel.clone()), ed);
         }
-        let mode = self.mode_of(leaf_id);
-        self.leaf_modes.insert(new_leaf, mode);
+        // The moved tab keeps its own mode in the new split.
+        let mode = leaf
+            .tab_mode(&rel)
+            .unwrap_or_else(|| self.default_tab_mode());
+        if let Some(l) = self.layout.leaf_mut(new_leaf) {
+            l.set_active_mode(mode);
+        }
         self.focused_leaf = new_leaf;
         self.persist_workspace();
     }
@@ -3349,6 +4521,14 @@ impl AppView {
         match vaultfs::rename(&self.index.root, rel, &target) {
             Ok(()) => {
                 self.index.remove(rel);
+                self.index.remove_other_file(rel);
+                self.tree_sel.selected.remove(rel);
+                if self.tree_sel.cursor.as_deref() == Some(rel) {
+                    self.tree_sel.cursor = None;
+                }
+                if self.tree_sel.anchor.as_deref() == Some(rel) {
+                    self.tree_sel.anchor = None;
+                }
                 for hist in self.histories.values_mut() {
                     hist.remove(rel);
                 }
@@ -3474,17 +4654,29 @@ impl AppView {
                 };
                 self.persist_workspace();
             }
-            MenuAction::TabMode { leaf, mode } => {
+            MenuAction::TabMode { leaf, idx, mode } => {
+                // Apply to the clicked tab itself (per-tab), without
+                // switching the leaf's active tab.
                 self.set_focus(leaf);
-                self.set_mode(leaf, mode);
+                if mode == EditorMode::Reading {
+                    self.save_leaf(leaf);
+                }
+                if let Some(l) = self.layout.leaf_mut(leaf) {
+                    if let Some(rel) = l.tabs.get(idx).cloned() {
+                        l.set_tab_mode(&rel, tab_mode_of(mode));
+                    }
+                    if mode != EditorMode::Reading && idx == l.active {
+                        l.graph = false;
+                    }
+                }
+                self.persist_workspace();
             }
             MenuAction::TabFind { leaf } => {
                 self.set_focus(leaf);
                 if self.mode_of(leaf) == EditorMode::Reading {
                     self.set_mode(leaf, EditorMode::LivePreview);
                 }
-                self.find = Some(FindState { leaf, query: String::new(), current: 0, focused: true });
-                self.set_active_input(ActiveInput::Find);
+                self.open_find(leaf, false);
             }
             MenuAction::TabSplit { leaf, idx, dir } => self.split_tab(leaf, idx, dir),
             MenuAction::TabRename { leaf, idx } => {
@@ -3599,6 +4791,16 @@ impl AppView {
                     confirm_label: "移入 .trash".into(),
                     action: ConfirmAction::DeleteFolder(rel),
                 });
+            }
+            MenuAction::MoveTreeItems { target } => {
+                let rows = self.visible_tree_rows();
+                let sources = self.tree_sel.ordered(&rows);
+                if !sources.is_empty() {
+                    self.move_tree_items(&sources, &target);
+                }
+            }
+            MenuAction::DeleteTreeSelection => {
+                self.confirm_delete_tree_selection();
             }
             MenuAction::ReadingCopy => {
                 if let Some(text) = self.reading_selected_text() {
@@ -3721,6 +4923,9 @@ impl AppView {
             match confirm.action {
                 ConfirmAction::DeleteNote(rel) => self.delete_note(&rel),
                 ConfirmAction::DeleteFolder(rel) => self.delete_folder(&rel),
+                ConfirmAction::DeleteTreeItems(items) => {
+                    self.delete_tree_items(items)
+                }
                 ConfirmAction::DeleteAsset(rel) => self.delete_asset(&rel),
                 ConfirmAction::Merge { source, target } => self.merge_notes(&source, &target),
             }
@@ -3735,11 +4940,15 @@ impl AppView {
         let Some(rel) = self.layout.leaf(leaf).and_then(|l| l.active_tab().map(|s| s.to_string())) else {
             return;
         };
+        let _ = query;
         self.ensure_editor(leaf, &rel);
-        let matches = self
+        let text = self
             .editors
             .get(&(leaf, rel.clone()))
-            .map(|ed| find_matches(&ed.text, &query))
+            .map(|ed| ed.text.clone())
+            .unwrap_or_default();
+        let matches = self
+            .find_matches_cached(leaf, &rel, &text)
             .unwrap_or_default();
         if matches.is_empty() {
             return;
@@ -3748,7 +4957,8 @@ impl AppView {
         if let Some(find) = &mut self.find {
             find.current = next;
         }
-        let range = matches[next].clone();
+        let range = matches[next].range.clone();
+        self.unfold_to_offset(&rel, range.start);
         if let Some(ed) = self.editors.get_mut(&(leaf, rel)) {
             ed.anchor = range.start;
             ed.head = range.end;
@@ -3757,6 +4967,459 @@ impl AppView {
         self.blink_on = true;
     }
 
+
+    // ---- folding (L2) ---------------------------------------------------
+
+    fn save_folds(&self) {
+        let map: std::collections::BTreeMap<&String, Vec<usize>> = self
+            .folds
+            .iter()
+            .filter(|(_, set)| !set.is_empty())
+            .map(|(rel, set)| {
+                let mut lines: Vec<usize> = set.iter().copied().collect();
+                lines.sort_unstable();
+                (rel, lines)
+            })
+            .collect();
+        if let Ok(json) = serde_json::to_string_pretty(&map) {
+            let _ = vaultfs::atomic_write(
+                &self.index.root,
+                ".obnote/folds.json",
+                json.as_bytes(),
+            );
+        }
+    }
+
+    /// Toggle the fold at header `line` of `rel`. When folding hides
+    /// the caret, the caret moves to the end of the header line.
+    fn toggle_fold(&mut self, rel: &str, line: usize) {
+        if self
+            .reading_sel
+            .as_ref()
+            .map(|sel| sel.rel == rel)
+            .unwrap_or(false)
+        {
+            self.reading_sel = None;
+        }
+        let set = self.folds.entry(rel.to_string()).or_default();
+        let now_folded = if set.contains(&line) {
+            set.remove(&line);
+            false
+        } else {
+            set.insert(line);
+            true
+        };
+        if now_folded {
+            // Move any caret that just got hidden to the header end.
+            let texts: Vec<((u64, String), String)> = self
+                .editors
+                .iter()
+                .filter(|((_, r), _)| r == rel)
+                .map(|(k, e)| (k.clone(), e.text.clone()))
+                .collect();
+            for (key, text) in texts {
+                let folded = self.folds.get(rel).cloned().unwrap_or_default();
+                let hidden = fold::hidden_lines(&text, &folded);
+                if let Some(ed) = self.editors.get_mut(&key) {
+                    let head_line =
+                        ed.text[..ed.head.min(ed.text.len())].matches('\n').count();
+                    if hidden.contains(&head_line) {
+                        let header_end = ed
+                            .text
+                            .split('\n')
+                            .take(line + 1)
+                            .map(|l| l.len() + 1)
+                            .sum::<usize>()
+                            .saturating_sub(1);
+                        ed.set_caret(header_end, false);
+                    }
+                }
+            }
+        }
+        self.save_folds();
+    }
+
+    /// Unfold whatever hides byte `offset` in `rel` (find jump /
+    /// outline jump / search hit), so the target is visible.
+    fn unfold_to_offset(&mut self, rel: &str, offset: usize) {
+        let Some(set) = self.folds.get(rel).cloned() else { return };
+        if set.is_empty() {
+            return;
+        }
+        let text = self
+            .editors
+            .iter()
+            .find(|((_, r), _)| r == rel)
+            .map(|(_, e)| e.text.clone())
+            .or_else(|| self.index.note(rel).and_then(|n| n.content.clone()))
+            .unwrap_or_default();
+        let line = text[..offset.min(text.len())].matches('\n').count();
+        let hiding = fold::folds_hiding(&text, &set, line);
+        if !hiding.is_empty() {
+            if let Some(set) = self.folds.get_mut(rel) {
+                for h in hiding {
+                    set.remove(&h);
+                }
+            }
+            self.save_folds();
+        }
+    }
+
+    // ---- find & replace (L2) --------------------------------------------
+
+    /// Cached matches for the find bar / editor highlights.
+    fn find_matches_cached(
+        &self,
+        leaf: u64,
+        rel: &str,
+        text: &str,
+    ) -> Result<Vec<find_replace::Match>, String> {
+        let Some(find) = &self.find else {
+            return Ok(Vec::new());
+        };
+        if find.query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hasher::write(&mut hasher, text.as_bytes());
+        std::hash::Hasher::write(&mut hasher, find.replacement.as_bytes());
+        let hash = std::hash::Hasher::finish(&hasher);
+        {
+            let cache = self.find_cache.borrow();
+            if let Some((l, r, q, cs, rx, h, result)) = &*cache {
+                if *l == leaf
+                    && r == rel
+                    && q == &find.query
+                    && *cs == find.case_sensitive
+                    && *rx == find.use_regex
+                    && *h == hash
+                {
+                    return result.clone();
+                }
+            }
+        }
+        let result = find_replace::find_all(
+            text,
+            &find.query,
+            &find.replacement,
+            find.options(),
+        );
+        *self.find_cache.borrow_mut() = Some((
+            leaf,
+            rel.to_string(),
+            find.query.clone(),
+            find.case_sensitive,
+            find.use_regex,
+            hash,
+            result.clone(),
+        ));
+        result
+    }
+
+    /// Open the find bar (replace row when `replace`), focusing the
+    /// find field, or the replace field when a query already exists.
+    fn open_find(&mut self, leaf: u64, replace: bool) {
+        match &mut self.find {
+            Some(find) if find.leaf == leaf => {
+                find.focused = true;
+                if replace {
+                    find.replace_open = true;
+                    find.focus_replace = !find.query.is_empty();
+                } else {
+                    find.focus_replace = false;
+                }
+            }
+            _ => {
+                self.find = Some(FindState {
+                    leaf,
+                    query: String::new(),
+                    current: 0,
+                    focused: true,
+                    replacement: String::new(),
+                    replace_open: replace,
+                    focus_replace: false,
+                    case_sensitive: false,
+                    use_regex: false,
+                    message: None,
+                });
+            }
+        }
+        self.set_active_input(ActiveInput::Find);
+    }
+
+    /// Replace the current match and advance to the next one.
+    fn replace_current(&mut self, cx: &mut Context<Self>) {
+        let Some(find) = &self.find else { return };
+        let (leaf, current) = (find.leaf, find.current);
+        let Some(rel) = self
+            .layout
+            .leaf(leaf)
+            .and_then(|l| l.active_tab().map(|s| s.to_string()))
+        else {
+            return;
+        };
+        if self.mode_of(leaf) == EditorMode::Reading {
+            self.set_mode(leaf, EditorMode::LivePreview);
+        }
+        self.set_focus(leaf);
+        self.ensure_editor(leaf, &rel);
+        let text = self
+            .editors
+            .get(&(leaf, rel.clone()))
+            .map(|e| e.text.clone())
+            .unwrap_or_default();
+        let matches = match self.find_matches_cached(leaf, &rel, &text) {
+            Ok(m) => m,
+            Err(e) => {
+                if let Some(find) = &mut self.find {
+                    find.message = Some(e);
+                }
+                return;
+            }
+        };
+        if matches.is_empty() {
+            if let Some(find) = &mut self.find {
+                find.message = Some("无匹配，未替换".to_string());
+            }
+            return;
+        }
+        let idx = current.min(matches.len() - 1);
+        let m = matches[idx].clone();
+        self.unfold_to_offset(&rel, m.range.start);
+        if let Some(ed) = self.editors.get_mut(&(leaf, rel.clone())) {
+            ed.replace_range_undo(m.range, &m.replacement);
+        }
+        if let Some(find) = &mut self.find {
+            // The next match slides into this index.
+            find.current = idx;
+            find.message = None;
+        }
+        self.after_edit(cx);
+        self.find_jump(0);
+    }
+
+    /// Replace every match as one undo step.
+    fn replace_all(&mut self, cx: &mut Context<Self>) {
+        let Some(find) = &self.find else { return };
+        let leaf = find.leaf;
+        let Some(rel) = self
+            .layout
+            .leaf(leaf)
+            .and_then(|l| l.active_tab().map(|s| s.to_string()))
+        else {
+            return;
+        };
+        if self.mode_of(leaf) == EditorMode::Reading {
+            self.set_mode(leaf, EditorMode::LivePreview);
+        }
+        self.set_focus(leaf);
+        self.ensure_editor(leaf, &rel);
+        let text = self
+            .editors
+            .get(&(leaf, rel.clone()))
+            .map(|e| e.text.clone())
+            .unwrap_or_default();
+        let matches = match self.find_matches_cached(leaf, &rel, &text) {
+            Ok(m) => m,
+            Err(e) => {
+                if let Some(find) = &mut self.find {
+                    find.message = Some(e);
+                }
+                return;
+            }
+        };
+        if matches.is_empty() {
+            if let Some(find) = &mut self.find {
+                find.message = Some("无匹配，未替换".to_string());
+            }
+            return;
+        }
+        let pairs: Vec<(Range<usize>, String)> =
+            matches.into_iter().map(|m| (m.range, m.replacement)).collect();
+        let count = self
+            .editors
+            .get_mut(&(leaf, rel.clone()))
+            .map(|ed| ed.replace_all_undo(pairs))
+            .unwrap_or(0);
+        if let Some(find) = &mut self.find {
+            find.current = 0;
+            find.message = Some(format!("已替换 {count} 处（一次撤销可还原）"));
+        }
+        self.caret_follow.insert(leaf);
+        self.after_edit(cx);
+    }
+
+    // ---- overlay scrollbar (L2) ------------------------------------------
+    //
+    // Thin translucent thumb on a 12px hover track at the right edge
+    // of a scroll container. The caller wraps the container in a
+    // `relative` div with `.group(group_name)`; the thumb shows on
+    // group hover or while dragging. Drag the thumb to scroll, click
+    // the track to page. Geometry lives in `scrollbar.rs`.
+
+    fn render_scrollbar(
+        &self,
+        id: &str,
+        group: &str,
+        handle: &ScrollHandle,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let bounds = handle.bounds();
+        let viewport_h = f32::from(bounds.size.height);
+        let max_scroll = f32::from(handle.max_offset().y);
+        let scroll_top = -f32::from(handle.offset().y);
+        let content_h = viewport_h + max_scroll;
+        let thumb = scrollbar::thumb_geometry(viewport_h, content_h, scroll_top, viewport_h)?;
+        let t = self.theme();
+        let dragging = self
+            .scrollbar_drag
+            .as_ref()
+            .map(|d| d.id == id)
+            .unwrap_or(false);
+        let handle_down = handle.clone();
+        let id_owned = id.to_string();
+        Some(
+            div()
+                .id(SharedString::from(format!("scrollbar-{id}")))
+                .absolute()
+                .right(px(0.))
+                .top(px(0.))
+                .bottom(px(0.))
+                .w(px(12.))
+                .cursor(CursorStyle::Arrow)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        let bounds = handle_down.bounds();
+                        let viewport_h = f32::from(bounds.size.height);
+                        let content_h =
+                            viewport_h + f32::from(handle_down.max_offset().y);
+                        let scroll_top = -f32::from(handle_down.offset().y);
+                        let click_y =
+                            f32::from(event.position.y) - f32::from(bounds.origin.y);
+                        match scrollbar::page_scroll_top(
+                            viewport_h,
+                            content_h,
+                            scroll_top,
+                            viewport_h,
+                            click_y,
+                        ) {
+                            Some(target) => {
+                                handle_down
+                                    .set_offset(point(px(0.), px(-target)));
+                            }
+                            None => {
+                                if let Some(thumb) = scrollbar::thumb_geometry(
+                                    viewport_h,
+                                    content_h,
+                                    scroll_top,
+                                    viewport_h,
+                                ) {
+                                    this.scrollbar_drag = Some(ScrollbarDrag {
+                                        id: id_owned.clone(),
+                                        handle: handle_down.clone(),
+                                        grab_dy: click_y - thumb.y,
+                                    });
+                                }
+                            }
+                        }
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(3.))
+                        .top(px(thumb.y))
+                        .w(px(6.))
+                        .h(px(thumb.height))
+                        .rounded_full()
+                        .bg(rgb(t.text_faint).opacity(if dragging { 0.55 } else { 0.35 }))
+                        .opacity(if dragging { 1. } else { 0. })
+                        .group_hover(group.to_string(), |s| s.opacity(1.)),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Wrap a scroll container with its overlay scrollbar.
+    fn scroll_wrap(
+        &self,
+        id: &str,
+        handle: &ScrollHandle,
+        el: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let group = format!("{id}-scroll-group");
+        div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .group(group.clone())
+            .child(el)
+            .children(self.render_scrollbar(id, &group, handle, cx))
+            .into_any_element()
+    }
+
+    /// Fold arrow for reading mode (hover reveals, folded stays).
+    fn fold_arrow(
+        &self,
+        rel: &str,
+        line: usize,
+        folded: bool,
+        left: f32,
+        top: f32,
+        group: &str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let t = self.theme();
+        let rel = rel.to_string();
+        div()
+            .id(SharedString::from(format!("fold-arrow-reading-{line}")))
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(18.))
+            .h(px(18.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .hover(|s| s.bg(c(t.bg_hover)))
+            .opacity(if folded || self.demo_fold_arrows { 1. } else { 0. })
+            .group_hover(group.to_string(), |s| s.opacity(1.))
+            .child(icon(
+                if folded { "chevron-right" } else { "chevron-down" },
+                14.,
+                c(t.text_faint),
+            ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_fold(&rel, line);
+                    cx.notify();
+                }),
+            )
+    }
+
+    /// Root mouse-move hook for scrollbar dragging.
+    fn scrollbar_drag_move(&mut self, y: f32) -> bool {
+        let Some(drag) = &self.scrollbar_drag else {
+            return false;
+        };
+        let bounds = drag.handle.bounds();
+        let viewport_h = f32::from(bounds.size.height);
+        let content_h = viewport_h + f32::from(drag.handle.max_offset().y);
+        let thumb_y = y - f32::from(bounds.origin.y) - drag.grab_dy;
+        let target =
+            scrollbar::scroll_top_for_thumb_y(viewport_h, content_h, thumb_y, viewport_h);
+        drag.handle.set_offset(point(px(0.), px(-target)));
+        true
+    }
 
     fn menu_key(&mut self, key: &str, cx: &mut Context<Self>) {
         let Some(menu) = &mut self.context_menu else { return };
@@ -3909,9 +5572,14 @@ impl AppView {
                         l.move_tab(drag.idx, to.min(l.tabs.len().saturating_sub(1)));
                     }
                 } else {
-                    // Move across leaves.
+                    // Move across leaves (mode travels with the tab).
+                    let drag_mode = self
+                        .layout
+                        .leaf(drag.leaf)
+                        .and_then(|l| l.tab_mode(&drag.rel));
                     if let Some(l) = self.layout.leaf_mut(drag.leaf) {
                         l.tabs.retain(|t| t != &drag.rel);
+                        l.modes.remove(&drag.rel);
                         if l.active >= l.tabs.len() {
                             l.active = l.tabs.len().saturating_sub(1);
                         }
@@ -3923,6 +5591,9 @@ impl AppView {
                         let at = insert.min(l.tabs.len());
                         if !l.tabs.contains(&drag.rel) {
                             l.tabs.insert(at, drag.rel.clone());
+                        }
+                        if let Some(m) = drag_mode {
+                            l.modes.insert(drag.rel.clone(), m);
                         }
                         l.active = l.tabs.iter().position(|t| t == &drag.rel).unwrap_or(0);
                         l.graph = false;
@@ -3959,14 +5630,183 @@ impl AppView {
                         }
                         self.after_tabs_changed(drag.leaf);
                     }
-                    let mode = self.mode_of(drag.leaf);
-                    self.leaf_modes.insert(new_leaf, mode);
+                    let mode = self
+                        .layout
+                        .leaf(drag.leaf)
+                        .and_then(|l| l.tab_mode(&drag.rel))
+                        .unwrap_or_else(|| tab_mode_of(self.mode_of(drag.leaf)));
+                    if let Some(l) = self.layout.leaf_mut(new_leaf) {
+                        l.set_active_mode(mode);
+                    }
                     self.focused_leaf = new_leaf;
                 }
             }
         }
         self.persist_workspace();
         cx.notify();
+    }
+
+    /// Mouse-down on a tree row: arm a potential drag. Sources are
+    /// the whole selection when the row is part of it, else just
+    /// the row (selection itself changes on click, not press).
+    fn tree_drag_start(&mut self, rel: &str, x: f32, y: f32) {
+        self.suppress_tree_click = false;
+        if self
+            .tree_rename
+            .as_ref()
+            .map(|r| r.rel == rel)
+            .unwrap_or(false)
+        {
+            self.tree_drag = None;
+            return;
+        }
+        let sources = if self.tree_sel.is_selected(rel) && self.tree_sel.len() > 1 {
+            let rows = self.visible_tree_rows();
+            self.tree_sel.ordered(&rows)
+        } else {
+            vec![rel.to_string()]
+        };
+        self.tree_drag = Some(TreeDrag {
+            sources,
+            start_x: x,
+            start_y: y,
+            x,
+            y,
+            active: false,
+            target: None,
+            hover_pos: None,
+        });
+    }
+
+    /// Pointer over a row (folder itself, or a file's parent):
+    /// claim the drop target. Returns true when the target changed.
+    fn tree_drag_hover(&mut self, target: String, x: f32, y: f32) -> bool {
+        let Some(drag) = &mut self.tree_drag else {
+            return false;
+        };
+        if !drag.active {
+            return false;
+        }
+        drag.hover_pos = Some((x, y));
+        if drag.target.as_deref() != Some(target.as_str()) {
+            drag.target = Some(target);
+            return true;
+        }
+        false
+    }
+
+    /// Pointer over blank tree area: drop target is the vault root,
+    /// unless a row already claimed this exact move event.
+    fn tree_drag_hover_root(&mut self, x: f32, y: f32) -> bool {
+        let Some(drag) = &mut self.tree_drag else {
+            return false;
+        };
+        if !drag.active || drag.hover_pos == Some((x, y)) {
+            return false;
+        }
+        if drag.target.as_deref() != Some("") {
+            drag.target = Some(String::new());
+            return true;
+        }
+        false
+    }
+
+    /// Root mouse-move: activate the drag past a threshold, track
+    /// the ghost, and clear the target outside the left dock.
+    fn tree_drag_move(&mut self, x: f32, y: f32, dock: (f32, f32)) -> bool {
+        let Some(drag) = &mut self.tree_drag else {
+            return false;
+        };
+        drag.x = x;
+        drag.y = y;
+        if !drag.active
+            && ((x - drag.start_x).abs() > 5. || (y - drag.start_y).abs() > 5.)
+        {
+            drag.active = true;
+        }
+        if !drag.active {
+            return false;
+        }
+        if x < dock.0 || x > dock.1 || y < 64. {
+            // Outside the left dock / above the tree (topbar+tools).
+            drag.target = None;
+        }
+        true
+    }
+
+    fn tree_drag_end(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.tree_drag.take() else {
+            return;
+        };
+        if !drag.active {
+            return;
+        }
+        // The release click must not also open/toggle the source row.
+        self.suppress_tree_click = true;
+        if let Some(target) = drag.target {
+            self.move_tree_items(&drag.sources, &target);
+        }
+        cx.notify();
+    }
+
+    fn render_tree_drag_ghost(&self) -> Option<AnyElement> {
+        let drag = self.tree_drag.as_ref()?;
+        if !drag.active {
+            return None;
+        }
+        let t = self.theme();
+        let label = if drag.sources.len() > 1 {
+            format!("移动 {} 项", drag.sources.len())
+        } else {
+            tree_select::base_name(&drag.sources[0]).to_string()
+        };
+        let (hint, hint_color) = match &drag.target {
+            None => ("拖到文件夹上移动".to_string(), t.text_faint),
+            Some(target) => {
+                if tree_select::plan_move(&drag.sources, target).is_ok() {
+                    (
+                        if target.is_empty() {
+                            "→ Vault 根目录".to_string()
+                        } else {
+                            format!("→ {target}")
+                        },
+                        t.accent,
+                    )
+                } else {
+                    ("不能移动到此处".to_string(), 0xe5534b)
+                }
+            }
+        };
+        Some(
+            div()
+                .absolute()
+                .left(px(drag.x + 14.))
+                .top(px(drag.y + 14.))
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(8.))
+                .bg(c(t.modal_bg))
+                .border_1()
+                .border_color(c(t.modal_border))
+                .shadow_lg()
+                .opacity(0.95)
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(c(t.text))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(c(hint_color))
+                        .child(hint),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_tab_drag_ghost(&self) -> Option<AnyElement> {
@@ -4044,96 +5884,277 @@ impl AppView {
             .map(|e| e.text.clone())
             .or_else(|| self.index.note(&rel).and_then(|e| e.content.clone()))
             .unwrap_or_default();
-        let total = find_matches(&text, &find.query).len();
-        let label = if find.query.is_empty() {
+        let (total, error) = match self.find_matches_cached(leaf_id, &rel, &text) {
+            Ok(m) => (m.len(), None),
+            Err(e) => (0, Some(e)),
+        };
+        let label = if let Some(err) = &error {
+            err.clone()
+        } else if let Some(msg) = &find.message {
+            msg.clone()
+        } else if find.query.is_empty() {
             String::new()
         } else if total == 0 {
             "无结果".to_string()
         } else {
-            format!("{} / {}", find.current + 1, total)
+            format!("{} / {}", find.current.min(total - 1) + 1, total)
         };
+        let label_color = if error.is_some() { 0xe5534b } else { t.text_muted };
         let find_focused = find.focused;
-        Some(
+        let focus_replace = find.replace_open && find.focus_replace;
+        let (query, replacement) = (find.query.clone(), find.replacement.clone());
+        let (case_sensitive, use_regex, replace_open) =
+            (find.case_sensitive, find.use_regex, find.replace_open);
+
+        // One text field (find or replace) with its own focus ring;
+        // clicking focuses that field, Tab switches between them.
+        let field = |id: &'static str,
+                     value: &str,
+                     placeholder: &'static str,
+                     active: bool,
+                     to_replace: bool,
+                     cx: &mut Context<Self>| {
             div()
-                .id(SharedString::from(format!("find-bar-{leaf_id}")))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .px(px(12.))
-                .py(px(6.))
-                .flex_none()
-                .bg(c(t.bg_secondary))
+                .id(id)
+                .flex_1()
+                .min_w(px(0.))
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .bg(c(t.bg_primary))
+                .border_1()
+                .border_color(c(if active { t.accent } else { t.border }))
+                .cursor(CursorStyle::IBeam)
+                .text_size(px(13.))
+                .text_color(c(if value.is_empty() { t.text_faint } else { t.text }))
+                .child(if value.is_empty() {
+                    placeholder.to_string()
+                } else if active {
+                    format!("{value}\u{258f}")
+                } else {
+                    value.to_string()
+                })
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
                         this.set_active_input(ActiveInput::Find);
+                        if let Some(find) = &mut this.find {
+                            find.focused = true;
+                            if to_replace {
+                                find.replace_open = true;
+                            }
+                            find.focus_replace = to_replace;
+                        }
                         cx.notify();
                     }),
                 )
-                .border_b_1()
-                .border_color(c(t.border))
-                .child(icon("search", 14., c(t.text_faint)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .px(px(8.))
-                        .py(px(4.))
-                        .rounded(px(6.))
-                        .bg(c(t.bg_primary))
-                        .border_1()
-                        .border_color(c(if find_focused { t.accent } else { t.border }))
-                        .cursor(CursorStyle::IBeam)
-                        .text_size(px(13.))
-                        .text_color(c(if find.query.is_empty() { t.text_faint } else { t.text }))
-                        .child(if find.query.is_empty() {
-                            "在笔记中查找…".to_string()
-                        } else {
-                            find.query.clone()
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(12.))
-                        .text_color(c(t.text_muted))
-                        .child(label),
-                )
-                .child(
-                    icon_button(&t, "find-prev", "chevron-up", false, "上一个匹配 (Shift+Enter)").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.find_jump(-1);
+        };
+        // Small toggle pill (Aa / .*), accent when on.
+        let toggle = |id: &'static str,
+                      label: &'static str,
+                      on: bool,
+                      tip: &'static str,
+                      cx: &mut Context<Self>,
+                      f: fn(&mut FindState)| {
+            with_tooltip(
+                div()
+                    .id(id)
+                    .flex_none()
+                    .px(px(7.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(on, |d| d.bg(rgb(t.accent).opacity(0.22)))
+                    .hover(|s| s.bg(c(t.bg_hover)))
+                    .text_color(c(if on { t.accent } else { t.text_muted }))
+                    .child(label),
+                &t,
+                tip.to_string(),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(find) = &mut this.find {
+                    f(find);
+                    find.current = 0;
+                    find.message = None;
+                }
+                this.find_jump(0);
+                cx.notify();
+            }))
+        };
+        let text_button = |id: &'static str,
+                           label: &'static str,
+                           tip: &'static str,
+                           cx: &mut Context<Self>,
+                           f: fn(&mut Self, &mut Context<Self>)| {
+            with_tooltip(
+                div()
+                    .id(id)
+                    .flex_none()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(c(t.border))
+                    .bg(c(t.bg_primary))
+                    .hover(|s| s.bg(c(t.bg_hover)))
+                    .text_size(px(12.))
+                    .text_color(c(t.text))
+                    .child(label),
+                &t,
+                tip.to_string(),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                f(this, cx);
+                cx.notify();
+            }))
+        };
+
+        let mut bar = div()
+            .id(SharedString::from(format!("find-bar-{leaf_id}")))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .px(px(12.))
+            .py(px(6.))
+            .flex_none()
+            .bg(c(t.bg_secondary))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.set_active_input(ActiveInput::Find);
+                    if let Some(find) = &mut this.find {
+                        find.focused = true;
+                    }
+                    cx.notify();
+                }),
+            )
+            .border_b_1()
+            .border_color(c(t.border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(icon("search", 14., c(t.text_faint)))
+                    .child(field(
+                        "find-query",
+                        &query,
+                        "在笔记中查找…",
+                        find_focused && !focus_replace,
+                        false,
+                        cx,
+                    ))
+                    .child(toggle(
+                        "find-case",
+                        "Aa",
+                        case_sensitive,
+                        "区分大小写",
+                        cx,
+                        |f| f.case_sensitive = !f.case_sensitive,
+                    ))
+                    .child(toggle(
+                        "find-regex",
+                        ".*",
+                        use_regex,
+                        "正则表达式（替换可用 $1 引用分组）",
+                        cx,
+                        |f| f.use_regex = !f.use_regex,
+                    ))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(c(label_color))
+                            .child(label),
+                    )
+                    .child(
+                        icon_button(&t, "find-prev", "chevron-up", false, "上一个匹配 (Shift+Enter)").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.find_jump(-1);
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        icon_button(&t, "find-next", "chevron-down", false, "下一个匹配 (Enter)").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.find_jump(1);
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        icon_button(
+                            &t,
+                            "find-replace-toggle",
+                            "replace",
+                            replace_open,
+                            &format!("替换{}", self.hotkey_suffix("replace")),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(find) = &mut this.find {
+                                find.replace_open = !find.replace_open;
+                                find.focus_replace = find.replace_open;
+                                find.focused = true;
+                            }
+                            this.set_active_input(ActiveInput::Find);
                             cx.notify();
-                        },
+                        })),
+                    )
+                    .child(
+                        icon_button(&t, "find-close", "x", false, "关闭查找 (Esc)").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.find = None;
+                                this.clear_active_input();
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            );
+        if replace_open {
+            bar = bar.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(icon("replace", 14., c(t.text_faint)))
+                    .child(field(
+                        "find-replacement",
+                        &replacement,
+                        "替换为…（Enter 替换当前）",
+                        find_focused && focus_replace,
+                        true,
+                        cx,
+                    ))
+                    .child(text_button(
+                        "replace-one",
+                        "替换",
+                        "替换当前匹配并跳到下一个 (Enter)",
+                        cx,
+                        |this, cx| this.replace_current(cx),
+                    ))
+                    .child(text_button(
+                        "replace-all",
+                        "全部替换",
+                        "替换全部匹配（一次撤销可还原）",
+                        cx,
+                        |this, cx| this.replace_all(cx),
                     )),
-                )
-                .child(
-                    icon_button(&t, "find-next", "chevron-down", false, "下一个匹配 (Enter)").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.find_jump(1);
-                            cx.notify();
-                        },
-                    )),
-                )
-                .child(
-                    icon_button(&t, "find-close", "x", false, "关闭查找 (Esc)").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.find = None;
-                            this.clear_active_input();
-                            cx.notify();
-                        },
-                    )),
-                )
-                .into_any_element(),
-        )
+            );
+        }
+        Some(bar.into_any_element())
     }
 
-    fn palette_items(&self) -> Vec<(String, String, PalettePick)> {
+    /// (title, hint, shortcut label, pick); shortcut is the
+    /// command's current binding, right-aligned muted in the list.
+    fn palette_items(&self) -> Vec<(String, String, String, PalettePick)> {
         let q = self.palette_query.trim().to_lowercase();
         match self.palette_mode {
             PaletteMode::Commands => {
-                let mut scored: Vec<(i32, String, String, PalettePick)> = self
+                let mut scored: Vec<(i32, String, String, String, PalettePick)> = self
                     .registry
                     .commands
                     .iter()
@@ -4143,6 +6164,9 @@ impl AppView {
                                 score,
                                 c.title.clone(),
                                 c.hint.clone(),
+                                hotkey_id_for_action(&c.action)
+                                    .map(|id| self.hotkey_label(id))
+                                    .unwrap_or_default(),
                                 PalettePick::Action(c.action.clone()),
                             )
                         })
@@ -4153,7 +6177,9 @@ impl AppView {
                 }
                 scored
                     .into_iter()
-                    .map(|(_, title, hint, pick)| (title, hint, pick))
+                    .map(|(_, title, hint, shortcut, pick)| {
+                        (title, hint, shortcut, pick)
+                    })
                     .collect()
             }
             PaletteMode::Rename => Vec::new(),
@@ -4167,10 +6193,40 @@ impl AppView {
                     (
                         n.title.clone(),
                         format!("合并到 {}", n.rel_path),
+                        String::new(),
                         PalettePick::MergeTarget(n.rel_path.clone()),
                     )
                 })
                 .collect(),
+            PaletteMode::Templates => {
+                let mut scored: Vec<(i32, String, String, String, PalettePick)> =
+                    templates::list_templates(
+                        &self.index.root,
+                        &self.settings.template_folder,
+                    )
+                    .into_iter()
+                    .filter_map(|tpl| {
+                        fuzzy_score(&q, &tpl.name).map(|score| {
+                            (
+                                score,
+                                tpl.name.clone(),
+                                tpl.rel.clone(),
+                                String::new(),
+                                PalettePick::Template(tpl.rel),
+                            )
+                        })
+                    })
+                    .collect();
+                if !q.is_empty() {
+                    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                }
+                scored
+                    .into_iter()
+                    .map(|(_, title, hint, shortcut, pick)| {
+                        (title, hint, shortcut, pick)
+                    })
+                    .collect()
+            }
             PaletteMode::Notes => {
                 // Fuzzy match over title / aliases / path; empty
                 // query lists recently opened notes first, then the
@@ -4226,10 +6282,12 @@ impl AppView {
                 scored.sort_by(|a, b| {
                     b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2))
                 });
-                let mut items: Vec<(String, String, PalettePick)> = scored
+                let mut items: Vec<(String, String, String, PalettePick)> = scored
                     .into_iter()
                     .take(100)
-                    .map(|(_, _, title, hint, pick)| (title, hint, pick))
+                    .map(|(_, _, title, hint, pick)| {
+                        (title, hint, String::new(), pick)
+                    })
                     .collect();
                 // No exact title match: offer creating the note.
                 let query_title = self.palette_query.trim();
@@ -4243,6 +6301,7 @@ impl AppView {
                     items.push((
                         format!("创建新笔记「{query_title}」"),
                         "Enter 创建并打开".to_string(),
+                        String::new(),
                         PalettePick::CreateNote(query_title.to_string()),
                     ));
                 }
@@ -4269,15 +6328,55 @@ impl AppView {
             || self.market.pending.is_some()
             || self.csv.is_some();
 
-        // Global shortcuts (pure routing in `global_shortcut`).
-        // Suppressed under modals/menus except the palette/settings
-        // toggles, which close their own overlay.
+        // Hotkey recording (settings → 快捷键): the next combination
+        // becomes the binding; Esc cancels, plain Backspace/Delete
+        // unbinds, modifier-only presses keep waiting.
+        if self.settings_open && self.hotkey_recording.is_some() {
+            let id = self.hotkey_recording.clone().unwrap();
+            if ks.key == "escape" {
+                self.hotkey_recording = None;
+            } else if (ks.key == "backspace" || ks.key == "delete")
+                && !secondary
+                && !alt
+            {
+                self.hotkey_recording = None;
+                self.apply_hotkey(&id, None);
+            } else if let Some(binding) =
+                hotkeys::record(&ks.key, secondary, shift, alt)
+            {
+                self.hotkey_recording = None;
+                self.hotkey_error = None;
+                match self.hotkeys.conflict(&id, &binding) {
+                    Some(hotkeys::Conflict::Fixed(label)) => {
+                        self.hotkey_error = Some(format!(
+                            "{} 是固定快捷键（{label}），不能绑定。",
+                            binding.display(cfg!(target_os = "macos"))
+                        ));
+                    }
+                    Some(hotkeys::Conflict::Command(other)) => {
+                        self.hotkey_conflict = Some((
+                            id,
+                            binding,
+                            hotkeys::command_title(other)
+                                .unwrap_or(other)
+                                .to_string(),
+                        ));
+                    }
+                    None => self.apply_hotkey(&id, Some(binding)),
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        // Global shortcuts: rebindable commands routed through the
+        // user's hotkey table (hotkeys.rs). Suppressed under
+        // modals/menus except the palette/settings toggles, which
+        // close their own overlay.
         if self.context_menu.is_none() {
-            if let Some(action) = global_shortcut(&ks.key, secondary, shift, alt) {
+            if let Some(action) = self.hotkeys.route(&ks.key, secondary, shift, alt) {
                 let allowed = match action {
-                    GlobalShortcut::Palette
-                    | GlobalShortcut::QuickSwitcher
-                    | GlobalShortcut::Settings => {
+                    "palette" | "quick-switcher" | "settings" => {
                         !self.welcome
                             && self.confirm.is_none()
                             && self.approval_pending.is_none()
@@ -4288,7 +6387,7 @@ impl AppView {
                 };
                 if allowed {
                     match action {
-                        GlobalShortcut::Palette => {
+                        "palette" => {
                             if self.palette_open
                                 && self.palette_mode == PaletteMode::Commands
                             {
@@ -4297,7 +6396,7 @@ impl AppView {
                                 self.open_palette(PaletteMode::Commands);
                             }
                         }
-                        GlobalShortcut::QuickSwitcher => {
+                        "quick-switcher" => {
                             if self.palette_open
                                 && self.palette_mode == PaletteMode::Notes
                             {
@@ -4306,58 +6405,78 @@ impl AppView {
                                 self.open_palette(PaletteMode::Notes);
                             }
                         }
-                        GlobalShortcut::Settings => {
+                        "settings" => {
                             self.settings_open = !self.settings_open;
                             self.editing_field = None;
+                            self.hotkey_recording = None;
                             if !self.settings_open {
                                 self.persist_settings();
                             }
                         }
-                        GlobalShortcut::ToggleLeft => {
+                        "toggle-left" => {
                             self.left_visible = !self.left_visible;
                             self.persist_workspace();
                         }
-                        GlobalShortcut::AiSidebar => self.open_ai_sidebar(None),
-                        GlobalShortcut::SplitRight => {
+                        "toggle-right" => {
+                            self.right_visible = !self.right_visible;
+                            self.persist_workspace();
+                        }
+                        "ai-sidebar" => self.open_ai_sidebar(None),
+                        "split-right" => {
                             self.split_focused(SplitDir::Vertical, None)
                         }
-                        GlobalShortcut::SplitDown => {
+                        "split-down" => {
                             self.split_focused(SplitDir::Horizontal, None)
                         }
-                        GlobalShortcut::CloseSplit => self.close_focused_split(),
-                        GlobalShortcut::NewNote => {
+                        "close-split" => self.close_focused_split(),
+                        "new-note" => {
                             self.run_action(CommandAction::NewNote, cx);
                             return;
                         }
-                        GlobalShortcut::NewTab => self.new_empty_tab(),
-                        GlobalShortcut::CloseTab => self.close_active_tab(),
-                        GlobalShortcut::CycleTab(delta) => self.cycle_tab(delta),
-                        GlobalShortcut::Graph => {
+                        "new-tab" => self.new_empty_tab(),
+                        "close-tab" => self.close_active_tab(),
+                        "cycle-tab" => self.cycle_tab(1),
+                        "cycle-tab-back" => self.cycle_tab(-1),
+                        "graph" => {
                             self.run_action(CommandAction::OpenGraph, cx);
                             return;
                         }
-                        GlobalShortcut::ToggleEdit => self.toggle_edit(),
-                        GlobalShortcut::Find => {
+                        "toggle-edit" => self.toggle_edit(),
+                        "find" => {
                             let leaf = self.focused_leaf;
                             self.run_menu_action(MenuAction::TabFind { leaf }, cx);
                             return;
                         }
-                        GlobalShortcut::GlobalSearch => {
+                        "replace" => {
+                            let leaf = self.focused_leaf;
+                            self.set_focus(leaf);
+                            if self.mode_of(leaf) == EditorMode::Reading {
+                                self.set_mode(leaf, EditorMode::LivePreview);
+                            }
+                            self.open_find(leaf, true);
+                            cx.notify();
+                            return;
+                        }
+                        "global-search" => {
                             self.left_visible = true;
                             self.left_view = LeftView::Search;
                             self.search_index = 0;
                             self.set_active_input(ActiveInput::Search);
                             self.persist_workspace();
                         }
-                        GlobalShortcut::HistoryBack => {
+                        "history-back" => {
                             let leaf = self.focused_leaf;
                             self.navigate_history(leaf, true);
                         }
-                        GlobalShortcut::HistoryForward => {
+                        "history-forward" => {
                             let leaf = self.focused_leaf;
                             self.navigate_history(leaf, false);
                         }
-                        GlobalShortcut::InsertLink => {
+                        "insert-template" => {
+                            self.run_action(CommandAction::InsertTemplate, cx);
+                            return;
+                        }
+                        "insert-link" => {
                             if self.mode_of(self.focused_leaf)
                                 == EditorMode::Reading
                             {
@@ -4369,11 +6488,18 @@ impl AppView {
                             self.run_menu_action(MenuAction::EditorInsertLink, cx);
                             return;
                         }
+                        _ => {}
                     }
                     cx.notify();
                     return;
                 }
             }
+        }
+        if ks.key == "escape" && self.tree_drag.as_ref().map(|d| d.active).unwrap_or(false) {
+            self.tree_drag = None;
+            self.suppress_tree_click = true;
+            cx.notify();
+            return;
         }
         if self.context_menu.is_some() {
             self.menu_key(ks.key.as_str(), cx);
@@ -4477,21 +6603,67 @@ impl AppView {
                     self.find = None;
                     self.clear_active_input();
                 }
-                "enter" => self.find_jump(if ks.modifiers.shift { -1 } else { 1 }),
+                // Tab switches find/replace field (opens replace row).
+                "tab" => {
+                    if let Some(find) = &mut self.find {
+                        find.replace_open = true;
+                        find.focus_replace = !find.focus_replace;
+                    }
+                }
+                // Enter: next match in the find field; replace the
+                // current match in the replace field.
+                "enter" => {
+                    let in_replace = self
+                        .find
+                        .as_ref()
+                        .map(|f| f.replace_open && f.focus_replace)
+                        .unwrap_or(false);
+                    if in_replace && !ks.modifiers.shift {
+                        self.replace_current(cx);
+                    } else {
+                        self.find_jump(if ks.modifiers.shift { -1 } else { 1 });
+                    }
+                }
+                // Undo/redo reach the editor while the bar is focused
+                // (replace-all is one undo step).
+                "z" if secondary => {
+                    if let Some((ed, _)) = self.focused_editor() {
+                        if shift {
+                            ed.redo();
+                        } else {
+                            ed.undo();
+                        }
+                    }
+                    self.after_edit(cx);
+                }
                 "backspace" => {
                     if let Some(find) = &mut self.find {
-                        find.query.pop();
-                        find.current = 0;
+                        if find.replace_open && find.focus_replace {
+                            find.replacement.pop();
+                        } else {
+                            find.query.pop();
+                            find.current = 0;
+                        }
+                        find.message = None;
                     }
                 }
                 _ => {
                     if let Some(ch) = &ks.key_char {
-                        if !secondary {
+                        if !secondary && !alt {
+                            let mut jump = false;
                             if let Some(find) = &mut self.find {
-                                find.query.push_str(ch);
-                                find.current = 0;
+                                if find.replace_open && find.focus_replace {
+                                    find.replacement.push_str(ch);
+                                } else {
+                                    find.query.push_str(ch);
+                                    find.current = 0;
+                                    jump = true;
+                                }
+                                find.message = None;
                             }
-                            self.find_jump(0);
+                            if jump {
+                                self.find_jump(0);
+                            }
                         }
                     }
                 }
@@ -4562,6 +6734,7 @@ impl AppView {
                 "escape" => {
                     if self.editing_field.take().is_none() {
                         self.settings_open = false;
+                        self.hotkey_recording = None;
                     }
                     self.persist_settings();
                 }
@@ -4611,11 +6784,14 @@ impl AppView {
                         return;
                     }
                     let items = self.palette_items();
-                    if let Some((_, _, pick)) = items.get(self.palette_index).cloned() {
+                    if let Some((_, _, _, pick)) = items.get(self.palette_index).cloned() {
                         self.palette_open = false;
                         self.rename_target = None;
                         match pick {
                             PalettePick::Action(a) => self.run_action(a, cx),
+                            PalettePick::Template(rel) => {
+                                self.insert_template(&rel, cx)
+                            }
                             PalettePick::Note(rel) => self.open_note(&rel),
                             PalettePick::CreateNote(title) => {
                                 let folder = self
@@ -4629,14 +6805,15 @@ impl AppView {
                                 } else {
                                     format!("{folder}/{title}.md")
                                 };
+                                let content = self.new_note_content(&title);
                                 match vaultfs::atomic_write(
                                     &self.index.root,
                                     &rel,
-                                    b"",
+                                    content.as_bytes(),
                                 ) {
                                     Ok(()) => {
-                                        self.record_self_write(&rel, "");
-                                        self.index.upsert_content(&rel, "");
+                                        self.record_self_write(&rel, &content);
+                                        self.index.upsert_content(&rel, &content);
                                         self.open_note(&rel);
                                         self.status_msg = format!("已创建 {rel}");
                                     }
@@ -4701,6 +6878,19 @@ impl AppView {
                     }
                 }
             }
+            cx.notify();
+            return;
+        }
+        // File-tree keyboard model (arrows/Enter/F2/Delete) while
+        // the tree is focused and no input/modal owns the keyboard.
+        if self.tree_focused
+            && self.left_visible
+            && self.left_view == LeftView::Files
+            && self.active_input == ActiveInput::None
+            && !self.palette_open
+            && !self.settings_open
+            && self.tree_key(ks.key.as_str(), secondary, shift, alt)
+        {
             cx.notify();
             return;
         }
@@ -4803,8 +6993,16 @@ impl AppView {
             let mut moved = false;
             match ks.key.as_str() {
                 // Esc never leaves editing mode (Obsidian); overlays
-                // above already consumed it when open.
-                "escape" => {}
+                // above already consumed it when open. With
+                // multi-cursor it collapses to the primary cursor.
+                "escape" => {
+                    if let Some((ed, _)) = self.focused_editor() {
+                        if ed.is_multi() {
+                            ed.collapse_cursors();
+                            moved = true;
+                        }
+                    }
+                }
                 "enter" if secondary => {
                     if let Some((ed, _)) = self.focused_editor() {
                         ed.toggle_task();
@@ -4841,7 +7039,8 @@ impl AppView {
                 }
                 "c" if secondary => {
                     if let Some((ed, _)) = self.focused_editor() {
-                        let text = ed.selected_text().to_string();
+                        // Multi-cursor copy joins selections by \n.
+                        let text = ed.copy_text();
                         if !text.is_empty() {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
                         }
@@ -4849,7 +7048,7 @@ impl AppView {
                 }
                 "x" if secondary => {
                     if let Some((ed, _)) = self.focused_editor() {
-                        let text = ed.selected_text().to_string();
+                        let text = ed.copy_text();
                         if !text.is_empty() {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
                             ed.insert_text("");
@@ -4922,10 +7121,7 @@ impl AppView {
                 }
                 "backspace" if secondary || alt => {
                     if let Some((ed, _)) = self.focused_editor() {
-                        let head = ed.head;
-                        let target = editor::word_left(&ed.text.clone(), head);
-                        ed.anchor = target;
-                        ed.insert_text("");
+                        ed.backspace_word();
                     }
                     edited = true;
                 }
@@ -4972,6 +7168,8 @@ enum PalettePick {
     Action(CommandAction),
     Note(String),
     MergeTarget(String),
+    /// Insert this template (rel path) at the caret.
+    Template(String),
     /// Quick switcher: create a note with this title.
     CreateNote(String),
 }
@@ -5160,7 +7358,11 @@ fn highlighted_text(text: &str, query: &str, t: &Theme) -> StyledText {
     style.background_color = Some(rgb(0xd97706).opacity(0.45).into());
     style.color = Some(c(t.text));
     let highlights: Vec<(Range<usize>, HighlightStyle)> =
-        find_matches(text, q).into_iter().map(|r| (r, style)).collect();
+        find_replace::find_ranges(text, q, find_replace::FindOptions::default())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r, style))
+            .collect();
     StyledText::new(text.to_string()).with_highlights(highlights)
 }
 
@@ -5182,12 +7384,12 @@ impl AppView {
             (
                 "ribbon-switcher",
                 "file-search",
-                format!("快速切换 {}", mod_hint("O")),
+                format!("快速切换{}", self.hotkey_suffix("quick-switcher")),
             ),
             (
                 "ribbon-palette",
                 "terminal",
-                format!("命令面板 {}", mod_hint("P")),
+                format!("命令面板{}", self.hotkey_suffix("palette")),
             ),
         ];
         for (id, name, tip) in core_items {
@@ -5237,7 +7439,7 @@ impl AppView {
         ribbon
             .child(div().flex_1())
             .child(
-                icon_button(&self.theme(), "ribbon-settings", "settings", self.settings_open, &format!("设置 {}", mod_hint(",")))
+                icon_button(&self.theme(), "ribbon-settings", "settings", self.settings_open, &format!("设置{}", self.hotkey_suffix("settings")))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.settings_open = true;
                         this.editing_field = None;
@@ -5254,8 +7456,47 @@ impl AppView {
     ) -> Vec<Stateful<Div>> {
         let mut out = Vec::new();
         let active = self.active_rel();
+        let t = self.theme();
+        // Drag state snapshot for row highlighting.
+        let drag_target = self
+            .tree_drag
+            .as_ref()
+            .filter(|d| d.active)
+            .and_then(|d| d.target.clone());
+        let drag_valid = self
+            .tree_drag
+            .as_ref()
+            .filter(|d| d.active)
+            .and_then(|d| {
+                d.target
+                    .as_ref()
+                    .map(|target| tree_select::plan_move(&d.sources, target).is_ok())
+            })
+            .unwrap_or(false);
         for node in nodes {
             let indent = 8. + depth as f32 * 16.;
+            let selected = self.tree_sel.is_selected(&node.rel_path);
+            let is_cursor = self.tree_focused
+                && self.tree_sel.cursor.as_deref() == Some(node.rel_path.as_str());
+            // Selection highlight (Obsidian): selected rows get the
+            // active background; the keyboard cursor row is stronger
+            // while the tree is focused; a drag drop-target folder
+            // tints accent (legal) or red (illegal).
+            let row_bg = |is_drop_target: bool| -> Option<Hsla> {
+                if is_drop_target {
+                    Some(if drag_valid {
+                        rgb(t.accent).opacity(0.24).into()
+                    } else {
+                        rgb(0xe5534b).opacity(0.20).into()
+                    })
+                } else if is_cursor {
+                    Some(rgb(t.accent).opacity(0.30).into())
+                } else if selected {
+                    Some(c(t.bg_active))
+                } else {
+                    None
+                }
+            };
             if node.is_dir {
                 let collapsed = self.collapsed_dirs.contains(&node.rel_path);
                 let rel = node.rel_path.clone();
@@ -5264,6 +7505,8 @@ impl AppView {
                     .as_ref()
                     .filter(|r| r.rel == node.rel_path && r.is_dir)
                     .map(|r| r.buffer.clone());
+                let is_drop_target = drag_target.as_deref() == Some(node.rel_path.as_str());
+                let bg = row_bg(is_drop_target);
                 out.push(
                     div()
                         .id(SharedString::from(format!("dir-{}", node.rel_path)))
@@ -5274,7 +7517,8 @@ impl AppView {
                         .pr(px(8.))
                         .py(px(3.))
                         .rounded(px(4.))
-                        .hover(|s| s.bg(c(self.theme().bg_hover)))
+                        .when_some(bg, |d, bg| d.bg(bg))
+                        .hover(|s| s.bg(c(t.bg_hover)))
                         .child(icon(
                             if collapsed {
                                 "chevron-right"
@@ -5282,7 +7526,7 @@ impl AppView {
                                 "chevron-down"
                             },
                             14.,
-                            c(self.theme().text_faint),
+                            c(t.text_faint),
                         ))
                         .child(match &renaming {
                             Some(buffer) => div()
@@ -5290,25 +7534,54 @@ impl AppView {
                                 .min_w(px(0.))
                                 .px(px(4.))
                                 .rounded(px(3.))
-                                .bg(c(self.theme().bg_primary))
+                                .bg(c(t.bg_primary))
                                 .border_1()
-                                .border_color(c(self.theme().accent))
-                                .text_size(px(13.))
-                                .text_color(c(self.theme().text))
+                                .border_color(c(t.accent))
+                                .text_size(px(self.ui_fs()))
+                                .text_color(c(t.text))
                                 .child(format!("{buffer}▏")),
                             None => div()
-                                .text_size(px(13.))
-                                .text_color(c(self.theme().text_muted))
+                                .text_size(px(self.ui_fs()))
+                                .text_color(c(if selected || is_cursor {
+                                    t.text
+                                } else {
+                                    t.text_muted
+                                }))
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(node.name.clone()),
                         })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener({
+                                let rel = rel.clone();
+                                move |this, event: &MouseDownEvent, _, _| {
+                                    this.tree_drag_start(
+                                        &rel,
+                                        f32::from(event.position.x),
+                                        f32::from(event.position.y),
+                                    );
+                                }
+                            }),
+                        )
+                        .on_mouse_move(cx.listener({
+                            let rel = rel.clone();
+                            move |this, event: &MouseMoveEvent, _, cx| {
+                                if this.tree_drag_hover(
+                                    rel.clone(),
+                                    f32::from(event.position.x),
+                                    f32::from(event.position.y),
+                                ) {
+                                    cx.notify();
+                                }
+                            }
+                        }))
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener({
                                 let rel = rel.clone();
                                 move |this, event: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
-                                    this.file_context_menu(
+                                    this.tree_right_click(
                                         rel.clone(),
                                         true,
                                         f32::from(event.position.x),
@@ -5318,19 +7591,14 @@ impl AppView {
                                 }
                             }),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this
-                                .tree_rename
-                                .as_ref()
-                                .map(|r| r.rel == rel)
-                                .unwrap_or(false)
-                            {
-                                return;
-                            }
-                            this.clear_active_input();
-                            if !this.collapsed_dirs.remove(&rel) {
-                                this.collapsed_dirs.insert(rel.clone());
-                            }
+                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                            let mods = event.modifiers();
+                            this.tree_click(
+                                &rel,
+                                true,
+                                mods.control || mods.platform,
+                                mods.shift,
+                            );
                             cx.notify();
                         })),
                 );
@@ -5345,7 +7613,7 @@ impl AppView {
                                 .ml(px(indent + 20.))
                                 .py(px(2.))
                                 .text_size(px(12.))
-                                .text_color(c(self.theme().text_faint))
+                                .text_color(c(t.text_faint))
                                 .child("空文件夹（右键新建笔记）"),
                         );
                     }
@@ -5365,6 +7633,7 @@ impl AppView {
                     .filter(|r| r.rel == node.rel_path && !r.is_dir)
                     .map(|r| r.buffer.clone());
                 let rel = node.rel_path.clone();
+                let parent = tree_select::parent_dir(&node.rel_path).to_string();
                 let title = if is_note {
                     node.name.trim_end_matches(".md").to_string()
                 } else if is_base {
@@ -5372,6 +7641,15 @@ impl AppView {
                 } else {
                     node.name.clone()
                 };
+                // Active file keeps its highlight even unselected;
+                // selection/cursor/drop tints win over it.
+                let bg = row_bg(false).or_else(|| {
+                    if is_active {
+                        Some(c(t.bg_active))
+                    } else {
+                        None
+                    }
+                });
                 out.push(
                     div()
                         .id(SharedString::from(format!("file-{}", node.rel_path)))
@@ -5383,8 +7661,8 @@ impl AppView {
                         .px(px(6.))
                         .py(px(3.))
                         .rounded(px(4.))
-                        .when(is_active, |d| d.bg(c(self.theme().bg_active)))
-                        .hover(|s| s.bg(c(self.theme().bg_hover)))
+                        .when_some(bg, |d, bg| d.bg(bg))
+                        .hover(|s| s.bg(c(t.bg_hover)))
                         .when(!is_note, |d| {
                             d.child(icon(
                                 if is_base {
@@ -5399,7 +7677,7 @@ impl AppView {
                                     }
                                 },
                                 14.,
-                                c(self.theme().text_faint),
+                                c(t.text_faint),
                             ))
                         })
                         .child(match &renaming {
@@ -5408,28 +7686,51 @@ impl AppView {
                                 .min_w(px(0.))
                                 .px(px(4.))
                                 .rounded(px(3.))
-                                .bg(c(self.theme().bg_primary))
+                                .bg(c(t.bg_primary))
                                 .border_1()
-                                .border_color(c(self.theme().accent))
-                                .text_size(px(13.))
-                                .text_color(c(self.theme().text))
+                                .border_color(c(t.accent))
+                                .text_size(px(self.ui_fs()))
+                                .text_color(c(t.text))
                                 .child(format!("{buffer}▏")),
                             None => div()
-                                .text_size(px(13.))
-                                .text_color(c(if is_active {
-                                    self.theme().text
+                                .text_size(px(self.ui_fs()))
+                                .text_color(c(if is_active || selected || is_cursor {
+                                    t.text
                                 } else {
-                                    self.theme().text_muted
+                                    t.text_muted
                                 }))
                                 .child(title),
                         })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener({
+                                let rel = rel.clone();
+                                move |this, event: &MouseDownEvent, _, _| {
+                                    this.tree_drag_start(
+                                        &rel,
+                                        f32::from(event.position.x),
+                                        f32::from(event.position.y),
+                                    );
+                                }
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                            // Hovering a file targets its folder.
+                            if this.tree_drag_hover(
+                                parent.clone(),
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                            ) {
+                                cx.notify();
+                            }
+                        }))
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener({
                                 let rel = rel.clone();
                                 move |this, event: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
-                                    this.file_context_menu(
+                                    this.tree_right_click(
                                         rel.clone(),
                                         false,
                                         f32::from(event.position.x),
@@ -5444,24 +7745,19 @@ impl AppView {
                             cx.listener({
                                 let rel = rel.clone();
                                 move |this, _: &MouseDownEvent, _, cx| {
+                                    this.tree_sel.select_single(&rel);
                                     this.open_note_new_tab(&rel);
                                     cx.notify();
                                 }
                             }),
                         )
                         .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                            if this
-                                .tree_rename
-                                .as_ref()
-                                .map(|r| r.rel == rel)
-                                .unwrap_or(false)
-                            {
-                                return;
-                            }
                             let mods = event.modifiers();
-                            this.open_note_click(
+                            this.tree_click(
                                 &rel,
+                                false,
                                 mods.control || mods.platform,
+                                mods.shift,
                             );
                             cx.notify();
                         })),
@@ -5566,10 +7862,11 @@ impl AppView {
             n += 1;
             rel = format!("{prefix}未命名 {n}.md");
         }
-        match vaultfs::atomic_write(&self.index.root, &rel, b"") {
+        let content = self.new_note_content(&index::title_of(&rel));
+        match vaultfs::atomic_write(&self.index.root, &rel, content.as_bytes()) {
             Ok(()) => {
-                self.record_self_write(&rel, "");
-                self.index.upsert_content(&rel, "");
+                self.record_self_write(&rel, &content);
+                self.index.upsert_content(&rel, &content);
                 self.open_note(&rel);
                 self.start_tree_rename(rel.clone(), false);
                 self.status_msg = format!("已新建 {rel}，输入名称后回车");
@@ -5613,6 +7910,7 @@ impl AppView {
         // Commit any previous inline rename, then take ownership.
         self.set_active_input(ActiveInput::TreeRename);
         self.tree_rename = Some(TreeRename { rel, buffer, is_dir });
+        self.persist_workspace();
     }
 
     fn commit_tree_rename(&mut self) {
@@ -5661,22 +7959,9 @@ impl AppView {
             return;
         }
         let pairs = self.index.rename_prefix(old_rel, &new_rel);
-        for (old, new) in &pairs {
-            self.rename_open_refs(old, new);
-            for hist in self.histories.values_mut() {
-                hist.rename(old, new);
-            }
-            for b in self.bookmarks.iter_mut() {
-                if b == old {
-                    *b = new.clone();
-                }
-            }
-            self.recent_notes.iter_mut().for_each(|r| {
-                if r == old {
-                    *r = new.clone();
-                }
-            });
-        }
+        self.apply_renamed_pairs(&pairs);
+        self.tree_sel.remap_prefix(old_rel, &new_rel);
+        self.rewrite_links_for_pairs(&pairs);
         self.collapsed_dirs = self
             .collapsed_dirs
             .iter()
@@ -5690,7 +7975,6 @@ impl AppView {
                 }
             })
             .collect();
-        self.save_bookmarks();
         self.status_msg = format!("已重命名文件夹为 {new_name}");
         self.persist_workspace();
     }
@@ -5742,6 +8026,29 @@ impl AppView {
                     }
                     strip(&mut self.layout, note);
                 }
+                self.tree_sel
+                    .selected
+                    .retain(|r| !tree_select::is_within(r, rel));
+                if self
+                    .tree_sel
+                    .cursor
+                    .as_deref()
+                    .map(|c| tree_select::is_within(c, rel))
+                    .unwrap_or(false)
+                {
+                    self.tree_sel.cursor = None;
+                }
+                if self
+                    .tree_sel
+                    .anchor
+                    .as_deref()
+                    .map(|c| tree_select::is_within(c, rel))
+                    .unwrap_or(false)
+                {
+                    self.tree_sel.anchor = None;
+                }
+                self.collapsed_dirs
+                    .retain(|d| !tree_select::is_within(d, rel));
                 self.save_bookmarks();
                 self.status_msg = format!("已将文件夹 {rel} 移入 .trash");
                 self.persist_workspace();
@@ -5763,7 +8070,7 @@ impl AppView {
             .pb(px(2.))
             .flex_none()
             .child(
-                icon_button(&t, "tool-new-note", "pen-line", false, &format!("新建笔记 {}", mod_hint("N"))).on_click(
+                icon_button(&t, "tool-new-note", "pen-line", false, &format!("新建笔记{}", self.hotkey_suffix("new-note"))).on_click(
                     cx.listener(|this, _, _, cx| this.run_action(CommandAction::NewNote, cx)),
                 ),
             )
@@ -5784,6 +8091,7 @@ impl AppView {
                         } else {
                             "按名称排序".into()
                         };
+                        this.persist_workspace();
                         cx.notify();
                     }),
                 ),
@@ -5812,6 +8120,7 @@ impl AppView {
                     } else {
                         this.collapsed_dirs.extend(dirs);
                     }
+                    this.persist_workspace();
                     cx.notify();
                 })),
             )
@@ -5832,6 +8141,13 @@ impl AppView {
                         self.tree_scroll.scroll_to_item(idx);
                     }
                 }
+                let root_drop = self
+                    .tree_drag
+                    .as_ref()
+                    .filter(|d| d.active && d.target.as_deref() == Some(""))
+                    .map(|d| {
+                        tree_select::plan_move(&d.sources, "").is_ok()
+                    });
                 let mut tree = div()
                     .id("file-tree")
                     .flex_1()
@@ -5840,6 +8156,23 @@ impl AppView {
                     .track_scroll(&self.tree_scroll)
                     .px(px(4.))
                     .pb(px(12.))
+                    .when_some(root_drop, |d, valid| {
+                        d.bg(if valid {
+                            rgb(t.accent).opacity(0.08)
+                        } else {
+                            rgb(0xe5534b).opacity(0.06)
+                        })
+                    })
+                    .on_mouse_move(cx.listener(
+                        |this, event: &MouseMoveEvent, _, cx| {
+                            if this.tree_drag_hover_root(
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                            ) {
+                                cx.notify();
+                            }
+                        },
+                    ))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|this, event: &MouseDownEvent, _, cx| {
@@ -5869,7 +8202,7 @@ impl AppView {
                             .gap(px(6.))
                             .child(
                                 div()
-                                    .text_size(px(13.))
+                                    .text_size(px(self.ui_fs()))
                                     .text_color(c(self.theme().text_muted))
                                     .child("这个 Vault 还没有笔记"),
                             )
@@ -5879,12 +8212,13 @@ impl AppView {
                                     .text_color(c(self.theme().text_faint))
                                     .child(format!(
                                         "按 {} 新建第一篇，或右键空白处新建。",
-                                        mod_hint("N")
+                                        self.hotkey_label("new-note")
                                     )),
                             ),
                     );
                 }
-                tree.into_any_element()
+                let handle = self.tree_scroll.clone();
+                self.scroll_wrap("file-tree", &handle, tree.into_any_element(), cx)
             }
             LeftView::Search => {
                 // Title + full-text search over the resident index.
@@ -5896,11 +8230,11 @@ impl AppView {
                             .id("search-hint")
                             .px(px(10.))
                             .py(px(6.))
-                            .text_size(px(13.))
+                            .text_size(px(self.ui_fs()))
                             .text_color(c(self.theme().text_faint))
                             .child(format!(
                                 "输入关键词搜索全库（{}），#标签 按标签筛选，↑↓ 选择、回车打开。",
-                                mod_hint("Shift+F")
+                                self.hotkey_label("global-search")
                             )),
                     );
                 } else {
@@ -5940,7 +8274,7 @@ impl AppView {
                                 .hover(|s| s.bg(c(self.theme().bg_hover)))
                                 .child(
                                     div()
-                                        .text_size(px(13.))
+                                        .text_size(px(self.ui_fs()))
                                         .text_color(c(self.theme().text))
                                         .child(highlighted_text(
                                             &hit.title,
@@ -6005,7 +8339,7 @@ impl AppView {
                                 .id("search-empty")
                                 .px(px(10.))
                                 .py(px(6.))
-                                .text_size(px(13.))
+                                .text_size(px(self.ui_fs()))
                                 .text_color(c(self.theme().text_faint))
                                 .child(if self.index.ready {
                                     "无匹配结果".to_string()
@@ -6036,7 +8370,7 @@ impl AppView {
                                 self.theme().border
                             }))
                             .cursor(CursorStyle::IBeam)
-                            .text_size(px(13.))
+                            .text_size(px(self.ui_fs()))
                             .text_color(c(if self.search_query.is_empty() {
                                 self.theme().text_faint
                             } else {
@@ -6058,16 +8392,23 @@ impl AppView {
                                 }),
                             ),
                     )
-                    .child(
-                        div()
-                            .id("search-results")
-                            .flex_1()
-                            .min_h(px(0.))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.search_scroll)
-                            .px(px(4.))
-                            .children(results),
-                    )
+                    .child({
+                        let handle = self.search_scroll.clone();
+                        self.scroll_wrap(
+                            "search-results",
+                            &handle,
+                            div()
+                                .id("search-results")
+                                .flex_1()
+                                .min_h(px(0.))
+                                .overflow_y_scroll()
+                                .track_scroll(&handle)
+                                .px(px(4.))
+                                .children(results)
+                                .into_any_element(),
+                            cx,
+                        )
+                    })
                     .into_any_element()
             }
             LeftView::Assets => self.render_assets_panel(cx),
@@ -6079,7 +8420,7 @@ impl AppView {
                             .id("bookmarks-empty")
                             .px(px(10.))
                             .py(px(6.))
-                            .text_size(px(13.))
+                            .text_size(px(self.ui_fs()))
                             .text_color(c(self.theme().text_faint))
                             .child("暂无收藏（右键标签页 → 收藏）"),
                     );
@@ -6108,7 +8449,7 @@ impl AppView {
                                     .flex_1()
                                     .min_w(px(0.))
                                     .truncate()
-                                    .text_size(px(13.))
+                                    .text_size(px(self.ui_fs()))
                                     .text_color(c(self.theme().text))
                                     .child(title),
                             )
@@ -6129,14 +8470,21 @@ impl AppView {
                             })),
                     );
                 }
-                div()
-                    .id("bookmarks")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .px(px(4.))
-                    .children(items)
-                    .into_any_element()
+                let handle = self.bookmarks_scroll.clone();
+                self.scroll_wrap(
+                    "bookmarks",
+                    &handle,
+                    div()
+                        .id("bookmarks")
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_y_scroll()
+                        .track_scroll(&handle)
+                        .px(px(4.))
+                        .children(items)
+                        .into_any_element(),
+                    cx,
+                )
             }
         };
 
@@ -6166,7 +8514,7 @@ impl AppView {
                     .child(icon("vault", 16., c(self.theme().text_muted)))
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(px(self.ui_fs()))
                             .text_color(c(self.theme().text))
                             .font_weight(FontWeight::MEDIUM)
                             .child(self.index.name.clone()),
@@ -6314,6 +8662,15 @@ impl AppView {
             let group = format!("tab-group-{leaf_id}-{i}");
             let rel_down = rel.clone();
             let title_down = title.clone();
+            // Freshly opened tab fades in (L3 micro-animation;
+            // close has no exit animation, see anim.rs).
+            let fade = self
+                .tab_fade
+                .as_ref()
+                .filter(|(leaf, tab_rel, _)| *leaf == leaf_id && tab_rel == rel)
+                .map(|(_, _, at)| {
+                    anim::fade_at(at.elapsed().as_millis(), anim::TAB_FADE_MS)
+                });
             let mut tab = div()
                 .id(SharedString::from(format!("tab-{leaf_id}-{i}")))
                 .group(group.clone())
@@ -6324,7 +8681,8 @@ impl AppView {
                 .flex_none()
                 .pl(px(9.))
                 .pr(px(4.))
-                .when(dragging_this, |d| d.opacity(0.35));
+                .when(dragging_this, |d| d.opacity(0.35))
+                .when_some(fade, |d, opacity| d.opacity(opacity));
             if is_active {
                 tab = tab
                     .h(px(28.))
@@ -6352,7 +8710,7 @@ impl AppView {
                         .flex_1()
                         .min_w(px(0.))
                         .truncate()
-                        .text_size(px(13.))
+                        .text_size(px(self.ui_fs()))
                         .text_color(c(if is_active && focused {
                             t.text
                         } else {
@@ -6549,7 +8907,7 @@ impl AppView {
                     cx.notify();
                 })),
             &t,
-            format!("新标签页 {}", mod_hint("T")),
+            format!("新标签页{}", self.hotkey_suffix("new-tab")),
         ))
         .child(with_tooltip(
             div()
@@ -6647,7 +9005,7 @@ impl AppView {
                 format!("nav-back-{leaf_id}"),
                 "arrow-left",
                 can_back,
-                format!("后退 {}Alt+←", mod_hint("")),
+                format!("后退{}", self.hotkey_suffix("history-back")),
                 true,
                 cx,
             ))
@@ -6655,7 +9013,7 @@ impl AppView {
                 format!("nav-forward-{leaf_id}"),
                 "arrow-right",
                 can_forward,
-                format!("前进 {}Alt+→", mod_hint("")),
+                format!("前进{}", self.hotkey_suffix("history-forward")),
                 false,
                 cx,
             ))
@@ -6665,7 +9023,7 @@ impl AppView {
                     .flex_1()
                     .min_w(px(0.))
                     .truncate()
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .text_color(c(t.text_muted))
                     .child(crumb),
             )
@@ -6680,13 +9038,13 @@ impl AppView {
                     },
                     self.mode_of(leaf_id) != EditorMode::Reading,
                     &format!(
-                        "{} {}",
+                        "{}{}",
                         if self.mode_of(leaf_id) == EditorMode::Reading {
                             "编辑"
                         } else {
                             "阅读"
                         },
-                        mod_hint("E")
+                        self.hotkey_suffix("toggle-edit")
                     ),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -6718,6 +9076,21 @@ impl AppView {
         block_idx: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.interactive_spans_at(spans, leaf_id, rel, block_idx, 0, cx)
+    }
+
+    /// `text_base` is this text's byte offset inside the block's
+    /// plain text (callout body lines); selection points are in
+    /// block space, hover indices in local space.
+    fn interactive_spans_at(
+        &self,
+        spans: &[Span],
+        leaf_id: u64,
+        rel: &str,
+        block_idx: usize,
+        text_base: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = self.theme();
         let mut text = String::new();
         let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
@@ -6728,11 +9101,22 @@ impl AppView {
             .as_ref()
             .filter(|(leaf, block, _)| *leaf == leaf_id && *block == block_idx)
             .map(|(_, _, r)| r.clone());
+        // Selection range in this text's local offset space.
+        let plain_len: usize = spans.iter().map(|s| s.text.len()).sum();
         let sel_range = self.reading_sel.as_ref().and_then(|sel| {
-            if sel.leaf == leaf_id && sel.rel == rel && sel.block == block_idx {
-                Some(sel.anchor.min(sel.head)..sel.anchor.max(sel.head))
-            } else if sel.block == usize::MAX && sel.leaf == leaf_id && sel.rel == rel {
-                Some(0..usize::MAX)
+            if sel.leaf != leaf_id || sel.rel != rel {
+                return None;
+            }
+            let block_range = reading::range_for_block(
+                sel.anchor,
+                sel.head,
+                block_idx,
+                text_base + plain_len,
+            )?;
+            let from = block_range.start.max(text_base) - text_base;
+            let to = block_range.end.min(text_base + plain_len) - text_base;
+            if from < to {
+                Some(from..to)
             } else {
                 None
             }
@@ -6798,16 +9182,19 @@ impl AppView {
                 style.background_color = Some(rgb(0x8a6d00).opacity(0.45).into());
                 styled = true;
             }
-            if let Some(sel) = &sel_range {
-                if start < sel.end && end > sel.start {
-                    style.background_color = Some(rgb(t.accent_deep).opacity(0.45).into());
-                    styled = true;
-                }
-            }
             if styled {
                 highlights.push((start..end, style));
             }
         }
+        let highlights = match &sel_range {
+            Some(sel) => apply_selection_bg(
+                highlights,
+                sel.clone(),
+                text.len(),
+                rgb(t.accent_deep).opacity(0.45).into(),
+            ),
+            None => highlights,
+        };
         let plain = text.clone();
         let entity = cx.entity();
         let click_entity = entity.clone();
@@ -6859,18 +9246,20 @@ impl AppView {
                     this.reading_hover_link = new_hover;
                     changed = true;
                 }
-                // Drag selection.
+                // Drag selection: anchor stays where the drag
+                // started, head follows across blocks (L3).
                 if event.pressed_button == Some(MouseButton::Left) {
                     if let Some(ix) = index {
-                        let ix = ix.min(plain.len());
+                        let point = reading::SelPoint::new(
+                            block_idx,
+                            text_base + ix.min(plain.len()),
+                        );
                         match &mut this.reading_sel {
                             Some(sel)
-                                if sel.leaf == leaf_id
-                                    && sel.rel == rel_hover
-                                    && sel.block == block_idx =>
+                                if sel.leaf == leaf_id && sel.rel == rel_hover =>
                             {
-                                if sel.head != ix {
-                                    sel.head = ix;
+                                if sel.head != point {
+                                    sel.head = point;
                                     changed = true;
                                 }
                             }
@@ -6878,10 +9267,8 @@ impl AppView {
                                 this.reading_sel = Some(ReadingSel {
                                     leaf: leaf_id,
                                     rel: rel_hover.clone(),
-                                    block: block_idx,
-                                    anchor: ix,
-                                    head: ix,
-                                    text: plain.clone(),
+                                    anchor: point,
+                                    head: point,
                                 });
                                 changed = true;
                             }
@@ -6934,6 +9321,9 @@ impl AppView {
         leaf_id: u64,
         rel: &str,
         block_idx: usize,
+        // (folded, hidden line count) when this heading/list item
+        // is foldable in reading mode.
+        fold_info: Option<(bool, usize)>,
         cx: &mut Context<Self>,
     ) -> Div {
         let fs = self.settings.editor_font_size;
@@ -6956,13 +9346,13 @@ impl AppView {
                                 div()
                                     .w(px(90.))
                                     .flex_none()
-                                    .text_size(px(13.))
+                                    .text_size(px(self.ui_fs()))
                                     .text_color(c(self.theme().text_muted))
                                     .child(k.clone()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.))
+                                    .text_size(px(self.ui_fs()))
                                     .text_color(c(self.theme().text))
                                     .child(v.clone()),
                             ),
@@ -6978,7 +9368,7 @@ impl AppView {
                     .border_color(c(self.theme().border))
                     .children(rows)
             }
-            Block::Heading { level, spans, .. } => {
+            Block::Heading { level, spans, line } => {
                 let scale = fs / 16.;
                 let (size, mt, mb) = match level {
                     1 => (28. * scale, 6., 14.),
@@ -6986,14 +9376,52 @@ impl AppView {
                     3 => (18. * scale, 20., 8.),
                     _ => (15. * scale, 16., 6.),
                 };
-                div()
+                let group = format!("reading-fold-{leaf_id}-{line}");
+                let mut el = div()
+                    .relative()
+                    .group(group.clone())
                     .mt(px(mt))
                     .mb(px(mb))
-                    .text_size(px(size))
-                    .line_height(px(size * 1.35))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(c(self.theme().text))
-                    .child(self.interactive_spans(spans, leaf_id, rel, block_idx, cx))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(size))
+                            .line_height(px(size * 1.35))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(c(self.theme().text))
+                            .child(self.interactive_spans(
+                                spans, leaf_id, rel, block_idx, cx,
+                            )),
+                    );
+                if let Some((folded, hidden)) = fold_info {
+                    el = el.child(self.fold_arrow(
+                        rel,
+                        *line,
+                        folded,
+                        -22.,
+                        (size * 1.35 - 18.) / 2.,
+                        &group,
+                        cx,
+                    ));
+                    if folded {
+                        el = el.child(
+                            div()
+                                .flex_none()
+                                .px(px(7.))
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(c(self.theme().bg_active))
+                                .text_size(px(12.))
+                                .text_color(c(self.theme().text_muted))
+                                .child(format!("\u{2026} {hidden} 行")),
+                        );
+                    }
+                }
+                el
             }
             Block::Paragraph(spans) => div()
                 .mb(px(14.))
@@ -7061,7 +9489,10 @@ impl AppView {
                         .child(div().size(px(5.)).rounded_full().bg(c(self.theme().text_muted)))
                         .into_any_element(),
                 };
-                div()
+                let group = format!("reading-fold-{leaf_id}-{line}");
+                let mut el = div()
+                    .relative()
+                    .group(group.clone())
                     .flex()
                     .gap(px(8.))
                     .ml(px(*indent as f32 * 22.))
@@ -7079,7 +9510,27 @@ impl AppView {
                                 self.theme().text
                             }))
                             .child(self.interactive_spans(spans, leaf_id, rel, block_idx, cx)),
-                    )
+                    );
+                if let Some((folded, hidden)) = fold_info {
+                    el = el.child(self.fold_arrow(
+                        rel, *line, folded, -20., 2., &group, cx,
+                    ));
+                    if folded {
+                        el = el.child(
+                            div()
+                                .flex_none()
+                                .mt(px(2.))
+                                .px(px(7.))
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(c(self.theme().bg_active))
+                                .text_size(px(12.))
+                                .text_color(c(self.theme().text_muted))
+                                .child(format!("\u{2026} {hidden} 行")),
+                        );
+                    }
+                }
+                el
             }
             Block::Quote(spans) => div()
                 .flex()
@@ -7124,14 +9575,24 @@ impl AppView {
                             .text_color(c(accent))
                             .child(title.clone()),
                     )];
+                let mut line_base = title.len() + 1;
                 for line in body {
+                    let line_len: usize = line.iter().map(|s| s.text.len()).sum();
                     inner.push(
                         div()
                             .text_size(px(15.))
                             .line_height(px(24.))
                             .text_color(c(self.theme().text))
-                            .child(self.interactive_spans(line, leaf_id, rel, block_idx, cx)),
+                            .child(self.interactive_spans_at(
+                                line,
+                                leaf_id,
+                                rel,
+                                block_idx,
+                                line_base,
+                                cx,
+                            )),
                     );
+                    line_base += line_len + 1;
                 }
                 div()
                     .flex()
@@ -7178,8 +9639,8 @@ impl AppView {
                         .px(px(14.))
                         .pb(px(12.))
                         .pt(px(4.))
-                        .font_family(FONT_MONO)
-                        .text_size(px(13.))
+                        .font(mono_font())
+                        .text_size(px(self.ui_fs()))
                         .line_height(px(20.))
                         .text_color(c(self.theme().code_fg))
                         .child(text.clone()),
@@ -7192,7 +9653,7 @@ impl AppView {
                             .flex_1()
                             .px(px(12.))
                             .py(px(8.))
-                            .text_size(px(13.))
+                            .text_size(px(self.ui_fs()))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c(self.theme().text))
                             .child(h.clone())
@@ -7216,7 +9677,7 @@ impl AppView {
                                     .flex_1()
                                     .px(px(12.))
                                     .py(px(7.))
-                                    .text_size(px(13.))
+                                    .text_size(px(self.ui_fs()))
                                     .text_color(c(self.theme().text_muted))
                                     .child(cell.clone())
                             })),
@@ -7227,12 +9688,12 @@ impl AppView {
             Block::Rule => div().my(px(18.)).h(px(1.)).bg(c(self.theme().border)),
             Block::Embed { target, .. } => div()
                 .mb(px(14.))
-                .text_size(px(13.))
+                .text_size(px(self.ui_fs()))
                 .text_color(c(self.theme().text_faint))
                 .child(format!("嵌入：{target}")),
             Block::Image { src, .. } => div()
                 .mb(px(14.))
-                .text_size(px(13.))
+                .text_size(px(self.ui_fs()))
                 .text_color(c(self.theme().text_faint))
                 .child(format!("图片：{src}")),
         }
@@ -7258,17 +9719,26 @@ impl AppView {
         let mode = self.mode_of(leaf_id);
         let rel = leaf.active_tab().unwrap_or_default().to_string();
         self.ensure_editor(leaf_id, &rel);
-        let (text, anchor, head, marked) = {
+        let (text, head, marked, selections, heads) = {
             let ed = &self.editors[&(leaf_id, rel.clone())];
-            (ed.text.clone(), ed.anchor, ed.head, ed.marked.clone())
+            (
+                ed.text.clone(),
+                ed.head,
+                ed.marked.clone(),
+                ed.selections(),
+                ed.cursor_heads(),
+            )
         };
-        let sel = anchor.min(head)..anchor.max(head);
         let fs = if mode == EditorMode::Source {
             (self.settings.editor_font_size - 1.).max(12.)
         } else {
             self.settings.editor_font_size
         };
-        let font_family = if mode == EditorMode::Source { FONT_MONO } else { FONT };
+        let editor_font = if mode == EditorMode::Source {
+            mono_font()
+        } else {
+            ui_font()
+        };
         let inner_w = if self.settings.readable_line_length {
             self.settings.line_width.min((rect.2 - 48.).max(200.))
         } else {
@@ -7277,13 +9747,34 @@ impl AppView {
         let content_x = rect.0 + (rect.2 - inner_w) / 2.;
         let content_y = rect.1 + if top { 0. } else { 32. } + 40. + 16.;
 
-        let caret_line = text[..head.min(text.len())].matches('\n').count();
+        let caret_lines: HashSet<usize> = heads
+            .iter()
+            .map(|h| text[..(*h).min(text.len())].matches('\n').count())
+            .collect();
         let find_ranges: Vec<Range<usize>> = match &self.find {
-            Some(find) if find.leaf == leaf_id && !find.query.is_empty() => {
-                find_matches(&text, &find.query)
-            }
+            Some(find) if find.leaf == leaf_id && !find.query.is_empty() => self
+                .find_matches_cached(leaf_id, &rel, &text)
+                .map(|ms| ms.into_iter().map(|m| m.range).collect())
+                .unwrap_or_default(),
             _ => Vec::new(),
         };
+        // Folding (LP only; source mode shows everything): foldable
+        // ranges, the folded set for this note, and hidden lines.
+        let fold_ranges = if mode == EditorMode::LivePreview {
+            fold::foldable_ranges(&text)
+        } else {
+            Vec::new()
+        };
+        let folded_set: HashSet<usize> = if mode == EditorMode::LivePreview {
+            self.folds.get(&rel).cloned().unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
+        let hidden_lines: HashSet<usize> = fold_ranges
+            .iter()
+            .filter(|r| folded_set.contains(&r.header))
+            .flat_map(|r| (r.header + 1)..r.end)
+            .collect();
         let find_current = self.find.as_ref().map(|f| f.current).unwrap_or(usize::MAX);
         // Live Preview code-block widgets: fenced blocks whose language a
         // loaded plugin handles render as Schema when the caret is
@@ -7323,8 +9814,15 @@ impl AppView {
         let mut idx = 0usize;
         while idx < lines.len() {
             let line = lines[idx];
+            if hidden_lines.contains(&idx) {
+                // Folded away: no element, no layout info (mouse /
+                // visual movement only ever land on visible lines).
+                src_start += line.len() + 1;
+                idx += 1;
+                continue;
+            }
             if let Some((end_idx, lang, source)) = fence_blocks.get(&idx).cloned() {
-                if caret_line < idx || caret_line > end_idx {
+                if !caret_lines.iter().any(|l| *l >= idx && *l <= end_idx) {
                     if let Some((pid, schema)) = self.code_block_schema(&lang, &source) {
                         let handler = self
                             .plugin_event_handler(&pid, &format!("__codeblock:{lang}"), cx);
@@ -7367,18 +9865,21 @@ impl AppView {
                 }
             }
             let src_end = src_start + line.len();
-            let hide = mode == EditorMode::LivePreview && idx != caret_line;
+            let hide = mode == EditorMode::LivePreview && !caret_lines.contains(&idx);
             let display = display_line(line, hide);
             // Selection / marked ranges in display coordinates.
             let to_display = |src: usize| -> usize {
                 let rel_off = src.saturating_sub(src_start).min(line.len());
                 display.source_to_display(rel_off)
             };
-            let sel_disp = if sel.start < src_end + 1 && sel.end > src_start {
-                Some(to_display(sel.start.max(src_start))..to_display(sel.end.min(src_end)))
-            } else {
-                None
-            };
+            let sel_disps: Vec<Range<usize>> = selections
+                .iter()
+                .filter(|sel| sel.start < src_end + 1 && sel.end > src_start)
+                .map(|sel| {
+                    to_display(sel.start.max(src_start))
+                        ..to_display(sel.end.min(src_end))
+                })
+                .collect();
             let marked_disp = marked.as_ref().and_then(|m| {
                 if m.start < src_end + 1 && m.end > src_start {
                     Some(to_display(m.start.max(src_start))..to_display(m.end.min(src_end)))
@@ -7424,7 +9925,7 @@ impl AppView {
             if display.text.is_empty() {
                 runs.push(TextRun {
                     len: 1,
-                    font: gpui::font(font_family),
+                    font: editor_font.clone(),
                     color: c(t.text),
                     background_color: None,
                     underline: None,
@@ -7454,7 +9955,7 @@ impl AppView {
                     });
                 }
                 highlights.push((range.clone(), style));
-                let mut font: Font = gpui::font(font_family);
+                let mut font: Font = editor_font.clone();
                 if bold {
                     font = font.bold();
                 }
@@ -7479,7 +9980,7 @@ impl AppView {
                     bounds.push(range.start);
                     bounds.push(range.end);
                 }
-                if let Some(sd) = &sel_disp {
+                for sd in &sel_disps {
                     bounds.push(sd.start);
                     bounds.push(sd.end);
                 }
@@ -7534,12 +10035,13 @@ impl AppView {
                     let mut styled = style.color.is_some()
                         || style.font_weight.is_some()
                         || style.background_color.is_some();
-                    if let Some(sd) = &sel_disp {
-                        if a >= sd.start && b <= sd.end && sd.start < sd.end {
-                            style.background_color =
-                                Some(rgb(t.accent_deep).opacity(0.45).into());
-                            styled = true;
-                        }
+                    if sel_disps
+                        .iter()
+                        .any(|sd| a >= sd.start && b <= sd.end && sd.start < sd.end)
+                    {
+                        style.background_color =
+                            Some(rgb(t.accent_deep).opacity(0.45).into());
+                        styled = true;
                     }
                     for (fd, is_current) in &find_disp {
                         if a >= fd.start && b <= fd.end && fd.start < fd.end {
@@ -7577,11 +10079,39 @@ impl AppView {
                 }
             }
 
+            // Folded header: append an ellipsis + hidden-line count
+            // after the display text (source mapping unaffected —
+            // the suffix sits past the last mapped offset).
+            let fold_range = fold::range_at(&fold_ranges, idx).copied();
+            let is_folded = fold_range
+                .map(|r| folded_set.contains(&r.header))
+                .unwrap_or(false);
+            let fold_suffix = if is_folded {
+                format!("  \u{2026} {} 行", fold_range.unwrap().hidden_count())
+            } else {
+                String::new()
+            };
+            if !fold_suffix.is_empty() {
+                let mut style = HighlightStyle::default();
+                style.color = Some(c(t.text_faint));
+                highlights.push((
+                    display.text.len()..display.text.len() + fold_suffix.len(),
+                    style,
+                ));
+                runs.push(TextRun {
+                    len: fold_suffix.len(),
+                    font: editor_font.clone(),
+                    color: c(t.text_faint),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
             // Shape (cached by content + width + font size).
-            let shape_text = if display.text.is_empty() {
+            let shape_text = if display.text.is_empty() && fold_suffix.is_empty() {
                 " ".to_string()
             } else {
-                display.text.clone()
+                format!("{}{}", display.text, fold_suffix)
             };
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             std::hash::Hasher::write(&mut hasher, shape_text.as_bytes());
@@ -7619,27 +10149,75 @@ impl AppView {
                 .h(px(rows as f32 * lh_line))
                 .text_size(px(fs_line))
                 .line_height(px(lh_line))
-                .font_family(font_family)
+                .font(editor_font.clone())
                 .text_color(c(t.text));
             // Obsidian default: no current-line highlight.
-            if !display.text.is_empty() {
+            if !display.text.is_empty() || !fold_suffix.is_empty() {
                 line_el = line_el.child(
-                    StyledText::new(display.text.clone()).with_highlights(highlights),
+                    StyledText::new(format!("{}{}", display.text, fold_suffix))
+                        .with_highlights(highlights),
                 );
             }
-            // Caret
-            if focused && self.blink_on && head >= src_start && head <= src_end {
-                let disp = to_display(head);
-                if let Some(pos) = wrapped.position_for_index(disp, px(lh_line)) {
-                    line_el = line_el.child(
-                        div()
-                            .absolute()
-                            .left(px(f32::from(pos.x)))
-                            .top(px(f32::from(pos.y) + 2.))
-                            .w(px(1.5))
-                            .h(px(lh_line - 4.))
-                            .bg(c(t.text)),
-                    );
+            // Fold arrow in the left gutter: hover reveals it on
+            // foldable headings/list items; a folded header keeps it
+            // visible (Obsidian). Click toggles the fold.
+            if let Some(range) = fold_range {
+                let group_name = format!("fold-line-{leaf_id}-{idx}");
+                line_el = line_el.group(group_name.clone());
+                let indent_px = match range.kind {
+                    fold::FoldKind::Heading(_) => 0.,
+                    fold::FoldKind::List(indent) => indent as f32 * fs * 0.28,
+                };
+                let rel_fold = rel.clone();
+                let show = is_folded || self.demo_fold_arrows;
+                line_el = line_el.child(
+                    div()
+                        .id(SharedString::from(format!("fold-arrow-{leaf_id}-{idx}")))
+                        .absolute()
+                        .left(px(indent_px - 22.))
+                        .top(px(((lh_line - 18.) / 2.).max(0.)))
+                        .w(px(18.))
+                        .h(px(18.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .hover(|s| s.bg(c(t.bg_hover)))
+                        .opacity(if show { 1. } else { 0. })
+                        .group_hover(group_name, |s| s.opacity(1.))
+                        .child(icon(
+                            if is_folded { "chevron-right" } else { "chevron-down" },
+                            14.,
+                            c(t.text_faint),
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.set_focus(leaf_id);
+                                this.toggle_fold(&rel_fold, idx);
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
+            // Carets (primary + extra multi-cursors)
+            if focused && self.blink_on {
+                for h in &heads {
+                    if *h >= src_start && *h <= src_end {
+                        let disp = to_display(*h);
+                        if let Some(pos) = wrapped.position_for_index(disp, px(lh_line)) {
+                            line_el = line_el.child(
+                                div()
+                                    .absolute()
+                                    .left(px(f32::from(pos.x)))
+                                    .top(px(f32::from(pos.y) + 2.))
+                                    .w(px(1.5))
+                                    .h(px(lh_line - 4.))
+                                    .bg(c(t.text)),
+                            );
+                        }
+                    }
                 }
             }
             line_els.push(line_el);
@@ -7693,7 +10271,7 @@ impl AppView {
             .as_ref()
             .map(|(leaf, _, _)| *leaf == leaf_id)
             .unwrap_or(false);
-        div()
+        let scroll_el = div()
             .id(SharedString::from(format!("editor-{leaf_id}")))
             .relative()
             .flex_1()
@@ -7747,6 +10325,13 @@ impl AppView {
                             let mode = this.mode_of(leaf_id);
                             let secondary =
                                 event.modifiers.control || event.modifiers.platform;
+                            // LP cursor-line semantics (L3): a plain
+                            // click on a link/tag on the caret's own
+                            // line places the caret (edit the link
+                            // text); Cmd/Ctrl+click follows (new
+                            // tab). Links on other lines follow on
+                            // plain click, like reading mode.
+                            let caret_line = this.caret_line(leaf_id);
                             match this.editor_hit(leaf_id, offset) {
                                 Some(EditorHit::Task { rel, line })
                                     if mode == EditorMode::LivePreview =>
@@ -7754,17 +10339,42 @@ impl AppView {
                                     this.toggle_task_at_line(&rel, line, cx);
                                     return;
                                 }
-                                Some(EditorHit::Link { target, external, .. })
-                                    if mode == EditorMode::LivePreview || secondary =>
+                                Some(EditorHit::Link {
+                                    target,
+                                    external,
+                                    line,
+                                    ..
+                                }) if secondary
+                                    || (mode == EditorMode::LivePreview
+                                        && caret_line != Some(line)) =>
                                 {
                                     this.follow_link(&target, external, secondary);
                                     cx.notify();
                                     return;
                                 }
-                                Some(EditorHit::Tag(tag))
-                                    if mode == EditorMode::LivePreview =>
+                                Some(EditorHit::Tag { tag, line })
+                                    if mode == EditorMode::LivePreview
+                                        && caret_line != Some(line) =>
                                 {
                                     this.search_for_tag(&tag);
+                                    cx.notify();
+                                    return;
+                                }
+                                // Cmd/Ctrl+click on plain text adds a
+                                // cursor (multi-cursor); on a link it
+                                // still follows in a new tab (above).
+                                _ if secondary => {
+                                    let rel =
+                                        this.active_rel().unwrap_or_default();
+                                    this.ensure_editor(leaf_id, &rel);
+                                    if let Some(ed) =
+                                        this.editors.get_mut(&(leaf_id, rel))
+                                    {
+                                        ed.add_cursor(offset);
+                                    }
+                                    this.editor_drag = None;
+                                    this.blink_on = true;
+                                    this.goal_x = None;
                                     cx.notify();
                                     return;
                                 }
@@ -7793,9 +10403,14 @@ impl AppView {
                     let x = f32::from(event.position.x);
                     let y = f32::from(event.position.y);
                     let new_hover = if this.mode_of(leaf_id) == EditorMode::LivePreview {
+                        let caret_line = this.caret_line(leaf_id);
                         this.offset_for_point(leaf_id, x, y).and_then(|offset| {
                             match this.editor_hit(leaf_id, offset) {
-                                Some(EditorHit::Link { range, line, .. }) => {
+                                // Caret-line links are editable text:
+                                // IBeam, no underline (L3).
+                                Some(EditorHit::Link { range, line, .. })
+                                    if caret_line != Some(line) =>
+                                {
                                     Some((leaf_id, line, range))
                                 }
                                 _ => None,
@@ -7845,7 +10460,22 @@ impl AppView {
                     .absolute()
                     .inset_0(),
                 )
-            })
+            });
+        let group = format!("editor-scroll-{leaf_id}");
+        div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .group(group.clone())
+            .child(scroll_el)
+            .children(self.render_scrollbar(
+                &format!("editor-{leaf_id}"),
+                &group,
+                &handle,
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -7910,7 +10540,7 @@ impl AppView {
                 "empty-new-note",
                 "pen-line",
                 "新建笔记".into(),
-                mod_hint("N"),
+                self.hotkey_label("new-note"),
                 cx,
                 |this, cx| this.run_action(CommandAction::NewNote, cx),
             ))
@@ -7918,7 +10548,7 @@ impl AppView {
                 "empty-quick-switch",
                 "file-search",
                 "快速切换到笔记…".into(),
-                mod_hint("O"),
+                self.hotkey_label("quick-switcher"),
                 cx,
                 |this, _cx| this.open_palette(PaletteMode::Notes),
             ))
@@ -7926,7 +10556,7 @@ impl AppView {
                 "empty-commands",
                 "terminal",
                 "打开命令面板…".into(),
-                mod_hint("P"),
+                self.hotkey_label("palette"),
                 cx,
                 |this, _cx| this.open_palette(PaletteMode::Commands),
             ))
@@ -7979,7 +10609,7 @@ impl AppView {
                                 &handler,
                             ),
                             None => div()
-                                .text_size(px(13.))
+                                .text_size(px(self.ui_fs()))
                                 .text_color(c(self.theme().text_faint))
                                 .child(format!("插件视图「{title}」未加载")),
                         }),
@@ -8042,8 +10672,61 @@ impl AppView {
             self.fill_code_block_cache(&text);
             let blocks = markdown::parse(&text);
             let active_rel = leaf.active_tab().map(|r| r.to_string());
+            // Reading-mode folding: same ranges/state as LP. A
+            // folded heading skips blocks until a same/higher
+            // heading; a folded list item skips deeper list items
+            // (a following non-list block ends the list fold).
+            let fold_ranges = fold::foldable_ranges(&text);
+            let folded_set: HashSet<usize> = active_rel
+                .as_ref()
+                .and_then(|rel| self.folds.get(rel).cloned())
+                .unwrap_or_default();
+            let mut skip_heading: Option<usize> = None;
+            let mut skip_list: Option<usize> = None;
             let mut rendered: Vec<AnyElement> = Vec::new();
-            for block in &blocks {
+            for (block_idx, block) in blocks.iter().enumerate() {
+                let fold_info = match block {
+                    Block::Heading { line, .. } | Block::ListItem { line, .. } => {
+                        fold::range_at(&fold_ranges, *line).map(|r| {
+                            (folded_set.contains(&r.header), r.hidden_count())
+                        })
+                    }
+                    _ => None,
+                };
+                match block {
+                    Block::Heading { level, line, .. } => {
+                        if let Some(skip) = skip_heading {
+                            if *level > skip {
+                                continue;
+                            }
+                            skip_heading = None;
+                        }
+                        skip_list = None;
+                        if folded_set.contains(line) {
+                            skip_heading = Some(*level);
+                        }
+                    }
+                    Block::ListItem { indent, line, .. } => {
+                        if skip_heading.is_some() {
+                            continue;
+                        }
+                        if let Some(skip) = skip_list {
+                            if *indent > skip {
+                                continue;
+                            }
+                            skip_list = None;
+                        }
+                        if folded_set.contains(line) {
+                            skip_list = Some(*indent);
+                        }
+                    }
+                    _ => {
+                        if skip_heading.is_some() {
+                            continue;
+                        }
+                        skip_list = None;
+                    }
+                }
                 match block {
                     Block::Properties(_) => {
                         if let Some(rel) = &active_rel {
@@ -8069,7 +10752,8 @@ impl AppView {
                                 other,
                                 leaf_id,
                                 active_rel.as_deref().unwrap_or(""),
-                                rendered.len(),
+                                block_idx,
+                                fold_info,
                                 cx,
                             )
                             .into_any_element(),
@@ -8093,7 +10777,7 @@ impl AppView {
                         .text_color(c(self.theme().text_faint))
                         .child(format!(
                             "空笔记。按 {} 切换到编辑，或直接开始输入。",
-                            mod_hint("E")
+                            self.hotkey_label("toggle-edit")
                         ))
                         .into_any_element(),
                 );
@@ -8103,7 +10787,7 @@ impl AppView {
                 .entry(leaf_id)
                 .or_insert_with(ScrollHandle::new)
                 .clone();
-            div()
+            let reading_el = div()
                 .id(SharedString::from(format!("editor-reading-{leaf_id}")))
                 .flex_1()
                 .min_h(px(0.))
@@ -8129,8 +10813,13 @@ impl AppView {
                         .px(px(24.))
                         .py(px(16.))
                         .children(rendered),
-                )
-                .into_any_element()
+                );
+            self.scroll_wrap(
+                &format!("reading-{leaf_id}"),
+                &reading_handle,
+                reading_el.into_any_element(),
+                cx,
+            )
         } else {
             self.render_empty_state(leaf_id, cx)
         };
@@ -8273,12 +10962,20 @@ impl AppView {
 
     /// Sidebar resize handle: 5px grab strip over the 1px border,
     /// hover/drag accent line, double-click resets to default width.
-    fn render_resize_handle(&self, left: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// Full window height (Obsidian): the line and its drag hot zone
+    /// run through the topbar and the status bar, not just the
+    /// middle row — rendered as an absolute overlay at `edge_x`
+    /// (the sidebar/center boundary) above all three bands.
+    fn render_resize_handle(
+        &self,
+        left: bool,
+        edge_x: f32,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let t = self.theme();
-        let dragging = matches!(
-            self.drag,
-            Some(Drag::LeftSidebar { .. }) if left
-        ) || matches!(self.drag, Some(Drag::RightSidebar { .. }) if !left);
+        let dragging = self.demo_divider
+            || matches!(self.drag, Some(Drag::LeftSidebar { .. }) if left)
+            || matches!(self.drag, Some(Drag::RightSidebar { .. }) if !left);
         div()
             .id(if left { "resize-left" } else { "resize-right" })
             .group(if left {
@@ -8286,11 +10983,11 @@ impl AppView {
             } else {
                 "resize-right-group"
             })
-            .relative()
+            .absolute()
+            .left(px(edge_x - 2.))
+            .top(px(0.))
+            .bottom(px(0.))
             .w(px(5.))
-            .flex_none()
-            .ml(px(-3.))
-            .mr(px(-2.))
             .flex()
             .justify_center()
             .cursor(CursorStyle::ResizeLeftRight)
@@ -8465,12 +11162,15 @@ impl AppView {
                             ),
                         ),
                 )
-                .child(
+                .child(self.scroll_wrap(
+                    "plugin-sidebar",
+                    &self.plugin_scroll.clone(),
                     div()
                         .id("plugin-sidebar-scroll")
                         .flex_1()
                         .min_h(px(0.))
                         .overflow_y_scroll()
+                        .track_scroll(&self.plugin_scroll)
                         .px(px(14.))
                         .pb(px(16.))
                         .child(match schema {
@@ -8481,11 +11181,13 @@ impl AppView {
                                 &handler,
                             ),
                             None => div()
-                                .text_size(px(13.))
+                                .text_size(px(self.ui_fs()))
                                 .text_color(c(t.text_faint))
                                 .child("插件视图未加载"),
-                        }),
-                );
+                        })
+                        .into_any_element(),
+                    cx,
+                ));
         }
         if self.right_view == RightView::Ai {
             return self.render_ai_sidebar(cx);
@@ -8499,6 +11201,7 @@ impl AppView {
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
+            .track_scroll(&self.right_scroll)
             .px(px(14.))
             .pt(px(12.))
             .pb(px(16.))
@@ -8513,7 +11216,7 @@ impl AppView {
                     div()
                         .px(px(6.))
                         .py(px(2.))
-                        .text_size(px(13.))
+                        .text_size(px(self.ui_fs()))
                         .text_color(c(self.theme().text_faint))
                         .child("当前笔记没有标题（用 # 添加标题后这里会出现大纲）"),
                 );
@@ -8557,7 +11260,7 @@ impl AppView {
                         .rounded(px(4.))
                         .when(is_current, |d| d.bg(c(self.theme().bg_active)))
                         .hover(|s| s.bg(c(self.theme().bg_hover)))
-                        .text_size(px(13.))
+                        .text_size(px(self.ui_fs()))
                         .text_color(c(if is_current || heading.level == 1 {
                             self.theme().text
                         } else {
@@ -8576,7 +11279,7 @@ impl AppView {
                 div()
                     .px(px(6.))
                     .py(px(2.))
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .text_color(c(self.theme().text_faint))
                     .child("打开一篇笔记后显示大纲"),
             );
@@ -8597,7 +11300,7 @@ impl AppView {
                     div()
                         .px(px(6.))
                         .py(px(2.))
-                        .text_size(px(13.))
+                        .text_size(px(self.ui_fs()))
                         .text_color(c(self.theme().text_faint))
                         .child("暂无反向链接"),
                 );
@@ -8616,7 +11319,7 @@ impl AppView {
                         .child(icon("link", 13., c(self.theme().accent)))
                         .child(
                             div()
-                                .text_size(px(13.))
+                                .text_size(px(self.ui_fs()))
                                 .text_color(c(self.theme().text_muted))
                                 .child(title),
                         )
@@ -8663,7 +11366,7 @@ impl AppView {
                         div()
                             .px(px(6.))
                             .py(px(2.))
-                            .text_size(px(13.))
+                            .text_size(px(self.ui_fs()))
                             .text_color(c(self.theme().text_faint))
                             .child("暂无出链（用 [[笔记名]] 添加链接）"),
                     );
@@ -8676,7 +11379,7 @@ impl AppView {
                             .px(px(6.)).py(px(4.)).rounded(px(4.))
                             .hover(|s| s.bg(c(self.theme().bg_hover)))
                             .child(icon("link", 13., c(self.theme().accent)))
-                            .child(div().text_size(px(13.)).text_color(c(self.theme().text_muted)).child(title))
+                            .child(div().text_size(px(self.ui_fs())).text_color(c(self.theme().text_muted)).child(title))
                             .on_mouse_down(
                                 MouseButton::Middle,
                                 cx.listener({
@@ -8704,7 +11407,7 @@ impl AppView {
                 div()
                     .px(px(6.))
                     .py(px(2.))
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .text_color(c(self.theme().text_faint))
                     .child("暂无标签（在笔记中写 #标签 后这里会出现）"),
             );
@@ -8759,7 +11462,15 @@ impl AppView {
             .bg(c(self.theme().bg_secondary))
             .border_l_1()
             .border_color(c(self.theme().border))
-            .child(scroll)
+            .child({
+                let handle = self.right_scroll.clone();
+                self.scroll_wrap(
+                    "right-panel",
+                    &handle,
+                    scroll.into_any_element(),
+                    cx,
+                )
+            })
     }
 
     /// Leaves touching the top edge, with their topbar segment widths.
@@ -8785,7 +11496,13 @@ impl AppView {
     /// bars, right view switchers + right sidebar toggle. The toggles
     /// migrate with sidebar state: open = at the sidebar's inner edge,
     /// closed = at the window edge, so they are always reachable.
-    fn render_topbar(&self, win_w: f32, cx: &mut Context<Self>) -> Div {
+    fn render_topbar(
+        &self,
+        win_w: f32,
+        left_disp: f32,
+        right_disp: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let t = self.theme();
         // macOS: transparent titlebar, traffic lights sit inside our
         // 32px topbar at x=12 (group ~52px wide) -> reserve 72px.
@@ -8793,22 +11510,17 @@ impl AppView {
         let traffic_pad = if cfg!(target_os = "macos") { 72. } else { 0. };
         let ribbon_w = if self.settings.show_ribbon { 44. } else { 0. };
 
-        let left_seg_w = if self.left_visible {
-            ribbon_w + self.left_width
-        } else {
-            traffic_pad + 44.
-        };
-        let right_seg_w = if self.right_visible {
-            self.right_width
-        } else {
-            44.
-        };
+        // Segments follow the animated widths; the collapsed
+        // minimum keeps the toggle (and mac traffic lights) put.
+        let left_seg_w = (ribbon_w + left_disp).max(traffic_pad + 44.);
+        let right_seg_w = right_disp.max(44.);
         let center_w = (win_w - left_seg_w - right_seg_w).max(200.);
 
         // --- left segment ---
         let mut left_seg = div()
             .w(px(left_seg_w))
             .flex_none()
+            .overflow_hidden()
             .h_full()
             .border_b_1()
             .border_color(c(t.border))
@@ -8824,7 +11536,7 @@ impl AppView {
                     "top-left-search",
                     "search",
                     LeftView::Search,
-                    format!("搜索 {}", mod_hint("Shift+F")),
+                    format!("搜索{}", self.hotkey_suffix("global-search")),
                 ),
                 ("top-left-bookmarks", "bookmark", LeftView::Bookmarks, "书签".into()),
                 ("top-left-assets", "paperclip", LeftView::Assets, "附件".into()),
@@ -8834,9 +11546,11 @@ impl AppView {
                     icon_button(&t, id, name, self.left_view == view, &tip).on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.left_view = view;
+                            this.left_visible = true;
                             if view == LeftView::Search {
                                 this.set_active_input(ActiveInput::Search);
                             }
+                            this.persist_workspace();
                             cx.notify();
                         },
                     )),
@@ -8847,7 +11561,7 @@ impl AppView {
             left_seg = left_seg.pl(px(traffic_pad + 6.));
         }
         left_seg = left_seg.child(
-            icon_button(&t, "toggle-left", "panel-left", self.left_visible, &format!("切换左侧边栏 {}", mod_hint("\\"))).on_click(
+            icon_button(&t, "toggle-left", "panel-left", self.left_visible, &format!("切换左侧边栏{}", self.hotkey_suffix("toggle-left"))).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.left_visible = !this.left_visible;
                     this.persist_workspace();
@@ -8886,6 +11600,7 @@ impl AppView {
         let mut right_seg = div()
             .w(px(right_seg_w))
             .flex_none()
+            .overflow_hidden()
             .h_full()
             .border_b_1()
             .border_color(c(t.border))
@@ -8906,6 +11621,8 @@ impl AppView {
                     icon_button(&t, id, name, self.right_view == view, tip).on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.right_view = view;
+                            this.plugin_sidebar = None;
+                            this.persist_workspace();
                             cx.notify();
                         },
                     )),
@@ -8914,7 +11631,7 @@ impl AppView {
             right_seg = right_seg.child(div().flex_1());
         }
         right_seg = right_seg.child(
-            icon_button(&t, "toggle-right", "panel-right", self.right_visible, "切换右侧边栏").on_click(
+            icon_button(&t, "toggle-right", "panel-right", self.right_visible, &format!("切换右侧边栏{}", self.hotkey_suffix("toggle-right"))).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.right_visible = !this.right_visible;
                     this.persist_workspace();
@@ -9016,7 +11733,6 @@ impl AppView {
                             in_submenu: bool,
                             cx: &mut Context<Self>| {
             let mut col = div().flex().flex_col().p(px(6.));
-            let mut y = 6f32;
             for (i, item) in items.iter().enumerate() {
                 if item.separator_before {
                     col = col.child(
@@ -9026,10 +11742,7 @@ impl AppView {
                             .mx(px(8.))
                             .bg(c(t.border)),
                     );
-                    y += 9.;
                 }
-                let item_y = y;
-                y += 30.;
                 let id = item.id.clone();
                 let has_sub = !item.submenu.is_empty();
                 let disabled = item.disabled;
@@ -9083,7 +11796,7 @@ impl AppView {
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
-                            .text_size(px(14.))
+                            .text_size(px(self.ui_fs() + 1.))
                             .text_color(c(if disabled {
                                 t.text_faint
                             } else if item.danger {
@@ -9151,7 +11864,6 @@ impl AppView {
                             cx.notify();
                         }));
                 }
-                let _ = item_y;
                 col = col.child(row);
             }
             col
@@ -9194,17 +11906,9 @@ impl AppView {
         if let Some(sub_idx) = open.submenu {
             if let Some(parent) = open.items.get(sub_idx) {
                 if !parent.submenu.is_empty() {
-                    // Item y inside the parent menu.
-                    let mut item_y = my + 6.;
-                    for (i, item) in open.items.iter().enumerate() {
-                        if item.separator_before {
-                            item_y += 9.;
-                        }
-                        if i == sub_idx {
-                            break;
-                        }
-                        item_y += 30.;
-                    }
+                    // Parent row top edge (menu::item_offset_y is
+                    // the single source for row geometry).
+                    let item_y = my + menu::item_offset_y(&open.items, sub_idx);
                     let sub_w = 208.;
                     let sub_h = menu::menu_height(&parent.submenu);
                     let (sx, sy) =
@@ -9272,7 +11976,7 @@ impl AppView {
                         )
                         .child(
                             div()
-                                .text_size(px(13.))
+                                .text_size(px(self.ui_fs()))
                                 .text_color(c(t.text_muted))
                                 .child(confirm.body.clone()),
                         )
@@ -9289,7 +11993,7 @@ impl AppView {
                                         .py(px(6.))
                                         .rounded(px(6.))
                                         .bg(c(t.bg_hover))
-                                        .text_size(px(13.))
+                                        .text_size(px(self.ui_fs()))
                                         .text_color(c(t.text))
                                         .child("取消")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -9304,7 +12008,7 @@ impl AppView {
                                         .py(px(6.))
                                         .rounded(px(6.))
                                         .bg(c(0xc93a32))
-                                        .text_size(px(13.))
+                                        .text_size(px(self.ui_fs()))
                                         .text_color(c(0xffffff))
                                         .child(confirm.confirm_label.clone())
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -9315,6 +12019,35 @@ impl AppView {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// Eight-dot spinner for the background index build; phase
+    /// advances with wall time, repainted by the 120ms poll loop.
+    fn index_spinner(&self) -> Div {
+        let t = self.theme();
+        let phase = self
+            .index_spin_start
+            .map(|at| (at.elapsed().as_millis() / 100) as usize % 8)
+            .unwrap_or(0);
+        let mut spinner = div().relative().size(px(14.)).flex_none();
+        for i in 0..8 {
+            let angle = i as f32 * std::f32::consts::TAU / 8.;
+            let x = 5.75 + 4.75 * angle.cos();
+            let y = 5.75 + 4.75 * angle.sin();
+            let behind = (phase + 8 - i) % 8;
+            let opacity = 1. - behind as f32 * 0.11;
+            spinner = spinner.child(
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .size(px(2.5))
+                    .rounded_full()
+                    .bg(c(t.accent))
+                    .opacity(opacity),
+            );
+        }
+        spinner
     }
 
     fn render_status_bar(&self) -> Div {
@@ -9339,10 +12072,11 @@ impl AppView {
             .border_color(c(self.theme().border))
             .text_size(px(12.))
             .text_color(c(self.theme().text_muted))
+            .when(!self.index.ready, |d| d.child(self.index_spinner()))
             .child(div().child(if self.index.ready {
                 format!("{} 篇笔记", self.index.len())
             } else {
-                format!("{} 篇笔记 · 索引中…", self.index.len())
+                format!("{} 篇笔记 · 索引构建中…", self.index.len())
             }));
         if !self.status_msg.is_empty() {
             bar = bar.child(div().text_color(c(self.theme().accent)).child(self.status_msg.clone()));
@@ -9360,6 +12094,18 @@ impl AppView {
                     .items_center()
                     .gap(px(5.))
                     .child(text),
+            );
+        }
+        let cursor_count = self
+            .active_rel()
+            .and_then(|rel| self.editors.get(&(self.focused_leaf, rel)))
+            .map(|e| e.cursor_heads().len())
+            .unwrap_or(1);
+        if cursor_count > 1 {
+            bar = bar.child(
+                div()
+                    .text_color(c(self.theme().accent))
+                    .child(format!("{cursor_count} 个光标 · Esc 取消")),
             );
         }
         bar.child(div().child(format!("{words} 字"))).child(
@@ -9407,6 +12153,15 @@ impl AppView {
             "daily" => {
                 self.settings.core_daily_enabled = !self.settings.core_daily_enabled;
                 self.rebuild_registry();
+            }
+            "templates" => {
+                self.settings.core_templates_enabled =
+                    !self.settings.core_templates_enabled;
+                self.rebuild_registry();
+            }
+            "template-on-new" => {
+                self.settings.template_on_new_note =
+                    !self.settings.template_on_new_note;
             }
             "hot-reload" => {
                 self.settings.plugin_dev_hot_reload =
@@ -9469,7 +12224,7 @@ impl AppView {
                     .rounded(px(6.))
                     .when(selected, |d| d.bg(c(t.bg_active)))
                     .hover(|s| s.bg(c(t.bg_hover)))
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .text_color(c(if selected { t.text } else { t.text_muted }))
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -9578,7 +12333,7 @@ impl AppView {
             .child(
                 div()
                     .w(px(48.))
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .text_color(c(t.text_muted))
                     .child(value_label),
             )
@@ -9603,7 +12358,7 @@ impl AppView {
             .border_1()
             .border_color(c(if editing { t.accent } else { t.border }))
             .cursor(CursorStyle::IBeam)
-            .text_size(px(13.))
+            .text_size(px(self.ui_fs()))
             .text_color(c(if value.is_empty() {
                 t.text_faint
             } else {
@@ -9849,21 +12604,7 @@ impl AppView {
             ),
             SettingsPage::Hotkeys => {
                 let q = self.hotkey_query.to_lowercase();
-                let m = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
-                let shortcut = |action: &CommandAction| -> String {
-                    match action {
-                        CommandAction::OpenQuickSwitcher => format!("{m}O"),
-                        CommandAction::NewNote => format!("{m}N"),
-                        CommandAction::ToggleEditMode => format!("{m}E"),
-                        CommandAction::OpenGraph => format!("{m}G"),
-                        CommandAction::ToggleLeftSidebar => format!("{m}\\"),
-                        CommandAction::SplitRight => format!("{m}Alt+\\"),
-                        CommandAction::SplitDown => format!("{m}Alt+-"),
-                        CommandAction::CloseSplit => format!("{m}Alt+W"),
-                        CommandAction::OpenSettings => format!("{m},"),
-                        _ => "—".to_string(),
-                    }
-                };
+                let mac = cfg!(target_os = "macos");
                 let mut list = div().flex().flex_col().child(
                     div()
                         .py(px(10.))
@@ -9874,62 +12615,299 @@ impl AppView {
                             cx,
                         )),
                 );
-                // Command palette itself is a fixed binding.
-                let mut rows: Vec<(String, String)> = vec![
-                    ("打开命令面板".into(), format!("{m}P")),
-                    ("新建标签页".into(), format!("{m}T")),
-                    ("关闭标签页".into(), format!("{m}W")),
-                    ("切换标签页".into(), format!("{m}Tab / {m}Shift+Tab")),
-                    ("在笔记中查找".into(), format!("{m}F")),
-                    ("全局搜索".into(), format!("{m}Shift+F")),
-                    ("插入链接".into(), format!("{m}K")),
-                    ("切换任务状态".into(), format!("{m}Enter")),
-                    ("重命名笔记".into(), "F2".into()),
-                ];
-                for cmd in &self.registry.commands {
-                    rows.push((cmd.title.clone(), shortcut(&cmd.action)));
-                }
-                for (title, keys) in rows {
-                    if !q.is_empty() && !title.to_lowercase().contains(&q) {
-                        continue;
-                    }
+                if let Some(error) = &self.hotkey_error {
                     list = list.child(
                         div()
+                            .px(px(12.))
+                            .py(px(8.))
+                            .mb(px(8.))
+                            .rounded(px(8.))
+                            .bg(rgb(0xe5534b).opacity(0.14))
+                            .text_size(px(self.ui_fs()))
+                            .text_color(c(0xe5534b))
+                            .child(error.clone()),
+                    );
+                }
+                if let Some((id, binding, owner)) = &self.hotkey_conflict {
+                    let title = hotkeys::command_title(id).unwrap_or(id.as_str());
+                    list = list.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(10.))
+                            .mb(px(8.))
+                            .rounded(px(8.))
+                            .bg(rgb(t.accent_deep).opacity(0.16))
+                            .border_1()
+                            .border_color(c(t.accent_deep))
                             .flex()
                             .items_center()
-                            .py(px(9.))
-                            .border_b_1()
-                            .border_color(c(t.border))
+                            .gap(px(10.))
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_size(px(13.))
+                                    .min_w(px(0.))
+                                    .text_size(px(self.ui_fs()))
+                                    .line_height(px(19.))
                                     .text_color(c(t.text))
-                                    .child(title),
+                                    .child(format!(
+                                        "{} 已被「{owner}」使用。替换后「{owner}」将解除绑定，「{title}」改用该组合键。",
+                                        binding.display(mac)
+                                    )),
                             )
                             .child(
                                 div()
-                                    .px(px(8.))
-                                    .py(px(3.))
-                                    .rounded(px(5.))
-                                    .bg(c(t.bg_primary_alt))
-                                    .border_1()
-                                    .border_color(c(t.border))
-                                    .text_size(px(12.))
-                                    .text_color(c(t.text_muted))
-                                    .child(keys),
+                                    .id("hotkey-conflict-replace")
+                                    .flex_none()
+                                    .px(px(12.))
+                                    .py(px(5.))
+                                    .rounded(px(6.))
+                                    .bg(c(t.accent_deep))
+                                    .text_size(px(self.ui_fs()))
+                                    .text_color(c(0xffffff))
+                                    .hover(|st| st.opacity(0.85))
+                                    .child("替换")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some((id, binding, _)) =
+                                            this.hotkey_conflict.take()
+                                        {
+                                            // Steal: unbind the owner,
+                                            // then assign.
+                                            if let Some(
+                                                hotkeys::Conflict::Command(
+                                                    owner,
+                                                ),
+                                            ) = this.hotkeys.conflict(&id, &binding)
+                                            {
+                                                this.hotkeys.set(owner, None);
+                                            }
+                                            this.apply_hotkey(&id, Some(binding));
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("hotkey-conflict-cancel")
+                                    .flex_none()
+                                    .px(px(12.))
+                                    .py(px(5.))
+                                    .rounded(px(6.))
+                                    .bg(c(t.bg_hover))
+                                    .text_size(px(self.ui_fs()))
+                                    .text_color(c(t.text))
+                                    .hover(|st| st.opacity(0.85))
+                                    .child("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.hotkey_conflict = None;
+                                        cx.notify();
+                                    })),
                             ),
                     );
                 }
+                for (id, title, _default) in hotkeys::COMMANDS {
+                    if !q.is_empty() && !title.to_lowercase().contains(&q) {
+                        continue;
+                    }
+                    let recording = self.hotkey_recording.as_deref() == Some(id);
+                    let binding = self.hotkeys.effective(id);
+                    let custom = self.hotkeys.is_custom(id);
+                    let id_owned = id.to_string();
+                    let id_reset = id.to_string();
+                    let id_unbind = id.to_string();
+                    let chip_label = if recording {
+                        "按下组合键…（Esc 取消）".to_string()
+                    } else {
+                        match &binding {
+                            Some(b) => b.display(mac),
+                            None => "未绑定".to_string(),
+                        }
+                    };
+                    let mut row = div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .py(px(9.))
+                        .border_b_1()
+                        .border_color(c(t.border))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(px(self.ui_fs()))
+                                        .text_color(c(t.text))
+                                        .child(title.to_string()),
+                                )
+                                .when(custom, |d| {
+                                    d.child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded_full()
+                                            .bg(rgb(t.accent_deep).opacity(0.18))
+                                            .text_size(px(11.))
+                                            .text_color(c(t.accent))
+                                            .child("已自定义"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("hotkey-chip-{id}")))
+                                .min_w(px(120.))
+                                .px(px(10.))
+                                .py(px(5.))
+                                .rounded(px(6.))
+                                .text_center()
+                                .bg(c(if recording {
+                                    t.bg_active
+                                } else {
+                                    t.bg_primary_alt
+                                }))
+                                .border_1()
+                                .border_color(c(if recording {
+                                    t.accent
+                                } else {
+                                    t.border
+                                }))
+                                .text_size(px(12.))
+                                .text_color(c(if binding.is_some() || recording {
+                                    t.text
+                                } else {
+                                    t.text_faint
+                                }))
+                                .hover(|st| st.border_color(c(t.accent)))
+                                .child(chip_label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.hotkey_error = None;
+                                    this.hotkey_conflict = None;
+                                    this.hotkey_recording =
+                                        if this.hotkey_recording.as_deref()
+                                            == Some(id_owned.as_str())
+                                        {
+                                            None
+                                        } else {
+                                            Some(id_owned.clone())
+                                        };
+                                    cx.notify();
+                                })),
+                        );
+                    if binding.is_some() && !recording {
+                        row = row.child(icon_button(
+                            &t,
+                            format!("hotkey-unbind-{id}"),
+                            "x",
+                            false,
+                            "解除绑定",
+                        ).on_click(cx.listener(move |this, _, _, cx| {
+                            this.apply_hotkey(&id_unbind, None);
+                            cx.notify();
+                        })));
+                    }
+                    if custom {
+                        row = row.child(icon_button(
+                            &t,
+                            format!("hotkey-reset-{id}"),
+                            "rotate-ccw",
+                            false,
+                            "恢复默认",
+                        ).on_click(cx.listener(move |this, _, _, cx| {
+                            this.hotkeys.reset(&id_reset);
+                            this.hotkeys.save(&this.index.root);
+                            cx.notify();
+                        })));
+                    }
+                    list = list.child(row);
+                }
+                // Registry commands without a rebindable binding yet.
+                let others: Vec<String> = self
+                    .registry
+                    .commands
+                    .iter()
+                    .filter(|cmd| hotkey_id_for_action(&cmd.action).is_none())
+                    .map(|cmd| cmd.title.clone())
+                    .filter(|title| q.is_empty() || title.to_lowercase().contains(&q))
+                    .collect();
+                if !others.is_empty() {
+                    list = list.child(
+                        div()
+                            .pt(px(16.))
+                            .pb(px(4.))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(t.text_faint))
+                            .child("其他命令（暂不支持绑定快捷键）"),
+                    );
+                    for title in others {
+                        list = list.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .py(px(9.))
+                                .border_b_1()
+                                .border_color(c(t.border))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(px(self.ui_fs()))
+                                        .text_color(c(t.text_muted))
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(8.))
+                                        .py(px(3.))
+                                        .text_size(px(12.))
+                                        .text_color(c(t.text_faint))
+                                        .child("—"),
+                                ),
+                        );
+                    }
+                }
                 (
                     "快捷键".into(),
-                    body.child(list).child(
-                        div()
-                            .pt(px(12.))
-                            .text_size(px(12.))
-                            .text_color(c(t.text_faint))
-                            .child("当前为只读列表，改键功能尚未实现。"),
-                    ),
+                    body.child(list)
+                        .child(
+                            div()
+                                .pt(px(14.))
+                                .flex()
+                                .items_center()
+                                .gap(px(12.))
+                                .child(
+                                    div()
+                                        .id("hotkey-reset-all")
+                                        .px(px(12.))
+                                        .py(px(6.))
+                                        .rounded(px(6.))
+                                        .bg(c(t.bg_hover))
+                                        .text_size(px(self.ui_fs()))
+                                        .text_color(c(t.text))
+                                        .hover(|st| st.opacity(0.85))
+                                        .child("恢复全部默认")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.hotkeys.reset_all();
+                                            this.hotkeys.save(&this.index.root);
+                                            this.hotkey_recording = None;
+                                            this.hotkey_conflict = None;
+                                            this.hotkey_error = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(px(12.))
+                                        .line_height(px(17.))
+                                        .text_color(c(t.text_faint))
+                                        .child(
+                                            "点击组合键后按下新组合即可改绑（需含 ⌘/Ctrl 或 Alt）；录制时按 Backspace 解除绑定。改绑保存在 .obnote/hotkeys.json，菜单与命令面板提示随之更新。",
+                                        ),
+                                ),
+                        ),
                 )
             }
             SettingsPage::CorePlugins => (
@@ -9946,6 +12924,53 @@ impl AppView {
                     self.toggle_control("daily", s.core_daily_enabled, cx)
                         .into_any_element(),
                 ))
+                .child(self.setting_row(
+                    "模板",
+                    "Ribbon 模板入口与「插入模板」命令；模板是模板文件夹里的普通笔记，支持 {{title}} / {{date}} / {{time}} 变量。",
+                    self.toggle_control("templates", s.core_templates_enabled, cx)
+                        .into_any_element(),
+                ))
+                .when(s.core_templates_enabled, |d| {
+                    let count = templates::list_templates(
+                        &self.index.root,
+                        &s.template_folder,
+                    )
+                    .len();
+                    d.child(self.setting_row(
+                        "模板文件夹",
+                        &format!(
+                            "相对 Vault 的文件夹，当前找到 {count} 个模板。点击后直接打字修改，Enter 确认。"
+                        ),
+                        self.text_field_control(
+                            TextField::TemplateFolder,
+                            &s.template_folder,
+                            "模板",
+                            cx,
+                        )
+                        .into_any_element(),
+                    ))
+                    .child(self.setting_row(
+                        "新建笔记套用模板",
+                        "新建笔记时自动套用下方默认模板（变量按新笔记标题替换）。",
+                        self.toggle_control(
+                            "template-on-new",
+                            s.template_on_new_note,
+                            cx,
+                        )
+                        .into_any_element(),
+                    ))
+                    .child(self.setting_row(
+                        "默认模板",
+                        "模板的相对路径，如 模板/日记.md。点击后直接打字修改，Enter 确认。",
+                        self.text_field_control(
+                            TextField::DefaultTemplate,
+                            &s.default_template,
+                            "模板/日记.md",
+                            cx,
+                        )
+                        .into_any_element(),
+                    ))
+                })
                 .child(self.setting_row(
                     "灵感卡片（示例插件）",
                     "通过插件注册表贡献 Ribbon 图标、命令与状态栏项。关闭后三处立即消失。",
@@ -9973,7 +12998,7 @@ impl AppView {
                     "ObNote",
                     "纯 Rust + GPUI 的桌面笔记应用，布局与交互对齐 Obsidian。",
                     div()
-                        .text_size(px(13.))
+                        .text_size(px(self.ui_fs()))
                         .text_color(c(t.text_muted))
                         .child(format!("版本 {}", env!("CARGO_PKG_VERSION")))
                         .into_any_element(),
@@ -9982,7 +13007,7 @@ impl AppView {
                     "GPUI",
                     "Zed 的 GPU 渲染 UI 框架（Apache 2.0）。",
                     div()
-                        .text_size(px(13.))
+                        .text_size(px(self.ui_fs()))
                         .text_color(c(t.text_muted))
                         .child("0.3.0")
                         .into_any_element(),
@@ -9991,7 +13016,7 @@ impl AppView {
                     "仓库",
                     "github.com/levenzsh-cloud/obnote",
                     div()
-                        .text_size(px(13.))
+                        .text_size(px(self.ui_fs()))
                         .text_color(c(t.accent))
                         .child("levenzsh-cloud/obnote")
                         .into_any_element(),
@@ -10017,7 +13042,7 @@ impl AppView {
                     body.child(
                         div()
                             .py(px(8.))
-                            .text_size(px(13.))
+                            .text_size(px(self.ui_fs()))
                             .text_color(c(t.accent))
                             .child(status),
                     )
@@ -10093,7 +13118,7 @@ impl AppView {
             .px(px(12.))
             .py(px(5.))
             .rounded(px(6.))
-            .text_size(px(13.))
+            .text_size(px(self.ui_fs()))
             .when(primary, |d| d.bg(c(t.accent_deep)).text_color(c(0xffffff)))
             .when(!primary, |d| {
                 d.bg(c(t.bg_hover))
@@ -10274,7 +13299,7 @@ impl AppView {
                     .child(
                         div()
                             .max_w(px(440.))
-                            .text_size(px(13.))
+                            .text_size(px(self.ui_fs()))
                             .line_height(px(20.))
                             .text_color(c(t.text_faint))
                             .child(
@@ -10647,7 +13672,7 @@ impl AppView {
         if manifest.permissions.is_empty() {
             rows = rows.child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .text_color(c(t.text_muted))
                     .child("此插件不请求任何敏感权限。"),
             );
@@ -10670,7 +13695,7 @@ impl AppView {
                                     .gap(px(8.))
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .text_size(px(self.ui_fs()))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(c(t.text))
                                             .child(label),
@@ -10741,7 +13766,7 @@ impl AppView {
             .when(!manifest.description.is_empty(), |d| {
                 d.child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(px(self.ui_fs()))
                         .line_height(px(19.))
                         .text_color(c(t.text_muted))
                         .child(manifest.description.clone()),
@@ -10749,7 +13774,7 @@ impl AppView {
             })
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c(t.text))
                     .child("它请求以下权限，宿主会在每次调用时复检："),
@@ -10834,7 +13859,7 @@ impl AppView {
                 ))
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(px(self.ui_fs()))
                         .text_color(c(if selected { t.text } else { t.text_muted }))
                         .child(label),
                 )
@@ -10916,22 +13941,28 @@ impl AppView {
                             |this, _, _, cx| {
                                 this.settings_open = false;
                                 this.editing_field = None;
+                                this.hotkey_recording = None;
                                 this.persist_settings();
                                 cx.notify();
                             },
                         )),
                     ),
             )
-            .child(
+            .child(self.scroll_wrap(
+                "settings",
+                &self.settings_scroll.clone(),
                 div()
                     .id("settings-scroll")
                     .flex_1()
                     .min_h(px(0.))
                     .overflow_y_scroll()
+                    .track_scroll(&self.settings_scroll)
                     .px(px(32.))
                     .pb(px(28.))
-                    .child(content),
-            );
+                    .child(content)
+                    .into_any_element(),
+                cx,
+            ));
 
         overlay_scrim("settings-scrim")
             .flex()
@@ -10977,6 +14008,7 @@ impl AppView {
             PaletteMode::Notes => "输入笔记名…",
             PaletteMode::Rename => "输入新名称，回车确认…",
             PaletteMode::Merge => "选择合并目标笔记…",
+            PaletteMode::Templates => "选择模板插入到光标处…",
         };
         let mut list = div()
             .id("palette-list")
@@ -10986,7 +14018,7 @@ impl AppView {
             .max_h(px(420.))
             .overflow_y_scroll()
             .track_scroll(&self.palette_scroll);
-        for (i, (title, hint, pick)) in items.iter().enumerate() {
+        for (i, (title, hint, shortcut, pick)) in items.iter().enumerate() {
             let selected = i == self.palette_index;
             let pick = pick.clone();
             list = list.child(
@@ -11004,9 +14036,11 @@ impl AppView {
                     .child(icon(
                         match &pick {
                             PalettePick::CreateNote(_) => "file-plus",
+                            PalettePick::Template(_) => "layout-template",
                             _ => match self.palette_mode {
                                 PaletteMode::Commands => "terminal",
                                 PaletteMode::Notes => "file-search",
+                                PaletteMode::Templates => "layout-template",
                                 PaletteMode::Rename | PaletteMode::Merge => "file",
                             },
                         },
@@ -11016,7 +14050,7 @@ impl AppView {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(14.))
+                            .text_size(px(self.ui_fs() + 1.))
                             .text_color(c(self.theme().text))
                             .child(title.clone()),
                     )
@@ -11026,6 +14060,17 @@ impl AppView {
                             .text_color(c(self.theme().text_faint))
                             .child(hint.clone()),
                     )
+                    .when(!shortcut.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .min_w(px(64.))
+                                .text_right()
+                                .text_size(px(12.))
+                                .text_color(c(self.theme().text_faint))
+                                .child(shortcut.clone()),
+                        )
+                    })
                     .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
                         if this.palette_index != i {
                             this.palette_index = i;
@@ -11039,6 +14084,10 @@ impl AppView {
                         this.rename_target = None;
                         match pick.clone() {
                             PalettePick::Action(a) => this.run_action(a, cx),
+                            PalettePick::Template(rel) => {
+                                this.insert_template(&rel, cx);
+                                cx.notify();
+                            }
                             PalettePick::Note(rel) => {
                                 this.open_note(&rel);
                                 cx.notify();
@@ -11055,10 +14104,15 @@ impl AppView {
                                 } else {
                                     format!("{folder}/{title}.md")
                                 };
-                                match vaultfs::atomic_write(&this.index.root, &rel, b"") {
+                                let content = this.new_note_content(&title);
+                                match vaultfs::atomic_write(
+                                    &this.index.root,
+                                    &rel,
+                                    content.as_bytes(),
+                                ) {
                                     Ok(()) => {
-                                        this.record_self_write(&rel, "");
-                                        this.index.upsert_content(&rel, "");
+                                        this.record_self_write(&rel, &content);
+                                        this.index.upsert_content(&rel, &content);
                                         this.open_note(&rel);
                                     }
                                     Err(e) => this.status_msg = e,
@@ -11089,12 +14143,14 @@ impl AppView {
                 div()
                     .px(px(18.))
                     .py(px(12.))
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .text_color(c(self.theme().text_faint))
-                    .child(if self.palette_mode == PaletteMode::Rename {
-                        "回车确认重命名，全库双链将自动更新"
-                    } else {
-                        "无匹配结果"
+                    .child(match self.palette_mode {
+                        PaletteMode::Rename => "回车确认重命名，全库双链将自动更新",
+                        PaletteMode::Templates => {
+                            "模板文件夹里还没有模板（设置 → 核心插件 → 模板）"
+                        }
+                        _ => "无匹配结果",
                     }),
             );
         }
@@ -11159,7 +14215,18 @@ impl AppView {
                                     .child("esc"),
                             ),
                     )
-                    .child(list)
+                    .child(
+                        div()
+                            .relative()
+                            .group("palette-scroll-group")
+                            .child(list)
+                            .children(self.render_scrollbar(
+                                "palette",
+                                "palette-scroll-group",
+                                &self.palette_scroll,
+                                cx,
+                            )),
+                    )
                     .child(
                         div()
                             .px(px(16.))
@@ -11206,7 +14273,7 @@ impl EntityInputHandler for AppView {
         }
         !self.palette_open
             && !self.settings_open
-            && self.find.is_none()
+            && self.find.as_ref().map(|f| !f.focused).unwrap_or(true)
             && self.context_menu.is_none()
             && self.confirm.is_none()
             && !self.graph_open()
@@ -11485,6 +14552,9 @@ impl AppView {
             text_faint: t.text_faint,
             accent: t.accent,
             accent_deep: t.accent_deep,
+            modal_bg: t.modal_bg,
+            modal_border: t.modal_border,
+            ui_font_size: self.ui_fs(),
         }
     }
 
@@ -11893,8 +14963,9 @@ impl AppView {
             }
             ViewPlacement::Center => {
                 let tab = format!("plugin:{plugin_id}:{view_id}");
+                let default_mode = self.default_tab_mode();
                 if let Some(leaf) = self.layout.leaf_mut(self.focused_leaf) {
-                    leaf.open(&tab);
+                    leaf.open(&tab, default_mode);
                     leaf.graph = false;
                 }
             }
@@ -12037,8 +15108,7 @@ impl Render for AppView {
         let win_w = f32::from(win.width);
         let win_h = f32::from(win.height);
         let ribbon_w = if self.settings.show_ribbon { 44. } else { 0. };
-        let left_w = if self.left_visible { self.left_width } else { 0. };
-        let right_w = if self.right_visible { self.right_width } else { 0. };
+        let (left_w, right_w) = self.sidebar_widths(cx);
         let status_h = if self.settings.show_status_bar { 26. } else { 0. };
         let center_rect = (
             ribbon_w + left_w,
@@ -12068,15 +15138,31 @@ impl Render for AppView {
                         this.clear_active_input();
                         cx.notify();
                     }
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if this.tab_drag.is_some() {
-                    let x = f32::from(event.position.x);
-                    let y = f32::from(event.position.y);
-                    if this.on_tab_drag_move(x, y) {
+                    // Clicking outside the tree (editor etc.) hands
+                    // arrow/Delete keys back to the editor. Tree row
+                    // clicks re-focus in on_click, after this runs.
+                    if this.tree_focused
+                        && this.tree_focused_at.elapsed() > Duration::from_millis(80)
+                    {
+                        this.tree_focused = false;
                         cx.notify();
                     }
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                let x = f32::from(event.position.x);
+                let y = f32::from(event.position.y);
+                if this.tab_drag.is_some() && this.on_tab_drag_move(x, y) {
+                    cx.notify();
+                }
+                if this.tree_drag.is_some() {
+                    let dock = (ribbon_w, ribbon_w + left_w);
+                    if this.tree_drag_move(x, y, dock) {
+                        cx.notify();
+                    }
+                }
+                if this.scrollbar_drag.is_some() && this.scrollbar_drag_move(y) {
+                    cx.notify();
                 }
                 this.on_drag_move(event, cx);
             }))
@@ -12084,6 +15170,8 @@ impl Render for AppView {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
                     this.editor_drag = None;
+                    this.scrollbar_drag = None;
+                    this.tree_drag_end(cx);
                     this.on_tab_drag_end(cx);
                     this.on_drag_end(cx);
                 }),
@@ -12092,9 +15180,10 @@ impl Render for AppView {
             .flex()
             .flex_col()
             .bg(c(self.theme().bg_primary))
-            .font_family(FONT)
+            .font(ui_font())
+            .text_size(px(self.ui_fs()))
             .text_color(c(self.theme().text))
-            .child(self.render_topbar(win_w, cx))
+            .child(self.render_topbar(win_w, left_w, right_w, cx))
             .children(self.render_conflict_banner(cx))
             .child(
                 div()
@@ -12102,9 +15191,17 @@ impl Render for AppView {
                     .min_h(px(0.))
                     .flex()
                     .when(self.settings.show_ribbon, |d| d.child(self.render_ribbon(cx)))
-                    .when(self.left_visible, |d| {
-                        d.child(self.render_left(cx))
-                            .child(self.render_resize_handle(true, cx))
+                    .when(left_w > 0.5, |d| {
+                        // Clip at the animated width; content keeps
+                        // its final width (no reflow jitter).
+                        d.child(
+                            div()
+                                .w(px(left_w))
+                                .flex_none()
+                                .overflow_hidden()
+                                .flex()
+                                .child(self.render_left(cx)),
+                        )
                     })
                     .child(
                         div()
@@ -12113,13 +15210,28 @@ impl Render for AppView {
                             .h_full()
                             .child(self.render_node(&layout, center_rect, true, window, cx)),
                     )
-                    .when(self.right_visible, |d| {
-                        d.child(self.render_resize_handle(false, cx))
-                            .child(self.render_right(cx))
+                    .when(right_w > 0.5, |d| {
+                        d.child(
+                            div()
+                                .w(px(right_w))
+                                .flex_none()
+                                .overflow_hidden()
+                                .flex()
+                                .justify_end()
+                                .child(self.render_right(cx)),
+                        )
                     }),
             )
             .when(self.settings.show_status_bar, |d| {
                 d.child(self.render_status_bar())
+            })
+            // Full-height sidebar dividers: over topbar, middle row
+            // and status bar alike (below menus/modals).
+            .when(left_w > 0.5, |d| {
+                d.child(self.render_resize_handle(true, ribbon_w + left_w, cx))
+            })
+            .when(right_w > 0.5, |d| {
+                d.child(self.render_resize_handle(false, win_w - right_w, cx))
             })
             .children(self.render_menus(win_w, win_h, cx))
             .when(self.demo_tooltip, |d| {
@@ -12140,11 +15252,12 @@ impl Render for AppView {
                         .shadow_md()
                         .text_size(px(12.))
                         .text_color(c(t.text))
-                        .child(format!("命令面板 {}", mod_hint("P"))),
+                        .child(format!("命令面板{}", self.hotkey_suffix("palette"))),
                 )
             })
             .children(self.render_confirm(cx))
             .children(self.render_tab_drag_ghost())
+            .children(self.render_tree_drag_ghost())
             .when(self.palette_open, |d| d.child(self.render_palette(cx)))
             .when(self.settings_open, |d| {
                 d.child(self.render_settings(win_w, win_h, cx))
@@ -12323,43 +15436,25 @@ mod tab_slice_tests {
 
     #[test]
     fn global_shortcut_routing_guards_shift_and_alt() {
-        use GlobalShortcut::*;
-        // Plain bindings.
-        assert_eq!(global_shortcut("p", true, false, false), Some(Palette));
-        assert_eq!(global_shortcut("o", true, false, false), Some(QuickSwitcher));
-        assert_eq!(global_shortcut("n", true, false, false), Some(NewNote));
-        assert_eq!(global_shortcut("w", true, false, false), Some(CloseTab));
-        assert_eq!(global_shortcut("t", true, false, false), Some(NewTab));
-        assert_eq!(global_shortcut("g", true, false, false), Some(Graph));
-        assert_eq!(global_shortcut("e", true, false, false), Some(ToggleEdit));
-        assert_eq!(global_shortcut("k", true, false, false), Some(InsertLink));
-        assert_eq!(global_shortcut("f", true, false, false), Some(Find));
-        assert_eq!(global_shortcut("tab", true, false, false), Some(CycleTab(1)));
-        // Shift variants route distinctly or not at all.
-        assert_eq!(global_shortcut("f", true, true, false), Some(GlobalSearch));
-        assert_eq!(global_shortcut("tab", true, true, false), Some(CycleTab(-1)));
-        assert_eq!(global_shortcut("p", true, true, false), None);
-        assert_eq!(global_shortcut("o", true, true, false), None);
-        assert_eq!(global_shortcut(",", true, true, false), None);
-        assert_eq!(global_shortcut("n", true, true, false), None);
-        // Alt splits; alt+shift and plain keys never trigger.
-        assert_eq!(global_shortcut("\\", true, false, true), Some(SplitRight));
-        assert_eq!(global_shortcut("w", true, false, true), Some(CloseSplit));
-        assert_eq!(global_shortcut("w", true, true, true), None);
-        assert_eq!(global_shortcut("p", false, false, false), None);
-        assert_eq!(global_shortcut("tab", false, false, false), None);
-        // History navigation wins over editor word movement.
-        assert_eq!(
-            global_shortcut("left", true, false, true),
-            Some(HistoryBack)
-        );
-        assert_eq!(
-            global_shortcut("right", true, false, true),
-            Some(HistoryForward)
-        );
-        assert_eq!(global_shortcut("left", true, false, false), None);
-        assert_eq!(global_shortcut("left", true, true, true), None);
-        assert_eq!(global_shortcut("left", false, false, true), None);
+        // L3: routing goes through the rebindable hotkey table;
+        // defaults preserve the old hardcoded behavior exactly
+        // (full table asserted in hotkeys::tests).
+        let hk = hotkeys::Hotkeys::default();
+        assert_eq!(hk.route("p", true, false, false), Some("palette"));
+        assert_eq!(hk.route("p", true, true, false), None);
+        assert_eq!(hk.route("f", true, true, false), Some("global-search"));
+        assert_eq!(hk.route("left", true, false, true), Some("history-back"));
+        assert_eq!(hk.route("left", false, false, true), None);
+        // Every rebindable command id is dispatchable: ids are
+        // unique and defaults never collide with each other or
+        // with fixed editor keys.
+        let mut seen = std::collections::HashSet::new();
+        for (id, _, _) in hotkeys::COMMANDS {
+            assert!(seen.insert(id), "duplicate hotkey id {id}");
+            if let Some(binding) = hk.effective(id) {
+                assert_eq!(hk.conflict(id, &binding), None, "{id} default conflicts");
+            }
+        }
     }
 
     #[test]

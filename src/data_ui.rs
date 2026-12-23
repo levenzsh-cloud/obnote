@@ -256,7 +256,7 @@ impl AppView {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .text_size(px(13.))
+                        .text_size(px(self.ui_fs()))
                         .text_color(c(t.text_faint))
                         .hover(|s| s.text_color(c(t.text_muted)))
                         .child(icon("plus", 14., c(t.text_faint)))
@@ -340,7 +340,7 @@ impl AppView {
                     .gap(px(6.))
                     .mt(px(2.))
                     .py(px(3.))
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .text_color(c(t.text_faint))
                     .hover(|s| s.text_color(c(t.text_muted)))
                     .child(icon("plus", 14., c(t.text_faint)))
@@ -380,7 +380,7 @@ impl AppView {
                     .bg(c(t.bg_hover))
                     .border_1()
                     .border_color(c(t.accent))
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .text_color(c(t.text))
                     .child(format!("{}▏", edit.key)),
             )
@@ -559,7 +559,7 @@ impl AppView {
                 div()
                     .w(px(140.))
                     .flex_none()
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .text_color(c(t.text_muted))
                     .child(prop.key.clone()),
             )
@@ -773,7 +773,7 @@ impl AppView {
                     ))
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(px(self.ui_fs()))
                             .text_color(c(if active { t.text } else { t.text_muted }))
                             .child(v.name.clone()),
                     )
@@ -1169,7 +1169,7 @@ impl AppView {
                 div()
                     .px(px(14.))
                     .py(px(18.))
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .text_color(c(t.text_faint))
                     .child("没有符合条件的笔记"),
             );
@@ -1218,7 +1218,7 @@ impl AppView {
                 .bg(c(t.bg_hover))
                 .border_1()
                 .border_color(c(t.accent))
-                .text_size(px(13.))
+                .text_size(px(self.ui_fs()))
                 .text_color(c(t.text))
                 .child(format!("{}▏", edit.buffer))
                 .into_any_element()
@@ -1260,7 +1260,7 @@ impl AppView {
                     row.into_any_element()
                 }
                 PropValue::Null => div()
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .text_color(c(t.text_faint))
                     .child("—")
                     .into_any_element(),
@@ -1383,7 +1383,7 @@ impl AppView {
                         .px(px(2.))
                         .child(
                             div()
-                                .text_size(px(13.))
+                                .text_size(px(self.ui_fs()))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(c(t.text))
                                 .child(group.clone()),
@@ -1415,7 +1415,7 @@ impl AppView {
         if groups.is_empty() {
             board = board.child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .text_color(c(t.text_faint))
                     .child("没有符合条件的笔记"),
             );
@@ -1522,7 +1522,7 @@ impl AppView {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(c(t.border))
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .text_color(c(t.text_muted))
                     .child(format!("数据库 {rel} 定义有误：{err}"));
             }
@@ -1552,7 +1552,7 @@ impl AppView {
                     .child(
                         div()
                             .id(SharedString::from(format!("embed-base-open-{rel}")))
-                            .text_size(px(13.))
+                            .text_size(px(self.ui_fs()))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c(t.text))
                             .child(index::title_of(rel).trim_end_matches(".base").to_string())
@@ -1646,7 +1646,7 @@ impl AppView {
             grid = grid.child(
                 div()
                     .py(px(16.))
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .text_color(c(t.text_faint))
                     .child("暂无附件。粘贴或拖入图片即可存入附件文件夹。"),
             );
@@ -1784,7 +1784,7 @@ impl AppView {
         detail = detail
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c(t.text))
                     .child(att.name.clone()),
@@ -1840,7 +1840,7 @@ impl AppView {
                         .bg(c(t.bg_hover))
                         .border_1()
                         .border_color(c(t.accent))
-                        .text_size(px(13.))
+                        .text_size(px(self.ui_fs()))
                         .text_color(c(t.text))
                         .child(format!("{buffer}▏")),
                 );
@@ -2291,7 +2291,7 @@ impl AppView {
                             div()
                                 .w(px(130.))
                                 .flex_none()
-                                .text_size(px(13.))
+                                .text_size(px(self.ui_fs()))
                                 .text_color(c(t.text))
                                 .child(header.clone()),
                         )
@@ -2349,7 +2349,7 @@ impl AppView {
                             .rounded(px(6.))
                             .bg(c(t.accent_deep))
                             .hover(|s| s.opacity(0.88))
-                            .text_size(px(13.))
+                            .text_size(px(self.ui_fs()))
                             .text_color(c(0xffffff))
                             .child(format!("导入 {} 行", table.rows.len()))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2421,7 +2421,7 @@ impl AppView {
             .bg(c(t.bg_secondary))
             .border_1()
             .border_color(c(if focused { t.accent } else { t.border }))
-            .text_size(px(13.))
+            .text_size(px(self.ui_fs()))
             .text_color(c(if value.is_empty() { t.text_faint } else { t.text }))
             .child(if value.is_empty() {
                 placeholder.to_string()
@@ -2456,7 +2456,7 @@ impl AppView {
         if target.starts_with("http://") || target.starts_with("https://") {
             return div()
                 .mb(px(14.))
-                .text_size(px(13.))
+                .text_size(px(self.ui_fs()))
                 .text_color(c(t.accent))
                 .child(target.to_string());
         }
@@ -2490,7 +2490,7 @@ impl AppView {
                 .rounded(px(8.))
                 .border_1()
                 .border_color(c(t.border))
-                .text_size(px(13.))
+                .text_size(px(self.ui_fs()))
                 .text_color(c(t.text_faint))
                 .child(format!("找不到嵌入文件：{target}"));
         };

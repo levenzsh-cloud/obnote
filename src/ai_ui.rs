@@ -1025,7 +1025,7 @@ impl AppView {
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .text_size(px(13.))
+                        .text_size(px(self.ui_fs()))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c(t.text))
                         .child(
@@ -1152,7 +1152,7 @@ impl AppView {
                     .border_color(c(0xe0a030))
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(px(self.ui_fs()))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c(t.text))
                             .child(format!("确认外部工具调用 ext.{server}.{tool}")),
@@ -1497,7 +1497,7 @@ impl AppView {
         };
         let display = if text.is_empty() {
             div()
-                .text_size(px(13.))
+                .text_size(px(self.ui_fs()))
                 .line_height(px(19.))
                 .text_color(c(t.text_faint))
                 .child(placeholder)
@@ -1507,7 +1507,7 @@ impl AppView {
             for line in text.split('\n') {
                 lines = lines.child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(px(self.ui_fs()))
                         .line_height(px(19.))
                         .text_color(c(t.text))
                         .child(if line.is_empty() { " ".to_string() } else { line.to_string() }),
@@ -1616,7 +1616,7 @@ impl AppView {
                     .py(px(8.))
                     .rounded(px(12.))
                     .bg(rgb(t.accent_deep).opacity(0.22))
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .line_height(px(19.))
                     .text_color(c(t.text))
                     .child(msg.content.clone()),
@@ -1756,7 +1756,7 @@ impl AppView {
                     .text_color(c(t.text))
                     .child(styled_spans(&spans, &t)),
                 Block::Paragraph(spans) => div()
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .line_height(px(20.))
                     .text_color(c(t.text))
                     .child(styled_spans(&spans, &t)),
@@ -1764,7 +1764,7 @@ impl AppView {
                     .flex()
                     .gap(px(6.))
                     .pl(px(indent as f32 * 14.))
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .line_height(px(20.))
                     .text_color(c(t.text))
                     .child(
@@ -1778,7 +1778,7 @@ impl AppView {
                     .pl(px(10.))
                     .border_l_2()
                     .border_color(c(t.accent))
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .line_height(px(20.))
                     .text_color(c(t.text_muted))
                     .child(styled_spans(&spans, &t)),
@@ -1803,7 +1803,7 @@ impl AppView {
                             .pb(px(8.))
                             .text_size(px(12.))
                             .line_height(px(17.))
-                            .font_family(crate::FONT_MONO)
+                            .font(crate::mono_font())
                             .text_color(c(t.code_fg))
                             .child(text),
                     ),
@@ -1825,7 +1825,7 @@ impl AppView {
                     for spans in body {
                         d = d.child(
                             div()
-                                .text_size(px(13.))
+                                .text_size(px(self.ui_fs()))
                                 .line_height(px(19.))
                                 .text_color(c(t.text))
                                 .child(styled_spans(&spans, &t)),
@@ -1967,7 +1967,7 @@ impl AppView {
                             .bg(rgb(0xc93a32).opacity(0.10))
                             .text_size(px(11.5))
                             .line_height(px(16.))
-                            .font_family(crate::FONT_MONO)
+                            .font(crate::mono_font())
                             .text_color(c(t.text_muted))
                             .child(format!("- {}", if line.is_empty() { " " } else { line })),
                     );
@@ -1986,7 +1986,7 @@ impl AppView {
                             .bg(rgb(0x3fb950).opacity(0.10))
                             .text_size(px(11.5))
                             .line_height(px(16.))
-                            .font_family(crate::FONT_MONO)
+                            .font(crate::mono_font())
                             .text_color(c(t.text))
                             .child(format!("+ {}", if line.is_empty() { " " } else { line })),
                     );
@@ -2260,7 +2260,7 @@ impl AppView {
                 .rounded(px(6.))
                 .bg(c(t.accent_deep))
                 .hover(|s| s.opacity(0.88))
-                .text_size(px(13.))
+                .text_size(px(self.ui_fs()))
                 .text_color(c(0xffffff))
                 .child("测试连接")
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2301,7 +2301,7 @@ impl AppView {
             .border_1()
             .border_color(c(if editing { t.accent } else { t.border }))
             .cursor_text()
-            .text_size(px(13.))
+            .text_size(px(self.ui_fs()))
             .text_color(c(if value.is_empty() { t.text_faint } else { t.text }))
             .child(shown)
             .on_click(cx.listener(move |this, _, _, cx| {

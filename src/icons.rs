@@ -39,11 +39,15 @@ pub const ICON_NAMES: &[&str] = &[
     "text-cursor", "locate-fixed", "panel-bottom", "undo-2", "redo-2",
     "clipboard-list", "circle-check", "flame", "circle-help",
     "triangle-alert", "circle-x", "zap", "bug", "quote",
+    "layout-template", "loader-circle", "rotate-ccw", "replace",
 ];
 
 pub fn icon_paths(name: &str) -> Option<&'static str> {
     Some(match name {
         "search" => r#"<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>"#,
+        "replace" => {
+            r#"<path d="M14 4c0-1.1.9-2 2-2h2a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2h-2a2 2 0 0 1-2-2Z"/><path d="M10 20c0 1.1-.9 2-2 2H6a2 2 0 0 1-2-2v-2a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2Z"/><path d="m7 17 3-3-3-3"/><path d="m17 7-3 3 3 3"/>"#
+        }
         "file-search" => {
             r#"<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/><circle cx="11" cy="14" r="2.8"/><path d="m13.1 16.1 2.4 2.4"/>"#
         }
@@ -287,6 +291,15 @@ pub fn icon_paths(name: &str) -> Option<&'static str> {
         "redo-2" => r#"<path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/>"#,
         "quote" => {
             r#"<path d="M10 11H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v6a4 4 0 0 1-4 4"/><path d="M20 11h-4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v6a4 4 0 0 1-4 4"/>"#
+        }
+        "layout-template" => {
+            r#"<rect x="3" y="3" width="18" height="7" rx="1"/><rect x="3" y="14" width="9" height="7" rx="1"/><rect x="16" y="14" width="5" height="7" rx="1"/>"#
+        }
+        "loader-circle" => {
+            r#"<path d="M21 12a9 9 0 1 1-6.2-8.56"/>"#
+        }
+        "rotate-ccw" => {
+            r#"<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>"#
         }
         _ => return None,
     })

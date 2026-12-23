@@ -266,7 +266,12 @@ impl VaultIndex {
     pub fn remove_other_file(&mut self, rel: &str) -> bool {
         let before = self.attachments.len();
         self.attachments.retain(|a| a.rel_path != rel);
-        self.attachments.len() != before || self.bases.remove(rel)
+        let removed = self.attachments.len() != before || self.bases.remove(rel);
+        if removed {
+            self.rebuild_tree();
+            self.rebuild_derived();
+        }
+        removed
     }
 
     /// Resolve an attachment/.base embed target: exact path, then

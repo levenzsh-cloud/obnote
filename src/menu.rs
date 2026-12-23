@@ -80,6 +80,25 @@ pub fn menu_height(items: &[MenuItem]) -> f32 {
     h
 }
 
+/// Y offset of item `idx`'s top edge inside the menu panel:
+/// 6px panel padding + 30px rows + 9px separators — the same
+/// numbers render_menus lays out with, so a submenu aligned to
+/// `menu_y + item_offset_y(..) - 6` never drifts from its parent
+/// row however deep in the menu it sits (audit P2 drift).
+pub fn item_offset_y(items: &[MenuItem], idx: usize) -> f32 {
+    let mut y = 6.;
+    for (i, item) in items.iter().enumerate() {
+        if item.separator_before {
+            y += 9.;
+        }
+        if i == idx {
+            break;
+        }
+        y += 30.;
+    }
+    y
+}
+
 /// Place a menu of `w`×`h` anchored at (ax, ay) inside a `win_w`×`win_h`
 /// window: prefer below-right of the anchor, flip left/up when it would
 /// overflow, then clamp inside an 8px margin.
@@ -189,6 +208,20 @@ mod tests {
         assert_eq!(move_selection(&items, Some(0), -1), Some(2));
         let none = vec![MenuItem::new("x", "x").disabled()];
         assert_eq!(move_selection(&none, None, 1), None);
+    }
+
+    #[test]
+    fn item_offset_y_matches_row_layout() {
+        // items(): a, b(disabled), c(sep before)
+        assert_eq!(item_offset_y(&items(), 0), 6.);
+        assert_eq!(item_offset_y(&items(), 1), 36.);
+        assert_eq!(item_offset_y(&items(), 2), 6. + 30. + 30. + 9.);
+        // Deep menu: 19th row must not drift (28px-row bug was ~36px).
+        let deep: Vec<MenuItem> = (0..24)
+            .map(|i| MenuItem::new(&format!("i{i}"), "x"))
+            .collect();
+        assert_eq!(item_offset_y(&deep, 18), 6. + 18. * 30.);
+        assert_eq!(menu_height(&deep), item_offset_y(&deep, 23) + 30. + 6.);
     }
 
     #[test]

@@ -151,7 +151,7 @@ impl AppView {
             .bg(c(t.bg_primary))
             .border_1()
             .border_color(c(if editing { t.accent } else { t.border }))
-            .text_size(px(13.))
+            .text_size(px(self.ui_fs()))
             .text_color(c(if value.is_empty() {
                 t.text_faint
             } else {
@@ -325,7 +325,7 @@ impl AppView {
                     )
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(px(self.ui_fs()))
                             .text_color(c(t.text_muted))
                             .child("新建、打开已有文件夹，或先逛逛示例 Vault。"),
                     ),
@@ -447,7 +447,7 @@ impl AppView {
                     .py(px(10.))
                     .rounded(px(8.))
                     .bg(c(0x4a2430))
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .text_color(c(0xffb4c0))
                     .child(error.clone()),
             );

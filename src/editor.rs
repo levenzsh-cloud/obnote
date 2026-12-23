@@ -27,6 +27,7 @@ struct Snapshot {
     text: String,
     anchor: usize,
     head: usize,
+    extra: Vec<(usize, usize)>,
 }
 
 pub struct EditorState {
@@ -34,6 +35,15 @@ pub struct EditorState {
     /// Selection anchor (fixed end) and head (moving end / caret).
     pub anchor: usize,
     pub head: usize,
+    /// Additional cursors (anchor, head) for multi-cursor editing
+    /// (Cmd/Ctrl+click). Invariants, kept by `normalize_cursors`:
+    /// selections never overlap, duplicate carets merge, and the
+    /// primary cursor (anchor/head) is the earliest selection — it
+    /// is the one IME, scrolling and Esc-collapse follow. Operations
+    /// without multi semantics (indent/wrap/task toggle/word select)
+    /// collapse to the primary first; IME composition also degrades
+    /// to the primary (marked text exists at one place only).
+    pub extra: Vec<(usize, usize)>,
     /// IME composition (marked) range, if composing. Marked text lives in
     /// the buffer (so it renders in place) but is not yet committed: it
     /// must not autosave and shortcuts are suspended while it exists.
@@ -50,6 +60,7 @@ impl EditorState {
             text,
             anchor: 0,
             head: 0,
+            extra: Vec::new(),
             marked: None,
             dirty: false,
             undo_stack: Vec::new(),
@@ -88,6 +99,7 @@ impl EditorState {
             text: self.text.clone(),
             anchor: self.anchor,
             head: self.head,
+            extra: self.extra.clone(),
         }
     }
 
@@ -118,7 +130,212 @@ impl EditorState {
         self.text.replace_range(start..end, new_text);
         self.head = start + new_text.len();
         self.anchor = self.head;
+        self.extra.clear();
         self.dirty = true;
+    }
+
+    // ---- multi-cursor ---------------------------------------------------
+    //
+    // Semantics (simplified but self-consistent): every cursor has
+    // its own selection; typing/backspace/delete/newline apply at
+    // all cursors as ONE undo step (consecutive typing still merges);
+    // arrow/word/home/end movement moves each cursor and merges any
+    // that collide; copy joins the selections with newlines; paste
+    // inserts the same text at every cursor. Esc collapses to the
+    // primary (earliest) cursor. IME composition degrades to the
+    // primary cursor only.
+
+    pub fn is_multi(&self) -> bool {
+        !self.extra.is_empty()
+    }
+
+    /// All selections (primary + extra), sorted by start.
+    pub fn selections(&self) -> Vec<Range<usize>> {
+        let mut all: Vec<Range<usize>> = std::iter::once((self.anchor, self.head))
+            .chain(self.extra.iter().copied())
+            .map(|(a, h)| a.min(h)..a.max(h))
+            .collect();
+        all.sort_by_key(|r| (r.start, r.end));
+        all
+    }
+
+    /// All caret (head) offsets, primary first.
+    pub fn cursor_heads(&self) -> Vec<usize> {
+        std::iter::once(self.head)
+            .chain(self.extra.iter().map(|&(_, h)| h))
+            .collect()
+    }
+
+    /// Text for copy/cut: selections joined by newlines in document
+    /// order (single cursor = its selection, as before).
+    pub fn copy_text(&self) -> String {
+        self.selections()
+            .iter()
+            .map(|r| &self.text[r.clone()])
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Sort cursors, merge overlapping selections and duplicate
+    /// carets; the earliest selection becomes the primary.
+    pub fn normalize_cursors(&mut self) {
+        let mut all: Vec<(usize, usize)> = std::iter::once((self.anchor, self.head))
+            .chain(self.extra.iter().copied())
+            .map(|(a, h)| (self.clamp(a), self.clamp(h)))
+            .collect();
+        all.sort_by_key(|&(a, h)| (a.min(h), a.max(h)));
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (a, h) in all {
+            let (start, end) = (a.min(h), a.max(h));
+            if let Some(last) = merged.last_mut() {
+                let (ls, le) = (last.0.min(last.1), last.0.max(last.1));
+                let overlaps = start < le
+                    || (start == le && (ls == le || start == end));
+                if overlaps {
+                    *last = (ls, le.max(end));
+                    continue;
+                }
+            }
+            merged.push((a, h));
+        }
+        if let Some((first, rest)) = merged.split_first() {
+            self.anchor = first.0;
+            self.head = first.1;
+            self.extra = rest.to_vec();
+        }
+    }
+
+    /// Cmd/Ctrl+click: add a caret at `offset`. No-op while IME
+    /// composing (composition owns the primary cursor).
+    pub fn add_cursor(&mut self, offset: usize) {
+        if self.is_composing() {
+            return;
+        }
+        let offset = self.clamp(offset);
+        self.extra.push((offset, offset));
+        self.normalize_cursors();
+        self.break_merge();
+    }
+
+    /// Esc: back to the primary cursor only.
+    pub fn collapse_cursors(&mut self) {
+        self.extra.clear();
+        self.break_merge();
+    }
+
+    /// Replace the whole cursor set (visual up/down movement).
+    pub fn set_cursors(&mut self, cursors: Vec<(usize, usize)>) {
+        if let Some((first, rest)) = cursors.split_first() {
+            self.anchor = first.0;
+            self.head = first.1;
+            self.extra = rest.to_vec();
+            self.normalize_cursors();
+        }
+        self.break_merge();
+    }
+
+    /// Clamp every cursor into the (externally replaced) text.
+    pub fn clamp_cursors(&mut self) {
+        self.anchor = self.clamp(self.anchor);
+        self.head = self.clamp(self.head);
+        let extra = std::mem::take(&mut self.extra);
+        self.extra = extra
+            .into_iter()
+            .map(|(a, h)| (self.clamp(a), self.clamp(h)))
+            .collect();
+        if self.is_multi() {
+            self.normalize_cursors();
+        }
+    }
+
+    /// Apply non-overlapping replacements (sorted by start) as one
+    /// undo step; each cursor lands after its replacement text.
+    fn apply_replacements(&mut self, replacements: Vec<(Range<usize>, String)>, kind: EditKind) {
+        if replacements.is_empty() {
+            return;
+        }
+        self.push_undo(kind);
+        let mut carets = Vec::with_capacity(replacements.len());
+        let mut delta: i64 = 0;
+        for (range, new_text) in &replacements {
+            let at = (range.start as i64 + delta) as usize;
+            carets.push(at + new_text.len());
+            delta += new_text.len() as i64 - (range.end - range.start) as i64;
+        }
+        for (range, new_text) in replacements.iter().rev() {
+            self.text.replace_range(range.clone(), new_text);
+        }
+        self.anchor = carets[0];
+        self.head = carets[0];
+        self.extra = carets[1..].iter().map(|&c| (c, c)).collect();
+        self.normalize_cursors();
+        self.dirty = true;
+    }
+
+    /// Merge overlapping/touching ranges (multi backspace where two
+    /// cursors would delete overlapping text deletes it once).
+    fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+        ranges.sort_by_key(|r| (r.start, r.end));
+        let mut out: Vec<Range<usize>> = Vec::new();
+        for r in ranges {
+            if let Some(last) = out.last_mut() {
+                if r.start <= last.end {
+                    last.end = last.end.max(r.end);
+                    continue;
+                }
+            }
+            out.push(r);
+        }
+        out
+    }
+
+    /// Find & replace, single: replace `range`, select the new text,
+    /// one undo step.
+    pub fn replace_range_undo(&mut self, range: Range<usize>, new_text: &str) {
+        let start = self.clamp(range.start);
+        let end = self.clamp(range.end).max(start);
+        self.push_undo(EditKind::Other);
+        self.text.replace_range(start..end, new_text);
+        self.anchor = start;
+        self.head = start + new_text.len();
+        self.extra.clear();
+        self.dirty = true;
+    }
+
+    /// Find & replace, all: every match replaced as ONE undo step
+    /// (a single Ctrl+Z restores the whole note). The first
+    /// replacement ends up selected. Returns the match count.
+    pub fn replace_all_undo(&mut self, matches: Vec<(Range<usize>, String)>) -> usize {
+        let mut matches: Vec<(Range<usize>, String)> = matches
+            .into_iter()
+            .map(|(r, t)| {
+                let start = self.clamp(r.start);
+                (start..self.clamp(r.end).max(start), t)
+            })
+            .collect();
+        matches.sort_by_key(|(r, _)| (r.start, r.end));
+        // Defensively drop overlaps (find_all never produces them).
+        let mut kept: Vec<(Range<usize>, String)> = Vec::new();
+        for m in matches {
+            if kept.last().map(|(r, _)| m.0.start < r.end).unwrap_or(false) {
+                continue;
+            }
+            kept.push(m);
+        }
+        if kept.is_empty() {
+            return 0;
+        }
+        let count = kept.len();
+        let first = kept[0].0.start..kept[0].0.start + kept[0].1.len();
+        self.push_undo(EditKind::Other);
+        for (range, new_text) in kept.iter().rev() {
+            self.text.replace_range(range.clone(), new_text);
+        }
+        self.anchor = first.start;
+        self.head = first.end;
+        self.extra.clear();
+        self.dirty = true;
+        count
     }
 
     pub fn insert_text(&mut self, text: &str) {
@@ -127,6 +344,15 @@ impl EditorState {
         } else {
             EditKind::Other
         };
+        if self.is_multi() {
+            let replacements = self
+                .selections()
+                .into_iter()
+                .map(|r| (r, text.to_string()))
+                .collect();
+            self.apply_replacements(replacements, kind);
+            return;
+        }
         let sel = self.selection();
         self.replace(sel, text, kind);
     }
@@ -134,6 +360,12 @@ impl EditorState {
     /// Enter key: continue lists / tasks / quotes like Obsidian. Pressing
     /// Enter on an empty list item exits the list instead.
     pub fn insert_newline(&mut self) {
+        if self.is_multi() {
+            // No list/quote continuation per cursor (simplified
+            // semantics): a plain newline at every cursor.
+            self.insert_text("\n");
+            return;
+        }
         let sel = self.selection();
         if sel.start != sel.end {
             self.replace(sel, "\n", EditKind::Other);
@@ -181,6 +413,7 @@ impl EditorState {
     /// or turn a plain line into an unchecked task. Caret stays put
     /// (shifted by any inserted prefix).
     pub fn toggle_task(&mut self) {
+        self.extra.clear();
         let (line_start, line_end) = self.line_bounds(self.head);
         let line = self.text[line_start..line_end].to_string();
         let indent_len = line.len() - line.trim_start().len();
@@ -222,6 +455,28 @@ impl EditorState {
     }
 
     pub fn backspace(&mut self) {
+        if self.is_multi() {
+            let ranges: Vec<Range<usize>> = self
+                .selections()
+                .into_iter()
+                .map(|r| {
+                    if r.start != r.end {
+                        r
+                    } else if r.start > 0 {
+                        prev_grapheme(&self.text, r.start)..r.start
+                    } else {
+                        r
+                    }
+                })
+                .collect();
+            let ranges = Self::merge_ranges(ranges);
+            if ranges.iter().all(|r| r.start == r.end) {
+                return;
+            }
+            let replacements = ranges.into_iter().map(|r| (r, String::new())).collect();
+            self.apply_replacements(replacements, EditKind::Delete);
+            return;
+        }
         let sel = self.selection();
         if sel.start != sel.end {
             self.replace(sel, "", EditKind::Other);
@@ -231,7 +486,57 @@ impl EditorState {
         }
     }
 
+    /// Ctrl/Cmd+Backspace: delete the word before each cursor
+    /// (or each selection), one undo step.
+    pub fn backspace_word(&mut self) {
+        let ranges: Vec<Range<usize>> = self
+            .selections()
+            .into_iter()
+            .map(|r| {
+                if r.start != r.end {
+                    r
+                } else {
+                    word_left(&self.text, r.start)..r.start
+                }
+            })
+            .collect();
+        let ranges = Self::merge_ranges(ranges);
+        if ranges.iter().all(|r| r.start == r.end) {
+            return;
+        }
+        if self.is_multi() {
+            let replacements =
+                ranges.into_iter().map(|r| (r, String::new())).collect();
+            self.apply_replacements(replacements, EditKind::Other);
+        } else if let Some(r) = ranges.into_iter().next() {
+            self.replace(r, "", EditKind::Other);
+        }
+    }
+
     pub fn delete_forward(&mut self) {
+        if self.is_multi() {
+            let len = self.text.len();
+            let ranges: Vec<Range<usize>> = self
+                .selections()
+                .into_iter()
+                .map(|r| {
+                    if r.start != r.end {
+                        r
+                    } else if r.end < len {
+                        r.end..next_grapheme(&self.text, r.end)
+                    } else {
+                        r
+                    }
+                })
+                .collect();
+            let ranges = Self::merge_ranges(ranges);
+            if ranges.iter().all(|r| r.start == r.end) {
+                return;
+            }
+            let replacements = ranges.into_iter().map(|r| (r, String::new())).collect();
+            self.apply_replacements(replacements, EditKind::Delete);
+            return;
+        }
         let sel = self.selection();
         if sel.start != sel.end {
             self.replace(sel, "", EditKind::Other);
@@ -243,6 +548,7 @@ impl EditorState {
 
     /// Tab: indent selected lines (or insert two spaces at caret).
     pub fn indent(&mut self) {
+        self.extra.clear();
         let sel = self.selection();
         let (first, _) = self.line_bounds(sel.start);
         if sel.start == sel.end {
@@ -269,6 +575,7 @@ impl EditorState {
     }
 
     pub fn outdent(&mut self) {
+        self.extra.clear();
         let sel = self.selection();
         let (first, _) = self.line_bounds(sel.start);
         self.push_undo(EditKind::Other);
@@ -314,6 +621,7 @@ impl EditorState {
 
     /// Wrap/unwrap selection with a Markdown marker (**, *).
     pub fn wrap_selection(&mut self, marker: &str) {
+        self.extra.clear();
         let sel = self.selection();
         let m = marker.len();
         if sel.start >= m
@@ -341,6 +649,7 @@ impl EditorState {
             self.text = snap.text;
             self.anchor = snap.anchor;
             self.head = snap.head;
+            self.extra = snap.extra;
             self.marked = None;
             self.dirty = true;
             self.merge_kind = None;
@@ -353,6 +662,7 @@ impl EditorState {
             self.text = snap.text;
             self.anchor = snap.anchor;
             self.head = snap.head;
+            self.extra = snap.extra;
             self.marked = None;
             self.dirty = true;
             self.merge_kind = None;
@@ -360,6 +670,10 @@ impl EditorState {
     }
 
     // ---- caret movement -------------------------------------------------
+    //
+    // Movement applies per cursor when multi-cursor is active and
+    // merges cursors that collide; `set_caret` (mouse) and the
+    // select_* helpers collapse back to a single cursor.
 
     fn set_head(&mut self, offset: usize, extend: bool) {
         self.head = self.clamp(offset);
@@ -369,71 +683,114 @@ impl EditorState {
         self.break_merge();
     }
 
-    pub fn move_left(&mut self, extend: bool) {
-        let sel = self.selection();
-        if !extend && sel.start != sel.end {
-            self.set_head(sel.start, false);
-        } else if self.head > 0 {
-            let p = prev_grapheme(&self.text, self.head);
-            self.set_head(p, extend);
+    /// Apply a per-cursor head computation to every cursor.
+    /// `f(text, anchor, head) -> new head`; without extend the anchor
+    /// follows the head (selection collapses), with extend it stays.
+    fn move_each(&mut self, extend: bool, f: impl Fn(&str, usize, usize) -> usize) {
+        if !self.is_multi() {
+            let target = f(&self.text, self.anchor, self.head);
+            self.set_head(target, extend);
+            return;
         }
+        let cursors: Vec<(usize, usize)> = std::iter::once((self.anchor, self.head))
+            .chain(self.extra.iter().copied())
+            .map(|(a, h)| {
+                let target = f(&self.text, a, h);
+                if extend { (a, target) } else { (target, target) }
+            })
+            .collect();
+        self.set_cursors(cursors);
+    }
+
+    pub fn move_left(&mut self, extend: bool) {
+        self.move_each(extend, |text, a, h| {
+            let (start, end) = (a.min(h), a.max(h));
+            if !extend && start != end {
+                start
+            } else if h > 0 {
+                prev_grapheme(text, h)
+            } else {
+                h
+            }
+        });
     }
 
     pub fn move_right(&mut self, extend: bool) {
-        let sel = self.selection();
-        if !extend && sel.start != sel.end {
-            self.set_head(sel.end, false);
-        } else if self.head < self.text.len() {
-            let n = next_grapheme(&self.text, self.head);
-            self.set_head(n, extend);
-        }
+        self.move_each(extend, |text, a, h| {
+            let (start, end) = (a.min(h), a.max(h));
+            if !extend && start != end {
+                end
+            } else if h < text.len() {
+                next_grapheme(text, h)
+            } else {
+                h
+            }
+        });
     }
 
     pub fn move_word_left(&mut self, extend: bool) {
-        let target = word_left(&self.text, self.head);
-        self.set_head(target, extend);
+        self.move_each(extend, |text, _, h| word_left(text, h));
     }
 
     pub fn move_word_right(&mut self, extend: bool) {
-        let target = word_right(&self.text, self.head);
-        self.set_head(target, extend);
+        self.move_each(extend, |text, _, h| word_right(text, h));
     }
 
     pub fn move_line_start(&mut self, extend: bool) {
-        let (start, _) = self.line_bounds(self.head);
-        // Home toggles between first non-whitespace and column 0.
-        let line = &self.text[start..self.line_bounds(self.head).1];
-        let first_non_ws = start + (line.len() - line.trim_start().len());
-        let target = if self.head == first_non_ws { start } else { first_non_ws };
-        self.set_head(target, extend);
+        // Home toggles between first non-whitespace and column 0,
+        // judged per cursor.
+        let text = self.text.clone();
+        self.move_each(extend, |_, _, h| {
+            let start = text[..h.min(text.len())]
+                .rfind('\n')
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let end = text[h.min(text.len())..]
+                .find('\n')
+                .map(|i| h + i)
+                .unwrap_or(text.len());
+            let line = &text[start..end];
+            let first_non_ws = start + (line.len() - line.trim_start().len());
+            if h == first_non_ws { start } else { first_non_ws }
+        });
     }
 
     pub fn move_line_end(&mut self, extend: bool) {
-        let (_, end) = self.line_bounds(self.head);
-        self.set_head(end, extend);
+        let text = self.text.clone();
+        self.move_each(extend, |_, _, h| {
+            text[h.min(text.len())..]
+                .find('\n')
+                .map(|i| h + i)
+                .unwrap_or(text.len())
+        });
     }
 
     pub fn move_doc_start(&mut self, extend: bool) {
-        self.set_head(0, extend);
+        self.move_each(extend, |_, _, _| 0);
     }
 
     pub fn move_doc_end(&mut self, extend: bool) {
         let end = self.text.len();
-        self.set_head(end, extend);
+        self.move_each(extend, |_, _, _| end);
     }
 
-    /// Move caret to an absolute offset (mouse).
+    /// Move caret to an absolute offset (mouse). Plain click
+    /// collapses multi-cursor; Shift+click extends the primary
+    /// selection and also collapses (simplified semantics).
     pub fn set_caret(&mut self, offset: usize, extend: bool) {
+        self.extra.clear();
         self.set_head(offset, extend);
     }
 
     pub fn select_all(&mut self) {
+        self.extra.clear();
         self.anchor = 0;
         self.head = self.text.len();
         self.break_merge();
     }
 
     pub fn select_word_at(&mut self, offset: usize) {
+        self.extra.clear();
         let (s, e) = word_bounds(&self.text, self.clamp(offset));
         self.anchor = s;
         self.head = e;
@@ -441,6 +798,7 @@ impl EditorState {
     }
 
     pub fn select_line_at(&mut self, offset: usize) {
+        self.extra.clear();
         let (s, e) = self.line_bounds(self.clamp(offset));
         self.anchor = s;
         self.head = e;
@@ -497,6 +855,9 @@ impl EditorState {
         new_text: &str,
         selected: Option<Range<usize>>,
     ) {
+        // IME composition exists at one place: degrade multi-cursor
+        // to the primary cursor before composing.
+        self.extra.clear();
         let target = match range {
             Some(r) => self.clamp(r.start)..self.clamp(r.end),
             None => self.marked.clone().unwrap_or_else(|| self.selection()),
@@ -542,7 +903,13 @@ impl EditorState {
             self.merge_kind = None;
         } else {
             match range {
-                Some(r) => self.replace(r, text, EditKind::Other),
+                // An explicit platform range addresses the primary
+                // cursor only; collapse multi-cursor for it. A plain
+                // commit (typing) inserts at every cursor.
+                Some(r) => {
+                    self.extra.clear();
+                    self.replace(r, text, EditKind::Other)
+                }
                 None => self.insert_text(text),
             }
         }
@@ -1572,5 +1939,153 @@ mod tests {
         assert_eq!(toggle_task_line(text, 99), None);
         assert_eq!(task_checkbox_range("- [ ] x"), Some(2..5));
         assert_eq!(task_checkbox_range("- x"), None);
+    }
+
+    // ---- multi-cursor + find/replace (L2) ----
+
+    #[test]
+    fn multi_cursor_insert_syncs_and_undoes_as_one() {
+        let mut e = ed("甲乙丙", 3); // after 甲
+        e.add_cursor(9); // after 丙
+        assert!(e.is_multi());
+        assert_eq!(e.cursor_heads().len(), 2);
+        e.insert_text("X");
+        assert_eq!(e.text, "甲X乙丙X");
+        e.insert_text("Y"); // consecutive typing merges
+        assert_eq!(e.text, "甲XY乙丙XY");
+        e.undo();
+        assert_eq!(e.text, "甲乙丙");
+        assert!(e.is_multi()); // undo restores the cursor set too
+        e.redo();
+        assert_eq!(e.text, "甲XY乙丙XY");
+    }
+
+    #[test]
+    fn multi_cursor_selection_and_caret_coexist() {
+        let mut e = ed("hello world", 0);
+        e.anchor = 0;
+        e.head = 5; // "hello" selected
+        e.add_cursor(11); // caret at end
+        e.insert_text("你好");
+        assert_eq!(e.text, "你好 world你好");
+    }
+
+    #[test]
+    fn multi_cursor_add_duplicate_and_overlap_merge() {
+        let mut e = ed("abcdef", 2);
+        e.add_cursor(2); // same spot: no second cursor
+        assert!(!e.is_multi());
+        e.anchor = 1;
+        e.head = 4;
+        e.add_cursor(3); // inside the selection: merges away
+        assert!(!e.is_multi());
+        assert_eq!(e.selection(), 1..4);
+        e.add_cursor(6);
+        assert!(e.is_multi());
+        // Primary is the earliest selection.
+        assert_eq!(e.selection(), 1..4);
+    }
+
+    #[test]
+    fn multi_cursor_backspace_delete_and_overlap() {
+        let mut e = ed("甲乙丙丁", 3);
+        e.add_cursor(9);
+        e.backspace(); // deletes 甲 and 丙
+        assert_eq!(e.text, "乙丁");
+        e.undo();
+        assert_eq!(e.text, "甲乙丙丁");
+        // Adjacent carets deleting forward merge overlapping ranges:
+        // carets at 0 and 1 would delete 甲 and 乙 — both go, once.
+        let mut e = ed("甲乙丙", 0);
+        e.add_cursor(3);
+        e.delete_forward();
+        assert_eq!(e.text, "丙");
+        assert!(!e.is_multi()); // carets collided and merged
+    }
+
+    #[test]
+    fn multi_cursor_movement_and_collapse() {
+        let mut e = ed("one two three", 0);
+        e.add_cursor(4);
+        e.move_word_right(false);
+        assert_eq!(e.cursor_heads(), vec![3, 7]);
+        e.move_left(true); // extend both selections left
+        assert_eq!(e.selections(), vec![2..3, 6..7]);
+        e.collapse_cursors(); // Esc
+        assert!(!e.is_multi());
+        assert_eq!(e.selection(), 2..3);
+        // Doc-end movement merges all cursors into one.
+        let mut e = ed("abc", 0);
+        e.add_cursor(2);
+        e.move_doc_end(false);
+        assert!(!e.is_multi());
+        assert_eq!(e.head, 3);
+    }
+
+    #[test]
+    fn multi_cursor_newline_and_copy_join() {
+        let mut e = ed("- 甲\n- 乙", 5);
+        e.add_cursor(e.text.len());
+        e.insert_newline(); // plain newline, no list continuation
+        assert_eq!(e.text, "- 甲\n\n- 乙\n");
+        let mut e = ed("hello world", 0);
+        e.anchor = 0;
+        e.head = 5;
+        e.extra = vec![(6, 11)];
+        assert_eq!(e.copy_text(), "hello\nworld");
+    }
+
+    #[test]
+    fn ime_composition_degrades_to_primary() {
+        let mut e = ed("甲乙", 3);
+        e.add_cursor(6);
+        assert!(e.is_multi());
+        e.set_marked(None, "ni", None);
+        assert!(!e.is_multi());
+        assert_eq!(e.text, "甲ni乙");
+        e.commit_text(None, "你");
+        assert_eq!(e.text, "甲你乙");
+        // Plain typing commit with multi-cursor inserts everywhere.
+        let mut e = ed("甲乙", 3);
+        e.add_cursor(6);
+        e.commit_text(None, "X");
+        assert_eq!(e.text, "甲X乙X");
+    }
+
+    #[test]
+    fn replace_all_is_one_undo_step() {
+        let mut e = ed("插件与插件和插件", 0);
+        let matches: Vec<(Range<usize>, String)> = crate::find_replace::find_all(
+            &e.text.clone(),
+            "插件",
+            "扩展",
+            crate::find_replace::FindOptions::default(),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|m| (m.range, m.replacement))
+        .collect();
+        assert_eq!(e.replace_all_undo(matches), 3);
+        assert_eq!(e.text, "扩展与扩展和扩展");
+        assert_eq!(e.selected_text(), "扩展"); // first replacement selected
+        e.undo(); // ONE undo restores everything
+        assert_eq!(e.text, "插件与插件和插件");
+        e.redo();
+        assert_eq!(e.text, "扩展与扩展和扩展");
+        // No matches: no undo step pushed.
+        let mut e = ed("abc", 0);
+        assert_eq!(e.replace_all_undo(Vec::new()), 0);
+        e.undo();
+        assert_eq!(e.text, "abc");
+    }
+
+    #[test]
+    fn replace_single_selects_and_undoes() {
+        let mut e = ed("foo bar foo", 0);
+        e.replace_range_undo(8..11, "baz");
+        assert_eq!(e.text, "foo bar baz");
+        assert_eq!(e.selected_text(), "baz");
+        e.undo();
+        assert_eq!(e.text, "foo bar foo");
     }
 }

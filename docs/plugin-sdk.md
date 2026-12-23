@@ -155,6 +155,10 @@ JSON 进出约定：宿主把入参 JSON 写入 `obnote_alloc` 的内存后调�
 | `list` | `items[]`（字符串 / `{label,hint?,event?,payload?}` / Schema 节点） | `payload` |
 | `table` | `columns[]`, `rows[][]` | — |
 
+交互节点（`button` / `toggle` / `input` / `textarea` / `select`
+选项 / `list` 可点行）均可带 `tooltip?` 字段，悬停 500ms 显示；
+未提供时回退到节点的 `label` / `hint` / `placeholder`。
+
 代码块处理器在阅读视图与 Live Preview（光标在块外时）把
 ` ```<language> ` 块渲染为 Schema，结果按内容哈希缓存；禁用插件即失效。
 

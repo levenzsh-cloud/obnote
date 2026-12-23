@@ -857,7 +857,7 @@ impl AppView {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(13.))
+                            .text_size(px(self.ui_fs()))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c(t.text))
                             .child(format!("审核中心（{} 待审核）", pending.len())),
@@ -987,7 +987,7 @@ impl AppView {
                         div()
                             .flex_1()
                             .min_w(px(0.))
-                            .text_size(px(13.))
+                            .text_size(px(self.ui_fs()))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c(t.text))
                             .child(item.title.clone()),
@@ -1169,7 +1169,7 @@ impl AppView {
                 .child(
                     div()
                         .flex_1()
-                        .text_size(px(13.))
+                        .text_size(px(self.ui_fs()))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c(t.text))
                         .child(match gen.kind {
@@ -1262,7 +1262,7 @@ impl AppView {
                     .gap(px(4.))
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(px(self.ui_fs()))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c(t.text))
                             .child(format!(

@@ -94,6 +94,18 @@ pub struct Settings {
     pub inspiration_enabled: bool,
     pub core_graph_enabled: bool,
     pub core_daily_enabled: bool,
+    /// Core Templates plugin (L3).
+    #[serde(default = "default_true")]
+    pub core_templates_enabled: bool,
+    /// Folder (relative to vault) holding template notes.
+    #[serde(default = "default_template_folder")]
+    pub template_folder: String,
+    /// Apply `default_template` to every newly created note.
+    #[serde(default)]
+    pub template_on_new_note: bool,
+    /// Template rel path used for new notes ("" = none chosen).
+    #[serde(default)]
+    pub default_template: String,
     /// Enabled third-party plugin ids. Enablement alone never runs code:
     /// vault trust + permission approval (outside the vault) gate loads.
     #[serde(default)]
@@ -106,6 +118,10 @@ fn default_true() -> bool {
 
 fn default_theme_id() -> String {
     "dark".to_string()
+}
+
+fn default_template_folder() -> String {
+    "模板".to_string()
 }
 
 fn default_registry_url() -> String {
@@ -138,6 +154,10 @@ impl Default for Settings {
             inspiration_enabled: true,
             core_graph_enabled: true,
             core_daily_enabled: true,
+            core_templates_enabled: true,
+            template_folder: default_template_folder(),
+            template_on_new_note: false,
+            default_template: String::new(),
             enabled_plugins: Vec::new(),
         }
     }
@@ -152,6 +172,34 @@ pub struct WorkspaceState {
     pub right_visible: bool,
     pub layout: Option<Node>,
     pub focused_leaf: u64,
+    /// Current left-dock view: "files" | "search" | "bookmarks" |
+    /// "assets". Missing/unknown (legacy workspace.json) = files.
+    #[serde(default = "default_left_view")]
+    pub left_view: String,
+    /// Current right-dock view: "outline" | "links" | "tags" |
+    /// "ai" | "review". Missing/unknown = outline.
+    #[serde(default = "default_right_view")]
+    pub right_view: String,
+    /// Collapsed file-tree folders (rel paths); every folder not
+    /// listed is expanded. Missing (legacy) = all expanded.
+    #[serde(default)]
+    pub collapsed_dirs: Vec<String>,
+    /// File-tree sort: false = by name, true = by mtime.
+    #[serde(default)]
+    pub sort_by_mtime: bool,
+    /// Per-leaf back/forward history stacks, keyed by leaf id
+    /// (JSON object keys are strings). Missing (legacy) = empty;
+    /// stacks are truncated to the cap on load and on save.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub histories: std::collections::BTreeMap<String, crate::workspace::NavHistory>,
+}
+
+fn default_left_view() -> String {
+    "files".to_string()
+}
+
+fn default_right_view() -> String {
+    "outline".to_string()
 }
 
 impl Default for WorkspaceState {
@@ -163,6 +211,11 @@ impl Default for WorkspaceState {
             right_visible: true,
             layout: None,
             focused_leaf: 1,
+            left_view: default_left_view(),
+            right_view: default_right_view(),
+            collapsed_dirs: Vec::new(),
+            sort_by_mtime: false,
+            histories: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -225,6 +278,10 @@ impl WorkspaceState {
         let mut w: WorkspaceState = load_json(&config_dir(vault_root).join("workspace.json"));
         w.left_width = clamp_sidebar(w.left_width);
         w.right_width = clamp_sidebar(w.right_width);
+        for hist in w.histories.values_mut() {
+            hist.truncate();
+        }
+        w.histories.retain(|_, h| h.can_back() || h.can_forward());
         w
     }
 
@@ -286,6 +343,17 @@ mod tests {
         let mut w = WorkspaceState::default();
         w.left_width = 340.;
         w.left_visible = false;
+        w.left_view = "search".into();
+        w.right_view = "tags".into();
+        w.collapsed_dirs = vec!["项目".into(), "知识库/子".into()];
+        w.sort_by_mtime = true;
+        w.histories.insert(
+            "1".into(),
+            crate::workspace::NavHistory {
+                back: vec!["a.md".into(), "b.md".into()],
+                forward: vec!["c.md".into()],
+            },
+        );
         w.save(&dir);
         assert_eq!(WorkspaceState::load(&dir), w);
 
@@ -293,6 +361,68 @@ mod tests {
         let empty = dir.join("nope");
         assert_eq!(Settings::load(&empty), Settings::default());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_legacy_format_falls_back_to_defaults() {
+        // Pre-L-batch workspace.json: no view/collapsed/sort fields,
+        // layout leaf without per-tab modes.
+        let legacy = r#"{
+            "left_width": 300.0, "right_width": 280.0,
+            "left_visible": true, "right_visible": false,
+            "layout": {"kind":"leaf","id":1,"tabs":["a.md"],"active":0},
+            "focused_leaf": 1
+        }"#;
+        let w: WorkspaceState = serde_json::from_str(legacy).unwrap();
+        assert_eq!(w.left_width, 300.);
+        assert!(!w.right_visible);
+        assert_eq!(w.left_view, "files");
+        assert_eq!(w.right_view, "outline");
+        assert!(w.collapsed_dirs.is_empty());
+        assert!(!w.sort_by_mtime);
+        let leaf = w.layout.as_ref().unwrap().leaf(1).unwrap();
+        assert_eq!(leaf.active_mode(), None);
+        // Expanded-state round trip through JSON text.
+        let mut w2 = w.clone();
+        w2.collapsed_dirs = vec!["项目".into()];
+        w2.left_view = "bookmarks".into();
+        let json = serde_json::to_string(&w2).unwrap();
+        let back: WorkspaceState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, w2);
+    }
+
+    #[test]
+    fn history_persistence_round_trip_and_truncation() {
+        // Legacy workspace.json without histories loads empty.
+        let legacy = r#"{"left_width":300.0,"right_width":280.0,
+            "left_visible":true,"right_visible":true,"layout":null,
+            "focused_leaf":1}"#;
+        let w: WorkspaceState = serde_json::from_str(legacy).unwrap();
+        assert!(w.histories.is_empty());
+        // Oversized stacks truncate to the cap on load (most
+        // recent kept), empty stacks are dropped.
+        let dir = std::env::temp_dir().join(format!("obnote-hist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut w = WorkspaceState::default();
+        w.histories.insert(
+            "1".into(),
+            crate::workspace::NavHistory {
+                back: (0..150).map(|i| format!("n{i}.md")).collect(),
+                forward: (0..120).map(|i| format!("f{i}.md")).collect(),
+            },
+        );
+        w.histories
+            .insert("2".into(), crate::workspace::NavHistory::default());
+        w.save(&dir);
+        let loaded = WorkspaceState::load(&dir);
+        let hist = &loaded.histories["1"];
+        assert_eq!(hist.back.len(), 100);
+        assert_eq!(hist.back.first().unwrap(), "n50.md");
+        assert_eq!(hist.back.last().unwrap(), "n149.md");
+        assert_eq!(hist.forward.len(), 100);
+        assert!(!loaded.histories.contains_key("2"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -8,7 +8,10 @@
 
 use std::rc::Rc;
 
-use gpui::{div, prelude::*, px, rgb, App, Div, FontWeight, SharedString, Window};
+use gpui::{
+    div, prelude::*, px, rgb, App, Context, Div, FontWeight, Render, SharedString,
+    Stateful, Window,
+};
 use serde_json::{json, Value};
 
 /// Theme tokens the renderer needs (mirrors the app Theme).
@@ -24,6 +27,63 @@ pub struct SchemaTheme {
     pub text_faint: u32,
     pub accent: u32,
     pub accent_deep: u32,
+    /// Tooltip pill colors (mirror the app modal tokens).
+    pub modal_bg: u32,
+    pub modal_border: u32,
+    /// Interface font size (外观 slider) for 13px-at-default text.
+    pub ui_font_size: f32,
+}
+
+struct SchemaTooltip {
+    text: String,
+    bg: u32,
+    fg: u32,
+    border: u32,
+}
+
+impl Render for SchemaTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(c(self.bg))
+            .border_1()
+            .border_color(c(self.border))
+            .shadow_md()
+            .text_size(px(12.))
+            .text_color(c(self.fg))
+            .child(self.text.clone())
+    }
+}
+
+/// Obsidian-style tooltip (500ms) for plugin sidebar controls:
+/// every interactive schema node shows its `tooltip` field, or
+/// falls back to its label/hint so plugin UI is never mute.
+fn with_tooltip(el: Stateful<Div>, t: &SchemaTheme, text: &str) -> Stateful<Div> {
+    if text.is_empty() {
+        return el;
+    }
+    let (text, bg, fg, border) = (text.to_string(), t.modal_bg, t.text, t.modal_border);
+    el.tooltip(move |_, cx| {
+        cx.new(|_| SchemaTooltip {
+            text: text.clone(),
+            bg,
+            fg,
+            border,
+        })
+        .into()
+    })
+    .tooltip_show_delay(std::time::Duration::from_millis(500))
+}
+
+fn tooltip_of(node: &Value, fallback: &str) -> String {
+    let tip = s(node, "tooltip");
+    if tip.is_empty() {
+        fallback.to_string()
+    } else {
+        tip.to_string()
+    }
 }
 
 /// (event_id, payload) sink; the app routes it to the owning plugin.
@@ -113,7 +173,7 @@ fn render_node(
             if !s(node, "title").is_empty() {
                 card = card.child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(px(t.ui_font_size))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c(t.text))
                         .child(s(node, "title").to_string()),
@@ -147,7 +207,7 @@ fn render_node(
         "text" => {
             let muted = node.get("muted").and_then(|v| v.as_bool()).unwrap_or(false);
             div()
-                .text_size(px(13.))
+                .text_size(px(t.ui_font_size))
                 .line_height(px(19.))
                 .text_color(c(if muted { t.text_muted } else { t.text }))
                 .child(text_of(node))
@@ -198,13 +258,14 @@ fn render_node(
             let event = s(node, "event").to_string();
             let payload = node.get("payload").cloned().unwrap_or_else(|| json!({}));
             let handler = handler.clone();
-            div().flex().child(
+            let tip = tooltip_of(node, s(node, "label"));
+            div().flex().child(with_tooltip(
                 div()
                     .id(SharedString::from(format!("schema-{path}")))
                     .px(px(12.))
                     .py(px(5.))
                     .rounded(px(6.))
-                    .text_size(px(13.))
+                    .text_size(px(t.ui_font_size))
                     .when(primary, |d| {
                         d.bg(c(t.accent_deep)).text_color(c(0xffffff))
                     })
@@ -225,7 +286,9 @@ fn render_node(
                             handler(event.clone(), payload.clone(), window, cx);
                         }
                     }),
-            )
+                t,
+                &tip,
+            ))
         }
         "toggle" => {
             let checked = node
@@ -234,11 +297,12 @@ fn render_node(
                 .unwrap_or(false);
             let event = s(node, "event").to_string();
             let handler = handler.clone();
+            let tip = tooltip_of(node, s(node, "label"));
             div()
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(
+                .child(with_tooltip(
                     div()
                         .id(SharedString::from(format!("schema-{path}")))
                         .w(px(36.))
@@ -255,11 +319,13 @@ fn render_node(
                                 handler(event.clone(), json!({"value": !checked}), window, cx);
                             }
                         }),
-                )
+                    t,
+                    &tip,
+                ))
                 .when(!s(node, "label").is_empty(), |d| {
                     d.child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(px(t.ui_font_size))
                             .text_color(c(t.text))
                             .child(s(node, "label").to_string()),
                     )
@@ -275,6 +341,14 @@ fn render_node(
                 s(node, "value").to_string()
             };
             let placeholder = s(node, "placeholder").to_string();
+            let tip = tooltip_of(
+                node,
+                if s(node, "label").is_empty() {
+                    &placeholder
+                } else {
+                    s(node, "label")
+                },
+            );
             let handler = handler.clone();
             let multiline = kind == "textarea";
             div()
@@ -289,7 +363,7 @@ fn render_node(
                             .child(s(node, "label").to_string()),
                     )
                 })
-                .child(
+                .child(with_tooltip(
                     div()
                         .id(SharedString::from(format!("schema-{path}")))
                         .px(px(10.))
@@ -300,7 +374,7 @@ fn render_node(
                         .bg(c(t.bg_primary))
                         .border_1()
                         .border_color(c(if focused { t.accent } else { t.border }))
-                        .text_size(px(13.))
+                        .text_size(px(t.ui_font_size))
                         .line_height(px(19.))
                         .text_color(c(if value.is_empty() {
                             t.text_faint
@@ -324,7 +398,9 @@ fn render_node(
                                 );
                             }
                         }),
-                )
+                    t,
+                    &tip,
+                ))
         }
         "select" => {
             let event = s(node, "event").to_string();
@@ -358,7 +434,8 @@ fn render_node(
                 let selected = value == current;
                 let handler = handler.clone();
                 let event = event.clone();
-                row = row.child(
+                let tip = tooltip_of(&option, &label);
+                row = row.child(with_tooltip(
                     div()
                         .id(SharedString::from(format!("schema-{path}-{i}")))
                         .px(px(10.))
@@ -377,7 +454,9 @@ fn render_node(
                                 handler(event.clone(), json!({"value": value}), window, cx);
                             }
                         }),
-                );
+                    t,
+                    &tip,
+                ));
             }
             row
         }
@@ -395,7 +474,7 @@ fn render_node(
                             div()
                                 .px(px(8.))
                                 .py(px(4.))
-                                .text_size(px(13.))
+                                .text_size(px(t.ui_font_size))
                                 .text_color(c(t.text))
                                 .child(text.clone()),
                         );
@@ -415,7 +494,15 @@ fn render_node(
                         let payload = item.get("payload").cloned().unwrap_or_else(|| json!({}));
                         let handler = handler.clone();
                         let clickable = !event.is_empty();
-                        list = list.child(
+                        let tip = tooltip_of(
+                            &item,
+                            if s(&item, "hint").is_empty() {
+                                s(&item, "label")
+                            } else {
+                                s(&item, "hint")
+                            },
+                        );
+                        list = list.child(with_tooltip(
                             div()
                                 .id(SharedString::from(format!("schema-{path}-{i}")))
                                 .flex()
@@ -431,7 +518,7 @@ fn render_node(
                                     div()
                                         .flex_1()
                                         .min_w(px(0.))
-                                        .text_size(px(13.))
+                                        .text_size(px(t.ui_font_size))
                                         .text_color(c(t.text))
                                         .child(if s(&item, "label").is_empty() {
                                             text_of(&item)
@@ -452,7 +539,9 @@ fn render_node(
                                         handler(event.clone(), payload.clone(), window, cx);
                                     }
                                 }),
-                        );
+                            t,
+                            &tip,
+                        ));
                     }
                     _ => {}
                 }

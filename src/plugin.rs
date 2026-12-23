@@ -216,6 +216,7 @@ pub enum CommandAction {
     OpenAssets,
     ImportCsv,
     OpenAi,
+    InsertTemplate,
     OpenReviewCenter,
     OpenMcpSettings,
     GeneratePlugin,
@@ -535,6 +536,25 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
             vec![("daily-note", CommandAction::OpenDailyNote)],
         ));
     }
+    if opts.templates {
+        out.push((
+            core_manifest(
+                "core.templates",
+                "模板",
+                "从模板文件夹插入模板（{{title}}/{{date}}/{{time}} 变量）",
+                Contributes {
+                    commands: vec![cmd("insert-template", "插入模板", "Insert template")],
+                    ribbon: vec![RibbonContrib {
+                        icon: "layout-template".into(),
+                        tooltip: "插入模板".into(),
+                        command: "insert-template".into(),
+                    }],
+                    ..Default::default()
+                },
+            ),
+            vec![("insert-template", CommandAction::InsertTemplate)],
+        ));
+    }
     if opts.inspiration {
         out.push((
             core_manifest(
@@ -565,6 +585,7 @@ pub struct PluginOptions {
     pub inspiration: bool,
     pub graph: bool,
     pub daily: bool,
+    pub templates: bool,
 }
 
 impl Default for PluginOptions {
@@ -573,6 +594,7 @@ impl Default for PluginOptions {
             inspiration: true,
             graph: true,
             daily: true,
+            templates: true,
         }
     }
 }
@@ -609,7 +631,7 @@ mod tests {
     fn core_plugins_use_contributes_shape() {
         let r = build_registry_with(PluginOptions::default(), &[]);
         // Graph/daily/inspiration contribute ribbon + command via registry.
-        for pid in ["core.graph", "core.daily", "core.inspiration"] {
+        for pid in ["core.graph", "core.daily", "core.inspiration", "core.templates"] {
             assert!(r.ribbon.iter().any(|i| i.plugin_id == pid), "{pid} ribbon");
             assert!(r.commands.iter().any(|c| c.plugin_id == pid), "{pid} command");
         }
@@ -617,11 +639,11 @@ mod tests {
         assert!(r.commands.len() >= 12);
         // Toggles remove contributions entirely.
         let off = build_registry_with(
-            PluginOptions { inspiration: false, graph: false, daily: false },
+            PluginOptions { inspiration: false, graph: false, daily: false, templates: false },
             &[],
         );
         // Toggleable core plugins vanish; core.workspace/core.data stay.
-        for pid in ["core.graph", "core.daily", "core.inspiration"] {
+        for pid in ["core.graph", "core.daily", "core.inspiration", "core.templates"] {
             assert!(!off.ribbon.iter().any(|i| i.plugin_id == pid), "{pid} off");
         }
         assert!(off.ribbon.iter().any(|i| i.plugin_id == "core.data"));

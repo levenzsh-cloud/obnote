@@ -57,14 +57,38 @@ cargo test             # 单元测试（Vault 扫描 / Markdown 解析 / 插件�
 快捷键（macOS 用 Cmd，Windows/Linux 用 Ctrl）：`Ctrl/Cmd+P` 命令面板（toggle），
 `Ctrl/Cmd+O` 快速切换（toggle），`Ctrl/Cmd+N` 新建笔记，`Ctrl/Cmd+T` 新建标签页，
 `Ctrl/Cmd+W` 关闭标签页，`Ctrl/Cmd+Tab`/`Ctrl/Cmd+Shift+Tab` 切换标签页，
-`Ctrl/Cmd+E` 切换阅读/编辑，`Ctrl/Cmd+G` 图谱，`Ctrl/Cmd+F` 文内查找，
+`Ctrl/Cmd+E` 切换阅读/编辑，`Ctrl/Cmd+G` 图谱，`Ctrl/Cmd+F` 文内查找，`Ctrl/Cmd+H` 查找替换，
 `Ctrl/Cmd+Shift+F` 全局搜索，`Ctrl/Cmd+K` 插入链接，`Ctrl/Cmd+Enter` 切换任务状态，
 `F2` 重命名，`Ctrl/Cmd+\` 切换左侧栏，`Ctrl/Cmd+,` 打开设置，
 `Ctrl/Cmd+Alt+\` 向右分屏，`Ctrl/Cmd+Alt+-` 向下分屏，
-`Ctrl/Cmd+Alt+W` 关闭当前分屏，`Ctrl/Cmd+Alt+←/→` 历史后退/前进，
+`Ctrl/Cmd+Alt+W` 关闭当前分屏，`Ctrl/Cmd+Alt+←/→` 历史后退/前进，`Alt+E` 插入模板，
 `Esc` 关闭最上层浮层（不退出编辑模式）。单击文件复用当前未锁定标签页，
-`Ctrl/Cmd+单击`/中键新标签页打开，已打开则聚焦已有标签页；阅读/LP 中
+中键新标签页打开，已打开则聚焦已有标签页；阅读/LP 中
 链接单击跟随、`Ctrl/Cmd+单击`新标签页，任务复选框可直接勾选写回。
+文件树：`Ctrl/Cmd+单击`多选切换、`Shift+单击`范围选，拖拽文件/文件夹
+到目标文件夹移动（非法目标拒绝、链接引用同步更新），多选右键可批量
+删除/移动到…；树聚焦时 `↑↓` 移动选中（`Shift+↑↓` 扩选）、`←→`
+折叠/展开文件夹、`Enter` 打开（`Ctrl/Cmd+Enter` 新标签页）、`F2`
+重命名、`Delete` 删除确认、`Esc` 把键盘还给编辑器。
+阅读/实时预览/源码模式按标签页独立：分屏继承源标签页模式，新标签页
+用设置默认模式，每标签页模式随工作区持久化、重启恢复。
+编辑器：标题/列表折叠（行首箭头 hover 显示、折叠后显示「… N 行」，
+阅读与实时预览生效，源码不折叠；状态存 `.obnote/folds.json` 不污染
+正文）；多光标（`Ctrl/Cmd+单击`加光标、同步输入/删除/方向移动，
+`Esc` 回单光标，状态栏显示光标数；链接上 `Ctrl/Cmd+单击`仍新标签
+跟随，IME 组字降级主光标）；查找替换（`Ctrl/Cmd+H`，大小写/正则
+开关、单个/全部替换、全部替换一次撤销还原、正则 `$1` 分组引用）；
+编辑器与主要面板细滚动条（hover 显示、拖拽 thumb、点轨道翻页）。
+左右侧栏分隔线全窗口高贯通（穿过顶栏与状态栏，拖拽热区全高）；
+侧栏展开/折叠 ~150ms 宽度滑动（内容按最终宽度裁剪不重排），新开
+标签页淡入。快捷键可重绑：设置 → 快捷键点击组合键录制新组合
+（冲突时可替换占用者或取消；复制/撤销等固定键拒绝绑定；单项/全部
+恢复默认，录制时 Backspace 解绑），保存在 `.obnote/hotkeys.json`，
+菜单/tooltip/命令面板（每项右侧显示当前绑定）提示随之更新。
+模板核心插件：设置 → 核心插件 → 模板（模板文件夹默认 `模板/`、
+新建笔记套用默认模板开关）；Ribbon/`Alt+E`/命令面板「插入模板」
+打开选择器，插入光标处走一步撤销，变量 `{{title}}`/`{{date}}`/
+`{{time}}`（可带格式如 `{{date:YYYY年MM月DD日}}`）。
 默认编辑模式为实时预览（设置 → 编辑器 → 默认编辑模式可改阅读/实时预览/源码；
 旧版落盘的默认阅读会在升级后一次性迁移为实时预览，之后显式选择不再被覆盖）。
 编辑器：方向键/视觉行上下、Home/End、PageUp/Down、`Ctrl/Cmd+←/→` 按词跳、
@@ -74,8 +98,10 @@ Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重
 视图头图标显示目标模式（阅读时显示笔、编辑时显示书），「…」/Tab 菜单可切阅读/实时预览/源码。
 
 配置保存在 Vault 的 `.obnote/` 目录：`settings.json`（设置）与
-`workspace.json`（侧边栏宽度/可见性、分屏树与焦点），重启自动恢复。
-截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow|topbar-open-light|topbar-closed-light|topbar-open-dark|topbar-split|editor-source|editor-livepreview|editor-ime|index-search|plugin-settings|plugin-approval|plugin-view|tab-light|tab-menu|tab-drag|p2-properties|p2-base-table|p2-base-board|p2-assets|p3-ai-ask|p3-ai-edit|p3-ai-settings|tooltip`（plugin-* 需配合 `OBNOTE_CONFIG_DIR` 指向隔离目录）
+`workspace.json`（侧边栏宽度/可见性/当前视图、文件夹折叠状态、文件树
+排序、分屏树与焦点、每标签页模式、每 Leaf 历史栈），重启自动恢复；旧版 workspace.json
+缺字段时回退默认。
+截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow|topbar-open-light|topbar-closed-light|topbar-open-dark|topbar-split|editor-source|editor-livepreview|editor-ime|index-search|plugin-settings|plugin-approval|plugin-view|tab-light|tab-menu|tab-drag|p2-properties|p2-base-table|p2-base-board|p2-assets|p3-ai-ask|p3-ai-edit|p3-ai-settings|tooltip|tree-multiselect|settings-hotkeys|folding|replace|divider`（plugin-* 需配合 `OBNOTE_CONFIG_DIR` 指向隔离目录）
 以对应界面状态启动。
 
 ## 已实现
@@ -142,13 +168,16 @@ Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重
 - **设置页**：Obsidian 式弹窗（左导航分组 + 右内容滚动），编辑器（正文字号/
   可读行宽/行宽/默认编辑模式（阅读/实时预览/源码）/属性区）、外观（深/浅主题、强调色、界面字号、
   Ribbon/状态栏开关）、文件与链接（新建位置/附件文件夹/链接格式）、
-  快捷键（可搜索的只读列表）、核心插件开关（关掉示例插件后 Ribbon/命令/
+  快捷键（可搜索、点击录制改绑/冲突替换/恢复默认）、核心插件开关（含模板文件夹/新建套模板；关掉示例插件后 Ribbon/命令/
   状态栏项真实消失）、第三方插件空状态、关于；全部即时生效并落盘
 
 ## 未实现 / 已知限制
 
 - **编辑器**：Live Preview 仅行内标记隐藏起步——表格/Callout/代码块/图片
-  嵌入的 widget 渲染、属性区编辑、查找替换未做；多光标未做。
+  嵌入的 widget 渲染未做。折叠/多光标/查找替换已落地（语义简化：
+  多光标回车不续列表、缩进/加粗等折叠回主光标、IME 组字降级主光标；
+  阅读模式列表折叠只收更深列表项，续行段落不收；折叠状态按行号存，
+  大幅编辑后失效行自动修剪）。查找/替换输入框暂不支持中文 IME 组词。
 - **IME / macOS 待实测**（开发机为 Linux 无真实输入法与 mac 环境）：组字状态机
   已用单元测试覆盖（mark→更新→commit/cancel、UTF-16 换算），但候选窗实际
   定位、拼音/五笔选词上屏、组字期方向键选词需在本机验证——macOS：系统拼音
@@ -160,9 +189,15 @@ Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重
   `network`/`clipboard` 权限已声明但 host 方法 v1 未开放，
   `ai:invoke` 已在 P3 落地（`ai.complete`）。Live Preview 代码块 widget 高度为估算（8 行），
   复杂 Schema 可能裁剪或留白；阅读视图无此限制。
-- 快捷键改键：未做。
-- 查找替换、多光标、Tab 拖拽/右键菜单：未做（见编辑器限制）。
-- 字体写死 `Noto Sans CJK SC`（Linux 验证环境）；macOS/Windows 需做字体回退表。
+- Tab 拖拽/右键菜单、快捷键改键、侧栏动画、模板：已落地（见上）。
+  简化语义：Tab 关闭无退出动画（布局树同步移除并持久化，幽灵折叠
+  需延迟移除，暂未做）；阅读选字跨块已支持，代码块/表格内仍不能
+  起选（跨选复制会包含其纯文本）；新建笔记套模板时 `{{title}}`
+  按初始名替换，行内改名后不回写；模板日期/时间取系统本地时间
+  （Windows 无 `date` 命令时回退 UTC）。
+- 字体为系统栈：macOS `.SystemUIFont` + PingFang SC、Windows
+  Segoe UI + 微软雅黑、Linux Noto Sans CJK SC（等宽同理 SF Mono/
+  Consolas/Noto Sans Mono CJK），均带 CJK 回退链；mac/Win 实机观感待验。
 - 三端打包（安装包、签名、自动更新）：未做，仅 `cargo run`。
 - GPUI 仍是 0.x，升级可能有 breaking API 变化，版本已钉死 `=0.3.0`。
 

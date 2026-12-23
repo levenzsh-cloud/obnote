@@ -652,7 +652,7 @@ impl AppView {
                             .gap(px(3.))
                             .child(
                                 div()
-                                    .text_size(px(13.))
+                                    .text_size(px(self.ui_fs()))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c(resolved.text))
                                     .child(format!("预览：{}", pack.name)),
@@ -1215,7 +1215,7 @@ impl AppView {
             )
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(px(self.ui_fs()))
                     .line_height(px(20.))
                     .text_color(c(t.text))
                     .child(entry.description.clone()),
@@ -1227,7 +1227,7 @@ impl AppView {
                     .gap(px(6.))
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(px(self.ui_fs()))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c(t.text))
                             .child("权限清单（启用时逐项审批，宿主每次调用复检）"),

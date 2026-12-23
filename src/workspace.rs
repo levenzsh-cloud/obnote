@@ -2,7 +2,21 @@
 //! mirroring Obsidian's WorkspaceSplit / WorkspaceTabs / WorkspaceLeaf model.
 //! Serializable so the layout survives restarts (workspace.json).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+
+/// Per-tab view mode (Obsidian reading / live preview / source),
+/// persisted inside the leaf in workspace.json. A tab with no entry
+/// (legacy workspace.json, or a tab restored before this field
+/// existed) falls back to the settings default mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TabMode {
+    Reading,
+    LivePreview,
+    Source,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SplitDir {
@@ -27,6 +41,12 @@ pub struct Leaf {
     /// linked leaf navigate this leaf instead.
     #[serde(default)]
     pub linked: Option<u64>,
+    /// Per-tab view mode keyed by tab rel path. Keyed by rel (not a
+    /// parallel Vec) so tab reorder/close/insert can never desync
+    /// modes from tabs; stale keys are pruned on persist. Missing
+    /// key = settings default mode (legacy workspace compat).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub modes: BTreeMap<String, TabMode>,
 }
 
 impl Leaf {
@@ -38,6 +58,7 @@ impl Leaf {
             graph: false,
             pinned: Vec::new(),
             linked: None,
+            modes: BTreeMap::new(),
         }
     }
 
@@ -45,12 +66,59 @@ impl Leaf {
         self.tabs.get(self.active).map(|s| s.as_str())
     }
 
-    /// Open `rel` in this leaf: focus existing tab or append a new one.
-    pub fn open(&mut self, rel: &str) {
+    /// Mode recorded for tab `rel`, if any (None = settings default).
+    pub fn tab_mode(&self, rel: &str) -> Option<TabMode> {
+        self.modes.get(rel).copied()
+    }
+
+    pub fn active_mode(&self) -> Option<TabMode> {
+        self.active_tab().and_then(|rel| self.tab_mode(rel))
+    }
+
+    pub fn set_tab_mode(&mut self, rel: &str, mode: TabMode) {
+        if self.tabs.iter().any(|t| t == rel) {
+            self.modes.insert(rel.to_string(), mode);
+        }
+    }
+
+    pub fn set_active_mode(&mut self, mode: TabMode) {
+        if let Some(rel) = self.active_tab().map(|s| s.to_string()) {
+            self.modes.insert(rel, mode);
+        }
+    }
+
+    /// Rename a tab rel everywhere it is keyed (tabs/pinned/modes).
+    pub fn rename_tab(&mut self, old: &str, new: &str) {
+        for tab in self.tabs.iter_mut() {
+            if tab == old {
+                *tab = new.to_string();
+            }
+        }
+        for pin in self.pinned.iter_mut() {
+            if pin == old {
+                *pin = new.to_string();
+            }
+        }
+        if let Some(mode) = self.modes.remove(old) {
+            self.modes.insert(new.to_string(), mode);
+        }
+    }
+
+    /// Drop mode entries whose tab no longer exists in this leaf
+    /// (direct `tabs.retain` call sites rely on this at persist).
+    pub fn prune_modes(&mut self) {
+        let tabs = &self.tabs;
+        self.modes.retain(|rel, _| tabs.iter().any(|t| t == rel));
+    }
+
+    /// Open `rel` in this leaf: focus existing tab (keeping its
+    /// mode) or append a new tab with `new_tab_mode`.
+    pub fn open(&mut self, rel: &str, new_tab_mode: TabMode) {
         if let Some(pos) = self.tabs.iter().position(|p| p == rel) {
             self.active = pos;
         } else {
             self.tabs.push(rel.to_string());
+            self.modes.insert(rel.to_string(), new_tab_mode);
             self.active = self.tabs.len() - 1;
         }
         self.graph = false;
@@ -67,6 +135,9 @@ impl Leaf {
         }
         let removed = self.tabs.remove(index);
         self.pinned.retain(|t| t != &removed);
+        // A closed tab's mode dies with it: reopening is a new tab
+        // and takes the settings default again.
+        self.prune_modes();
         if self.tabs.is_empty() {
             self.active = 0;
         } else if index < self.active {
@@ -119,6 +190,7 @@ impl Leaf {
             keep_it
         });
         self.fix_active(active_rel.filter(|r| self.tabs.contains(r)));
+        self.prune_modes();
         removed
     }
 
@@ -137,6 +209,7 @@ impl Leaf {
         }
         self.tabs = kept;
         self.fix_active(active_rel.filter(|r| self.tabs.contains(r)));
+        self.prune_modes();
         removed
     }
 
@@ -153,6 +226,7 @@ impl Leaf {
             keep_it
         });
         self.fix_active(active_rel.filter(|r| self.tabs.contains(r)));
+        self.prune_modes();
         removed
     }
 
@@ -204,18 +278,31 @@ pub fn open_policy(leaf: &Leaf, rel: &str, mode: OpenMode) -> OpenOutcome {
 
 impl Leaf {
     /// Apply `open_policy`. Returns the previous active rel when it
-    /// changed (for history recording).
-    pub fn open_with(&mut self, rel: &str, mode: OpenMode) -> Option<String> {
+    /// changed (for history recording). Mode semantics (per-tab):
+    /// focusing an existing tab keeps its mode; replacing the active
+    /// tab in place keeps that tab's mode (same tab, new note);
+    /// appending a fresh tab records `new_tab_mode` (the caller
+    /// passes the settings default).
+    pub fn open_with(
+        &mut self,
+        rel: &str,
+        mode: OpenMode,
+        new_tab_mode: TabMode,
+    ) -> Option<String> {
         let prev = self.active_tab().map(|s| s.to_string());
         match open_policy(self, rel, mode) {
             OpenOutcome::Focus(pos) => self.active = pos,
             OpenOutcome::Replace(pos) => {
                 let old = std::mem::replace(&mut self.tabs[pos], rel.to_string());
                 self.pinned.retain(|t| t != &old);
+                if let Some(m) = self.modes.remove(&old) {
+                    self.modes.insert(rel.to_string(), m);
+                }
                 self.active = pos;
             }
             OpenOutcome::Append => {
                 self.tabs.push(rel.to_string());
+                self.modes.insert(rel.to_string(), new_tab_mode);
                 self.active = self.tabs.len() - 1;
             }
         }
@@ -226,7 +313,8 @@ impl Leaf {
 
 /// Per-leaf navigation history (Obsidian back/forward). `back` /
 /// `forward` hold rel paths, most recent last.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NavHistory {
     pub back: Vec<String>,
     pub forward: Vec<String>,
@@ -246,6 +334,17 @@ impl NavHistory {
             self.back.remove(0);
         }
         self.forward.clear();
+    }
+    /// Cap both stacks (most recent kept); applied on load/save so
+    /// a hand-edited or long-lived workspace.json stays bounded.
+    pub fn truncate(&mut self) {
+        const CAP: usize = 100;
+        if self.back.len() > CAP {
+            self.back.drain(..self.back.len() - CAP);
+        }
+        if self.forward.len() > CAP {
+            self.forward.drain(..self.forward.len() - CAP);
+        }
     }
     pub fn can_back(&self) -> bool {
         !self.back.is_empty()
@@ -476,6 +575,7 @@ impl Node {
             Node::Leaf(l) => {
                 l.tabs.retain(|t| exists(t));
                 l.pinned.retain(|t| exists(t));
+                l.prune_modes();
                 if l.active >= l.tabs.len() {
                     l.active = l.tabs.len().saturating_sub(1);
                 }
@@ -483,6 +583,29 @@ impl Node {
             Node::Split { a, b, .. } => {
                 a.retain_tabs(exists);
                 b.retain_tabs(exists);
+            }
+        }
+    }
+
+    /// Rename a tab rel in every leaf (tabs/pinned/modes).
+    pub fn rename_tab(&mut self, old: &str, new: &str) {
+        match self {
+            Node::Leaf(l) => l.rename_tab(old, new),
+            Node::Split { a, b, .. } => {
+                a.rename_tab(old, new);
+                b.rename_tab(old, new);
+            }
+        }
+    }
+
+    /// Prune stale per-tab mode keys in every leaf (run before
+    /// persisting so direct `tabs.retain` sites cannot leak modes).
+    pub fn prune_tab_modes(&mut self) {
+        match self {
+            Node::Leaf(l) => l.prune_modes(),
+            Node::Split { a, b, .. } => {
+                a.prune_tab_modes();
+                b.prune_tab_modes();
             }
         }
     }
@@ -631,29 +754,29 @@ mod tests {
         leaf.active = 0;
         // Plain click replaces the current (unpinned) tab.
         assert_eq!(open_policy(&leaf, "c.md", OpenMode::Current), OpenOutcome::Replace(0));
-        assert_eq!(leaf.open_with("c.md", OpenMode::Current).as_deref(), Some("a.md"));
+        assert_eq!(leaf.open_with("c.md", OpenMode::Current, TabMode::LivePreview).as_deref(), Some("a.md"));
         assert_eq!(leaf.tabs, vec!["c.md".to_string(), "b.md".to_string()]);
         assert_eq!(leaf.active_tab(), Some("c.md"));
         // Already open here: focus, never duplicate (both modes).
         assert_eq!(open_policy(&leaf, "b.md", OpenMode::Current), OpenOutcome::Focus(1));
         assert_eq!(open_policy(&leaf, "b.md", OpenMode::NewTab), OpenOutcome::Focus(1));
-        leaf.open_with("b.md", OpenMode::NewTab);
+        leaf.open_with("b.md", OpenMode::NewTab, TabMode::LivePreview);
         assert_eq!(leaf.tabs.len(), 2);
         assert_eq!(leaf.active_tab(), Some("b.md"));
         // Ctrl/middle click appends.
         assert_eq!(open_policy(&leaf, "d.md", OpenMode::NewTab), OpenOutcome::Append);
-        leaf.open_with("d.md", OpenMode::NewTab);
+        leaf.open_with("d.md", OpenMode::NewTab, TabMode::LivePreview);
         assert_eq!(leaf.tabs.len(), 3);
         // Pinned active tab is never replaced.
         leaf.toggle_pin("d.md");
         assert_eq!(open_policy(&leaf, "e.md", OpenMode::Current), OpenOutcome::Append);
-        leaf.open_with("e.md", OpenMode::Current);
+        leaf.open_with("e.md", OpenMode::Current, TabMode::LivePreview);
         assert_eq!(leaf.active_tab(), Some("e.md"));
         assert!(leaf.tabs.contains(&"d.md".to_string()));
         // Empty leaf appends.
         let mut empty = Leaf::new(2, vec![]);
         assert_eq!(open_policy(&empty, "x.md", OpenMode::Current), OpenOutcome::Append);
-        empty.open_with("x.md", OpenMode::Current);
+        empty.open_with("x.md", OpenMode::Current, TabMode::LivePreview);
         assert_eq!(empty.active_tab(), Some("x.md"));
     }
 
@@ -679,5 +802,64 @@ mod tests {
         assert_eq!(h.back.last().map(|s| s.as_str()), Some("a.md"));
         h.remove("a.md");
         assert!(h.back.is_empty());
+    }
+    #[test]
+    fn per_tab_modes_are_independent_and_round_trip() {
+        let mut leaf = Leaf::new(1, vec!["a.md".into(), "b.md".into()]);
+        leaf.set_tab_mode("a.md", TabMode::Source);
+        leaf.set_tab_mode("b.md", TabMode::Reading);
+        leaf.active = 0;
+        assert_eq!(leaf.active_mode(), Some(TabMode::Source));
+        leaf.active = 1;
+        assert_eq!(leaf.active_mode(), Some(TabMode::Reading));
+        // Serialization round trip keeps each tab's mode.
+        let json = serde_json::to_string(&Node::Leaf(leaf.clone())).unwrap();
+        assert!(json.contains("\"a.md\":\"source\""));
+        assert!(json.contains("\"b.md\":\"reading\""));
+        let back: Node = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, Node::Leaf(leaf));
+        // Legacy workspace.json without `modes` parses, mode = None
+        // (caller falls back to the settings default).
+        let legacy = r#"{"kind":"leaf","id":1,"tabs":["a.md"],"active":0}"#;
+        let node: Node = serde_json::from_str(legacy).unwrap();
+        assert_eq!(node.leaf(1).unwrap().active_mode(), None);
+        // Unknown future fields are ignored, known modes kept.
+        let future = r#"{"kind":"leaf","id":1,"tabs":["a.md"],"active":0,"modes":{"a.md":"live-preview"},"zzz":1}"#;
+        let node: Node = serde_json::from_str(future).unwrap();
+        assert_eq!(node.leaf(1).unwrap().active_mode(), Some(TabMode::LivePreview));
+    }
+
+    #[test]
+    fn per_tab_mode_open_close_rename_semantics() {
+        let mut leaf = Leaf::new(1, vec!["a.md".into()]);
+        leaf.set_active_mode(TabMode::Source);
+        // Append (new tab) records the caller's default mode.
+        leaf.open_with("b.md", OpenMode::NewTab, TabMode::Reading);
+        assert_eq!(leaf.tab_mode("b.md"), Some(TabMode::Reading));
+        assert_eq!(leaf.tab_mode("a.md"), Some(TabMode::Source));
+        // Focus existing keeps its mode, ignores the default.
+        leaf.open_with("a.md", OpenMode::Current, TabMode::Reading);
+        assert_eq!(leaf.active_mode(), Some(TabMode::Source));
+        // Replace in place: same tab keeps its mode for the new note.
+        leaf.open_with("c.md", OpenMode::Current, TabMode::Reading);
+        assert_eq!(leaf.active_tab(), Some("c.md"));
+        assert_eq!(leaf.tab_mode("c.md"), Some(TabMode::Source));
+        assert_eq!(leaf.tab_mode("a.md"), None);
+        // Rename moves the mode key with the tab.
+        leaf.rename_tab("c.md", "c2.md");
+        assert_eq!(leaf.tab_mode("c2.md"), Some(TabMode::Source));
+        // Closing a tab drops its mode; reopening takes the default.
+        let pos = leaf.tabs.iter().position(|t| t == "c2.md").unwrap();
+        leaf.close_tab(pos);
+        assert_eq!(leaf.tab_mode("c2.md"), None);
+        leaf.open_with("c2.md", OpenMode::NewTab, TabMode::LivePreview);
+        assert_eq!(leaf.tab_mode("c2.md"), Some(TabMode::LivePreview));
+        // Reorder keeps modes attached to their tabs.
+        leaf.move_tab(0, 1);
+        assert_eq!(leaf.tab_mode("b.md"), Some(TabMode::Reading));
+        // Pruning removes stale keys from direct tabs.retain sites.
+        leaf.tabs.retain(|t| t != "b.md");
+        leaf.prune_modes();
+        assert_eq!(leaf.tab_mode("b.md"), None);
     }
 }
