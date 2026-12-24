@@ -40,7 +40,7 @@ else
   BIN="target/release/obnote"
 fi
 
-scripts/generate-icons.sh build/icons
+bash scripts/generate-icons.sh build/icons
 
 APP="build/ObNote.app"
 rm -rf "$APP"

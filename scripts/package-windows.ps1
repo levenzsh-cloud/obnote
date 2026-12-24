@@ -24,8 +24,15 @@ cargo build --release
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
 if (-not $SkipIcons) {
+    # Icon generation is best-effort: without an SVG rasterizer the
+    # portable zip still ships (exe simply has no embedded icon;
+    # build.rs already tolerates a missing icon.ico). The installer
+    # below is skipped in that case because obnote.iss references
+    # SetupIconFile=build\icons\icon.ico.
     bash scripts/generate-icons.sh build/icons
-    if ($LASTEXITCODE -ne 0) { throw "icon generation failed (see script header)" }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "icon generation failed; continuing without icons (see script header)"
+    }
 }
 
 $stage = "build\windows-stage"
@@ -44,6 +51,11 @@ Compress-Archive -Path "$stage\*" -DestinationPath $zip
 Write-Host "portable zip -> $zip"
 
 if ($PortableOnly) { exit 0 }
+
+if (-not (Test-Path "build\icons\icon.ico")) {
+    Write-Warning "build\icons\icon.ico missing; installer skipped, portable zip is ready."
+    exit 0
+}
 
 $iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
 if (-not $iscc) {

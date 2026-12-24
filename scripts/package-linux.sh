@@ -36,7 +36,7 @@ fi
 BIN="target/release/obnote"
 [ -x "$BIN" ] || { echo "error: $BIN missing (build first)" >&2; exit 1; }
 
-scripts/generate-icons.sh build/icons
+bash scripts/generate-icons.sh build/icons
 
 STAGE="build/linux-stage/ObNote-$VERSION"
 rm -rf build/linux-stage
