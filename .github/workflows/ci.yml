@@ -1,0 +1,67 @@
+# 操作：GitHub 打开 levenzsh-cloud/obnote → Add file → Create new file
+# 路径填 .github/workflows/release.yml → 把下面 --- 以下内容整段粘贴 → Commit changes
+# ---
+name: Release
+
+# Tag-triggered three-platform build. Artifacts are uploaded to the
+# workflow run; publishing them to a GitHub Release is a manual
+# review step (signing/notarization happen outside CI for now —
+# see docs/release.md). Added manually via the GitHub web UI
+# (snapshot-push channel cannot push workflow files, 403).
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: obnote-linux
+            path: |
+              build/ObNote-*-linux-*.tar.gz
+              build/obnote_*_amd64.deb
+          - os: macos-latest
+            artifact: obnote-macos
+            path: build/ObNote-*.dmg
+          - os: windows-latest
+            artifact: obnote-windows
+            path: |
+              build/ObNote-*-windows-x64.zip
+              build/ObNote-*-setup.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux system libraries (GPUI)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libfontconfig-dev libvulkan-dev librsvg2-bin
+      - name: Icon rasterizer (macOS/Windows)
+        if: runner.os != 'Linux'
+        run: pip install cairosvg pillow
+      - name: Test
+        run: cargo test
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: scripts/package-linux.sh --deb
+      - name: Package (macOS, ad-hoc signed)
+        if: runner.os == 'macOS'
+        run: scripts/package-macos.sh --dmg
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: scripts/package-windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.path }}
+          if-no-files-found: error
