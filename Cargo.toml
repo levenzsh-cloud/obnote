@@ -3,6 +3,9 @@ name = "obnote"
 version = "0.1.0"
 edition = "2021"
 description = "ObNote: pure-Rust GPUI desktop notes app with an Obsidian-style layout"
+# Not published to crates.io; also lets cargo-deny skip our own
+# crate in the license check until a license is chosen.
+publish = false
 
 [dependencies]
 gpui = "=0.3.0"
@@ -21,7 +24,7 @@ wasmtime = { version = "=52.0.1", default-features = false, features = ["std", "
 ureq = { version = "=3.6.0", default-features = false, features = ["rustls", "json"] }
 
 # P5 plugin signing: Ed25519 package signatures + SHA-256 file manifest.
-ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "=3.0.0", default-features = false }
 sha2 = { version = "=0.10.9", default-features = false }
 getrandom = "=0.3.4"
 # TSX plugin track: QuickJS engine (MIT), no async runtime; each
