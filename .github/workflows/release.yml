@@ -1,0 +1,92 @@
+# 操作：GitHub 打开 levenzsh-cloud/obnote → Add file → Create new file
+# 路径填 .github/workflows/release.yml → 把下面 --- 以下内容整段粘贴 → Commit changes
+# 添加后出包：Actions 页 → 左侧 Release → Run workflow → 选 main → Run workflow
+# 产物下载：该次运行页面底部 Artifacts 区（obnote-linux / obnote-macos / obnote-windows）
+# ---
+name: Release
+
+# Three-platform packaging. Trigger manually (Actions -> Release ->
+# Run workflow) or by pushing a v* tag. Artifacts are uploaded to
+# the workflow run for download; publishing them to a GitHub Release
+# is a manual review step (signing/notarization happen outside CI
+# for now — see docs/release.md). Added manually via the GitHub web
+# UI (snapshot-push channel cannot push workflow files, 403).
+#
+# NOTE: scripts are invoked via `bash scripts/...` / `.\scripts\...`
+# explicitly because the snapshot-push channel drops the executable
+# bit (files land as 100644), so direct `scripts/foo.sh` fails with
+# exit 126 Permission denied on Linux/macOS runners.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: obnote-linux
+            path: |
+              build/ObNote-*-linux-*.tar.gz
+              build/obnote_*_amd64.deb
+          - os: macos-latest
+            artifact: obnote-macos
+            path: build/ObNote-*.dmg
+          - os: windows-latest
+            artifact: obnote-windows
+            path: |
+              build/ObNote-*-windows-x64.zip
+              build/ObNote-*-setup.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux system libraries (GPUI)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libfontconfig-dev libvulkan-dev librsvg2-bin
+      - name: Icon rasterizer (macOS)
+        if: runner.os == 'macOS'
+        # rsvg-convert; cairosvg would also need a system libcairo.
+        run: brew install librsvg
+      - name: Icon rasterizer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        # resvg single binary (generate-icons.sh picks it up from
+        # PATH); cairosvg on Windows needs a GTK/cairo runtime that
+        # the runner does not provide. Pillow makes the .ico.
+        run: |
+          pip install pillow
+          $url = "https://github.com/linebender/resvg/releases/download/v0.45.1/resvg-win64.zip"
+          Invoke-WebRequest $url -OutFile resvg.zip
+          Expand-Archive resvg.zip -DestinationPath resvg-bin
+          "$PWD\resvg-bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+      - name: Test
+        run: cargo test
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/package-linux.sh --deb
+      - name: Package (macOS, ad-hoc signed)
+        if: runner.os == 'macOS'
+        run: bash scripts/package-macos.sh --dmg
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        # pwsh requires the .\ prefix for relative script paths.
+        # Inno Setup 6 is preinstalled on windows-latest runners;
+        # if ISCC.exe or icon.ico is missing the script still
+        # produces the portable zip and exits 0.
+        run: .\scripts\package-windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.path }}
+          if-no-files-found: error
