@@ -1126,7 +1126,13 @@ function __renderNode(node, viewId, path, inst) {
 function __renderView(viewId, props) {
   const component = viewId === "__settings" ? __registry.settings
     : __registry.views[viewId];
-  if (!component) throw new Error("视图 " + viewId + " 未注册");
+  if (!component) {
+    // No settings component is normal (manifest may not declare
+    // one); degrade quietly instead of an error banner.
+    if (viewId === "__settings")
+      return { type: "text", muted: true, text: "该插件没有设置页" };
+    throw new Error("视图 " + viewId + " 未注册");
+  }
   let root = __instances[viewId];
   if (!root) {
     root = { hooks: [], idx: 0, children: {}, viewId: viewId, path: "root", mounted: false };

@@ -31,23 +31,31 @@ pub fn crash_log_path() -> PathBuf {
 pub fn install_crash_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let location = info
-            .location()
-            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-            .unwrap_or_else(|| "unknown".into());
-        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
-            s.to_string()
-        } else if let Some(s) = info.payload().downcast_ref::<String>() {
-            s.clone()
-        } else {
-            "non-string panic payload".into()
-        };
-        append_crash_log(&format!(
-            "[{}] obnote {VERSION} panic at {location}: {payload}",
-            unix_now()
-        ));
+        // The hook itself must never panic (a hook panic aborts
+        // with "failed to initiate panic" and hides the cause).
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            write_crash_log(info);
+        }));
         default_hook(info);
     }));
+}
+
+fn write_crash_log(info: &std::panic::PanicHookInfo<'_>) {
+    let location = info
+        .location()
+        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+        .unwrap_or_else(|| "unknown".into());
+    let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+        s.to_string()
+    } else if let Some(s) = info.payload().downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".into()
+    };
+    append_crash_log(&format!(
+        "[{}] obnote {VERSION} panic at {location}: {payload}",
+        unix_now()
+    ));
 }
 
 fn append_crash_log(line: &str) {

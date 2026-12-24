@@ -18450,6 +18450,17 @@ impl AppView {
     }
 
     fn refresh_plugin_settings(&mut self, plugin_id: &str) {
+        // Only plugins that declared a settings page get a
+        // __settings render; calling it on others (e.g. task-board)
+        // surfaced as a spurious "视图 __settings 未注册" error.
+        let declared = self
+            .loaded_plugins
+            .get(plugin_id)
+            .map(|p| p.manifest().contributes.settings_page)
+            .unwrap_or(false);
+        if !declared {
+            return;
+        }
         if let Some(schema) = self.call_plugin_no_cx(
             plugin_id,
             "obnote_on_view_render",

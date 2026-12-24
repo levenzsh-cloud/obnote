@@ -719,16 +719,23 @@ pub fn highlight_code(lang: &str, text: &str) -> Vec<(std::ops::Range<usize>, Co
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        // Comments.
-        if (!hash_comments && text[i..].starts_with("//")) || (hash_comments && b == b'#') {
-            let end = text[i..].find('\n').map(|p| i + p).unwrap_or(text.len());
+        // Comments. Byte-slice checks only: `i` walks byte by byte
+        // and may sit inside a multibyte char (Chinese code comments
+        // crashed here), so never slice `text[i..]` unguarded.
+        if (!hash_comments && bytes[i..].starts_with(b"//")) || (hash_comments && b == b'#') {
+            let end = bytes[i..]
+                .iter()
+                .position(|&c| c == b'\n')
+                .map(|p| i + p)
+                .unwrap_or(text.len());
             out.push((i..end, CodeToken::Comment));
             i = end;
             continue;
         }
-        if !hash_comments && text[i..].starts_with("/*") {
-            let end = text[i + 2..]
-                .find("*/")
+        if !hash_comments && bytes[i..].starts_with(b"/*") {
+            let end = bytes[i + 2..]
+                .windows(2)
+                .position(|w| w == b"*/")
                 .map(|p| i + 2 + p + 2)
                 .unwrap_or(text.len());
             out.push((i..end, CodeToken::Comment));
@@ -742,7 +749,8 @@ pub fn highlight_code(lang: &str, text: &str) -> Vec<(std::ops::Range<usize>, Co
             let mut j = i + 1;
             while j < bytes.len() {
                 if bytes[j] == b'\\' {
-                    j += 2;
+                    // Skip the escaped char whole (may be multibyte).
+                    j += 1 + text[j + 1..].chars().next().map_or(1, char::len_utf8);
                     continue;
                 }
                 if bytes[j] == quote {
@@ -784,7 +792,8 @@ pub fn highlight_code(lang: &str, text: &str) -> Vec<(std::ops::Range<usize>, Co
             i = j;
             continue;
         }
-        i += 1;
+        // Advance a whole char so `i` always stays on a boundary.
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
     }
     out
 }
@@ -912,5 +921,29 @@ mod tests {
         let py = highlight_code("python", "def f(): # hi\n return 'x'");
         assert!(py.iter().any(|(_, k)| *k == CodeToken::Comment));
         assert!(py.iter().any(|(_, k)| *k == CodeToken::Keyword));
+    }
+
+    #[test]
+    fn highlight_code_chinese_no_boundary_panic() {
+        // Regression (Mac crash 2026-12-24): byte-wise walk sliced
+        // text[i..] inside '标' (bytes 2..5) and aborted the app.
+        let code = "标题变量 = \"值\\\\标\"; // 中文注释\n/* 块注释标 */ let 数量 = 42; 🎉";
+        for lang in ["rust", "python", ""] {
+            let toks = highlight_code(lang, code);
+            for (r, _) in &toks {
+                assert!(code.is_char_boundary(r.start) && code.is_char_boundary(r.end));
+                let _ = &code[r.clone()];
+            }
+        }
+        let toks = highlight_code("rust", code);
+        assert!(toks
+            .iter()
+            .any(|(r, k)| *k == CodeToken::Comment && code[r.clone()].contains("中文注释")));
+        assert!(toks
+            .iter()
+            .any(|(r, k)| *k == CodeToken::Number && &code[r.clone()] == "42"));
+        // Whole-note path: Chinese heading + fenced code with Chinese.
+        let md = "# 标题\n\n```rust\nlet 标 = 1; // 注释\n```\n";
+        assert!(!parse(md).is_empty());
     }
 }
