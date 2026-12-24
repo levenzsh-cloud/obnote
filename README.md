@@ -30,7 +30,7 @@
 
 ## 下载与构建
 
-尚未正式发布（0.1.0 开发中，license 与首发平台待定，见
+尚未正式发布（0.1.0 开发中，首发平台待定，见
 [docs/release.md](docs/release.md)）。三端打包脚本已备好：
 macOS `scripts/package-macos.sh --dmg`、Windows
 `scripts/package-windows.ps1`、Linux `scripts/package-linux.sh --deb`。
@@ -508,3 +508,7 @@ TSX 插件（组件/API 规格进 prompt，生成→转译与注册对齐校验�
   （按插件过滤）；SDK 文档补市场发布/签名/主题规格；JS 兼容评估
   `docs/js-compat-evaluation.md`（只评估：完整兼容不可行，子集 shim
   待决策）。
+
+## License
+
+[MIT](LICENSE) © 2026 levenzsh-cloud and ObNote contributors.

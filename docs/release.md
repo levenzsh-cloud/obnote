@@ -1,22 +1,20 @@
 # ObNote 发布手册（P6）
 
 本文档是三端打包/签名/发布的完整流程，以及**待 zhao 决策**的事项
-（license、首发平台、密钥保管）。代码与脚本已备好；凡是需要账号、
+（首发平台、密钥保管）。代码与脚本已备好；凡是需要账号、
 证书或决策的步骤都明确标出，不假装已完成。
 
+## 已决策
+
+### License：MIT（2026-12-24 zhao 定）
+
+仓库根目录 `LICENSE` 为 MIT 全文（版权人 levenzsh-cloud and
+ObNote contributors），Cargo.toml `license = "MIT"`，README 有
+License 节，cargo-deny 不再需要 private-ignore 豁免自身。
+注意：MIT 下**不能**复制 Opensidian（GPL-3.0）的代码，只能借鉴
+行为/设计（现状如此）；deny.toml 的 copyleft 禁令继续有效。
+
 ## 待决策（zhao）
-
-### 1. License（未定，仓库暂无 LICENSE 文件）
-
-| 选项 | 含义 | 影响 |
-|---|---|---|
-| **MIT**（此前规划推荐） | 最宽松，商用/闭源衍生均可 | 生态最易生长；与 GPUI（Apache 2.0）、wasmtime（Apache 2.0）兼容无摩擦 |
-| Apache-2.0 | MIT + 专利授权与商标条款 | 企业用户更安心；文件头/ NOTICE 要求略多 |
-| GPL-3.0 | 强 copyleft，衍生必须开源 | 可借鉴 Opensidian 代码（同为 GPL-3.0）；但插件/商用生态受限，与「插件市场」定位冲突 |
-
-选定后把对应 LICENSE 全文放仓库根目录，并在 Cargo.toml 加
-`license = "…"`、README 标注。注意：选 MIT/Apache 则**不能**复制
-Opensidian（GPL-3.0）的代码，只能借鉴行为/设计（现状如此）。
 
 ### 2. 首发平台（未定）
 

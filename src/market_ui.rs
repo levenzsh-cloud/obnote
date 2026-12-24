@@ -15,8 +15,8 @@ use crate::market::{self, CatalogEntry, TrustLevel, VerifiedPackage};
 use crate::settings::ThemeKind;
 use crate::theme::{self, ThemePack};
 use crate::{
-    c, modal_drag_zone, modal_resize_handle, overlay_panel, overlay_scrim, AppView, ModalKind,
-    TextField,
+    c, modal_drag_surface, modal_drag_zone, modal_resize_handle, overlay_panel, overlay_scrim,
+    AppView, ModalKind, TextField,
 };
 
 pub enum MarketEvent {
@@ -899,147 +899,154 @@ impl AppView {
         );
         let modal_pos =
             crate::settings::modal_pos(self.market_modal_pos, modal_w, modal_h, win_w, win_h);
-        let modal = overlay_panel(cx)
-            .id("market-modal")
-            .absolute()
-            .left(px(modal_pos.0))
-            .top(px(modal_pos.1))
-            .w(px(modal_w))
-            .h(px(modal_h))
-            .flex()
-            .flex_col()
-            .rounded(px(t.radius.max(10.)))
-            .overflow_hidden()
-            .bg(c(t.modal_bg))
-            .border_1()
-            .border_color(c(t.modal_border))
-            .shadow_lg()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .px(px(24.))
-                    .pt(px(20.))
-                    .pb(px(12.))
-                    .child(modal_drag_zone(
-                        div()
-                            .id("market-drag-title")
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .child(icon("puzzle", 20., c(t.accent)))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .text_size(px(16.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(c(t.text))
-                                            .child("插件市场"),
-                                    )
-                                    .child(
-                                        div().text_size(px(11.)).text_color(c(t.text_faint)).child(
-                                            format!(
-                                                "{}{}",
-                                                self.market.source_note,
-                                                if self.market.busy {
-                                                    " · 加载中…"
-                                                } else {
-                                                    ""
-                                                }
-                                            ),
-                                        ),
-                                    ),
-                            ),
-                        ModalKind::Market,
-                        modal_pos,
-                        modal_w,
-                        modal_h,
-                        win_w,
-                        win_h,
-                        cx,
-                    ))
-                    .child(modal_drag_zone(
-                        div().id("market-drag-blank").flex_1().h(px(36.)),
-                        ModalKind::Market,
-                        modal_pos,
-                        modal_w,
-                        modal_h,
-                        win_w,
-                        win_h,
-                        cx,
-                    ))
-                    .child(self.text_field_control(
-                        TextField::MarketSearch,
-                        &self.market.query.clone(),
-                        "搜索插件…",
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .id("market-close")
-                            .size(px(28.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(6.))
-                            .hover(|s| s.bg(c(t.bg_hover)))
-                            .child(icon("x", 15., c(t.text_muted)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.market.open = false;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .when_some(self.market.message.clone(), |d, message| {
-                d.child(
+        let modal = modal_drag_surface(
+            overlay_panel(cx)
+                .id("market-modal")
+                .absolute()
+                .left(px(modal_pos.0))
+                .top(px(modal_pos.1))
+                .w(px(modal_w))
+                .h(px(modal_h))
+                .flex()
+                .flex_col()
+                .rounded(px(t.radius.max(10.)))
+                .overflow_hidden()
+                .bg(c(t.modal_bg))
+                .border_1()
+                .border_color(c(t.modal_border))
+                .shadow_lg()
+                .child(
                     div()
-                        .mx(px(24.))
-                        .mb(px(4.))
-                        .px(px(12.))
-                        .py(px(8.))
-                        .rounded(px(8.))
-                        .bg(rgb(t.accent_deep).opacity(0.12))
-                        .text_size(px(12.))
-                        .line_height(px(17.))
-                        .text_color(c(t.text))
-                        .child(message),
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(24.))
+                        .pt(px(20.))
+                        .pb(px(12.))
+                        .child(modal_drag_zone(
+                            div()
+                                .id("market-drag-title")
+                                .flex()
+                                .items_center()
+                                .gap(px(12.))
+                                .child(icon("puzzle", 20., c(t.accent)))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(16.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(c(t.text))
+                                                .child("插件市场"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(c(t.text_faint))
+                                                .child(format!(
+                                                    "{}{}",
+                                                    self.market.source_note,
+                                                    if self.market.busy {
+                                                        " · 加载中…"
+                                                    } else {
+                                                        ""
+                                                    }
+                                                )),
+                                        ),
+                                ),
+                            ModalKind::Market,
+                            modal_pos,
+                            modal_w,
+                            modal_h,
+                            win_w,
+                            win_h,
+                            cx,
+                        ))
+                        .child(modal_drag_zone(
+                            div().id("market-drag-blank").flex_1().h(px(36.)),
+                            ModalKind::Market,
+                            modal_pos,
+                            modal_w,
+                            modal_h,
+                            win_w,
+                            win_h,
+                            cx,
+                        ))
+                        .child(self.text_field_control(
+                            TextField::MarketSearch,
+                            &self.market.query.clone(),
+                            "搜索插件…",
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .id("market-close")
+                                .size(px(28.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .hover(|s| s.bg(c(t.bg_hover)))
+                                .child(icon("x", 15., c(t.text_muted)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.market.open = false;
+                                    cx.notify();
+                                })),
+                        ),
                 )
-            })
-            .child(
-                div()
-                    .id("market-scroll")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .px(px(24.))
-                    .pb(px(20.))
-                    .child(body),
-            )
-            .child(modal_resize_handle(
-                ModalKind::Market,
-                modal_w,
-                modal_h,
-                modal_pos,
-                &t,
-                cx,
-            ));
+                .when_some(self.market.message.clone(), |d, message| {
+                    d.child(
+                        div()
+                            .mx(px(24.))
+                            .mb(px(4.))
+                            .px(px(12.))
+                            .py(px(8.))
+                            .rounded(px(8.))
+                            .bg(rgb(t.accent_deep).opacity(0.12))
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .text_color(c(t.text))
+                            .child(message),
+                    )
+                })
+                .child(
+                    div()
+                        .id("market-scroll")
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_y_scroll()
+                        .px(px(24.))
+                        .pb(px(20.))
+                        .child(body),
+                )
+                .child(modal_resize_handle(
+                    ModalKind::Market,
+                    modal_w,
+                    modal_h,
+                    modal_pos,
+                    &t,
+                    cx,
+                )),
+            cx,
+        );
         Some(
-            overlay_scrim("market-scrim")
-                .bg(rgb(0x000000).opacity(t.scrim))
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
-                        this.market.open = false;
-                        cx.notify();
-                    }),
-                )
-                .child(modal)
-                .into_any_element(),
+            modal_drag_surface(
+                overlay_scrim("market-scrim")
+                    .bg(rgb(0x000000).opacity(t.scrim))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                            this.market.open = false;
+                            cx.notify();
+                        }),
+                    ),
+                cx,
+            )
+            .child(modal)
+            .into_any_element(),
         )
     }
 

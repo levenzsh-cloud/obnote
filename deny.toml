@@ -31,10 +31,9 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
-# ObNote itself has no license field yet (license choice pending with
-# the owner); ignore our own unpublished crate instead of inventing
-# one. Remove this once Cargo.toml gains a real `license`.
-private = { ignore = true }
+# ObNote itself is MIT (LICENSE + Cargo.toml `license = "MIT"`,
+# decided 2026-12-24), so our own crate passes the allowlist
+# without a private-ignore exemption.
 exceptions = []
 # Copyleft (GPL/LGPL/AGPL) is intentionally not allowed: ObNote is
 # clean-room and must not absorb GPL code or dependencies.

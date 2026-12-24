@@ -8641,6 +8641,29 @@ fn overlay_panel(cx: &mut Context<AppView>) -> Div {
         )
 }
 
+/// Drag move/up surface for modals. The root div's on_mouse_move/
+/// on_mouse_up never fire while a modal is open: GPUI hit-testing
+/// stops at the first occluding hitbox (scrim / panel / grip all
+/// occlude), so the root is not hovered and its drag handlers are
+/// unreachable — modal move/resize drags set `this.drag` on
+/// mouse-down and then never moved (2026-12-24 Mac report:
+/// settings modal could not be resized). Attach move/up to each
+/// occluding layer instead; occlusion guarantees exactly one of
+/// grip / panel / scrim is hovered at any pointer position, so
+/// the drag follows the pointer across the whole window and ends
+/// wherever the button is released.
+fn modal_drag_surface<E: InteractiveElement>(el: E, cx: &mut Context<AppView>) -> E {
+    el.on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+        this.on_drag_move(event, cx);
+    }))
+    .on_mouse_up(
+        MouseButton::Left,
+        cx.listener(|this, _: &MouseUpEvent, _, cx| {
+            this.on_drag_end(cx);
+        }),
+    )
+}
+
 /// Title/blank zone that drag-moves a modal (Obsidian settings /
 /// market dialogs are draggable). Attach only to non-interactive
 /// areas so inner controls keep their clicks; double-click
@@ -8701,67 +8724,83 @@ fn modal_resize_handle(
         ModalKind::Settings => "settings-resize-handle",
         ModalKind::Market => "market-resize-handle",
     };
-    div()
-        .id(id)
-        .absolute()
-        .right(px(2.))
-        .bottom(px(2.))
-        .size(px(20.))
-        .flex()
-        .items_end()
-        .justify_end()
-        .pr(px(4.))
-        .pb(px(4.))
-        .cursor(CursorStyle::ResizeUpLeftDownRight)
-        .occlude()
-        .child(
-            div()
-                .size(px(9.))
-                .border_r_2()
-                .border_b_2()
-                .border_color(c(t.text_faint))
-                .rounded_br(px(7.))
-                .opacity(0.55),
-        )
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                cx.stop_propagation();
-                if event.click_count >= 2 {
-                    let (w, h) = match kind {
-                        ModalKind::Settings => settings::SETTINGS_MODAL_DEFAULT,
-                        ModalKind::Market => settings::MARKET_MODAL_DEFAULT,
-                    };
-                    match kind {
-                        ModalKind::Settings => {
-                            this.settings_modal_w = w;
-                            this.settings_modal_h = h;
-                            this.settings_modal_pos = None;
-                        }
-                        ModalKind::Market => {
-                            this.market_modal_w = w;
-                            this.market_modal_h = h;
-                            this.market_modal_pos = None;
-                        }
+    modal_drag_surface(
+        div()
+            .id(id)
+            .absolute()
+            .right(px(0.))
+            .bottom(px(0.))
+            // 28px hit area (was 20px at a 2px offset): the corner
+            // must be grabbable without pixel hunting.
+            .size(px(28.))
+            .flex()
+            .items_end()
+            .justify_end()
+            .pr(px(5.))
+            .pb(px(5.))
+            .rounded_tl(px(10.))
+            .cursor(CursorStyle::ResizeUpLeftDownRight)
+            .occlude()
+            .hover(|s| s.bg(rgb(t.accent_deep).opacity(0.18)))
+            .child(
+                div()
+                    .size(px(11.))
+                    .border_r_2()
+                    .border_b_2()
+                    .border_color(c(t.text_faint))
+                    .rounded_br(px(7.))
+                    .opacity(0.7),
+            ),
+        cx,
+    )
+    .on_mouse_down(
+        MouseButton::Left,
+        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+            cx.stop_propagation();
+            if event.click_count >= 2 {
+                let (w, h) = match kind {
+                    ModalKind::Settings => settings::SETTINGS_MODAL_DEFAULT,
+                    ModalKind::Market => settings::MARKET_MODAL_DEFAULT,
+                };
+                match kind {
+                    ModalKind::Settings => {
+                        this.settings_modal_w = w;
+                        this.settings_modal_h = h;
+                        this.settings_modal_pos = None;
                     }
-                    this.drag = None;
-                    this.persist_workspace();
-                } else {
-                    match kind {
-                        ModalKind::Settings => this.settings_modal_pos = Some(pos),
-                        ModalKind::Market => this.market_modal_pos = Some(pos),
+                    ModalKind::Market => {
+                        this.market_modal_w = w;
+                        this.market_modal_h = h;
+                        this.market_modal_pos = None;
                     }
-                    this.drag = Some(Drag::ModalResize {
-                        kind,
-                        start_x: f32::from(event.position.x),
-                        start_y: f32::from(event.position.y),
-                        start_w: cur_w,
-                        start_h: cur_h,
-                    });
                 }
-                cx.notify();
-            }),
-        )
+                this.drag = None;
+                this.persist_workspace();
+            } else {
+                match kind {
+                    ModalKind::Settings => this.settings_modal_pos = Some(pos),
+                    ModalKind::Market => this.market_modal_pos = Some(pos),
+                }
+                this.drag = Some(Drag::ModalResize {
+                    kind,
+                    start_x: f32::from(event.position.x),
+                    start_y: f32::from(event.position.y),
+                    start_w: cur_w,
+                    start_h: cur_h,
+                });
+            }
+            cx.notify();
+        }),
+    )
+    // Released outside the grip (over panel/scrim): end the
+    // drag here too; on_drag_end is idempotent, and the
+    // panel/scrim surface firing as well is harmless.
+    .on_mouse_up_out(
+        MouseButton::Left,
+        cx.listener(|this, _: &MouseUpEvent, _, cx| {
+            this.on_drag_end(cx);
+        }),
+    )
 }
 
 /// Render inline spans as one flowing StyledText with highlight ranges.
@@ -15814,46 +15853,50 @@ impl AppView {
                 ),
             );
 
-        overlay_scrim("settings-scrim")
-            .bg(rgb(0x000000).opacity(t.scrim))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                    this.settings_open = false;
-                    this.editing_field = None;
-                    this.persist_settings();
-                    cx.notify();
-                }),
-            )
-            .child(
-                overlay_panel(cx)
-                    .id("settings-modal")
-                    .absolute()
-                    .left(px(modal_pos.0))
-                    .top(px(modal_pos.1))
-                    .w(px(modal_w))
-                    .h(px(modal_h))
-                    .flex()
-                    .rounded(px(12.))
-                    .overflow_hidden()
-                    .bg(c(t.modal_bg))
-                    .border_1()
-                    .border_color(c(t.modal_border))
-                    .shadow_lg()
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        cx.stop_propagation();
-                    }))
-                    .child(nav)
-                    .child(right)
-                    .child(modal_resize_handle(
-                        ModalKind::Settings,
-                        modal_w,
-                        modal_h,
-                        modal_pos,
-                        &t,
-                        cx,
-                    )),
-            )
+        modal_drag_surface(
+            overlay_scrim("settings-scrim")
+                .bg(rgb(0x000000).opacity(t.scrim))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        this.settings_open = false;
+                        this.editing_field = None;
+                        this.persist_settings();
+                        cx.notify();
+                    }),
+                ),
+            cx,
+        )
+        .child(modal_drag_surface(
+            overlay_panel(cx)
+                .id("settings-modal")
+                .absolute()
+                .left(px(modal_pos.0))
+                .top(px(modal_pos.1))
+                .w(px(modal_w))
+                .h(px(modal_h))
+                .flex()
+                .rounded(px(12.))
+                .overflow_hidden()
+                .bg(c(t.modal_bg))
+                .border_1()
+                .border_color(c(t.modal_border))
+                .shadow_lg()
+                .on_click(cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }))
+                .child(nav)
+                .child(right)
+                .child(modal_resize_handle(
+                    ModalKind::Settings,
+                    modal_w,
+                    modal_h,
+                    modal_pos,
+                    &t,
+                    cx,
+                )),
+            cx,
+        ))
     }
 
     fn render_palette(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -17869,6 +17912,30 @@ mod tab_slice_tests {
         assert!(
             market_src.contains("market-drag-title"),
             "market modal drag zone missing"
+        );
+        // Modal drag move/up must live on the occluding layers
+        // (grip/panel/scrim), not only on the root div: GPUI
+        // hit-testing stops at the first occluding hitbox, so the
+        // root never sees mouse-move while a modal is open and
+        // resize/move drags froze after mouse-down (2026-12-24
+        // Mac report, settings modal could not be resized).
+        assert!(
+            src.matches("modal_drag_surface(").count() >= 4,
+            "settings grip/panel/scrim must each carry modal_drag_surface"
+        );
+        assert!(
+            market_src.matches("modal_drag_surface(").count() >= 2,
+            "market panel/scrim must each carry modal_drag_surface"
+        );
+        let grip = src.find("fn modal_resize_handle").unwrap();
+        let grip_body = &src[grip..(grip + 4500).min(src.len())];
+        assert!(
+            grip_body.contains(".size(px(28.))"),
+            "resize grip hit area must stay >= 28px"
+        );
+        assert!(
+            grip_body.contains("on_mouse_up_out"),
+            "resize grip must end the drag on release outside it"
         );
     }
 

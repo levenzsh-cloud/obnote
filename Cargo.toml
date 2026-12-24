@@ -3,8 +3,8 @@ name = "obnote"
 version = "0.1.0"
 edition = "2021"
 description = "ObNote: pure-Rust GPUI desktop notes app with an Obsidian-style layout"
-# Not published to crates.io; also lets cargo-deny skip our own
-# crate in the license check until a license is chosen.
+license = "MIT"
+# Desktop app distributed via GitHub releases, not crates.io.
 publish = false
 
 [dependencies]
