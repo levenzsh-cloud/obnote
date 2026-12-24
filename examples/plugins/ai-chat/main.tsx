@@ -24,6 +24,7 @@ import {
   Badge,
   Markdown,
   Composer,
+  VirtualList,
 } from "obnote";
 import type { ChatMessage, ChatSettings, Citation } from "./chat-core";
 import {
@@ -35,7 +36,6 @@ import {
   nextId,
   serializeChat,
   sourcesBlock,
-  windowMessages,
 } from "./chat-core";
 
 // ---------------------------------------------------------------------------
@@ -59,7 +59,6 @@ const DEFAULT_STRINGS = {
   stopped: "已停止生成",
   retry: "重试",
   queued: "已排队",
-  earlier: "显示更早的消息",
   sources: "引用",
   openFailed: "没有找到对应笔记",
   externalLink: "外部链接（插件不自动打开浏览器）",
@@ -103,7 +102,6 @@ function ChatView() {
   const [chips, setChips] = useState<Chip[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [pin, setPin] = useState(1);
-  const [showLimit, setShowLimit] = useState(60);
   const [queued, setQueued] = useState<string[]>([]);
   const queuedRef = useRef<string[]>([]);
   queuedRef.current = queued;
@@ -220,7 +218,6 @@ function ChatView() {
               m.id === assistantId ? { ...m, text: m.text + delta } : m,
             ),
           );
-          setPin((p) => p + 1);
         },
       });
       cancelCurrent = () => handle.cancel();
@@ -247,7 +244,6 @@ function ChatView() {
       cancelCurrent = null;
       busyRef.current = false;
       setBusy(false);
-      setPin((p) => p + 1);
       const [next, ...rest] = queuedRef.current;
       setQueued(rest);
       if (next) {
@@ -328,8 +324,6 @@ function ChatView() {
     void runTurn(prevUser.text, []);
   };
 
-  const { shown, hidden } = windowMessages(messages, showLimit);
-
   return (
     <Column style={{ height: 780, gap: 10 }}>
       <Row style={{ align: "center", gap: 10 }}>
@@ -354,19 +348,14 @@ function ChatView() {
         </Button>
       </Row>
 
-      <Column
-        style={{ flex: 1, overflow: "scroll", gap: 14, padding: 4 }}
+      <VirtualList
+        style={{ flex: 1, gap: 14, padding: 4 }}
+        estimatedItemHeight={96}
+        followTail
         pinBottom={pin}
       >
-        {hidden > 0 ? (
-          <Row style={{ justify: "center" }}>
-            <Button onClick={() => setShowLimit((n) => n + 60)}>
-              {`${strings.earlier}（${hidden}）`}
-            </Button>
-          </Row>
-        ) : null}
         {messages.length === 0 ? (
-          <Column style={{ gap: 10, padding: 16 }}>
+          <Column key="empty" style={{ gap: 10, padding: 16 }}>
             <Text muted>{strings.empty}</Text>
             <Row style={{ gap: 8 }}>
               <Button onClick={() => submit(strings.suggest1)}>
@@ -381,7 +370,7 @@ function ChatView() {
             </Row>
           </Column>
         ) : null}
-        {shown.map((m) =>
+        {messages.map((m) =>
           m.role === "user" ? (
             <Row key={m.id} style={{ justify: "end" }}>
               <Column
@@ -442,11 +431,11 @@ function ChatView() {
           ),
         )}
         {queued.length > 0 ? (
-          <Row style={{ justify: "center" }}>
+          <Row key="queued" style={{ justify: "center" }}>
             <Badge>{`${strings.queued} ${queued.length}`}</Badge>
           </Row>
         ) : null}
-      </Column>
+      </VirtualList>
 
       <Composer
         placeholder={strings.placeholder}

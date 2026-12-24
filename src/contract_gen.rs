@@ -153,4 +153,5 @@ pub const COMPONENTS: &[(&str, &str)] = &[
     ("Editable", "editable"),
     ("Markdown", "markdown"),
     ("Composer", "composer"),
+    ("VirtualList", "virtual-list"),
 ];

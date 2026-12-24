@@ -973,7 +973,7 @@ function __stubComponent(name) {
   return fn;
 }
 const __obnoteModule = { Fragment: __Fragment };
-for (const n of ["View","Row","Column","Card","Text","Heading","Button","Input","Textarea","Toggle","Checkbox","Select","List","Table","Badge","Progress","Divider","Image","Calendar","Menu","DatePicker","Editable","Markdown","Composer"]) {
+for (const n of ["View","Row","Column","Card","Text","Heading","Button","Input","Textarea","Toggle","Checkbox","Select","List","Table","Badge","Progress","Divider","Image","Calendar","Menu","DatePicker","Editable","Markdown","Composer","VirtualList"]) {
   __obnoteModule[n] = __stubComponent(n);
 }
 for (const n of ["useState","useEffect","useMemo","useRef","useCallback"]) {
@@ -1209,6 +1209,7 @@ const DatePicker = __makeComponent("DatePicker");
 const Editable = __makeComponent("Editable");
 const Markdown = __makeComponent("Markdown");
 const Composer = __makeComponent("Composer");
+const VirtualList = __makeComponent("VirtualList");
 
 // ---------- hooks ----------
 function __hookSlot(kind) {
@@ -1313,6 +1314,7 @@ function __hostNode(name, props, children, viewId, path, inst) {
   if (props.tooltip) base.tooltip = String(props.tooltip);
   if (props.disabled) base.disabled = true;
   if (typeof props.pinBottom === "number") base.pinBottom = props.pinBottom;
+  if (props.key !== undefined && props.key !== null) base.key = String(props.key);
   // Drag surface (all host components): payload stays inside
   // this plugin; host enforces the size cap + owner check.
   if (props.draggable) {
@@ -1510,6 +1512,11 @@ function __hostNode(name, props, children, viewId, path, inst) {
           props.onChipRemove,
           function (payload) { return payload ? payload.id : ""; }) });
     }
+    case "VirtualList":
+      return Object.assign(base, { type: "virtual-list",
+        estimatedItemHeight: props.estimatedItemHeight,
+        followTail: props.followTail,
+        children: __renderChildren(children, viewId, path, inst) });
     default:
       return { type: "text", muted: true, text: "未知组件 <" + name + ">" };
   }
@@ -1829,7 +1836,8 @@ const __obnoteModule = {
   Table: Table, Badge: Badge, Progress: Progress, Divider: Divider,
   Image: Image, Calendar: Calendar, Menu: Menu,
   DatePicker: DatePicker, Editable: Editable,
-  Markdown: Markdown, Composer: Composer, Fragment: __Fragment,
+  Markdown: Markdown, Composer: Composer, VirtualList: VirtualList,
+  Fragment: __Fragment,
 };
 function __require(spec) {
   if (spec === "obnote" || spec === "react") return __obnoteModule;

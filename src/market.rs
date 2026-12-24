@@ -955,7 +955,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
         builtin_entry(
             "tasks",
             "任务",
-            "1.0.0",
+            "1.1.0",
             "ObNote 一方 TSX 插件：跨 Vault 聚合任务行，今天/即将到期/全部/项目分组，勾选、行内编辑、行菜单设日期与优先级、拖拽排序行级写回原笔记。",
             vec![
                 Permission::VaultRead,
@@ -968,8 +968,8 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
         builtin_entry(
             "ai-chat",
             "AI 对话",
-            "1.0.0",
-            "ObNote 一方 TSX 插件：聊天呈现层走插件边界——Markdown 气泡、真流式逐字与停止、Composer 输入、Vault 引用卡片；Key/Provider/ChangeSet/Agent 编排留宿主核心。",
+            "1.1.0",
+            "ObNote 一方 TSX 插件：聊天呈现层走插件边界——Markdown 气泡、真流式逐字与停止、Composer 输入、VirtualList 长会话虚拟化、Vault 引用卡片；Key/Provider/ChangeSet/Agent 编排留宿主核心。",
             vec![
                 Permission::AiInvoke,
                 Permission::VaultRead,

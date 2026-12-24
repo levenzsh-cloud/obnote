@@ -51,6 +51,7 @@ mod schema_drag;
 mod schema_markdown;
 mod schema_popover;
 mod schema_ui;
+mod schema_virtual;
 mod scrollbar;
 mod settings;
 mod templates;
@@ -2184,7 +2185,7 @@ impl AppView {
         // (Markdown bubbles + citations) plus one queued question,
         // which the plugin sends on load — the Mock provider then
         // streams a real reply into the shot.
-        if demo == "ai-chat" || demo == "ai-chat-light" {
+        if demo == "ai-chat" || demo == "ai-chat-light" || demo == "ai-chat-long" {
             view.install_builtin_plugin("ai-chat");
             let root = view.index.root.clone();
             view.trust_store.set_trusted(&root, true);
@@ -2208,27 +2209,51 @@ impl AppView {
                 view.settings.theme = settings::ThemeKind::Light;
                 view.settings.theme_id = "light".to_string();
             }
-            let seed = serde_json::json!({"chat": {
-                "messages": [
-                    {"id": "u1", "role": "user", "status": "done",
-                     "text": "ObNote 的插件系统是怎么保证安全的？"},
-                    {"id": "a1", "role": "assistant", "status": "done",
-                     "model": "mock · mock-1",
-                     "citations": [
-                         {"path": "项目/插件系统设计.md", "title": "插件系统设计"},
-                         {"path": "项目/ObNote 路线图.md", "title": "ObNote 路线图"},
-                     ],
-                     "text": "## 三层防线 [1]\n\n- **受限模式**：新 Vault 默认不运行第三方代码，信任记录存在 Vault 之外\n- **逐项审批**：`ai:invoke`、`vault:write` 等权限逐项批准，可逐项撤销\n- **签名与吊销**：市场包 Ed25519 签名，吊销名单离线也能拦截\n\n> 插件永远拿不到 API Key，调用经宿主转发。\n\n```ts\nconst handle = obnote.ai.complete({ messages, onChunk });\nhandle.cancel(); // 停止生成\n```\n\n| 轨道 | 状态 |\n| --- | --- |\n| TSX | 唯一公开轨道 |\n| WASM | 已移除 |"},
-                    {"id": "u2", "role": "user", "status": "done",
-                     "text": "那日历和任务也是插件吗？"},
-                    {"id": "a2", "role": "assistant", "status": "done",
-                     "model": "mock · mock-1",
-                     "text": "是的，都是**一方 TSX 插件**，和第三方走同一条边界：日历用宿主 `Calendar` 组件，任务用 `Menu` / `DatePicker` / `Editable`，本对话用 `Markdown` + `Composer`。详见 [[插件系统设计]]。"},
-                ],
-                "settings": {"citeVault": true,
-                    "systemPrompt": "你是 ObNote 里的 AI 助手。回答简洁准确，用 Markdown 排版；引用资料时标注 [n]。"},
-                "queue": ["插件系统设计 权限审批"],
-            }});
+            // ai-chat-long: 1000-message session for VirtualList
+            // screenshots/perf (OBNOTE_DEMO_SCROLL_ITEM parks it
+            // mid-list; only visible rows are built).
+            let long_messages: Vec<serde_json::Value> = (0..1000)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        serde_json::json!({"id": format!("u{i}"), "role": "user",
+                            "status": "done", "text": format!("第 {} 个问题：插件系统如何保证安全？", i / 2)})
+                    } else {
+                        serde_json::json!({"id": format!("a{i}"), "role": "assistant",
+                            "status": "done", "model": "mock · mock-1",
+                            "text": format!("## 回答 {}\n\n这是第 {} 条消息。**受限模式**默认不运行第三方代码，权限逐项审批、逐项可撤销。\n\n- 签名与吊销\n- 网络围栏\n- 逐权限撤销\n\n> 插件永远拿不到 API Key。", i / 2, i)})
+                    }
+                })
+                .collect();
+            let seed = if demo == "ai-chat-long" {
+                serde_json::json!({"chat": {
+                    "messages": long_messages,
+                    "settings": {"citeVault": true,
+                        "systemPrompt": "你是 ObNote 里的 AI 助手。"},
+                    "queue": [],
+                }})
+            } else {
+                serde_json::json!({"chat": {
+                    "messages": [
+                        {"id": "u1", "role": "user", "status": "done",
+                         "text": "ObNote 的插件系统是怎么保证安全的？"},
+                        {"id": "a1", "role": "assistant", "status": "done",
+                         "model": "mock · mock-1",
+                         "citations": [
+                             {"path": "项目/插件系统设计.md", "title": "插件系统设计"},
+                             {"path": "项目/ObNote 路线图.md", "title": "ObNote 路线图"},
+                         ],
+                         "text": "## 三层防线 [1]\n\n- **受限模式**：新 Vault 默认不运行第三方代码，信任记录存在 Vault 之外\n- **逐项审批**：`ai:invoke`、`vault:write` 等权限逐项批准，可逐项撤销\n- **签名与吊销**：市场包 Ed25519 签名，吊销名单离线也能拦截\n\n> 插件永远拿不到 API Key，调用经宿主转发。\n\n```ts\nconst handle = obnote.ai.complete({ messages, onChunk });\nhandle.cancel(); // 停止生成\n```\n\n| 轨道 | 状态 |\n| --- | --- |\n| TSX | 唯一公开轨道 |\n| WASM | 已移除 |"},
+                        {"id": "u2", "role": "user", "status": "done",
+                         "text": "那日历和任务也是插件吗？"},
+                        {"id": "a2", "role": "assistant", "status": "done",
+                         "model": "mock · mock-1",
+                         "text": "是的，都是**一方 TSX 插件**，和第三方走同一条边界：日历用宿主 `Calendar` 组件，任务用 `Menu` / `DatePicker` / `Editable`，本对话用 `Markdown` + `Composer`。详见 [[插件系统设计]]。"},
+                    ],
+                    "settings": {"citeVault": true,
+                        "systemPrompt": "你是 ObNote 里的 AI 助手。回答简洁准确，用 Markdown 排版；引用资料时标注 [n]。"},
+                    "queue": ["插件系统设计 权限审批"],
+                }})
+            };
             let _ = vaultfs::atomic_write(
                 &root,
                 ".obnote/plugins/ai-chat/data.json",
@@ -8542,6 +8567,34 @@ impl AppView {
             || self.market.open
             || self.market.pending.is_some()
             || self.csv.is_some();
+
+        // VirtualList paging keys: route to the plugin list the
+        // user last clicked into, but only while a plugin surface
+        // is focused and no input/overlay owns the keyboard —
+        // editor PageUp/PageDown is never stolen.
+        if matches!(ks.key.as_str(), "pageup" | "pagedown" | "home" | "end")
+            && !secondary
+            && !alt
+            && !modal_open
+            && !self.palette_open
+            && !self.plugin_input.is_focused()
+            && !self.ai.input_focused
+            && self.find.is_none()
+            && self.context_menu.is_none()
+            && self.plugin_popover.is_none()
+        {
+            let plugin_focused = self.plugin_sidebar.is_some()
+                || self
+                    .layout
+                    .leaf(self.focused_leaf)
+                    .and_then(|leaf| leaf.active_tab())
+                    .map(|tab| parse_plugin_tab(tab).is_some())
+                    .unwrap_or(false);
+            if plugin_focused && schema_virtual::handle_key(&ks.key) {
+                cx.notify();
+                return;
+            }
+        }
 
         // Hotkey recording (settings → 快捷键): the next combination
         // becomes the binding; Esc cancels, plain Backspace/Delete

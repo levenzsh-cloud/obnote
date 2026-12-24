@@ -1,7 +1,7 @@
 # 性能基准与预算（bench 进 gate）
 
 借鉴 Winc（GPL-3.0，只借思想：性能预算做成门禁）的纪律：
-四条热路径有可重复基准 + 预算阈值，超预算 `scripts/gate.sh`
+六条热路径有可重复基准 + 预算阈值，超预算 `scripts/gate.sh`
 变红并打印哪项超多少。2026-12-24 落地。
 
 ## 怎么跑
@@ -31,6 +31,7 @@ O(n²) 爆炸），不是管 20% 的波动。
 | `index_search_2000` | 2000 篇索引全文搜索 | 2.0ms | 30ms | 15ms |
 | `graph_step_2000` | 图谱 2000 节点/6000 边力导向单步 | 8.6ms | 50ms | 25ms |
 | `tsx_transpile_large` | 150KB TSX 插件源码转译 | 505ms | 2500ms | 1000ms |
+| `virtual_list_1000` | 1000 条聊天消息 VirtualList 单帧同步（key diff+行内容 hash+可见窗口，不含 GPUI 元素构建；实测每帧只建 6–11 行） | 1.6ms | 30ms | 10ms |
 
 实测环境：开发 VM（Linux x86_64，debug 构建），2026-12-24。
 release 实测未在本机跑（冷构建约 12 分钟），release 预算按

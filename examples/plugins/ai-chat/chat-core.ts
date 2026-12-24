@@ -133,20 +133,6 @@ export class SendQueue {
   }
 }
 
-/** Render window: long sessions render the tail, earlier
- * messages behind a "show earlier" affordance (host caps
- * schema children; a VirtualList node is future work). */
-export function windowMessages(
-  messages: ChatMessage[],
-  limit: number,
-): { shown: ChatMessage[]; hidden: number } {
-  if (messages.length <= limit) return { shown: messages, hidden: 0 };
-  return {
-    shown: messages.slice(messages.length - limit),
-    hidden: messages.length - limit,
-  };
-}
-
 // ---------------------------------------------------------------------------
 // Persistence (plugin storage; streaming placeholders never persist
 // as streaming — a reload mid-stream restores them as cancelled)
@@ -165,7 +151,9 @@ export function serializeChat(
   queue: string[] = [],
 ): PersistedChat {
   return {
-    messages: messages.slice(-200).map((m) => ({
+    // VirtualList renders long sessions; persist up to
+    // 1000 messages (host VirtualList row cap is 10000).
+    messages: messages.slice(-1000).map((m) => ({
       ...m,
       status: m.status === "streaming" ? "cancelled" : m.status,
     })),

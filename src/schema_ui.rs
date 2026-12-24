@@ -170,6 +170,25 @@ impl SchemaInputState {
         self.focused_event = None;
         self.cancel_event = None;
     }
+
+    /// Render-only copy for closures that outlive the render call
+    /// (VirtualList rows are built during GPUI layout). Undo
+    /// stacks are not carried; the snapshot never edits.
+    pub fn snapshot(&self) -> SchemaInputState {
+        let mut editor = crate::editor::EditorState::new(self.editor.text.clone());
+        editor.anchor = self.editor.anchor;
+        editor.head = self.editor.head;
+        editor.extra = self.editor.extra.clone();
+        editor.marked = self.editor.marked.clone();
+        editor.dirty = self.editor.dirty;
+        SchemaInputState {
+            focused_event: self.focused_event.clone(),
+            cancel_event: self.cancel_event.clone(),
+            editor,
+            mode: self.mode,
+            original: self.original.clone(),
+        }
+    }
 }
 
 pub(crate) fn c(hex: u32) -> gpui::Hsla {
@@ -250,7 +269,7 @@ enum TextAlign {
 /// Numeric style value (JSON number, or numeric string like "12"
 /// / "12px" from JSX props), clamped to `lo..=hi`. Non-finite or
 /// unparsable values are ignored.
-fn clamp_num(value: Option<&Value>, lo: f32, hi: f32) -> Option<f32> {
+pub(crate) fn clamp_num(value: Option<&Value>, lo: f32, hi: f32) -> Option<f32> {
     let raw = match value? {
         Value::Number(n) => n.as_f64()? as f32,
         Value::String(text) => text.trim().trim_end_matches("px").trim().parse().ok()?,
@@ -565,7 +584,7 @@ pub fn render_schema(
     render_node(node, theme, input, handler, scope, "root", 0)
 }
 
-fn render_node(
+pub(crate) fn render_node(
     node: &Value,
     t: &SchemaTheme,
     input: &SchemaInputState,
@@ -606,6 +625,9 @@ fn render_node(
         "editable" => crate::schema_popover::render_editable(node, t, input, handler, path),
         "markdown" => crate::schema_markdown::render_markdown(node, t, handler, scope, path),
         "composer" => crate::schema_popover::render_composer(node, t, input, handler, path),
+        "virtual-list" => {
+            crate::schema_virtual::render_virtual_list(node, t, input, handler, scope, path, depth)
+        }
         "column" => render_kids(node, true),
         "row" => render_kids(node, false),
         "card" => {

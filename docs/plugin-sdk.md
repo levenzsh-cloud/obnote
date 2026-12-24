@@ -556,6 +556,7 @@ JSX 元素映射宿主 Schema UI 节点，原生渲染、跟随主题与字号�
 | `Editable` | `editable` | 行内编辑（点击变输入、Enter 提交、Esc 取消、失焦提交、IME 组合走编辑器内核） |
 | `Markdown` | `markdown` | Markdown 渲染（宿主富组件：标题/列表/代码块高亮+复制/表格/引用/callout，链接点击回调，拖选复制） |
 | `Composer` | `composer` | 聊天输入（宿主富组件：多行真输入 IME/选区/撤销、Enter 发送 Shift+Enter 换行、自适应高度、上下文 chips、附件按钮、发送/停止态、字数） |
+| `VirtualList` | `virtual-list` | 虚拟列表（宿主富组件：变高行真虚拟化、实测行高缓存、滚动锚定、真实比例滚动条、键盘分页、followTail 跟随尾部；只构建可见±缓冲行） |
 <!-- </contract:components> -->
 
 | 组件 | props | 说明 |
@@ -581,6 +582,7 @@ JSX 元素映射宿主 Schema UI 节点，原生渲染、跟随主题与字号�
 | `Editable` | `value`, `placeholder?`, `muted?`, `onSubmit(value)`, `onCancel?`, `disabled?` | 宿主富组件：行内编辑。点击变输入，IME 组合/选区/撤销走编辑器内核；Enter 提交、Esc 取消、失焦且改动时提交。`Input`/`Textarea` 同样走该内核（中文输入法可用） |
 | `Markdown` | `text`（或 children 文本）, `onLink({href,external,text})?`, `selectable?`（默认 true） | 宿主富组件：Markdown 渲染（标题/列表/任务勾选/代码块高亮+复制按钮/表格/引用/callout/图片占位），与阅读模式同一解析器；链接点击只回调、宿主不导航（外部链接由插件决定是否提示）；拖选文本 Cmd/Ctrl+C 复制（代码块与表格单元格不参与选区）；frontmatter 不渲染；文本上限 64000 字符截断。远程图片不联网加载 |
 | `Composer` | `value?`, `placeholder?`, `hint?`, `busy?`, `disabled?`, `maxLength?`, `maxRows?`（默认 8）, `chips?: {id,label,icon?}[]`, `attachLabel?`, `onSubmit(value)`, `onStop?`, `onAttach?`, `onChipRemove(id)?` | 宿主富组件：聊天输入。多行真输入（IME/选区/撤销走编辑器内核），Enter 发送、Shift+Enter 换行、自适应高度（达 maxRows 内滚）、字数计数（超限发送钮失效）、上下文 chips 可移除、附件按钮。`busy` 时发送钮变停止钮但**不禁用输入**：生成中回车仍触发 `onSubmit` 并清空输入，插件自行排队或丢弃 |
+| `VirtualList` | `estimatedItemHeight?`（默认 64）, `followTail?`, `pinBottom?`, `style{gap,padding,flex,height}` | 宿主富组件：变高行真虚拟化。children 为行、每行给稳定 `key`（高度缓存跟随身份）；只构建可见±400px 缓冲行，行高实测缓存、宽度变化失效，内容原地变化（流式增长）只重测该行；滚动锚定保证视口上方增高不跳动；滚动条真实比例（未测行用估算、实测后收敛）可拖拽/点轨分页；点击列表后 PageUp/PageDown/Home/End。必须有确定高度（`style.height` 或父容器 `flex:1`）。`followTail`：底部时新内容自动跟随，上翻暂停、回到底恢复；`pinBottom` 变化滚到底并重新跟随（聊天发送时递增，流式分片不要递增）。行数上限 10000 |
 
 通用 props：`key`（列表身份）、`tooltip`、`style`，以及拖拽表面
 （见下节）。样式是受限子集，
@@ -595,12 +597,11 @@ textAlign }}`，`gap`/`padding` 钳制 0..64，`fontSize` 钳制 10..32，
 `justify` 为 `"start" | "center" | "end" | "between"`，`textAlign` 为
 `"left" | "center" | "right"`。非法值被忽略。
 `style.overflow: "scroll"` 让容器成为独立纵向滚动区（位置跨
-重渲染保留）；配合通用 prop `pinBottom={n}`（数值变化时滚到
-底部）可做聊天流式跟随——插件控制策略，如发送与每个流式
-分片时递增；流式中用户上翻也会被拉回底部，需要更细策略时
-只在发送时递增。长列表暂无 VirtualList 节点：Schema 子节点
-上限 200，聊天/任务类插件请自行窗口化渲染（如最近 60 条 +
-「显示更早」），VirtualList 在路线图上。
+重渲染保留），适合短内容；长列表用 `VirtualList`（见上表）：
+真虚拟化只构建可见行，`followTail` + `pinBottom`（只在发送时
+递增）做聊天跟随，用户上翻暂停、回到底自动恢复，不会被流式
+分片拉回。注意 VirtualList 省的是宿主元素构建，插件 JS 仍会
+渲染全部行的 vnode——行组件保持轻量、重计算用 useMemo。
 
 ### 拖拽（draggable / dropTarget）
 

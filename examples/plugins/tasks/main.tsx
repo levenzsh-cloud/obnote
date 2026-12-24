@@ -7,7 +7,7 @@
  * 改状态都行级写回原笔记（冲突拒绝覆盖，见 tasks-core.ts）。
  *
  * 本文件只做注册与渲染，纯逻辑在同目录 tasks-core.ts。
- * 宿主富组件 Menu / DatePicker / Editable 在此狗粮验证。
+ * 宿主富组件 Menu / DatePicker / Editable / VirtualList 在此狗粮验证。
  */
 import {
   useState,
@@ -29,6 +29,7 @@ import {
   Menu,
   DatePicker,
   Editable,
+  VirtualList,
 } from "obnote";
 import type {
   Priority,
@@ -615,7 +616,7 @@ function TasksView() {
     notes.find((note) => note.path === targetNote)?.title ?? targetNote;
 
   return (
-    <View style={{ gap: 12, padding: 16 }}>
+    <View style={{ height: 780, gap: 12, padding: 16 }}>
       <Row style={{ gap: 8, align: "center", justify: "between" }}>
         <Row style={{ gap: 8, align: "center", flex: 1 }}>
           <Heading level={2}>{strings.title}</Heading>
@@ -711,25 +712,32 @@ function TasksView() {
       ) : groups.length === 0 && !loading ? (
         <Text muted>{strings.empty}</Text>
       ) : (
-        <Column style={{ gap: 16 }}>
-          {groups.map((group) => (
-            <Column key={group.key} style={{ gap: 8 }}>
-              <Row
-                style={{ gap: 8, align: "center", padding: 4, radius: 6 }}
-                dropTarget
-                dropPayload={{ kind: "group", key: group.key }}
-                onDrop={({ payload }) => {
-                  const draggedId = (payload as { taskId?: string }).taskId;
-                  if (draggedId) void dropOnGroup(group.key, draggedId);
-                }}
-              >
-                <Heading level={3}>{groupTitle(group.key)}</Heading>
-                <Badge>{String(group.tasks.length)}</Badge>
-              </Row>
-              {group.tasks.map((task) => renderTask(task, group.tasks))}
-            </Column>
-          ))}
-        </Column>
+        <VirtualList
+          style={{ flex: 1, gap: 8, padding: 2 }}
+          estimatedItemHeight={58}
+        >
+          {groups.flatMap((group) => [
+            <Row
+              key={`group:${group.key}`}
+              style={{
+                gap: 8,
+                align: "center",
+                padding: 4,
+                radius: 6,
+              }}
+              dropTarget
+              dropPayload={{ kind: "group", key: group.key }}
+              onDrop={({ payload }) => {
+                const draggedId = (payload as { taskId?: string }).taskId;
+                if (draggedId) void dropOnGroup(group.key, draggedId);
+              }}
+            >
+              <Heading level={3}>{groupTitle(group.key)}</Heading>
+              <Badge>{String(group.tasks.length)}</Badge>
+            </Row>,
+            ...group.tasks.map((task) => renderTask(task, group.tasks)),
+          ])}
+        </VirtualList>
       )}
 
       <Divider />

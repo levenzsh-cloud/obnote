@@ -1,6 +1,6 @@
 /**
  * AI 对话插件单测：chat-core 纯逻辑（历史组装/裁剪、引用
- * 上下文、队列、持久化往返、渲染窗口、错误文案）。
+ * 上下文、队列、持久化往返、错误文案）。
  *
  * 运行（仓库根目录，宿主自带 QuickJS + 转译器，无 Node 依赖）：
  *   cargo run -- plugin test examples/plugins/ai-chat/chat.test.ts
@@ -15,7 +15,6 @@ import {
   normalizeSettings,
   serializeChat,
   sourcesBlock,
-  windowMessages,
 } from "./chat-core";
 import type { ChatMessage } from "./chat-core";
 
@@ -80,18 +79,6 @@ test("SendQueue is FIFO and ignores blanks", () => {
   assertEqual(q.shift(), "一");
   assertEqual(q.shift(), "二");
   assertEqual(q.shift(), null);
-});
-
-test("windowMessages renders the tail", () => {
-  const messages = Array.from({ length: 100 }, (_, i) =>
-    msg("user", `m${i}`),
-  );
-  const { shown, hidden } = windowMessages(messages, 60);
-  assertEqual(hidden, 40);
-  assertEqual(shown.length, 60);
-  assertEqual(shown[0].text, "m40");
-  const small = windowMessages(messages.slice(0, 3), 60);
-  assertEqual(small.hidden, 0);
 });
 
 test("persistence roundtrip; streaming restores as cancelled", () => {

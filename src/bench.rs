@@ -71,6 +71,9 @@ fn budget(name: &str) -> f64 {
         "graph_step_2000" => (50.0, 25.0),
         // Transpile a ~150KB TSX plugin source.
         "tsx_transpile_large" => (2500.0, 1000.0),
+        // VirtualList sync for 1000 chat rows: key diff + content
+        // hash + visible window (one plugin re-render).
+        "virtual_list_1000" => (30.0, 10.0),
         _ => (f64::INFINITY, f64::INFINITY),
     };
     if cfg!(debug_assertions) {
@@ -236,12 +239,58 @@ fn bench_tsx() -> BenchResult {
     result("tsx_transpile_large", format!("{kb}KB TSX 转译"), millis)
 }
 
+/// One VirtualList re-render sync over a 1000-message session:
+/// key extraction + diff, per-row content hash (streaming tail
+/// changed), and the visible-window bound. GPUI element build
+/// for the ~25 visible rows is not included; the point is the
+/// O(n) bookkeeping stays far below a frame even at 1000 rows.
+#[cfg(test)]
+fn bench_virtual_list() -> BenchResult {
+    let children: Vec<serde_json::Value> = (0..1000)
+        .map(|i| {
+            serde_json::json!({
+                "type": "column", "key": format!("m{i}"),
+                "children": [{
+                    "type": "markdown",
+                    "text": format!("## 回答 {i}\n\n这是第 {i} 条消息，包含 **加粗**、列表与引用，模拟真实聊天内容长度。\n\n- 要点一\n- 要点二"),
+                }],
+            })
+        })
+        .collect();
+    let old_keys: Vec<String> = (0..1000).map(|i| format!("m{i}")).collect();
+    let old_hashes: Vec<u64> = children
+        .iter()
+        .map(crate::schema_virtual::child_hash)
+        .collect();
+    let millis = best_of(20, || {
+        let keys: Vec<String> = children
+            .iter()
+            .map(|c| c["key"].as_str().unwrap().to_string())
+            .collect();
+        let splice = crate::schema_virtual::diff_keys(&old_keys, &keys);
+        let hashes: Vec<u64> = children
+            .iter()
+            .map(crate::schema_virtual::child_hash)
+            .collect();
+        let changed = crate::schema_virtual::changed_indices(&old_hashes, &hashes);
+        let items: Vec<(f32, f32)> = (0..1000).map(|i| (i as f32 * 96., 96.)).collect();
+        let window = crate::rendering::visible_range(&items, 48_000., 800., 400.);
+        std::hint::black_box((splice, changed.len(), window.len()));
+    });
+    result(
+        "virtual_list_1000",
+        "1000 条聊天消息 VirtualList 单帧同步（diff+hash+窗口）".into(),
+        millis,
+    )
+}
+
 #[cfg(test)]
 pub fn run_all() -> Vec<BenchResult> {
     let mut results = vec![bench_frame_build()];
     results.extend(bench_index());
     results.push(bench_graph());
     results.push(bench_tsx());
+    results.push(bench_virtual_list());
     results
 }
 

@@ -111,6 +111,16 @@ mod tests {
 /// chunks). Not cryptographic; collisions would show stale
 /// geometry, so length is mixed in and keys also include
 /// width/font/mode/caret/fold state.
+/// Continue an FNV-1a hash over another chunk (streaming form
+/// of `fast_hash` for writers that cannot hold the whole input).
+pub fn fast_hash_mix(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^ (bytes.len() as u64)
+}
+
 pub fn fast_hash(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
     let mut chunks = bytes.chunks_exact(8);

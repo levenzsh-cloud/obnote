@@ -106,8 +106,8 @@ declare namespace ObNote {
     /** 进入目标时触发一次（不是每像素）。 */
     onDragOver?: (info: DropInfo) => void;
     onDrop?: (info: DropInfo) => void;
-    /** overflow:"scroll" 节点专用：值变化时滚到底部
-     *  （聊天发送/流式时递增；策略由插件控制）。 */
+    /** overflow:"scroll" / VirtualList 专用：值变化时滚到底部
+     *  并重新启用 followTail 跟随（聊天发送时递增）。 */
     pinBottom?: number;
   }
 
@@ -371,6 +371,20 @@ declare namespace ObNote {
     attachLabel?: string;
     onSubmit?: (value: string) => void;
     onStop?: () => void;
+  }
+
+  /** 宿主富组件：虚拟列表。children 为行（每行给稳定 key，
+   *  高度缓存跟随身份而非位置）；只构建可见±缓冲行，变高行
+   *  （Markdown 气泡）实测缓存、宽度变化失效；滚动锚定保证
+   *  视口上方内容增高/重测不跳动；滚动条真实比例可拖拽；
+   *  点击列表后 PageUp/PageDown/Home/End 分页。必须有确定
+   *  高度：style.height 或父容器内 flex:1。行数上限 10000。 */
+  interface VirtualListProps extends BaseProps {
+    /** 未测行高估算（滚动条比例初值，实测后收敛），默认 64。 */
+    estimatedItemHeight?: number;
+    /** 跟随尾部：底部时新内容自动滚，上翻暂停、回到底恢复。
+     *  缺省：给了 pinBottom 时为 true，否则 false。 */
+    followTail?: boolean;
   }
 
   /** 任意宿主组件名（IntrinsicElements 兜底）的 props。 */
@@ -667,6 +681,7 @@ declare const DatePicker: ObNote.Component<ObNote.DatePickerProps>;
 declare const Editable: ObNote.Component<ObNote.EditableProps>;
 declare const Markdown: ObNote.Component<ObNote.MarkdownProps>;
 declare const Composer: ObNote.Component<ObNote.ComposerProps>;
+declare const VirtualList: ObNote.Component<ObNote.VirtualListProps>;
 
 declare const useState: ObNote.Hooks["useState"];
 declare const useEffect: ObNote.Hooks["useEffect"];
@@ -719,6 +734,7 @@ declare module "obnote" {
   export const Editable: ObNote.Component<ObNote.EditableProps>;
   export const Markdown: ObNote.Component<ObNote.MarkdownProps>;
   export const Composer: ObNote.Component<ObNote.ComposerProps>;
+  export const VirtualList: ObNote.Component<ObNote.VirtualListProps>;
 
   export const useState: ObNote.Hooks["useState"];
   export const useEffect: ObNote.Hooks["useEffect"];
