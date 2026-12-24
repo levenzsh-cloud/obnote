@@ -261,7 +261,7 @@ export function parseNoteTasks(
   const propDue = propertyDue(properties);
   const propPriority = propertyPriority(properties);
   const propTags: string[] = Array.isArray(properties["tags"])
-    ? properties["tags"].filter((t) => typeof t === "string")
+    ? properties["tags"].filter((t): t is string => typeof t === "string")
     : (note.tags ?? []);
   const lines = content.split("\n");
   for (let i = 0; i < lines.length; i++) {
@@ -579,7 +579,7 @@ export async function loadSettings(host: TasksHost): Promise<TasksSettings> {
 export async function loadManualOrder(host: TasksHost): Promise<string[]> {
   const raw = await host.storage.get("manualOrder");
   if (!Array.isArray(raw)) return [];
-  const ids: string[] = raw.filter((id) => typeof id === "string");
+  const ids: string[] = raw.filter((id): id is string => typeof id === "string");
   return ids.slice(0, 2000);
 }
 

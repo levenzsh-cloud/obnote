@@ -713,7 +713,9 @@ Agent 调用 TSX 插件命令同规则：同步写效果转 ChangeSet
 可选参数等）、import/export → 宿主模块系统。其余 ES2020 语法
 （async/await、class、私有字段、`?.`/`??`、展开、模板字符串、
 解构）原样交给 QuickJS。`enum`/`namespace`/装饰器不支持，报错带
-行列。嵌套三元、`: null` 分支、小写单名 call 泛型
+行列。嵌套三元、括号 consequent（`(a ?? b) : c`）、
+三元内类型谓词 filter（`cond ? xs.filter((f): f is string => …) : []`）、
+`: null` 分支、小写单名 call 泛型
 （`foo<bar>(x)`）、`catch (e: any)` 均支持；完全相邻的
 `a<b>(c)` 按 TS 语义解析为泛型调用，比较请写空格
 （`a < b > (c)`）。复杂拖拽/Canvas 类交互不在 Schema UI 表面内，仍属核心功能；

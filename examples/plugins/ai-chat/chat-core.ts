@@ -195,7 +195,8 @@ export function deserializeChat(raw: unknown): PersistedChat {
       status,
       citations: Array.isArray(m.citations)
         ? (m.citations as Citation[]).filter(
-            (c) => c && typeof c.path === "string" && typeof c.title === "string",
+            (c): c is Citation =>
+              !!c && typeof c.path === "string" && typeof c.title === "string",
           )
         : undefined,
       error: typeof m.error === "string" ? m.error : undefined,

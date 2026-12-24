@@ -1891,16 +1891,90 @@ impl<'a> Walker<'a> {
                 }
                 if rest.starts_with("=>") || rest.starts_with(';') {
                     // Arrow return type / overload signature — but
-                    // `cond ? foo(x) : null;` and
-                    // `cond ? foo(x) : y => y` have the same shape
-                    // with the colon belonging to the ternary.
-                    // Only treat as params when the parens carry
-                    // annotations (impossible in a call) or the
-                    // previous token cannot end a callable
-                    // expression (arrow params follow `=`/`(`/`,`/
-                    // `return`/`:`/`?`, calls follow an ident/`)`/`]`).
+                    // `cond ? foo(x) : null;`, `cond ? (expr) : y;`
+                    // and `cond ? (expr) : y => y` have the same
+                    // shape with the colon belonging to the ternary.
+                    // Annotations inside the parens cannot occur in
+                    // a call or parenthesized expression, so they
+                    // force the params reading.
                     if self.params_have_annotation(open, close) {
                         return true;
+                    }
+                    if rest.starts_with(';') {
+                        // Overload / call signature: only in
+                        // declaration position. In expression
+                        // position (`?`, operators, `(`, `,`, `=`…)
+                        // the colon is a ternary colon and the
+                        // "type" is the else branch.
+                        return match self.prev {
+                            None => true,
+                            Some(prev) => match prev.kind {
+                                TokKind::Punct => {
+                                    matches!(self.text(prev), "{" | ";" | "}")
+                                }
+                                TokKind::Ident => {
+                                    matches!(self.text(prev), "new" | "function")
+                                }
+                                _ => false,
+                            },
+                        };
+                    }
+                    // `=>` after the would-be type: arrow params,
+                    // unless the parens are an operand of an
+                    // enclosing expression (`cond ? (expr) : y => y`,
+                    // `cond ? a ?? (expr) : y => y` — the colon is
+                    // the ternary's and the arrow is the else
+                    // branch; oxc reads it the same way). Empty,
+                    // multi-param and rest params cannot be a
+                    // parenthesized expression, so they force the
+                    // arrow reading even after `?`.
+                    let operand_prev = match self.prev {
+                        Some(prev) => match prev.kind {
+                            TokKind::Punct => matches!(
+                                self.text(prev),
+                                "?" | "??"
+                                    | "||"
+                                    | "&&"
+                                    | "+"
+                                    | "-"
+                                    | "*"
+                                    | "/"
+                                    | "%"
+                                    | "**"
+                                    | "!"
+                                    | "~"
+                                    | "<"
+                                    | ">"
+                                    | "<="
+                                    | ">="
+                                    | "=="
+                                    | "==="
+                                    | "!="
+                                    | "!=="
+                                    | "&"
+                                    | "|"
+                                    | "^"
+                                    | "<<"
+                                    | ">>"
+                                    | ">>>"
+                            ),
+                            TokKind::Ident => matches!(
+                                self.text(prev),
+                                "typeof"
+                                    | "void"
+                                    | "delete"
+                                    | "await"
+                                    | "yield"
+                                    | "instanceof"
+                                    | "in"
+                                    | "case"
+                            ),
+                            _ => false,
+                        },
+                        None => false,
+                    };
+                    if operand_prev {
+                        return self.parens_force_arrow(open, close);
                     }
                     let prev_callable_end = self.prev_jsx_value
                         || match self.prev {
@@ -1950,21 +2024,61 @@ impl<'a> Walker<'a> {
                     question += 1;
                 }
                 ":" if depth == 0 => {
+                    // A colon right after a nested `)` belongs to
+                    // an inner arrow's return type / type predicate
+                    // (`filter((f): f is string => …)`,
+                    // `call((): string => …)`), never to a parameter
+                    // annotation — params are not parenthesized.
+                    let after_paren = i > 0 && tok_is(self.source, &toks, i - 1, ")");
                     if question > 0 {
                         question -= 1;
-                    } else {
+                    } else if !after_paren {
                         return true;
                     }
                 }
                 "public" | "private" | "protected" | "readonly" | "override"
                     if depth == 0 && tok.kind == TokKind::Ident =>
                 {
-                    return true;
+                    // Modifier only when a parameter name follows;
+                    // `readonly`/`override` are also plain
+                    // identifiers (`identity(readonly)`).
+                    if toks
+                        .get(i + 1)
+                        .map(|next| next.kind == TokKind::Ident && next.start < close.start)
+                        .unwrap_or(false)
+                    {
+                        return true;
+                    }
                 }
                 _ => {}
             }
         }
         false
+    }
+
+    /// Can these parens only be arrow parameters, never a
+    /// parenthesized expression? Empty, multi-param (top-level
+    /// comma) and rest (`...`) params qualify.
+    fn parens_force_arrow(&self, open: Tok, close: Tok) -> bool {
+        let toks = collect_tokens(self.source, open.end, 400);
+        let mut depth = 0i32;
+        let mut seen = false;
+        for tok in &toks {
+            if tok.start >= close.start {
+                break;
+            }
+            if !seen && tok.text(self.source) == "..." {
+                return true;
+            }
+            seen = true;
+            match tok.text(self.source) {
+                "{" | "(" | "[" => depth += 1,
+                "}" | ")" | "]" => depth -= 1,
+                "," if depth == 0 => return true,
+                _ => {}
+            }
+        }
+        !seen
     }
 
     /// Consume `(...)` stripping param annotations/modifiers.
@@ -3340,9 +3454,39 @@ obnote.views.register("main", () => {
     }
 
     #[test]
+    fn ternary_paren_expr_not_params() {
+        // Regression (dogfood in tasks/ai-chat): a parenthesized
+        // consequent `(expr) : else` was misread as arrow params
+        // plus a return type, deleting the ternary colon and the
+        // else branch. Same family: call args carrying a type
+        // predicate / return-typed arrow made the outer call look
+        // annotated when the call sat in a ternary consequent.
+        let out = t("const a = true ? (b ?? \"fb\") : \"y\";\nconst c = true ? (v as string) : \"\";\nconst d = true ? (1 + 2) : 0;\nconst e = true ? maybe ?? (x) : 0;\nconst f = true ? raw.filter((g): g is string => typeof g === \"string\") : [];\nconst h = true ? call((): string => \"r\") : \"o\";\nconst i = true ? identity(readonly) : 0;");
+        assert!(out.contains("true ? (b ?? \"fb\") : \"y\""), "{out}");
+        assert!(out.contains("true ? (v ) : \"\""), "{out}");
+        assert!(out.contains("true ? (1 + 2) : 0"), "{out}");
+        assert!(out.contains("maybe ?? (x) : 0"), "{out}");
+        assert!(
+            out.contains("raw.filter((g) => typeof g === \"string\") : []"),
+            "{out}"
+        );
+        assert!(out.contains("call(() => \"r\") : \"o\""), "{out}");
+        assert!(out.contains("identity(readonly) : 0"), "{out}");
+        // Real arrows in the consequent still strip return types:
+        // annotated / empty / multi-param params force the arrow
+        // reading; a lone unannotated paren is the else-arrow
+        // reading (oxc agrees).
+        let out = t("const a = true ? (x: string): string => x : (s) => s;\nconst b = true ? (): string => \"e\" : () => \"o\";\nconst c = true ? (x, y): number => x + y : (n) => n;\nconst d = true ? (7) : y => y;");
+        assert!(out.contains("(x) => x : (s) => s"), "{out}");
+        assert!(out.contains("() => \"e\" : () => \"o\""), "{out}");
+        assert!(out.contains("(x, y) => x + y : (n) => n"), "{out}");
+        assert!(out.contains("true ? (7) : y => y"), "{out}");
+    }
+
+    #[test]
     fn fixture_samples_transpile() {
-        // 50-sample corpus shared with the oxc dual-run bench
-        // (scripts/oxc-bench). 47 must transpile; enum/namespace/
+        // 54-sample corpus shared with the oxc dual-run bench
+        // (scripts/oxc-bench). 51 must transpile; enum/namespace/
         // decorator samples must fail with the readable errors.
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tsx-samples");
         let mut names: Vec<_> = std::fs::read_dir(dir)
@@ -3352,20 +3496,31 @@ obnote.views.register("main", () => {
             .filter(|p| p.extension().map(|x| x == "tsx").unwrap_or(false))
             .collect();
         names.sort();
-        assert_eq!(names.len(), 50, "样本数应为 50");
+        assert_eq!(names.len(), 54, "样本数应为 54");
+        // Optional: dump outputs for the oxc semantic dual-run
+        // (scripts/tsx-dual-run.mjs).
+        let dump_dir = std::env::var("OBNOTE_TSX_SAMPLE_OUT").ok();
+        if let Some(dir) = &dump_dir {
+            std::fs::create_dir_all(dir).unwrap();
+        }
         let mut ok = 0;
         for path in &names {
             let src = std::fs::read_to_string(path).unwrap();
             let name = path.file_stem().unwrap().to_string_lossy().to_string();
             match transpile(&src, "main.tsx") {
-                Ok(_) => ok += 1,
+                Ok(out) => {
+                    ok += 1;
+                    if let Some(dir) = &dump_dir {
+                        std::fs::write(format!("{dir}/{name}.js"), out).unwrap();
+                    }
+                }
                 Err(e) => assert!(
                     name.contains("unsupported"),
                     "{name} 应转译成功，却报错：{e}"
                 ),
             }
         }
-        assert_eq!(ok, 47);
+        assert_eq!(ok, 51);
     }
 
     #[test]
