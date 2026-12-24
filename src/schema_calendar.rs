@@ -20,7 +20,8 @@
 use gpui::{div, prelude::*, px, rgb, Div, FontWeight, SharedString};
 use serde_json::{json, Value};
 
-use crate::schema_ui::{c, s, EventHandler, SchemaTheme};
+use crate::schema_drag::{CalendarDrag, DragEvents, DragHover, DragKind, DropSpec, SchemaDrag};
+use crate::schema_ui::{c, s, EventHandler, SchemaScope, SchemaTheme};
 
 // ---------------------------------------------------------------------------
 // Civil date math (Howard Hinnant's algorithms, public domain formulas)
@@ -147,6 +148,11 @@ pub struct CalEntry {
     pub end_min: Option<u32>,
     pub color: Option<u32>,
     pub all_day: bool,
+    /// Entry opt-out for drag rescheduling (`draggable: false`,
+    /// e.g. daily notes whose identity is their date).
+    pub draggable: bool,
+    /// Whether the plugin supplied an explicit `end`.
+    pub had_end: bool,
 }
 
 const MAX_ENTRIES: usize = 5000;
@@ -167,6 +173,7 @@ pub fn parse_entries(node: &Value) -> Vec<CalEntry> {
         let Some((start, start_min)) = parse_day(s(item, "start")) else {
             continue;
         };
+        let had_end = parse_day(s(item, "end")).is_some();
         let (end, end_min) = parse_day(s(item, "end")).unwrap_or((start, start_min));
         let (end, end_min) = if end < start {
             (start, start_min)
@@ -189,6 +196,11 @@ pub fn parse_entries(node: &Value) -> Vec<CalEntry> {
             end_min,
             color: parse_color(s(item, "color")),
             all_day,
+            draggable: item
+                .get("draggable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            had_end,
         });
     }
     // Stable order: earlier start first, longer spans first, title.
@@ -267,6 +279,18 @@ struct Cal {
     selected: Option<i64>,
     week_start: u32,
     entries: Vec<CalEntry>,
+    /// Drag rescheduling: plugin/view scope + drop event id
+    /// (empty = dragging disabled) + hour snap minutes.
+    owner: String,
+    view_id: String,
+    event_drop: String,
+    snap_minutes: u32,
+}
+
+impl Cal {
+    fn drag_enabled(&self) -> bool {
+        !self.event_drop.is_empty()
+    }
 }
 
 fn fire(
@@ -283,7 +307,13 @@ fn fire(
     }
 }
 
-pub fn render_calendar(node: &Value, t: &SchemaTheme, handler: &EventHandler, path: &str) -> Div {
+pub fn render_calendar(
+    node: &Value,
+    t: &SchemaTheme,
+    handler: &EventHandler,
+    scope: SchemaScope,
+    path: &str,
+) -> Div {
     let anchor = parse_day(s(node, "anchor"))
         .map(|(d, _)| d)
         .unwrap_or_else(|| days_from_civil(2026, 1, 1));
@@ -302,6 +332,14 @@ pub fn render_calendar(node: &Value, t: &SchemaTheme, handler: &EventHandler, pa
             .map(|v| v as u32)
             .unwrap_or(1),
         entries: parse_entries(node),
+        owner: scope.plugin.to_string(),
+        view_id: scope.view.to_string(),
+        event_drop: s(node, "eventDrop").to_string(),
+        snap_minutes: node
+            .get("snapMinutes")
+            .and_then(|v| v.as_u64())
+            .map(|v| (v as u32).clamp(5, 120))
+            .unwrap_or(30),
     };
     let mut root = div()
         .flex()
@@ -445,11 +483,203 @@ fn weekday_header(t: &SchemaTheme, week_start: u32, cols: usize, first: i64) -> 
     row
 }
 
+/// Format a day (+ optional minutes) the way entries arrive:
+/// `YYYY-MM-DD` for all-day, `YYYY-MM-DDTHH:mm` for timed.
+fn format_moment(day: i64, minutes: Option<u32>) -> String {
+    match minutes {
+        Some(min) => format!("{}T{:02}:{:02}", format_day(day), min / 60, min % 60),
+        None => format_day(day),
+    }
+}
+
+/// Pure drop computation: given the dragged entry snapshot and
+/// the target zone, produce the `onEventDrop` payload
+/// `{entryId, from:{start,end,allDay}, to:{start,end,allDay}}`.
+/// The host never writes data — the plugin decides writeback.
+///
+/// - Month / all-day strip target: whole span translates by
+///   whole days, becomes all-day (time stripped).
+/// - Hour-axis target: start snaps to the hovered minute,
+///   duration preserved (cross-day spans shift whole); an
+///   all-day entry becomes a 1-hour timed entry.
+/// - No-op drops (same start, same all-day-ness) return `None`.
+pub fn drop_result(
+    drag: &CalendarDrag,
+    target_day: i64,
+    target_minutes: Option<u32>,
+) -> Option<Value> {
+    let from = json!({
+        "start": format_moment(drag.start, if drag.all_day { None } else { drag.start_min }),
+        "end": format_moment(drag.end, if drag.all_day { None } else { drag.end_min }),
+        "allDay": drag.all_day,
+        "hadEnd": drag.had_end,
+    });
+    let to = match target_minutes {
+        None => {
+            // All-day zone.
+            if drag.all_day && target_day == drag.start {
+                return None;
+            }
+            let span = drag.end - drag.start;
+            json!({
+                "start": format_day(target_day),
+                "end": format_day(target_day + span),
+                "allDay": true,
+            })
+        }
+        Some(minutes) => {
+            let new_start = target_day * 1440 + minutes as i64;
+            let duration = if drag.all_day {
+                60
+            } else {
+                let old_start = drag.start * 1440 + drag.start_min.unwrap_or(0) as i64;
+                let old_end = drag.end * 1440 + drag.end_min.unwrap_or(0) as i64;
+                (old_end - old_start).max(0)
+            };
+            if !drag.all_day {
+                let old_start = drag.start * 1440 + drag.start_min.unwrap_or(0) as i64;
+                if new_start == old_start {
+                    return None;
+                }
+            }
+            let new_end = new_start + duration;
+            json!({
+                "start": format_moment(new_start.div_euclid(1440), Some(new_start.rem_euclid(1440) as u32)),
+                "end": format_moment(new_end.div_euclid(1440), Some(new_end.rem_euclid(1440) as u32)),
+                "allDay": false,
+            })
+        }
+    };
+    Some(json!({"entryId": drag.entry_id, "from": from, "to": to}))
+}
+
+/// Drag value for an entry, when dragging is enabled for it.
+fn entry_drag(cal: &Cal, entry: &CalEntry) -> Option<SchemaDrag> {
+    if !cal.drag_enabled() || !entry.draggable {
+        return None;
+    }
+    Some(SchemaDrag {
+        owner: cal.owner.clone(),
+        payload: json!({"entryId": entry.id}),
+        label: entry.title.clone(),
+        kind: DragKind::Calendar(CalendarDrag {
+            entry_id: entry.id.clone(),
+            title: entry.title.clone(),
+            start: entry.start,
+            start_min: entry.start_min,
+            end: entry.end,
+            end_min: entry.end_min,
+            all_day: entry.all_day,
+            had_end: entry.had_end,
+            color: entry.color,
+        }),
+    })
+}
+
+fn drag_events(cal: &Cal, node: &Value, handler: &EventHandler) -> DragEvents {
+    DragEvents {
+        view_id: cal.view_id.clone(),
+        start_event: s(node, "eventDragStart").to_string(),
+        end_event: s(node, "eventDragEnd").to_string(),
+        handler: handler.clone(),
+    }
+}
+
+/// Is this entry the one currently being dragged (dim source)?
+fn is_drag_source(entry: &CalEntry) -> bool {
+    crate::schema_drag::current()
+        .map(|(drag, _)| match &drag.kind {
+            DragKind::Calendar(cal) => cal.entry_id == entry.id,
+            DragKind::Generic => false,
+        })
+        .unwrap_or(false)
+}
+
+/// Drop preview chip drawn inside the hovered month/strip cell.
+fn drop_preview_chip(t: &SchemaTheme, day: i64) -> Option<Div> {
+    let (drag, hover) = crate::schema_drag::current()?;
+    let hover = hover?;
+    if hover.day != Some(day) || !hover.all_day_zone {
+        return None;
+    }
+    let DragKind::Calendar(cal) = &drag.kind else {
+        return None;
+    };
+    let color = cal.color.unwrap_or(t.accent_deep);
+    Some(
+        div()
+            .h(px(18.))
+            .px(px(5.))
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .rounded(px(4.))
+            .bg(rgb(color).opacity(0.35))
+            .border_1()
+            .border_color(c(color))
+            .text_size(px(11.))
+            .text_color(c(t.text))
+            .child(cal.title.clone()),
+    )
+}
+
+/// Is the pointer hovering this day cell during a calendar drag?
+fn is_drop_hover_day(day: i64) -> bool {
+    crate::schema_drag::current()
+        .map(|(drag, hover)| {
+            matches!(drag.kind, DragKind::Calendar(_))
+                && hover
+                    .map(|h| h.day == Some(day) && h.all_day_zone)
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false)
+}
+
+/// Wire a day cell (month / all-day strip) as an all-day drop
+/// target.
+fn day_drop_target(
+    cell: gpui::Stateful<Div>,
+    node: &Value,
+    t: &SchemaTheme,
+    handler: &EventHandler,
+    path: &str,
+    cal: &Cal,
+    day: i64,
+    zone: &str,
+) -> gpui::Stateful<Div> {
+    if !cal.drag_enabled() {
+        return cell;
+    }
+    let _ = node;
+    crate::schema_drag::make_drop_target(
+        cell,
+        DropSpec {
+            owner: cal.owner.clone(),
+            hover: DragHover {
+                key: format!("cal:{path}:{zone}:{day}"),
+                day: Some(day),
+                minutes: None,
+                all_day_zone: true,
+            },
+            drop_event: cal.event_drop.clone(),
+            over_event: String::new(),
+            target_payload: json!({}),
+            handler: handler.clone(),
+        },
+        t,
+        Some(std::rc::Rc::new(move |drag, _hover| match &drag.kind {
+            DragKind::Calendar(cal_drag) => drop_result(cal_drag, day, None),
+            DragKind::Generic => None,
+        })),
+    )
+}
+
 fn entry_chip(
     node: &Value,
     t: &SchemaTheme,
     handler: &EventHandler,
     path: &str,
+    cal: &Cal,
     entry: &CalEntry,
     seg: &Segment,
     col: usize,
@@ -458,7 +688,7 @@ fn entry_chip(
     let show_title = col == seg.from_col;
     let round_l = col == seg.from_col && seg.starts_here;
     let round_r = col == seg.to_col && seg.ends_here;
-    div()
+    let chip = div()
         .id(SharedString::from(format!(
             "cal-{path}-e-{}-{col}",
             entry.id
@@ -481,11 +711,18 @@ fn entry_chip(
         } else {
             String::new()
         })
+        .when(is_drag_source(entry), |d| d.opacity(0.4))
         .on_click(fire(
             handler,
             s(node, "eventOpen"),
             json!({"entryId": entry.id}),
-        ))
+        ));
+    match entry_drag(cal, entry) {
+        Some(drag) => {
+            crate::schema_drag::make_draggable(chip, drag, drag_events(cal, node, handler), t)
+        }
+        None => chip,
+    }
 }
 
 fn month_view(node: &Value, t: &SchemaTheme, handler: &EventHandler, path: &str, cal: &Cal) -> Div {
@@ -530,6 +767,9 @@ fn month_view(node: &Value, t: &SchemaTheme, handler: &EventHandler, path: &str,
                 .p(px(4.))
                 .when(col > 0, |d| d.border_l_1().border_color(c(t.border)))
                 .when(is_selected, |d| d.bg(rgb(t.accent_deep).opacity(0.08)))
+                .when(is_drop_hover_day(day), |d| {
+                    d.bg(rgb(t.accent_deep).opacity(0.14))
+                })
                 .when(!in_month, |d| d.opacity(0.45))
                 .hover(|st| st.bg(c(t.bg_hover)))
                 .child(
@@ -566,6 +806,7 @@ fn month_view(node: &Value, t: &SchemaTheme, handler: &EventHandler, path: &str,
                             t,
                             handler,
                             path,
+                            cal,
                             &cal.entries[seg.entry],
                             seg,
                             col,
@@ -583,6 +824,10 @@ fn month_view(node: &Value, t: &SchemaTheme, handler: &EventHandler, path: &str,
                         .child(format!("+{hidden} 更多")),
                 );
             }
+            if let Some(preview) = drop_preview_chip(t, day) {
+                cell = cell.child(preview);
+            }
+            cell = day_drop_target(cell, node, t, handler, path, cal, day, "day");
             cell = cell.on_click(move |event, window, cx| {
                 if event.click_count() >= 2 && !ev_double.is_empty() {
                     handler2(ev_double.clone(), json!({"date": date_str}), window, cx);
@@ -595,6 +840,52 @@ fn month_view(node: &Value, t: &SchemaTheme, handler: &EventHandler, path: &str,
         root = root.child(row);
     }
     root
+}
+
+/// Snapped ghost block on the hovered hour column, with the
+/// target time label.
+fn hour_drop_preview(t: &SchemaTheme, day: i64) -> Option<Div> {
+    let (drag, hover) = crate::schema_drag::current()?;
+    let hover = hover?;
+    if hover.day != Some(day) || hover.all_day_zone {
+        return None;
+    }
+    let minutes = hover.minutes?;
+    let DragKind::Calendar(cal) = &drag.kind else {
+        return None;
+    };
+    let duration = if cal.all_day {
+        60
+    } else {
+        let start = cal.start * 1440 + cal.start_min.unwrap_or(0) as i64;
+        let end = cal.end * 1440 + cal.end_min.unwrap_or(0) as i64;
+        (end - start).clamp(15, 1440) as u32
+    };
+    let color = cal.color.unwrap_or(t.accent_deep);
+    Some(
+        div()
+            .absolute()
+            .top(px(HOUR_PX * minutes as f32 / 60.))
+            .left(px(2.))
+            .right(px(2.))
+            .h(px((HOUR_PX * duration as f32 / 60.).max(20.)))
+            .px(px(5.))
+            .py(px(2.))
+            .rounded(px(4.))
+            .overflow_hidden()
+            .bg(rgb(color).opacity(0.35))
+            .border_1()
+            .border_color(c(color))
+            .text_size(px(11.))
+            .text_color(c(t.text))
+            .truncate()
+            .child(format!(
+                "{:02}:{:02} {}",
+                minutes / 60,
+                minutes % 60,
+                cal.title
+            )),
+    )
 }
 
 /// Week (7 cols) or day (1 col): all-day strip + hour axis with
@@ -685,7 +976,9 @@ fn week_view(
                         })
                 })),
         );
-    if lane_count > 0 {
+    // The strip doubles as the all-day drop zone, so it stays
+    // visible (one lane) while drag rescheduling is enabled.
+    if lane_count > 0 || cal.drag_enabled() {
         let mut strip_row = div().flex().border_t_1().border_color(c(t.border)).child(
             div()
                 .w(px(44.))
@@ -696,8 +989,9 @@ fn week_view(
                 .text_color(c(t.text_faint))
                 .child("全天"),
         );
-        for (col, _day) in days.iter().enumerate() {
+        for (col, day) in days.iter().enumerate() {
             let mut cell = div()
+                .id(SharedString::from(format!("cal-{path}-strip-{day}")))
                 .flex_1()
                 .min_w(px(0.))
                 .flex()
@@ -705,7 +999,7 @@ fn week_view(
                 .gap(px(2.))
                 .p(px(3.))
                 .when(col > 0, |d| d.border_l_1().border_color(c(t.border)));
-            for lane in 0..lane_count.min(4) {
+            for lane in 0..lane_count.max(1).min(4) {
                 match segments
                     .iter()
                     .find(|s| s.lane == lane && s.from_col <= col && col <= s.to_col)
@@ -716,6 +1010,7 @@ fn week_view(
                             t,
                             handler,
                             path,
+                            cal,
                             &strip[seg.entry],
                             seg,
                             col,
@@ -724,6 +1019,10 @@ fn week_view(
                     None => cell = cell.child(div().h(px(18.))),
                 }
             }
+            if let Some(preview) = drop_preview_chip(t, *day) {
+                cell = cell.child(preview);
+            }
+            cell = day_drop_target(cell, node, t, handler, path, cal, *day, "strip");
             strip_row = strip_row.child(cell);
         }
         root = root.child(strip_row);
@@ -745,6 +1044,7 @@ fn week_view(
     axis = axis.child(gutter);
     for (col, day) in days.iter().enumerate() {
         let mut column = div()
+            .id(SharedString::from(format!("cal-{path}-col-{day}")))
             .flex_1()
             .min_w(px(0.))
             .relative()
@@ -790,35 +1090,75 @@ fn week_view(
             let color = entry.color.unwrap_or(t.accent_deep);
             let top = HOUR_PX * start / 60.;
             let height = (HOUR_PX * (end - start) / 60.).max(20.);
-            column = column.child(
-                div()
-                    .id(SharedString::from(format!("cal-{path}-t-{}", entry.id)))
-                    .absolute()
-                    .top(px(top))
-                    .left(px(2.))
-                    .right(px(2.))
-                    .h(px(height))
-                    .px(px(5.))
-                    .py(px(2.))
-                    .rounded(px(4.))
-                    .overflow_hidden()
-                    .bg(rgb(color).opacity(0.2))
-                    .border_l_2()
-                    .border_color(c(color))
-                    .text_size(px(11.))
-                    .text_color(c(t.text))
-                    .hover(|st| st.bg(rgb(color).opacity(0.32)))
-                    .child(format!(
-                        "{:02}:{:02} {}",
-                        (start / 60.) as u32,
-                        (start % 60.) as u32,
-                        entry.title
-                    ))
-                    .on_click(fire(
-                        handler,
-                        s(node, "eventOpen"),
-                        json!({"entryId": entry.id}),
-                    )),
+            let block = div()
+                .id(SharedString::from(format!("cal-{path}-t-{}", entry.id)))
+                .absolute()
+                .top(px(top))
+                .left(px(2.))
+                .right(px(2.))
+                .h(px(height))
+                .px(px(5.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .overflow_hidden()
+                .bg(rgb(color).opacity(0.2))
+                .border_l_2()
+                .border_color(c(color))
+                .text_size(px(11.))
+                .text_color(c(t.text))
+                .hover(|st| st.bg(rgb(color).opacity(0.32)))
+                .child(format!(
+                    "{:02}:{:02} {}",
+                    (start / 60.) as u32,
+                    (start % 60.) as u32,
+                    entry.title
+                ))
+                .when(is_drag_source(entry), |d| d.opacity(0.4))
+                .on_click(fire(
+                    handler,
+                    s(node, "eventOpen"),
+                    json!({"entryId": entry.id}),
+                ));
+            let block = match entry_drag(cal, entry) {
+                Some(drag) => crate::schema_drag::make_draggable(
+                    block,
+                    drag,
+                    drag_events(cal, node, handler),
+                    t,
+                ),
+                None => block,
+            };
+            column = column.child(block);
+        }
+        // Drop preview on the hour axis: snapped ghost block.
+        if let Some(preview) = hour_drop_preview(t, *day) {
+            column = column.child(preview);
+        }
+        if cal.drag_enabled() {
+            let target_day = *day;
+            column = crate::schema_drag::make_drop_target(
+                column,
+                DropSpec {
+                    owner: cal.owner.clone(),
+                    hover: DragHover {
+                        key: format!("cal:{path}:hour:{day}:snap:{}", cal.snap_minutes),
+                        day: Some(*day),
+                        minutes: None,
+                        all_day_zone: false,
+                    },
+                    drop_event: cal.event_drop.clone(),
+                    over_event: String::new(),
+                    target_payload: json!({}),
+                    handler: handler.clone(),
+                },
+                t,
+                Some(std::rc::Rc::new(move |drag, hover| match &drag.kind {
+                    DragKind::Calendar(cal_drag) => {
+                        let minutes = hover.and_then(|h| h.minutes).unwrap_or(0);
+                        drop_result(cal_drag, target_day, Some(minutes))
+                    }
+                    DragKind::Generic => None,
+                })),
             );
         }
         axis = axis.child(column);
@@ -937,5 +1277,69 @@ mod tests {
         assert_eq!(ok.start_min, Some(540));
         let rev = entries.iter().find(|e| e.id == "rev").unwrap();
         assert_eq!(rev.end, rev.start);
+    }
+
+    fn drag_of(start: &str, end: Option<&str>, all_day: bool) -> CalendarDrag {
+        let (s, smin) = parse_day(start).unwrap();
+        let (e, emin) = end.map(|v| parse_day(v).unwrap()).unwrap_or((s, smin));
+        CalendarDrag {
+            entry_id: "e1".into(),
+            title: "条目".into(),
+            start: s,
+            start_min: smin,
+            end: e,
+            end_min: emin,
+            all_day,
+            had_end: end.is_some(),
+            color: None,
+        }
+    }
+
+    #[test]
+    fn drop_month_translates_cross_day_span() {
+        // 24→26 cross-day bar dropped on 28: whole span shifts.
+        let drag = drag_of("2026-12-24", Some("2026-12-26"), true);
+        let out = drop_result(&drag, days_from_civil(2026, 12, 28), None).unwrap();
+        assert_eq!(out["to"]["start"], "2026-12-28");
+        assert_eq!(out["to"]["end"], "2026-12-30");
+        assert_eq!(out["to"]["allDay"], true);
+        assert_eq!(out["from"]["start"], "2026-12-24");
+        // Same day is a no-op.
+        assert!(drop_result(&drag, days_from_civil(2026, 12, 24), None).is_none());
+    }
+
+    #[test]
+    fn drop_hour_preserves_duration_and_time() {
+        let drag = drag_of("2026-12-24T09:30", Some("2026-12-24T11:00"), false);
+        let out = drop_result(&drag, days_from_civil(2026, 12, 25), Some(14 * 60)).unwrap();
+        assert_eq!(out["to"]["start"], "2026-12-25T14:00");
+        assert_eq!(out["to"]["end"], "2026-12-25T15:30");
+        assert_eq!(out["to"]["allDay"], false);
+        // Same slot is a no-op.
+        assert!(drop_result(&drag, days_from_civil(2026, 12, 24), Some(570)).is_none());
+    }
+
+    #[test]
+    fn drop_converts_between_all_day_and_timed() {
+        // Timed → month cell strips the time, keeps the span.
+        let drag = drag_of("2026-12-24T09:30", Some("2026-12-25T11:00"), false);
+        let out = drop_result(&drag, days_from_civil(2026, 12, 24), None).unwrap();
+        assert_eq!(out["to"]["start"], "2026-12-24");
+        assert_eq!(out["to"]["end"], "2026-12-25");
+        assert_eq!(out["to"]["allDay"], true);
+        // All-day → hour axis becomes a 1-hour timed entry,
+        // crossing midnight rolls the end day.
+        let drag = drag_of("2026-12-24", None, true);
+        let out = drop_result(&drag, days_from_civil(2026, 12, 24), Some(23 * 60 + 30)).unwrap();
+        assert_eq!(out["to"]["start"], "2026-12-24T23:30");
+        assert_eq!(out["to"]["end"], "2026-12-25T00:30");
+    }
+
+    #[test]
+    fn drop_cross_day_timed_shifts_whole_span() {
+        let drag = drag_of("2026-12-24T22:00", Some("2026-12-26T01:00"), false);
+        let out = drop_result(&drag, days_from_civil(2026, 12, 27), Some(8 * 60)).unwrap();
+        assert_eq!(out["to"]["start"], "2026-12-27T08:00");
+        assert_eq!(out["to"]["end"], "2026-12-28T11:00");
     }
 }

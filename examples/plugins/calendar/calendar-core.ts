@@ -27,6 +27,8 @@ export interface CalendarEntry {
   end?: string;
   color?: string;
   allDay?: boolean;
+  /** false = 不可拖拽改期（每日笔记）。 */
+  draggable?: boolean;
 }
 
 /** 插件内部条目：在宿主条目上多带来源信息，供列表与写回使用。 */
@@ -36,6 +38,8 @@ export interface PluginEntry extends CalendarEntry {
   kind: "property" | "daily";
   /** kind=property 时命中的日期字段名（如 due）。 */
   field?: string;
+  /** 命中的跨天结束字段名（end / dueEnd）。 */
+  endField?: string;
 }
 
 /** data.query 返回的笔记行（只取本插件用到的字段）。 */
@@ -354,10 +358,12 @@ export function buildEntries(
     if (!start || !field) continue;
     if (dailyDate && datePartOf(start.value) === dailyDate) continue;
     let end: ParsedDateValue | null = null;
+    let endField: string | undefined;
     for (const candidate of END_FIELDS) {
       const parsed = parseDateValue(props[candidate]);
       if (parsed) {
         end = parsed;
+        endField = candidate;
         break;
       }
     }
@@ -373,6 +379,7 @@ export function buildEntries(
       path: note.path,
       kind: "property",
       field,
+      endField,
     };
     if (end && datePartOf(end.value) >= datePartOf(start.value)) {
       // 同日且都带时间但结束不晚于开始时不传 end，避免宿主画出零长条。
@@ -397,7 +404,11 @@ export function entriesOnDate(entries: PluginEntry[], dateKey: string): PluginEn
   });
 }
 
-/** 宿主条目形状（剥掉插件内部字段再传给 Calendar 组件）。 */
+/**
+ * 宿主条目形状（剥掉插件内部字段再传给 Calendar 组件）。
+ * 每日笔记不可拖：它的日期就是文件名身份，拖拽改期等于重命名
+ * 文件，会断开指向它的链接与每日笔记语义；属性条目才可拖。
+ */
 export function toCalendarEntry(entry: PluginEntry): CalendarEntry {
   const out: CalendarEntry = {
     id: entry.id,
@@ -405,6 +416,7 @@ export function toCalendarEntry(entry: PluginEntry): CalendarEntry {
     start: entry.start,
     color: entry.color,
     allDay: entry.allDay,
+    draggable: entry.kind !== "daily",
   };
   if (entry.end) out.end = entry.end;
   return out;
@@ -487,6 +499,80 @@ export async function setNoteDate(
   dateKey: string,
 ): Promise<void> {
   await host.data.setProperty(path, field, dateKey);
+}
+
+// ---------------------------------------------------------------------------
+// 拖拽改期（宿主 onEventDrop -> 写回计划）
+// ---------------------------------------------------------------------------
+
+/** 宿主 Calendar onEventDrop 回调形状（与 docs/obnote.d.ts 一致）。 */
+export interface CalendarDropInfo {
+  entryId: string;
+  from: { start: string; end: string; allDay: boolean; hadEnd: boolean };
+  to: { start: string; end: string; allDay: boolean };
+}
+
+export interface PropertyWrite {
+  field: string;
+  /** null = 删除该属性。 */
+  value: string | null;
+}
+
+export interface MovePlan {
+  path: string;
+  /** 正向写回（start 必写；end 在原本有/新跨度需要时写）。 */
+  writes: PropertyWrite[];
+  /** 撤销写回（恢复 from；原本没 end 则删除拖拽新建的 end）。 */
+  undoWrites: PropertyWrite[];
+}
+
+/**
+ * 把一次 drop 变成属性写回计划。每日笔记返回 null（不可拖，
+ * 理由见 toCalendarEntry）；其余保留原时间/跨天时长由宿主的
+ * to 起止保证，这里只决定写哪些字段。
+ */
+export function planDrop(entry: PluginEntry, info: CalendarDropInfo): MovePlan | null {
+  if (entry.kind === "daily") return null;
+  const field = entry.field ?? "due";
+  const endField = entry.endField ?? "end";
+  const writes: PropertyWrite[] = [{ field, value: info.to.start }];
+  const undoWrites: PropertyWrite[] = [{ field, value: info.from.start }];
+  const needsEnd =
+    info.from.hadEnd || entry.endField !== undefined || info.to.end !== info.to.start;
+  if (needsEnd) {
+    writes.push({ field: endField, value: info.to.end });
+    undoWrites.push({
+      field: endField,
+      value: info.from.hadEnd ? info.from.end : null,
+    });
+  }
+  return { path: entry.path, writes, undoWrites };
+}
+
+/** 乐观 UI：drop 后先本地挪条目，写回失败再 reload 回滚。 */
+export function optimisticEntry(entry: PluginEntry, info: CalendarDropInfo): PluginEntry {
+  const next: PluginEntry = {
+    ...entry,
+    start: info.to.start,
+    allDay: info.to.allDay,
+  };
+  if (info.to.end !== info.to.start || info.from.hadEnd) {
+    next.end = info.to.end;
+  } else {
+    delete next.end;
+  }
+  return next;
+}
+
+/** 执行写回计划（顺序写；中途失败抛错，调用方 reload 回滚 UI）。 */
+export async function applyWrites(
+  host: CalendarHost,
+  path: string,
+  writes: PropertyWrite[],
+): Promise<void> {
+  for (const write of writes) {
+    await host.data.setProperty(path, write.field, write.value);
+  }
 }
 
 /** Host API 错误 -> 中文提示（含 permission_denied 专门文案）。 */

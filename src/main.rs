@@ -47,6 +47,7 @@ mod reading;
 mod release;
 mod rendering;
 mod schema_calendar;
+mod schema_drag;
 mod schema_ui;
 mod scrollbar;
 mod settings;
@@ -2010,7 +2011,7 @@ impl AppView {
             }
             let kind = demo.trim_start_matches("calendar-");
             let pref = match kind {
-                "week" => "week",
+                "week" | "drag-week" => "week",
                 "day" => "day",
                 _ => "month",
             };
@@ -2025,6 +2026,46 @@ impl AppView {
             }
             view.reload_plugins();
             view.open_plugin_view("calendar", "main");
+            if kind == "drag" || kind == "drag-week" {
+                // Screenshot: mid-drag state — the cross-day
+                // entry is being dragged to 2026-12-28, source
+                // dimmed, target cell shows the ghost preview.
+                let start = schema_calendar::days_from_civil(2026, 12, 24);
+                schema_drag::stage_demo(
+                    schema_drag::SchemaDrag {
+                        owner: "calendar".to_string(),
+                        payload: serde_json::json!({"entryId": "note:项目/日历插件验收.md"}),
+                        label: "日历插件验收".to_string(),
+                        kind: schema_drag::DragKind::Calendar(schema_drag::CalendarDrag {
+                            entry_id: "note:项目/日历插件验收.md".to_string(),
+                            title: "日历插件验收".to_string(),
+                            start,
+                            start_min: None,
+                            end: start + 2,
+                            end_min: None,
+                            all_day: true,
+                            had_end: true,
+                            color: Some(0x2f9e6e),
+                        }),
+                    },
+                    if kind == "drag-week" {
+                        schema_drag::DragHover {
+                            key: "demo".to_string(),
+                            day: Some(schema_calendar::days_from_civil(2026, 12, 25)),
+                            minutes: Some(14 * 60),
+                            all_day_zone: false,
+                        }
+                    } else {
+                        schema_drag::DragHover {
+                            key: "demo".to_string(),
+                            day: Some(schema_calendar::days_from_civil(2026, 12, 28)),
+                            minutes: None,
+                            all_day_zone: true,
+                        }
+                    },
+                    std::rc::Rc::new(|_, _, _, _| {}),
+                );
+            }
         }
         if demo == "snippets" || demo == "when-palette" {
             // Screenshot: snippet completion popup over the editor
@@ -2972,6 +3013,21 @@ impl AppView {
 
     fn poll_external(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
+        // Plugin drag finished (dropped / Esc / released outside
+        // a target / dragged out of the window): fire onDragEnd
+        // through the normal plugin-event path. onDrop already
+        // fired synchronously on mouse-up, so order is
+        // onDrop → onDragEnd.
+        if let Some(ended) = schema_drag::take_ended(cx.has_active_drag()) {
+            self.plugin_event(
+                &ended.owner,
+                &ended.view_id,
+                &ended.event,
+                ended.payload,
+                cx,
+            );
+            changed = true;
+        }
         if let Some(rx) = &self.index_rx {
             if let Ok(built) = rx.try_recv() {
                 self.index = built;
@@ -11884,13 +11940,17 @@ impl AppView {
             }
             Block::Code { lang, text } => {
                 if let Some((pid, schema)) = self.code_block_schema(lang, text) {
-                    let handler =
-                        self.plugin_event_handler(&pid, &format!("__codeblock:{lang}"), cx);
+                    let view_id = format!("__codeblock:{lang}");
+                    let handler = self.plugin_event_handler(&pid, &view_id, cx);
                     return div().mb(px(16.)).child(schema_ui::render_schema(
                         &schema,
                         &self.schema_theme(),
                         &self.plugin_input,
                         &handler,
+                        schema_ui::SchemaScope {
+                            plugin: &pid,
+                            view: &view_id,
+                        },
                     ));
                 }
                 {
@@ -13025,13 +13085,17 @@ impl AppView {
         let inner: AnyElement = match &widget.block {
             Block::Code { lang, text: code } => {
                 if let Some((pid, schema)) = self.code_block_schema(lang, code) {
-                    let handler =
-                        self.plugin_event_handler(&pid, &format!("__codeblock:{lang}"), cx);
+                    let view_id = format!("__codeblock:{lang}");
+                    let handler = self.plugin_event_handler(&pid, &view_id, cx);
                     schema_ui::render_schema(
                         &schema,
                         &self.schema_theme(),
                         &self.plugin_input,
                         &handler,
+                        schema_ui::SchemaScope {
+                            plugin: &pid,
+                            view: &view_id,
+                        },
                     )
                     .into_any_element()
                 } else {
@@ -13849,6 +13913,10 @@ impl AppView {
                                 &self.schema_theme(),
                                 &self.plugin_input,
                                 &handler,
+                                schema_ui::SchemaScope {
+                                    plugin: &pid,
+                                    view: &vid,
+                                },
                             ),
                             None => div()
                                 .text_size(px(self.ui_fs()))
@@ -14210,6 +14278,10 @@ impl AppView {
                                     &self.schema_theme(),
                                     &self.plugin_input,
                                     &handler,
+                                    schema_ui::SchemaScope {
+                                        plugin: &pid,
+                                        view: &vid,
+                                    },
                                 ),
                                 None => div()
                                     .text_size(px(self.ui_fs()))
@@ -17137,6 +17209,10 @@ impl AppView {
                                 &self.schema_theme(),
                                 &self.plugin_input,
                                 &handler,
+                                schema_ui::SchemaScope {
+                                    plugin: &pid,
+                                    view: "__settings",
+                                },
                             )),
                     );
                 }
@@ -19451,7 +19527,15 @@ impl Render for AppView {
             .id("root")
             .relative()
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                // Esc cancels an in-flight plugin drag before any
+                // other Esc handling (menus, palette, …).
+                if event.keystroke.key == "escape" && schema_drag::is_active() {
+                    schema_drag::mark_cancelled();
+                    cx.stop_active_drag(window);
+                    cx.notify();
+                    return;
+                }
                 this.on_key(event, cx);
             }))
             .on_mouse_down(

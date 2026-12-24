@@ -31,13 +31,16 @@ import {
   Calendar,
 } from "obnote";
 import type {
+  CalendarDropInfo,
   CalendarHost,
   CalendarSettings,
   CalendarViewKind,
+  MovePlan,
   PluginEntry,
 } from "./calendar-core";
 import {
   DEFAULT_SETTINGS,
+  applyWrites,
   buildEntries,
   datePartOf,
   describeError,
@@ -47,7 +50,9 @@ import {
   loadAllNotes,
   loadSettings,
   normalizeFolder,
+  optimisticEntry,
   parseDateFieldsInput,
+  planDrop,
   setNoteDate,
   toCalendarEntry,
   todayKey,
@@ -147,6 +152,8 @@ interface Strings {
   emptyDay: string;
   loading: string;
   retry: string;
+  moved: string;
+  undo: string;
 }
 
 const DEFAULT_STRINGS: Strings = {
@@ -159,6 +166,8 @@ const DEFAULT_STRINGS: Strings = {
   emptyDay: "这一天还没有条目。给笔记加 due / date 属性，或新建当日每日笔记。",
   loading: "正在加载日历…",
   retry: "重试",
+  moved: "已把「{title}」移到 {date}",
+  undo: "撤销",
 };
 
 async function loadStrings(): Promise<Strings> {
@@ -194,6 +203,12 @@ function CalendarView() {
   const [anchor, setAnchor] = useState(todayKey());
   const [selected, setSelected] = useState(todayKey());
   const [busyPath, setBusyPath] = useState<string | null>(null);
+  // 最近一次拖拽改期（宿主 toast 无按钮，撤销条放在视图内）。
+  const [lastMove, setLastMove] = useState<{
+    title: string;
+    toStart: string;
+    plan: MovePlan;
+  } | null>(null);
 
   // 并发控制同 task-board：加载中又来刷新只记 pending，generation 弃过期结果。
   const loadingRef = useRef(false);
@@ -282,6 +297,45 @@ function CalendarView() {
     }
   };
 
+  /**
+   * 拖拽改期：宿主算好新起止，这里写回 Properties。乐观更新
+   * 先挪 UI，写回失败 reload 回滚并报错；成功留撤销条。
+   * 每日笔记 draggable=false，宿主根本不会拖起它。
+   */
+  const handleEventDrop = async (info: CalendarDropInfo): Promise<void> => {
+    const entry = entries.find((e) => e.id === info.entryId);
+    if (!entry) return;
+    const plan = planDrop(entry, info);
+    if (!plan) return;
+    setEntries((prev) =>
+      prev.map((e) => (e.id === entry.id ? optimisticEntry(e, info) : e)),
+    );
+    setBusyPath(entry.path);
+    try {
+      await applyWrites(host, plan.path, plan.writes);
+      setLastMove({ title: entry.title, toStart: info.to.start, plan });
+      void reload();
+    } catch (err) {
+      await noticeError(err, "拖拽改期");
+      void reload();
+    } finally {
+      setBusyPath(null);
+    }
+  };
+
+  const undoLastMove = async (): Promise<void> => {
+    if (!lastMove) return;
+    const { plan } = lastMove;
+    setLastMove(null);
+    try {
+      await applyWrites(host, plan.path, plan.undoWrites);
+      void reload();
+    } catch (err) {
+      await noticeError(err, "撤销改期");
+      void reload();
+    }
+  };
+
   const dayEntries = entriesOnDate(entries, selected);
   const today = todayKey();
 
@@ -333,7 +387,32 @@ function CalendarView() {
           selectDate(dateKey);
           void openDailyNote(dateKey);
         }}
+        onEventDrop={(info) => void handleEventDrop(info)}
       />
+
+      {lastMove ? (
+        <Row
+          style={{
+            gap: 8,
+            padding: 8,
+            radius: 8,
+            border: true,
+            background: "secondary",
+            align: "center",
+            justify: "between",
+          }}
+        >
+          <Text>
+            {strings.moved
+              .replace("{title}", lastMove.title)
+              .replace("{date}", lastMove.toStart.replace("T", " "))}
+          </Text>
+          <Row style={{ gap: 8, align: "center" }}>
+            <Button onClick={() => void undoLastMove()}>{strings.undo}</Button>
+            <Button onClick={() => setLastMove(null)}>×</Button>
+          </Row>
+        </Row>
+      ) : null}
 
       <Divider />
 
@@ -402,7 +481,7 @@ function CalendarView() {
       )}
 
       <Text muted size={12}>
-        双击日期新建/打开当日每日笔记；条目来自日期属性（
+        拖拽条目可改期（每日笔记不可拖）；双击日期新建/打开当日每日笔记；条目来自日期属性（
         {settings.dateFields.join("、")}）
         {settings.showDaily
           ? `与每日笔记（${settings.dailyFolder || "任意文件夹"}）`

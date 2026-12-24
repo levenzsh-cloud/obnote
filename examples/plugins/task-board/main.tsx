@@ -240,6 +240,13 @@ function TaskBoard() {
     <Row
       key={`${task.path}#${task.occurrence}#${task.text}`}
       style={{ gap: 8, align: "start" }}
+      draggable
+      dragPayload={{
+        path: task.path,
+        text: task.text,
+        occurrence: task.occurrence,
+      }}
+      dragLabel={task.text}
     >
       <Checkbox
         checked={task.done}
@@ -295,7 +302,22 @@ function TaskBoard() {
         <Text muted>{`没有匹配「${filter.trim()}」的任务。`}</Text>
       ) : (
         <Column style={{ gap: 16 }}>
-          <Column style={{ gap: 8 }}>
+          <Column
+            style={{ gap: 8 }}
+            dropTarget
+            dropPayload={{ done: false }}
+            onDrop={({ payload, target }) => {
+              const p = payload as { path: string; text: string; occurrence: number };
+              const task = tasks.find(
+                (t) =>
+                  t.path === p.path &&
+                  t.text === p.text &&
+                  t.occurrence === p.occurrence,
+              );
+              const done = (target as { done: boolean }).done;
+              if (task && task.done !== done) void toggleTask(task, done);
+            }}
+          >
             <Row style={{ gap: 8, align: "center" }}>
               <Heading level={3}>未完成</Heading>
               <Badge>{String(openTasks.length)}</Badge>
@@ -307,14 +329,37 @@ function TaskBoard() {
             )}
           </Column>
 
-          {showDone && doneTasks.length > 0 ? (
-            <Column style={{ gap: 8 }}>
+          {showDone ? (
+            <Column
+              style={{ gap: 8 }}
+              dropTarget
+              dropPayload={{ done: true }}
+              onDrop={({ payload, target }) => {
+                const p = payload as {
+                  path: string;
+                  text: string;
+                  occurrence: number;
+                };
+                const task = tasks.find(
+                  (t) =>
+                    t.path === p.path &&
+                    t.text === p.text &&
+                    t.occurrence === p.occurrence,
+                );
+                const done = (target as { done: boolean }).done;
+                if (task && task.done !== done) void toggleTask(task, done);
+              }}
+            >
               <Divider />
               <Row style={{ gap: 8, align: "center" }}>
                 <Heading level={3}>已完成</Heading>
                 <Badge>{String(doneTasks.length)}</Badge>
               </Row>
-              {doneTasks.map(renderTask)}
+              {doneTasks.length > 0 ? (
+                doneTasks.map(renderTask)
+              ) : (
+                <Text muted>把任务拖到这里标记完成。</Text>
+              )}
             </Column>
           ) : null}
         </Column>

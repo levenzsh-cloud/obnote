@@ -942,8 +942,8 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
         builtin_entry(
             "calendar",
             "日历",
-            "1.0.0",
-            "ObNote 一方 TSX 插件：月/周/日日历聚合带日期属性的笔记与每日笔记，点条目打开、双击建每日笔记。",
+            "1.1.0",
+            "ObNote 一方 TSX 插件：月/周/日日历聚合带日期属性的笔记与每日笔记，点条目打开、双击建每日笔记、拖拽条目改期。",
             vec![
                 Permission::VaultRead,
                 Permission::VaultWrite,

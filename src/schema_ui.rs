@@ -416,13 +416,22 @@ fn image_placeholder(t: &SchemaTheme, alt: &str, detail: &str, width: Option<f32
 const MAX_DEPTH: usize = 32;
 const MAX_CHILDREN: usize = 200;
 
+/// Which plugin view a schema tree belongs to. Drag payloads
+/// only flow back to this plugin (see schema_drag).
+#[derive(Clone, Copy)]
+pub struct SchemaScope<'a> {
+    pub plugin: &'a str,
+    pub view: &'a str,
+}
+
 pub fn render_schema(
     node: &Value,
     theme: &SchemaTheme,
     input: &SchemaInputState,
     handler: &EventHandler,
+    scope: SchemaScope,
 ) -> Div {
-    render_node(node, theme, input, handler, "root", 0)
+    render_node(node, theme, input, handler, scope, "root", 0)
 }
 
 fn render_node(
@@ -430,6 +439,7 @@ fn render_node(
     t: &SchemaTheme,
     input: &SchemaInputState,
     handler: &EventHandler,
+    scope: SchemaScope,
     path: &str,
     depth: usize,
 ) -> Div {
@@ -451,6 +461,7 @@ fn render_node(
                 t,
                 input,
                 handler,
+                scope,
                 &format!("{path}-{i}"),
                 depth + 1,
             ));
@@ -458,7 +469,7 @@ fn render_node(
         container
     };
     let rendered = match kind {
-        "calendar" => crate::schema_calendar::render_calendar(node, t, handler, path),
+        "calendar" => crate::schema_calendar::render_calendar(node, t, handler, scope, path),
         "column" => render_kids(node, true),
         "row" => render_kids(node, false),
         "card" => {
@@ -487,6 +498,7 @@ fn render_node(
                     t,
                     input,
                     handler,
+                    scope,
                     &format!("{path}-{i}"),
                     depth + 1,
                 ));
@@ -889,6 +901,7 @@ fn render_node(
                             t,
                             input,
                             handler,
+                            scope,
                             &format!("{path}-{i}"),
                             depth + 1,
                         ));
@@ -1021,7 +1034,86 @@ fn render_node(
         "" => placeholder(t, "空节点"),
         other => placeholder(t, &format!("未知节点类型 {other}")),
     };
-    apply_box_style(rendered, &style_of(node, t), t)
+    let rendered = apply_box_style(rendered, &style_of(node, t), t);
+    apply_drag(node, rendered, t, handler, scope, path)
+}
+
+/// Generic drag wiring: any node may declare `draggable`
+/// (+ `dragPayload` / `dragLabel` / `eventDragStart` /
+/// `eventDragEnd`) and/or `dropTarget` (+ `dropPayload` /
+/// `eventDragOver` / `eventDrop`). The node is wrapped in a
+/// stateful shell so GPUI drag primitives can attach; payloads
+/// over the size cap disable drag for that node only.
+fn apply_drag(
+    node: &Value,
+    rendered: Div,
+    t: &SchemaTheme,
+    handler: &EventHandler,
+    scope: SchemaScope,
+    path: &str,
+) -> Div {
+    let draggable = node
+        .get("draggable")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let drop_target = node
+        .get("dropTarget")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !draggable && !drop_target {
+        return rendered;
+    }
+    let mut shell = div()
+        .id(crate::schema_drag::drag_id(path))
+        .flex()
+        .flex_col()
+        .child(rendered);
+    if draggable {
+        if let Some(payload) = crate::schema_drag::checked_payload(node, "dragPayload") {
+            let label = {
+                let label = s(node, "dragLabel");
+                if label.is_empty() {
+                    text_of(node)
+                } else {
+                    label.to_string()
+                }
+            };
+            shell = crate::schema_drag::make_draggable(
+                shell,
+                crate::schema_drag::SchemaDrag::generic(scope.plugin, payload, label),
+                crate::schema_drag::DragEvents {
+                    view_id: scope.view.to_string(),
+                    start_event: s(node, "eventDragStart").to_string(),
+                    end_event: s(node, "eventDragEnd").to_string(),
+                    handler: handler.clone(),
+                },
+                t,
+            );
+        }
+    }
+    if drop_target {
+        if let Some(target) = crate::schema_drag::checked_payload(node, "dropPayload") {
+            shell = crate::schema_drag::make_drop_target(
+                shell,
+                crate::schema_drag::DropSpec {
+                    owner: scope.plugin.to_string(),
+                    hover: crate::schema_drag::DragHover {
+                        key: format!("node:{path}"),
+                        day: None,
+                        minutes: None,
+                        all_day_zone: false,
+                    },
+                    drop_event: s(node, "eventDrop").to_string(),
+                    over_event: s(node, "eventDragOver").to_string(),
+                    target_payload: target,
+                    handler: handler.clone(),
+                },
+                t,
+                None,
+            );
+        }
+    }
+    div().flex().flex_col().min_w(px(0.)).child(shell)
 }
 
 fn text_of(node: &Value) -> String {

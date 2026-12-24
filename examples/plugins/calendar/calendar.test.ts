@@ -21,6 +21,7 @@ import type { CalendarHost, DataNoteLike } from "./calendar-core";
 import {
   DEFAULT_SETTINGS,
   addDays,
+  applyWrites,
   buildEntries,
   dailyNotePath,
   describeError,
@@ -29,7 +30,10 @@ import {
   loadAllNotes,
   loadSettings,
   normalizeSettings,
+  optimisticEntry,
   parseDateFieldsInput,
+  planDrop,
+  toCalendarEntry,
   parseDateValue,
   setNoteDate,
   todayKey,
@@ -332,4 +336,74 @@ test("setNoteDate 写回属性；缺权限时中文提示含 permission_denied �
     undefined,
     "被拒的写不应落状态",
   );
+});
+
+// ---------------------------------------------------------------------------
+// 拖拽改期：写回计划 / 乐观更新 / 撤销 / 每日笔记不可拖
+// ---------------------------------------------------------------------------
+
+test("planDrop：跨天条目整体平移写 start+end，撤销恢复", async () => {
+  const entries = buildEntries(
+    [note("项目/验收.md", { due: "2026-12-24", end: "2026-12-26" })],
+    DEFAULT_SETTINGS,
+  );
+  const entry = entries[0];
+  assertEqual(entry.endField, "end");
+  const info = {
+    entryId: entry.id,
+    from: { start: "2026-12-24", end: "2026-12-26", allDay: true, hadEnd: true },
+    to: { start: "2026-12-28", end: "2026-12-30", allDay: true },
+  };
+  const plan = planDrop(entry, info);
+  assert(plan !== null, "属性条目应可拖");
+  assertEqual(plan.writes, [
+    { field: "due", value: "2026-12-28" },
+    { field: "end", value: "2026-12-30" },
+  ]);
+  const { host, state } = createFakeHost({
+    notes: [{ path: "项目/验收.md", title: "验收", properties: { due: "2026-12-24", end: "2026-12-26" } }],
+  });
+  await applyWrites(host, plan.path, plan.writes);
+  assertEqual(state.notes.get("项目/验收.md")!.properties, {
+    due: "2026-12-28",
+    end: "2026-12-30",
+  });
+  await applyWrites(host, plan.path, plan.undoWrites);
+  assertEqual(state.notes.get("项目/验收.md")!.properties, {
+    due: "2026-12-24",
+    end: "2026-12-26",
+  });
+  // 乐观 UI 与宿主条目形状
+  const moved = optimisticEntry(entry, info);
+  assertEqual(moved.start, "2026-12-28");
+  assertEqual(moved.end, "2026-12-30");
+  assertEqual(toCalendarEntry(entry).draggable, true);
+});
+
+test("planDrop：全天拖到小时轴新建 end，撤销删除它；每日笔记不可拖", async () => {
+  const entries = buildEntries(
+    [
+      note("任务.md", { date: "2026-12-24" }),
+      note("日记/2026-12-24.md", {}),
+    ],
+    DEFAULT_SETTINGS,
+  );
+  const task = entries.find((e) => e.kind === "property")!;
+  const daily = entries.find((e) => e.kind === "daily")!;
+  assertEqual(toCalendarEntry(daily).draggable, false);
+  const info = {
+    entryId: task.id,
+    from: { start: "2026-12-24", end: "2026-12-24", allDay: true, hadEnd: false },
+    to: { start: "2026-12-25T14:00", end: "2026-12-25T15:00", allDay: false },
+  };
+  const plan = planDrop(task, info)!;
+  assertEqual(plan.writes, [
+    { field: "date", value: "2026-12-25T14:00" },
+    { field: "end", value: "2026-12-25T15:00" },
+  ]);
+  assertEqual(plan.undoWrites, [
+    { field: "date", value: "2026-12-24" },
+    { field: "end", value: null },
+  ]);
+  assertEqual(planDrop(daily, { ...info, entryId: daily.id }), null);
 });

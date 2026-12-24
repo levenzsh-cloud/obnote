@@ -107,9 +107,9 @@
     {
       "id": "calendar",
       "name": "日历",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "author": "ObNote",
-      "description": "ObNote 一方 TSX 插件：月/周/日日历聚合带日期属性的笔记与每日笔记，点条目打开、双击建每日笔记。",
+      "description": "ObNote 一方 TSX 插件：月/周/日日历聚合带日期属性的笔记与每日笔记，点条目打开、双击建每日笔记、拖拽条目改期。",
       "permissions": [
         "vault:read",
         "vault:write",

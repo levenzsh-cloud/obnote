@@ -550,7 +550,7 @@ JSX 元素映射宿主 Schema UI 节点，原生渲染、跟随主题与字号�
 | `Progress` | `progress` | 进度条 |
 | `Divider` | `divider` | 分隔线 |
 | `Image` | `image` | Vault 图片 |
-| `Calendar` | `calendar` | 日历月/周/日网格（宿主富组件：条目着色、跨天条、今天高亮、导航与视图切换） |
+| `Calendar` | `calendar` | 日历月/周/日网格（宿主富组件：条目着色、跨天条、今天高亮、导航与视图切换、拖拽改期） |
 <!-- </contract:components> -->
 
 | 组件 | props | 说明 |
@@ -570,9 +570,10 @@ JSX 元素映射宿主 Schema UI 节点，原生渲染、跟随主题与字号�
 | `Progress` | `value`（0..1 或 0..100）, `label?` | 进度条 |
 | `Divider` | — | 分隔线 |
 | `Image` | `src`（Vault 相对路径）, `alt?`, `width?` | Vault 图片；远程 URL 不联网加载，显示占位（alt + URL） |
-| `Calendar` | `view`, `anchor`, `today?`, `selected?`, `weekStart?`, `entries`, `onSelect(date)`, `onOpenEntry(id)`, `onNavigate(anchor)`, `onViewChange(view)`, `onDoubleClickDate(date)` | 宿主富组件：月/周/日网格、条目着色、跨天条、今天高亮、选中日、‹ ›/今天导航与月周日切换由宿主绘制；周/日含全天条与小时轴、今天红线。条目 `start`/`end` 为本地墙钟 `YYYY-MM-DD[THH:mm]`，时区后缀忽略不换算 |
+| `Calendar` | `view`, `anchor`, `today?`, `selected?`, `weekStart?`, `entries`, `onSelect(date)`, `onOpenEntry(id)`, `onNavigate(anchor)`, `onViewChange(view)`, `onDoubleClickDate(date)`, `onEventDrop(info)`, `snapMinutes?` | 宿主富组件：月/周/日网格、条目着色、跨天条、今天高亮、选中日、‹ ›/今天导航与月周日切换由宿主绘制；周/日含全天条与小时轴、今天红线。条目 `start`/`end` 为本地墙钟 `YYYY-MM-DD[THH:mm]`，时区后缀忽略不换算 |
 
-通用 props：`key`（列表身份）、`tooltip`、`style`。样式是受限子集，
+通用 props：`key`（列表身份）、`tooltip`、`style`，以及拖拽表面
+（见下节）。样式是受限子集，
 禁止任意 CSS：`style={{ gap, padding, fontSize, color, weight, align,
 flex, width, height, background, radius, border, alignSelf, justify,
 textAlign }}`，`gap`/`padding` 钳制 0..64，`fontSize` 钳制 10..32，
@@ -583,6 +584,39 @@ textAlign }}`，`gap`/`padding` 钳制 0..64，`fontSize` 钳制 10..32，
 `"primary" | "secondary" | "hover" | "active" | "accent"` 或 `#rrggbb`，
 `justify` 为 `"start" | "center" | "end" | "between"`，`textAlign` 为
 `"left" | "center" | "right"`。非法值被忽略。
+
+### 拖拽（draggable / dropTarget）
+
+任意宿主组件可声明拖拽：`draggable` + `dragPayload`（插件自有
+JSON）+ `dragLabel?`（幽灵文案）+ `onDragStart(payload)` /
+`onDragEnd({payload, dropped, cancelled})`；目标声明 `dropTarget`
++ `dropPayload` + `onDragOver({payload, target})`（进入时一次）
+/ `onDrop({payload, target})`。宿主绘制跟随幽灵与目标高亮；
+移动超过 2px 才启动拖拽，点击/双击/滚动不冲突；Esc 取消
+（`cancelled: true`），拖出窗口或松手在空白处取消
+（`dropped: false`），`onDrop` 先于 `onDragEnd`。
+
+安全边界：payload 只在**同插件**内流转（跨插件目标不高亮、
+不接收），不进系统剪贴板、不做平台拖拽；序列化上限 16KB，
+超限该节点拖拽禁用（节点本身照常渲染点击）。Schema 声明式
+节点同名字段：`draggable`/`dragPayload`/`dropTarget`/
+`dropPayload` + 事件 `eventDragStart`/`eventDragEnd`/
+`eventDragOver`/`eventDrop`。
+
+`Calendar` 条目拖拽改期：给 `onEventDrop(info)` 即启用，
+`snapMinutes`（默认 30）控制小时轴吸附；月/全天条落点整段
+平移变全天，小时轴落点时长保持（跨天整段平移、全天条目变
+1 小时定时），无变化落点不触发；条目 `draggable: false`
+退出。宿主只算新起止 `{entryId, from, to}`，写回由插件决定
+（一方日历插件写 Properties 并提供撤销条）。
+
+```tsx
+<Row draggable dragPayload={{ taskId: t.id }} dragLabel={t.text}>…</Row>
+<Column dropTarget dropPayload={{ done: true }}
+  onDrop={({ payload, target }) => toggle(payload.taskId, target.done)}>
+  …
+</Column>
+```
 
 ### Hooks 与状态
 

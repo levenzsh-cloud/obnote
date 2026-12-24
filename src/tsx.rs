@@ -1193,6 +1193,25 @@ function __hostNode(name, props, children, viewId, path, inst) {
   if (style) base.style = style;
   if (props.tooltip) base.tooltip = String(props.tooltip);
   if (props.disabled) base.disabled = true;
+  // Drag surface (all host components): payload stays inside
+  // this plugin; host enforces the size cap + owner check.
+  if (props.draggable) {
+    base.draggable = true;
+    if (props.dragPayload !== undefined) base.dragPayload = props.dragPayload;
+    if (props.dragLabel) base.dragLabel = String(props.dragLabel);
+    base.eventDragStart = __registerHandler(viewId, path, "onDragStart",
+      props.onDragStart, function (payload) { return payload ? payload.payload : undefined; });
+    base.eventDragEnd = __registerHandler(viewId, path, "onDragEnd",
+      props.onDragEnd, function (payload) { return payload; });
+  }
+  if (props.dropTarget) {
+    base.dropTarget = true;
+    if (props.dropPayload !== undefined) base.dropPayload = props.dropPayload;
+    base.eventDragOver = __registerHandler(viewId, path, "onDragOver",
+      props.onDragOver, function (payload) { return payload; });
+    base.eventDrop = __registerHandler(viewId, path, "onDrop",
+      props.onDrop, function (payload) { return payload; });
+  }
   switch (name) {
     case "View": case "Column":
       return Object.assign(base, { type: "column",
@@ -1281,13 +1300,16 @@ function __hostNode(name, props, children, viewId, path, inst) {
       const entries = (props.entries || []).map(function (e) {
         return { id: String(e.id), title: String(e.title || ""),
           start: String(e.start || ""), end: e.end ? String(e.end) : undefined,
-          color: e.color, allDay: e.allDay };
+          color: e.color, allDay: e.allDay, draggable: e.draggable };
       });
       const now = new Date();
       return Object.assign(base, { type: "calendar",
         view: props.view || "month", anchor: props.anchor,
         today: props.today, selected: props.selected,
         weekStart: props.weekStart, entries: entries,
+        snapMinutes: props.snapMinutes,
+        eventDrop: __registerHandler(viewId, path, "onEventDrop",
+          props.onEventDrop, function (payload) { return payload; }),
         nowMinutes: now.getHours() * 60 + now.getMinutes(),
         eventSelect: __registerHandler(viewId, path, "onSelect", props.onSelect,
           function (payload) { return payload ? payload.date : ""; }),
@@ -2097,6 +2119,161 @@ mod tests {
         assert!(text.contains("任务看板"), "{text}");
         assert!(text.contains("写周报"), "{text}");
         assert!(text.contains("checkbox"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn calendar_drop_writes_back_properties_end_to_end() {
+        // First-party calendar plugin: host onEventDrop payload
+        // in, Properties writeback (UpdateNote effects) out,
+        // cross-day span preserved.
+        let dir = std::env::temp_dir().join(format!("obnote-tsx-calendar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("项目")).unwrap();
+        std::fs::write(
+            dir.join("项目/验收.md"),
+            "---\ndate: 2026-12-24\nend: 2026-12-26\n---\n\n# 验收\n",
+        )
+        .unwrap();
+        let manifest: Manifest =
+            serde_json::from_str(include_str!("../examples/plugins/calendar/manifest.json"))
+                .unwrap();
+        let mut plugin = TsxPlugin::from_sources(
+            &dir,
+            &dir,
+            manifest,
+            &[
+                (
+                    "main.tsx".into(),
+                    include_str!("../examples/plugins/calendar/main.tsx").into(),
+                ),
+                (
+                    "calendar-core.ts".into(),
+                    include_str!("../examples/plugins/calendar/calendar-core.ts").into(),
+                ),
+            ],
+            false,
+            None,
+        )
+        .unwrap();
+        let mut props = std::collections::BTreeMap::new();
+        props.insert(
+            "date".to_string(),
+            crate::properties::PropValue::Text("2026-12-24".into()),
+        );
+        props.insert(
+            "end".to_string(),
+            crate::properties::PropValue::Text("2026-12-26".into()),
+        );
+        let ctx = HostContext {
+            notes: vec![crate::plugin_host::NoteInfo {
+                path: "项目/验收.md".into(),
+                title: "验收".into(),
+                word_count: 5,
+                tags: vec![],
+            }],
+            data_notes: vec![crate::base::NoteData {
+                rel_path: "项目/验收.md".into(),
+                title: "验收".into(),
+                folder: "项目".into(),
+                tags: vec![],
+                props,
+                links: vec![],
+                mtime: None,
+                ctime: None,
+                size: 0,
+            }],
+            ..Default::default()
+        };
+        fn find_drop_event(schema: &Value) -> String {
+            if let Some(event) = schema.get("eventDrop").and_then(|v| v.as_str()) {
+                if !event.is_empty() {
+                    return event.to_string();
+                }
+            }
+            if let Some(children) = schema.get("children").and_then(|v| v.as_array()) {
+                for child in children {
+                    let found = find_drop_event(child);
+                    if !found.is_empty() {
+                        return found;
+                    }
+                }
+            }
+            String::new()
+        }
+        let mut schema = plugin
+            .call_json(
+                "obnote_on_view_render",
+                &json!({"viewId": "main"}),
+                ctx.clone(),
+            )
+            .unwrap()
+            .0;
+        let mut drop_event = String::new();
+        for _ in 0..100 {
+            drop_event = find_drop_event(&schema);
+            if !drop_event.is_empty() && schema.to_string().contains("验收") {
+                break;
+            }
+            let poll = plugin.poll();
+            if poll.dirty_views.iter().any(|v| v == "main") {
+                schema = plugin
+                    .call_json(
+                        "obnote_on_view_render",
+                        &json!({"viewId": "main"}),
+                        ctx.clone(),
+                    )
+                    .unwrap()
+                    .0;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !drop_event.is_empty(),
+            "calendar schema must carry eventDrop: {schema}"
+        );
+        let (_, entry_effects) = plugin
+            .call_json(
+                "obnote_on_event",
+                &json!({
+                    "viewId": "main",
+                    "eventId": drop_event,
+                    "payload": {
+                        "entryId": "note:项目/验收.md",
+                        "from": {"start": "2026-12-24", "end": "2026-12-26", "allDay": true, "hadEnd": true},
+                        "to": {"start": "2026-12-28", "end": "2026-12-30", "allDay": true}
+                    }
+                }),
+                ctx.clone(),
+            )
+            .unwrap();
+        let mut updates: Vec<String> = entry_effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::UpdateNote { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        for _ in 0..100 {
+            let poll = plugin.poll();
+            for effect in &poll.effects {
+                if let Effect::UpdateNote { content, .. } = effect {
+                    updates.push(content.clone());
+                }
+            }
+            if updates.iter().any(|c| c.contains("2026-12-30")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            updates.iter().any(|c| c.contains("date: 2026-12-28")),
+            "start writeback missing: {updates:?}"
+        );
+        assert!(
+            updates.iter().any(|c| c.contains("end: 2026-12-30")),
+            "end writeback missing: {updates:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

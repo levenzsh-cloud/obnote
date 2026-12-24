@@ -67,12 +67,42 @@ declare namespace ObNote {
     textAlign?: "left" | "center" | "right";
   }
 
+  /** 拖拽结束信息。dropped = 落在同插件 dropTarget 上；
+   *  cancelled = Esc 取消（拖出窗口/松手在空白处两者皆 false）。 */
+  interface DragEndInfo {
+    payload: unknown;
+    dropped: boolean;
+    cancelled: boolean;
+  }
+
+  /** drop / dragOver 事件：payload 是拖拽源的 dragPayload，
+   *  target 是本节点的 dropPayload。payload 只在同插件内流转，
+   *  不跨插件、不进系统剪贴板；序列化上限 16KB，超限拖拽禁用。 */
+  interface DropInfo {
+    payload: unknown;
+    target: unknown;
+  }
+
   /** 所有组件都可带的通用 props。 */
   interface BaseProps {
     key?: string | number;
     tooltip?: string;
     style?: Style;
     children?: Node;
+    /** 可拖拽（移动超过 2px 才启动，点击/双击不受影响）。 */
+    draggable?: boolean;
+    /** 插件自有 JSON，drop 时原样回到同插件。 */
+    dragPayload?: unknown;
+    /** 幽灵预览文案，缺省取节点文本。 */
+    dragLabel?: string;
+    onDragStart?: (payload: unknown) => void;
+    onDragEnd?: (info: DragEndInfo) => void;
+    /** 可接收同插件拖拽（悬停高亮由宿主绘制）。 */
+    dropTarget?: boolean;
+    dropPayload?: unknown;
+    /** 进入目标时触发一次（不是每像素）。 */
+    onDragOver?: (info: DropInfo) => void;
+    onDrop?: (info: DropInfo) => void;
   }
 
   type Component<P> = (props: P) => Node;
@@ -182,6 +212,18 @@ declare namespace ObNote {
     color?: string;
     /** 缺省：无时间部分即全天。 */
     allDay?: boolean;
+    /** 缺省 true（Calendar 给了 onEventDrop 时可拖改期）；
+     *  false 退出，如每日笔记（日期即文件名身份）。 */
+    draggable?: boolean;
+  }
+
+  /** 日历拖拽改期结果：宿主算好新起止，插件决定写回。
+   *  月/全天条落点变全天；小时轴落点吸附 snapMinutes、
+   *  时长保持、全天条目变 1 小时定时条目；无变化落点不触发。 */
+  interface CalendarDropInfo {
+    entryId: string;
+    from: { start: string; end: string; allDay: boolean; hadEnd: boolean };
+    to: { start: string; end: string; allDay: boolean };
   }
 
   /** 宿主富组件：月/周/日网格、条目着色跨天条、今天高亮、导航与
@@ -201,6 +243,10 @@ declare namespace ObNote {
     onNavigate?: (anchor: string) => void;
     onViewChange?: (view: "month" | "week" | "day") => void;
     onDoubleClickDate?: (date: string) => void;
+    /** 给了才启用条目拖拽改期（幽灵/目标高亮/吸附由宿主做）。 */
+    onEventDrop?: (info: CalendarDropInfo) => void;
+    /** 小时轴吸附分钟，默认 30，范围 5–120。 */
+    snapMinutes?: number;
   }
 
   /** 任意宿主组件名（IntrinsicElements 兜底）的 props。 */
