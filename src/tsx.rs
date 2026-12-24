@@ -910,7 +910,7 @@ function __stubComponent(name) {
   return fn;
 }
 const __obnoteModule = { Fragment: __Fragment };
-for (const n of ["View","Row","Column","Card","Text","Heading","Button","Input","Textarea","Toggle","Checkbox","Select","List","Table","Badge","Progress","Divider","Image"]) {
+for (const n of ["View","Row","Column","Card","Text","Heading","Button","Input","Textarea","Toggle","Checkbox","Select","List","Table","Badge","Progress","Divider","Image","Calendar"]) {
   __obnoteModule[n] = __stubComponent(n);
 }
 for (const n of ["useState","useEffect","useMemo","useRef","useCallback"]) {
@@ -1089,6 +1089,7 @@ const Badge = __makeComponent("Badge");
 const Progress = __makeComponent("Progress");
 const Divider = __makeComponent("Divider");
 const Image = __makeComponent("Image");
+const Calendar = __makeComponent("Calendar");
 
 // ---------- hooks ----------
 function __hookSlot(kind) {
@@ -1276,6 +1277,30 @@ function __hostNode(name, props, children, viewId, path, inst) {
     case "Image":
       return Object.assign(base, { type: "image", src: props.src,
         alt: props.alt, width: props.width });
+    case "Calendar": {
+      const entries = (props.entries || []).map(function (e) {
+        return { id: String(e.id), title: String(e.title || ""),
+          start: String(e.start || ""), end: e.end ? String(e.end) : undefined,
+          color: e.color, allDay: e.allDay };
+      });
+      const now = new Date();
+      return Object.assign(base, { type: "calendar",
+        view: props.view || "month", anchor: props.anchor,
+        today: props.today, selected: props.selected,
+        weekStart: props.weekStart, entries: entries,
+        nowMinutes: now.getHours() * 60 + now.getMinutes(),
+        eventSelect: __registerHandler(viewId, path, "onSelect", props.onSelect,
+          function (payload) { return payload ? payload.date : ""; }),
+        eventOpen: __registerHandler(viewId, path, "onOpenEntry", props.onOpenEntry,
+          function (payload) { return payload ? payload.entryId : ""; }),
+        eventNavigate: __registerHandler(viewId, path, "onNavigate", props.onNavigate,
+          function (payload) { return payload ? payload.anchor : ""; }),
+        eventView: __registerHandler(viewId, path, "onViewChange", props.onViewChange,
+          function (payload) { return payload ? payload.view : ""; }),
+        eventDouble: __registerHandler(viewId, path, "onDoubleClickDate",
+          props.onDoubleClickDate,
+          function (payload) { return payload ? payload.date : ""; }) });
+    }
     default:
       return { type: "text", muted: true, text: "未知组件 <" + name + ">" };
   }
@@ -1551,7 +1576,7 @@ const __obnoteModule = {
   Heading: Heading, Button: Button, Input: Input, Textarea: Textarea,
   Toggle: Toggle, Checkbox: Checkbox, Select: Select, List: List,
   Table: Table, Badge: Badge, Progress: Progress, Divider: Divider,
-  Image: Image, Fragment: __Fragment,
+  Image: Image, Calendar: Calendar, Fragment: __Fragment,
 };
 function __require(spec) {
   if (spec === "obnote" || spec === "react") return __obnoteModule;

@@ -54,6 +54,17 @@ declare namespace ObNote {
     weight?: number | "normal" | "medium" | "semibold" | "bold";
     /** 子元素对齐（交叉轴）。 */
     align?: "start" | "center" | "end" | "stretch" | "baseline" | (string & {});
+    /** >0 分享剩余空间（等宽列），0 不伸缩。 */
+    flex?: number;
+    width?: number;
+    height?: number;
+    /** 背景：表面令牌或 #rrggbb。 */
+    background?: "primary" | "secondary" | "hover" | "active" | "accent" | `#${string}`;
+    radius?: number;
+    border?: boolean;
+    alignSelf?: "start" | "center" | "end" | "stretch";
+    justify?: "start" | "center" | "end" | "between";
+    textAlign?: "left" | "center" | "right";
   }
 
   /** 所有组件都可带的通用 props。 */
@@ -157,6 +168,39 @@ declare namespace ObNote {
     src: string;
     alt?: string;
     width?: number;
+  }
+
+  /** 日历条目。start/end 为本地墙钟 "YYYY-MM-DD" 或 "YYYY-MM-DDTHH:mm"
+   *  （时区后缀被忽略、不做 UTC 换算，插件决定条目属于哪一天）。 */
+  interface CalendarEntry {
+    id: string;
+    title: string;
+    start: string;
+    /** 缺省 = start；end > start 为跨天条。 */
+    end?: string;
+    /** #rrggbb，缺省主题 accent。 */
+    color?: string;
+    /** 缺省：无时间部分即全天。 */
+    allDay?: boolean;
+  }
+
+  /** 宿主富组件：月/周/日网格、条目着色跨天条、今天高亮、导航与
+   *  视图切换都由宿主绘制，插件只喂数据。 */
+  interface CalendarProps extends BaseProps {
+    view: "month" | "week" | "day";
+    /** 当前锚点日 "YYYY-MM-DD"。 */
+    anchor: string;
+    today?: string;
+    selected?: string;
+    /** 0 = 周日起，1 = 周一起（默认）。 */
+    weekStart?: 0 | 1;
+    entries: CalendarEntry[];
+    onSelect?: (date: string) => void;
+    onOpenEntry?: (entryId: string) => void;
+    /** ‹ › / 今天导航后新锚点。 */
+    onNavigate?: (anchor: string) => void;
+    onViewChange?: (view: "month" | "week" | "day") => void;
+    onDoubleClickDate?: (date: string) => void;
   }
 
   /** 任意宿主组件名（IntrinsicElements 兜底）的 props。 */
@@ -415,6 +459,7 @@ declare const Badge: ObNote.Component<ObNote.BadgeProps>;
 declare const Progress: ObNote.Component<ObNote.ProgressProps>;
 declare const Divider: ObNote.Component<ObNote.DividerProps>;
 declare const Image: ObNote.Component<ObNote.ImageProps>;
+declare const Calendar: ObNote.Component<ObNote.CalendarProps>;
 
 declare const useState: ObNote.Hooks["useState"];
 declare const useEffect: ObNote.Hooks["useEffect"];
@@ -461,6 +506,7 @@ declare module "obnote" {
   export const Progress: ObNote.Component<ObNote.ProgressProps>;
   export const Divider: ObNote.Component<ObNote.DividerProps>;
   export const Image: ObNote.Component<ObNote.ImageProps>;
+  export const Calendar: ObNote.Component<ObNote.CalendarProps>;
 
   export const useState: ObNote.Hooks["useState"];
   export const useEffect: ObNote.Hooks["useEffect"];
@@ -492,6 +538,8 @@ declare module "obnote" {
   export type ProgressProps = ObNote.ProgressProps;
   export type DividerProps = ObNote.DividerProps;
   export type ImageProps = ObNote.ImageProps;
+  export type CalendarEntry = ObNote.CalendarEntry;
+  export type CalendarProps = ObNote.CalendarProps;
   export type SetState<T> = ObNote.SetState<T>;
   export type Ref<T> = ObNote.Ref<T>;
   export type ObNoteError = ObNote.ObNoteError;

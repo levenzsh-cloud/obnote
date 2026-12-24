@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ObNote contract 单一事实源生成器。
 
-事实源：docs/contract.json（host 方法表 / 权限 / 事件 / apiVersion 范围）。
+事实源：docs/contract.json（host 方法表 / 权限 / 事件 / 组件表 / apiVersion 范围）。
 生成物（进仓，勿手改生成段）：
   - src/contract_gen.rs            宿主方法→权限表、声明式白名单、apiVersion 常量
   - docs/obnote.d.ts               Host 接口的 contract 段（标记之间）
@@ -120,6 +120,15 @@ def gen_rust(data):
     ]
     for e in data["events"]:
         lines.append(f'    ("{e["name"]}", Permission::{PERM_VARIANT[e["permission"]]}),')
+    lines += [
+        "];",
+        "",
+        "/// 宿主组件表（TSX 组件名 → Schema 节点 type）。schema_ui 分发、",
+        "/// TSX prelude 导出、d.ts 声明与 SDK 组件表都以此为准，",
+        "/// gen-contract --check 校验四处不漂移。",
+        "pub const COMPONENTS: &[(&str, &str)] = &[",
+    ]
+    lines += [f'    ("{c["name"]}", "{c["type"]}"),' for c in data.get("components", [])]
     lines += ["];", ""]
     return "\n".join(lines)
 
@@ -220,6 +229,17 @@ def gen_sdk(data, text):
         "\n".join(rows),
         "docs/plugin-sdk.md",
     )
+    # 组件表
+    rows = ["| 组件 | Schema type | 说明 |", "|---|---|---|"]
+    for comp in data.get("components", []):
+        rows.append(f"| `{comp['name']}` | `{comp['type']}` | {comp['zh']} |")
+    text = splice(
+        text,
+        "<!-- <contract:components> " + HEADER + " -->",
+        "<!-- </contract:components> -->",
+        "\n".join(rows),
+        "docs/plugin-sdk.md",
+    )
     return text
 
 
@@ -274,6 +294,24 @@ def check_mock(data):
     ]
 
 
+def check_components(data):
+    """组件表四处对齐：d.ts 声明、TSX prelude 导出、schema 分发。"""
+    problems = []
+    dts = (ROOT / "docs" / "obnote.d.ts").read_text(encoding="utf-8")
+    tsx = (ROOT / "src" / "tsx.rs").read_text(encoding="utf-8")
+    schema = (ROOT / "src" / "schema_ui.rs").read_text(encoding="utf-8")
+    calendar = (ROOT / "src" / "schema_calendar.rs").read_text(encoding="utf-8")
+    for comp in data.get("components", []):
+        name, typ = comp["name"], comp["type"]
+        if name not in dts:
+            problems.append(f"组件 {name} 未在 docs/obnote.d.ts 声明")
+        if f'"{name}"' not in tsx and f"{name}:" not in tsx:
+            problems.append(f"组件 {name} 未在 src/tsx.rs prelude 导出")
+        if f'"{typ}"' not in schema and f'"{typ}"' not in calendar:
+            problems.append(f"组件 {name} 的 Schema type {typ} 无宿主分发")
+    return problems
+
+
 def outputs(data):
     dts_path = ROOT / "docs" / "obnote.d.ts"
     sdk_path = ROOT / "docs" / "plugin-sdk.md"
@@ -291,7 +329,7 @@ def outputs(data):
 def main():
     check = "--check" in sys.argv[1:]
     data = load()
-    problems = check_mock(data)
+    problems = check_mock(data) + check_components(data)
     for path, content in outputs(data).items():
         current = path.read_text(encoding="utf-8") if path.exists() else None
         if current == content:
@@ -311,7 +349,7 @@ def main():
     print(
         f"contract {'检查通过' if check else '生成完成'}："
         f"{len(data['methods'])} 个 host 方法、{len(data['permissions'])} 个权限、"
-        f"{len(data['events'])} 个事件、apiVersion {data['apiVersion']['current']}"
+        f"{len(data['events'])} 个事件、{len(data.get('components', []))} 个组件、apiVersion {data['apiVersion']['current']}"
         f"（最低支持 {data['apiVersion']['minSupported']}）"
     )
     return 0

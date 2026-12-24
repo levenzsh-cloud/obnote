@@ -103,11 +103,11 @@ pub struct SchemaInputState {
     pub buffer: String,
 }
 
-fn c(hex: u32) -> gpui::Hsla {
+pub(crate) fn c(hex: u32) -> gpui::Hsla {
     rgb(hex).into()
 }
 
-fn s<'a>(node: &'a Value, key: &str) -> &'a str {
+pub(crate) fn s<'a>(node: &'a Value, key: &str) -> &'a str {
     node.get(key).and_then(|v| v.as_str()).unwrap_or("")
 }
 
@@ -145,6 +145,34 @@ struct NodeStyle {
     color: Option<u32>,
     weight: Option<FontWeight>,
     align: Option<Align>,
+    // Layout extension (calendar slice): enough for equal-width
+    // columns, right-aligned bubbles and fixed cells, still a
+    // clamped subset — no arbitrary CSS.
+    /// >0 → flex_1 (share remaining space); 0 → flex_none.
+    flex: Option<f32>,
+    width: Option<f32>,
+    height: Option<f32>,
+    background: Option<u32>,
+    radius: Option<f32>,
+    border: bool,
+    align_self: Option<Align>,
+    justify: Option<Justify>,
+    text_align: Option<TextAlign>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Justify {
+    Start,
+    Center,
+    End,
+    Between,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TextAlign {
+    Left,
+    Center,
+    Right,
 }
 
 /// Numeric style value (JSON number, or numeric string like "12"
@@ -195,6 +223,18 @@ fn parse_align(value: &Value) -> Option<Align> {
     }
 }
 
+/// `style.background`: surface token name or `#rrggbb`.
+fn parse_background(value: &Value, t: &SchemaTheme) -> Option<u32> {
+    match value.as_str()?.trim() {
+        "primary" => Some(t.bg_primary),
+        "secondary" => Some(t.bg_secondary),
+        "hover" => Some(t.bg_hover),
+        "active" => Some(t.bg_active),
+        "accent" => Some(t.accent_deep),
+        _ => parse_color(value, t),
+    }
+}
+
 fn style_of(node: &Value, t: &SchemaTheme) -> NodeStyle {
     let Some(style) = node.get("style").filter(|v| v.is_object()) else {
         return NodeStyle::default();
@@ -206,6 +246,71 @@ fn style_of(node: &Value, t: &SchemaTheme) -> NodeStyle {
         color: style.get("color").and_then(|v| parse_color(v, t)),
         weight: style.get("weight").and_then(parse_weight),
         align: style.get("align").and_then(parse_align),
+        flex: clamp_num(style.get("flex"), 0., 8.),
+        width: clamp_num(style.get("width"), 0., 1600.),
+        height: clamp_num(style.get("height"), 0., 1600.),
+        background: style.get("background").and_then(|v| parse_background(v, t)),
+        radius: clamp_num(style.get("radius"), 0., 32.),
+        border: style
+            .get("border")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        align_self: style.get("alignSelf").and_then(parse_align),
+        justify: style.get("justify").and_then(|v| match v.as_str()?.trim() {
+            "start" => Some(Justify::Start),
+            "center" => Some(Justify::Center),
+            "end" => Some(Justify::End),
+            "between" => Some(Justify::Between),
+            _ => None,
+        }),
+        text_align: style
+            .get("textAlign")
+            .and_then(|v| match v.as_str()?.trim() {
+                "left" => Some(TextAlign::Left),
+                "center" => Some(TextAlign::Center),
+                "right" => Some(TextAlign::Right),
+                _ => None,
+            }),
+    }
+}
+
+/// Box/layout part of the style subset, applied to every node's
+/// root element after rendering: flex share, fixed size,
+/// background, radius, border, self alignment, main-axis
+/// distribution and text alignment.
+fn apply_box_style(el: Div, style: &NodeStyle, t: &SchemaTheme) -> Div {
+    let el = el
+        .when_some(style.flex, |d, flex| {
+            if flex > 0. {
+                d.flex_1().min_w(px(0.))
+            } else {
+                d.flex_none()
+            }
+        })
+        .when_some(style.width, |d, w| d.w(px(w)))
+        .when_some(style.height, |d, h| d.h(px(h)))
+        .when_some(style.background, |d, bg| d.bg(c(bg)))
+        .when_some(style.radius, |d, r| d.rounded(px(r)))
+        .when(style.border, |d| d.border_1().border_color(c(t.border)));
+    let el = match style.align_self {
+        Some(Align::Start) => el.self_start(),
+        Some(Align::Center) => el.self_center(),
+        Some(Align::End) => el.self_end(),
+        Some(Align::Stretch) => el.self_stretch(),
+        None => el,
+    };
+    let el = match style.justify {
+        Some(Justify::Start) => el.justify_start(),
+        Some(Justify::Center) => el.justify_center(),
+        Some(Justify::End) => el.justify_end(),
+        Some(Justify::Between) => el.justify_between(),
+        None => el,
+    };
+    match style.text_align {
+        Some(TextAlign::Left) => el.text_left(),
+        Some(TextAlign::Center) => el.text_center(),
+        Some(TextAlign::Right) => el.text_right(),
+        None => el,
     }
 }
 
@@ -352,7 +457,8 @@ fn render_node(
         }
         container
     };
-    match kind {
+    let rendered = match kind {
+        "calendar" => crate::schema_calendar::render_calendar(node, t, handler, path),
         "column" => render_kids(node, true),
         "row" => render_kids(node, false),
         "card" => {
@@ -914,7 +1020,8 @@ fn render_node(
         }
         "" => placeholder(t, "空节点"),
         other => placeholder(t, &format!("未知节点类型 {other}")),
-    }
+    };
+    apply_box_style(rendered, &style_of(node, t), t)
 }
 
 fn text_of(node: &Value) -> String {

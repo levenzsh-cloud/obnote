@@ -1874,6 +1874,14 @@ impl<'a> Walker<'a> {
             return true;
         }
         if tok_is(self.source, &after, 0, ":") && after.len() > 1 {
+            // Type predicate `: x is T =>` / `: asserts x is T =>`
+            // cannot be a ternary colon (`is` is not a JS operator).
+            if (after[1].kind == TokKind::Ident && tok_is(self.source, &after, 2, "is"))
+                || (self.text(after[1]) == "asserts"
+                    && after.get(2).map(|t| t.kind) == Some(TokKind::Ident))
+            {
+                return true;
+            }
             if let Some(end) = type_end_at(self.source, after[1].start) {
                 let rest = self.source[end..].trim_start();
                 if rest.starts_with('{') {
@@ -2051,7 +2059,23 @@ impl<'a> Walker<'a> {
         }
         let colon = self.peek();
         let after = self.peek_second();
-        let Some(end) = type_end_at(self.source, after.start) else {
+        // Type predicate `: x is T` / `: asserts x is T`: the type
+        // proper starts after `is`.
+        let toks = collect_tokens(self.source, after.start, 4);
+        let type_start = if toks.len() > 2
+            && toks[0].kind == TokKind::Ident
+            && toks[1].text(self.source) == "is"
+        {
+            toks[2].start
+        } else if toks.len() > 3
+            && toks[0].text(self.source) == "asserts"
+            && toks[2].text(self.source) == "is"
+        {
+            toks[3].start
+        } else {
+            after.start
+        };
+        let Some(end) = type_end_at(self.source, type_start) else {
             return Ok(());
         };
         let rest = self.source[end..].trim_start();
@@ -3270,6 +3294,20 @@ obnote.views.register("main", () => {
         assert!(out.contains("function g(x) {}"), "{out}");
         let out = t("const reload = async (): Promise<void> => {};");
         assert!(out.contains("async () =>"), "{out}");
+    }
+
+    #[test]
+    fn type_predicate_return_stripped() {
+        // Calendar plugin regression: `(f): f is string => …`
+        // inside a filter call.
+        let out = t("const fields = raw.filter((f): f is string => typeof f === \"string\");\nfunction isNote(x: unknown): x is Note { return true; }\nfunction assertNote(x: unknown): asserts x is Note {}");
+        assert!(
+            out.contains("raw.filter((f) => typeof f === \"string\")"),
+            "{out}"
+        );
+        assert!(out.contains("function isNote(x) { return true; }"), "{out}");
+        assert!(out.contains("function assertNote(x) {}"), "{out}");
+        assert!(!out.contains(" is "), "{out}");
     }
 
     #[test]

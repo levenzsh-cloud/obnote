@@ -46,6 +46,7 @@ mod properties;
 mod reading;
 mod release;
 mod rendering;
+mod schema_calendar;
 mod schema_ui;
 mod scrollbar;
 mod settings;
@@ -1983,6 +1984,48 @@ impl AppView {
                 view.hot_reload_check();
             }
         }
+        // Screenshot states for the first-party calendar plugin:
+        // calendar-month / calendar-week / calendar-day /
+        // calendar-light (month, light theme). The view kind is
+        // seeded through the plugin's own storage preference.
+        if demo.starts_with("calendar-") {
+            view.install_builtin_plugin("calendar");
+            let root = view.index.root.clone();
+            view.trust_store.set_trusted(&root, true);
+            if let Some(manifest) = view
+                .discovered_plugins
+                .iter()
+                .find(|d| d.id() == "calendar")
+                .and_then(|d| d.manifest.clone())
+            {
+                view.trust_store.approve_manifest(&root, &manifest);
+            }
+            if !view
+                .settings
+                .enabled_plugins
+                .iter()
+                .any(|id| id == "calendar")
+            {
+                view.settings.enabled_plugins.push("calendar".to_string());
+            }
+            let kind = demo.trim_start_matches("calendar-");
+            let pref = match kind {
+                "week" => "week",
+                "day" => "day",
+                _ => "month",
+            };
+            let _ = vaultfs::atomic_write(
+                &root,
+                ".obnote/plugins/calendar/data.json",
+                format!("{{\"calendar.view\":\"{pref}\"}}").as_bytes(),
+            );
+            if kind == "light" {
+                view.settings.theme = settings::ThemeKind::Light;
+                view.settings.theme_id = "light".to_string();
+            }
+            view.reload_plugins();
+            view.open_plugin_view("calendar", "main");
+        }
         if demo == "snippets" || demo == "when-palette" {
             // Screenshot: snippet completion popup over the editor
             // (daily-quote contributes ;quote / ;date).
@@ -2960,10 +3003,15 @@ impl AppView {
                 );
                 self.status_msg = format!("已索引 {} 篇笔记", self.index.len());
                 // Plugin views/code blocks rendered against the stub
-                // index need a refresh with real data.
+                // index need a refresh with real data: notify data
+                // plugins (noteChanged = reload) and re-render every
+                // open plugin view, center tabs included.
                 self.code_block_cache.borrow_mut().clear();
-                if let Some((pid, vid)) = self.plugin_sidebar.clone() {
-                    self.refresh_plugin_view(&pid, &vid);
+                self.emit_plugin_event("noteChanged", serde_json::json!({"path": ""}));
+                for (pid, vid) in self.open_plugin_views() {
+                    if self.loaded_plugins.contains_key(&pid) {
+                        self.refresh_plugin_view(&pid, &vid);
+                    }
                 }
                 changed = true;
                 if let Some(prompt) = self.ai.demo_pending.take() {
@@ -13791,7 +13839,7 @@ impl AppView {
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(760.))
+                        .max_w(px(1180.))
                         .mx_auto()
                         .px(px(24.))
                         .py(px(16.))
@@ -18567,6 +18615,33 @@ impl AppView {
 
     /// (Re)discover plugins and load those that pass trust + enablement +
     /// approval. Everything else stays unloaded with a visible reason.
+    /// Plugin views currently open: sidebar + every center tab.
+    fn open_plugin_views(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        if let Some(pair) = &self.plugin_sidebar {
+            out.push(pair.clone());
+        }
+        fn collect(node: &Node, out: &mut Vec<(String, String)>) {
+            match node {
+                Node::Leaf(leaf) => {
+                    for tab in &leaf.tabs {
+                        if let Some(pair) = parse_plugin_tab(tab) {
+                            if !out.contains(&pair) {
+                                out.push(pair);
+                            }
+                        }
+                    }
+                }
+                Node::Split { a, b, .. } => {
+                    collect(a, out);
+                    collect(b, out);
+                }
+            }
+        }
+        collect(&self.layout, &mut out);
+        out
+    }
+
     fn reload_plugins(&mut self) {
         // Hot reload keeps TSX hooks state (best effort snapshot).
         let mut tsx_states: std::collections::HashMap<String, serde_json::Value> =
@@ -18625,6 +18700,15 @@ impl AppView {
             }
         }
         self.rebuild_registry();
+        // The cache was cleared above; re-render every plugin view
+        // that is currently open (sidebar + center tabs) so a reload
+        // (index ready, hot reload, enable/disable) never leaves an
+        // open view stuck on 「未加载」.
+        for (pid, vid) in self.open_plugin_views() {
+            if self.loaded_plugins.contains_key(&pid) {
+                self.refresh_plugin_view(&pid, &vid);
+            }
+        }
     }
 
     fn set_plugin_enabled(&mut self, plugin_id: &str, enabled: bool) {

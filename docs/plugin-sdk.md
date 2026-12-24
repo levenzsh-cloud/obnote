@@ -23,7 +23,9 @@
   提供 scaffold、市场新装与 SDK 宣传；新插件一律 TSX。原声明式
   示例（daily-quote 等）已改写为 TSX。
 
-示例（全部 TSX）：`examples/plugins/task-board/`（任务看板）、
+示例（全部 TSX）：`examples/plugins/calendar/`（一方日历：宿主
+Calendar 富组件 + 属性日期/每日笔记，含 `calendar.test.ts` mock
+测试示范）、`task-board/`（任务看板）、
 `word-stats/`（字数统计）、`note-browser/`、`daily-review/`、
 `tag-cloud/`、`random-note/`、`daily-quote/`（网络+事件+定时+
 菜单/热键/片段/字符串表）。
@@ -342,6 +344,7 @@ UTC 偏移（固定偏移，不处理夏令时切换瞬间）。
 | `select` | `label?`, `value`, `options[]`（字符串或 `{value,label}`）, `event` | `{"value": string}` |
 | `list` | `items[]`（字符串 / `{label,hint?,event?,payload?}` / Schema 节点） | `payload` |
 | `table` | `columns[]`, `rows[][]` | — |
+| `calendar` | `view`（month/week/day）, `anchor`, `today?`, `selected?`, `weekStart?`（0/1）, `entries[]`（`{id,title,start,end?,color?,allDay?}`） | `eventSelect`/`eventOpen`/`eventNavigate`/`eventView`/`eventDouble` 各自 payload |
 
 交互节点（`button` / `toggle` / `input` / `textarea` / `select`
 选项 / `list` 可点行）均可带 `tooltip?` 字段，悬停 500ms 显示；
@@ -524,6 +527,32 @@ obnote.views.register("main", () => {
 JSX 元素映射宿主 Schema UI 节点，原生渲染、跟随主题与字号。未知
 组件（含 `div`/`span` 等裸标签）降级为提示文本，不崩溃。
 
+组件全表（contract 单一事实源生成）：
+
+<!-- <contract:components> 由 scripts/gen-contract.py 从 docs/contract.json 生成，勿手改；改 contract 后重跑生成器。 -->
+| 组件 | Schema type | 说明 |
+|---|---|---|
+| `View` | `column` | 纵向容器 |
+| `Column` | `column` | 纵向容器 |
+| `Row` | `row` | 横向容器（flex wrap） |
+| `Card` | `card` | 卡片容器 |
+| `Text` | `text` | 文本 |
+| `Heading` | `heading` | 标题 |
+| `Button` | `button` | 按钮 |
+| `Input` | `input` | 单行输入 |
+| `Textarea` | `textarea` | 多行输入 |
+| `Toggle` | `toggle` | 开关 |
+| `Checkbox` | `checkbox` | 勾选框 |
+| `Select` | `select` | 选项 chips |
+| `List` | `list` | 列表 |
+| `Table` | `table` | 表格 |
+| `Badge` | `badge` | 徽标 |
+| `Progress` | `progress` | 进度条 |
+| `Divider` | `divider` | 分隔线 |
+| `Image` | `image` | Vault 图片 |
+| `Calendar` | `calendar` | 日历月/周/日网格（宿主富组件：条目着色、跨天条、今天高亮、导航与视图切换） |
+<!-- </contract:components> -->
+
 | 组件 | props | 说明 |
 |---|---|---|
 | `View` / `Column` | `style` | 纵向容器 |
@@ -541,13 +570,19 @@ JSX 元素映射宿主 Schema UI 节点，原生渲染、跟随主题与字号�
 | `Progress` | `value`（0..1 或 0..100）, `label?` | 进度条 |
 | `Divider` | — | 分隔线 |
 | `Image` | `src`（Vault 相对路径）, `alt?`, `width?` | Vault 图片；远程 URL 不联网加载，显示占位（alt + URL） |
+| `Calendar` | `view`, `anchor`, `today?`, `selected?`, `weekStart?`, `entries`, `onSelect(date)`, `onOpenEntry(id)`, `onNavigate(anchor)`, `onViewChange(view)`, `onDoubleClickDate(date)` | 宿主富组件：月/周/日网格、条目着色、跨天条、今天高亮、选中日、‹ ›/今天导航与月周日切换由宿主绘制；周/日含全天条与小时轴、今天红线。条目 `start`/`end` 为本地墙钟 `YYYY-MM-DD[THH:mm]`，时区后缀忽略不换算 |
 
 通用 props：`key`（列表身份）、`tooltip`、`style`。样式是受限子集，
-禁止任意 CSS：`style={{ gap, padding, fontSize, color, weight, align }}`，
-`gap`/`padding` 钳制 0..64，`fontSize` 钳制 10..32，`color` 只能是
-主题令牌 `"accent" | "muted" | "faint" | "text"` 或 `#rrggbb`，
-`weight` 为 `"bold" | "semibold" | "normal"`，`align` 为
-`"start" | "center" | "end" | "stretch"`。非法值被忽略。
+禁止任意 CSS：`style={{ gap, padding, fontSize, color, weight, align,
+flex, width, height, background, radius, border, alignSelf, justify,
+textAlign }}`，`gap`/`padding` 钳制 0..64，`fontSize` 钳制 10..32，
+`color` 只能是主题令牌 `"accent" | "muted" | "faint" | "text"` 或
+`#rrggbb`，`weight` 为 `"bold" | "semibold" | "normal"`，`align` /
+`alignSelf` 为 `"start" | "center" | "end" | "stretch"`，`flex > 0`
+分享剩余空间（等宽列）、`flex: 0` 不伸缩，`background` 为表面令牌
+`"primary" | "secondary" | "hover" | "active" | "accent"` 或 `#rrggbb`，
+`justify` 为 `"start" | "center" | "end" | "between"`，`textAlign` 为
+`"left" | "center" | "right"`。非法值被忽略。
 
 ### Hooks 与状态
 

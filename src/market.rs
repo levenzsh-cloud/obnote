@@ -940,6 +940,19 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             0,
         ),
         builtin_entry(
+            "calendar",
+            "日历",
+            "1.0.0",
+            "ObNote 一方 TSX 插件：月/周/日日历聚合带日期属性的笔记与每日笔记，点条目打开、双击建每日笔记。",
+            vec![
+                Permission::VaultRead,
+                Permission::VaultWrite,
+                Permission::EditorRead,
+            ],
+            PluginKind::Tsx,
+            0,
+        ),
+        builtin_entry(
             "random-note",
             "随机笔记",
             "1.1.0",
@@ -984,6 +997,11 @@ pub fn builtin_package_files(id: &str) -> Option<Vec<(String, Vec<u8>)>> {
             include_str!("../examples/plugins/task-board/main.tsx"),
             include_str!("../examples/plugins/task-board/README.md"),
         ),
+        "calendar" => (
+            include_str!("../examples/plugins/calendar/manifest.json"),
+            include_str!("../examples/plugins/calendar/main.tsx"),
+            include_str!("../examples/plugins/calendar/README.md"),
+        ),
         "random-note" => (
             include_str!("../examples/plugins/random-note/manifest.json"),
             include_str!("../examples/plugins/random-note/main.tsx"),
@@ -991,11 +1009,22 @@ pub fn builtin_package_files(id: &str) -> Option<Vec<(String, Vec<u8>)>> {
         ),
         _ => return None,
     };
-    Some(vec![
+    let mut files = vec![
         ("manifest.json".to_string(), manifest.as_bytes().to_vec()),
         ("main.tsx".to_string(), main_tsx.as_bytes().to_vec()),
         ("README.md".to_string(), readme.as_bytes().to_vec()),
-    ])
+    ];
+    if id == "calendar" {
+        // First-party calendar splits pure logic into a sibling
+        // module (flat *.ts is part of the signed package).
+        files.push((
+            "calendar-core.ts".to_string(),
+            include_str!("../examples/plugins/calendar/calendar-core.ts")
+                .as_bytes()
+                .to_vec(),
+        ));
+    }
+    Some(files)
 }
 
 // ---------------------------------------------------------------------------

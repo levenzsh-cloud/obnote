@@ -103,6 +103,22 @@
       "downloads": 0,
       "packageUrl": "https://raw.githubusercontent.com/levenzsh-cloud/obnote/main/market/packages/task-board.obnote-plugin",
       "homepage": "https://github.com/levenzsh-cloud/obnote/tree/main/examples/plugins/task-board"
+    },
+    {
+      "id": "calendar",
+      "name": "日历",
+      "version": "1.0.0",
+      "author": "ObNote",
+      "description": "ObNote 一方 TSX 插件：月/周/日日历聚合带日期属性的笔记与每日笔记，点条目打开、双击建每日笔记。",
+      "permissions": [
+        "vault:read",
+        "vault:write",
+        "editor:read"
+      ],
+      "kind": "tsx",
+      "downloads": 0,
+      "packageUrl": "https://raw.githubusercontent.com/levenzsh-cloud/obnote/main/market/packages/calendar.obnote-plugin",
+      "homepage": "https://github.com/levenzsh-cloud/obnote/tree/main/examples/plugins/calendar"
     }
   ],
   "revoked": []

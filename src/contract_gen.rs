@@ -124,3 +124,28 @@ pub const EVENT_PERMISSIONS: &[(&str, Permission)] = &[
     ("noteDeleted", Permission::VaultRead),
     ("activeNoteChanged", Permission::EditorRead),
 ];
+
+/// 宿主组件表（TSX 组件名 → Schema 节点 type）。schema_ui 分发、
+/// TSX prelude 导出、d.ts 声明与 SDK 组件表都以此为准，
+/// gen-contract --check 校验四处不漂移。
+pub const COMPONENTS: &[(&str, &str)] = &[
+    ("View", "column"),
+    ("Column", "column"),
+    ("Row", "row"),
+    ("Card", "card"),
+    ("Text", "text"),
+    ("Heading", "heading"),
+    ("Button", "button"),
+    ("Input", "input"),
+    ("Textarea", "textarea"),
+    ("Toggle", "toggle"),
+    ("Checkbox", "checkbox"),
+    ("Select", "select"),
+    ("List", "list"),
+    ("Table", "table"),
+    ("Badge", "badge"),
+    ("Progress", "progress"),
+    ("Divider", "divider"),
+    ("Image", "image"),
+    ("Calendar", "calendar"),
+];

@@ -1438,6 +1438,14 @@ mod tests {
             .map(|(n, p)| (*n, p.as_str()))
             .collect();
         assert_eq!(events, generated);
+        let components: Vec<(&str, &str)> = contract["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["name"].as_str().unwrap(), c["type"].as_str().unwrap()))
+            .collect();
+        assert_eq!(components, crate::contract_gen::COMPONENTS);
+        assert!(components.contains(&("Calendar", "calendar")));
         let fmt = |(a, b): (u32, u32)| format!("{a}.{b}");
         assert_eq!(
             contract["apiVersion"]["current"].as_str().unwrap(),
@@ -1466,6 +1474,6 @@ mod tests {
             );
             manifest.validate("9999.0.0").unwrap();
         }
-        assert_eq!(count, 7, "TSX 示例数量变化时同步更新本断言");
+        assert_eq!(count, 8, "TSX 示例数量变化时同步更新本断言");
     }
 }

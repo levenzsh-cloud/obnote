@@ -2189,8 +2189,18 @@ mod tests {
                 .join(&entry.id);
             let dir = plugins_dir(&vault).join(&entry.id);
             std::fs::create_dir_all(&dir).unwrap();
-            for name in ["manifest.json", "main.tsx"] {
-                std::fs::copy(example.join(name), dir.join(name)).unwrap();
+            for entry_file in std::fs::read_dir(&example).unwrap() {
+                let entry_file = entry_file.unwrap();
+                let name = entry_file.file_name().to_string_lossy().to_string();
+                // Plugin sources only: manifest + flat ts/tsx modules
+                // (calendar splits logic into calendar-core.ts);
+                // *.test.ts is author-side, not shipped.
+                if name == "manifest.json"
+                    || ((name.ends_with(".ts") || name.ends_with(".tsx"))
+                        && !name.ends_with(".test.ts"))
+                {
+                    std::fs::copy(entry_file.path(), dir.join(&name)).unwrap();
+                }
             }
             let discovered = discover(&vault).into_iter().next().unwrap();
             assert!(
