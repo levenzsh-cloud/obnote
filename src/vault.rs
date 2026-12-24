@@ -22,26 +22,64 @@ pub struct Heading {
     pub line: usize,
 }
 
-/// Split off YAML frontmatter (`---` fences at the top). Returns
-/// (properties, remaining body).
-pub fn split_frontmatter(content: &str) -> (Vec<(String, String)>, &str) {
-    let Some(rest) = content.strip_prefix("---\n") else {
-        return (Vec::new(), content);
+/// Byte offset where a new frontmatter property line can be inserted
+/// (start of the closing fence line), or `None` when there is no
+/// frontmatter block. LF and CRLF notes both work: a Windows vault's
+/// notes are CRLF and must not gain a second frontmatter block.
+pub fn frontmatter_insert_offset(content: &str) -> Option<usize> {
+    let (rest, base) = frontmatter_rest(content)?;
+    let mut pos = 0usize;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end() == "---" {
+            return Some(base + pos);
+        }
+        pos += line.len();
+    }
+    None
+}
+
+/// Content after the opening `---` fence plus its byte offset, when
+/// the note starts with a frontmatter fence (LF or CRLF, optional
+/// BOM). The closing fence still has to be found by the caller.
+fn frontmatter_rest(content: &str) -> Option<(&str, usize)> {
+    let bom = if content.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
     };
-    let Some(end) = rest.find("\n---") else {
-        return (Vec::new(), content);
-    };
-    let mut props = Vec::new();
-    for line in rest[..end].lines() {
-        if let Some((k, v)) = line.split_once(':') {
-            props.push((
-                k.trim().to_string(),
-                v.trim().trim_matches(|c| c == '[' || c == ']').to_string(),
-            ));
+    let after_bom = &content[bom..];
+    for fence in ["---\r\n", "---\n"] {
+        if let Some(rest) = after_bom.strip_prefix(fence) {
+            return Some((rest, bom + fence.len()));
         }
     }
-    let body = &rest[end + 4..];
-    (props, body.strip_prefix('\n').unwrap_or(body))
+    None
+}
+
+/// Split off YAML frontmatter (`---` fences at the top). Returns
+/// (properties, remaining body). CRLF notes parse the same as LF:
+/// the fence match and the closing-fence scan tolerate `\r`.
+pub fn split_frontmatter(content: &str) -> (Vec<(String, String)>, &str) {
+    let Some((rest, _)) = frontmatter_rest(content) else {
+        return (Vec::new(), content);
+    };
+    let mut pos = 0usize;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end() == "---" {
+            let mut props = Vec::new();
+            for prop_line in rest[..pos].lines() {
+                if let Some((k, v)) = prop_line.split_once(':') {
+                    props.push((
+                        k.trim().to_string(),
+                        v.trim().trim_matches(|c| c == '[' || c == ']').to_string(),
+                    ));
+                }
+            }
+            return (props, &rest[pos + line.len()..]);
+        }
+        pos += line.len();
+    }
+    (Vec::new(), content)
 }
 
 pub fn extract_headings(content: &str) -> Vec<Heading> {
@@ -51,9 +89,12 @@ pub fn extract_headings(content: &str) -> Vec<Heading> {
     let mut in_code = false;
     let mut out = Vec::new();
     let mut pos = 0usize;
-    for (i, line) in body.lines().enumerate() {
+    // split_inclusive keeps the real terminator bytes: `.lines()`
+    // strips `\r`, which would drift offsets by one per CRLF line.
+    for (i, raw_line) in body.split_inclusive('\n').enumerate() {
+        let line = raw_line.trim_end_matches(['\n', '\r']);
         let line_offset = body_offset + pos;
-        pos += line.len() + 1;
+        pos += raw_line.len();
         if line.trim_start().starts_with("```") {
             in_code = !in_code;
             continue;
@@ -162,5 +203,36 @@ mod tests {
         assert!(tags.contains(&"入门".to_string()));
         assert!(tags.contains(&"工作流".to_string()));
         assert!(word_count(md) > 10);
+    }
+
+    #[test]
+    fn crlf_frontmatter_parses_like_lf() {
+        // Windows checkout (autocrlf) and real Windows vaults are
+        // CRLF; frontmatter must not silently vanish (CI regression:
+        // aliases lost on windows-latest).
+        let md = "---\r\ntags: [入门, obnote]\r\naliases: [首页]\r\n---\r\n\r\n# 标题\r\n\r\n正文 #工作流\r\n";
+        let (props, body) = split_frontmatter(md);
+        assert!(props.contains(&("tags".to_string(), "入门, obnote".to_string())));
+        assert!(props.contains(&("aliases".to_string(), "首页".to_string())));
+        assert!(body.starts_with("\r\n# 标题"));
+        let tags = extract_tags(md);
+        assert!(tags.contains(&"入门".to_string()));
+        assert!(tags.contains(&"工作流".to_string()));
+        let headings = extract_headings(md);
+        assert_eq!(headings.len(), 1);
+        assert_eq!(headings[0].text, "标题");
+        assert_eq!(headings[0].line, 5);
+        assert_eq!(&md[headings[0].offset..headings[0].offset + 2], "# ");
+        // Insert offset lands on the closing fence line.
+        let at = frontmatter_insert_offset(md).unwrap();
+        assert_eq!(&md[at..at + 3], "---");
+        // BOM + CRLF (Windows Notepad) too.
+        let bom = format!("\u{feff}{md}");
+        let (props, _) = split_frontmatter(&bom);
+        assert!(props.contains(&("aliases".to_string(), "首页".to_string())));
+        // No closing fence: not frontmatter, whole text is body.
+        let (props, body) = split_frontmatter("---\r\ntags: [a]\r\n正文\r\n");
+        assert!(props.is_empty());
+        assert!(body.starts_with("---"));
     }
 }

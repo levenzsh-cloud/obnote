@@ -1432,6 +1432,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn crlf_note_indexes_frontmatter() {
+        // Regression: windows-latest checkout converted the sample
+        // vault to CRLF and aliases vanished from the index.
+        let content = "---\r\ntags: [入门, obnote]\r\naliases: [首页]\r\n---\r\n\r\n# 标题\r\n\r\n正文 [[双链]]\r\n".to_string();
+        let size = content.len() as u64;
+        let entry = parse_entry("欢迎.md", content, None, size);
+        assert!(entry.aliases.contains(&"首页".to_string()));
+        assert!(entry.tags.contains(&"入门".to_string()));
+        assert_eq!(entry.headings.len(), 1);
+        assert_eq!(entry.outlinks.len(), 1);
+    }
+
+    #[test]
     fn incremental_upsert_and_remove() {
         let root = temp_vault("incr");
         write(&root, "a.md", "# A\n\n[[b]] #旧标签\n");

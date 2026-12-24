@@ -1,0 +1,9 @@
+# Keep line endings LF on every platform. Without this, Windows
+# checkout (core.autocrlf) rewrites sample-vault notes to CRLF.
+# (The parsers tolerate CRLF regardless — real Windows vaults are
+# CRLF — this is repo hygiene, not the fix.)
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.wasm binary
+*.gz binary

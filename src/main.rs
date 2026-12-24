@@ -1279,13 +1279,16 @@ fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
 /// Creates the frontmatter block when missing. Never rewrites
 /// existing properties.
 fn insert_property(text: &str) -> (String, usize) {
-    if let Some(rest) = text.strip_prefix("---\n") {
-        if let Some(end) = rest.find("\n---") {
-            let insert_at = 4 + end + 1;
-            let mut out = text.to_string();
-            out.insert_str(insert_at, "属性: \n");
-            return (out, insert_at + "属性: ".len());
-        }
+    if let Some(insert_at) = crate::vault::frontmatter_insert_offset(text) {
+        // Keep the note's own line ending (CRLF vaults stay CRLF).
+        let eol = if text[..insert_at].contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let mut out = text.to_string();
+        out.insert_str(insert_at, &format!("属性: {eol}"));
+        return (out, insert_at + "属性: ".len());
     }
     let out = format!("---\n属性: \n---\n\n{text}");
     (out, "---\n属性: ".len())
@@ -17876,5 +17879,13 @@ mod tab_slice_tests {
         assert_eq!(&out[..caret], "---\n属性: ");
         let (out, _) = insert_property("---\ntags: [a]\n---\n正文");
         assert!(out.contains("tags: [a]\n属性: \n---"));
+        // CRLF note: insert into the existing block, keep CRLF,
+        // never prepend a second frontmatter block.
+        let (out, caret) = insert_property("---\r\ntags: [a]\r\n---\r\n正文");
+        assert!(
+            out.contains("tags: [a]\r\n属性: \r\n---\r\n正文"),
+            "{out:?}"
+        );
+        assert_eq!(&out[caret - "属性: ".len()..caret], "属性: ");
     }
 }
