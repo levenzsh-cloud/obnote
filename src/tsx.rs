@@ -29,7 +29,7 @@
 //! 32MiB memory cap, 512KiB stack, per-entry interrupt deadline
 //! (render 1.5s, command/event 5s, load 5s). No file/network access
 //! from JS: the only bridge is `__host(method, paramsJson)` into
-//! [`HostSession::call`], exactly like WASM's `env.host_call` and the
+//! [`HostSession::call`], exactly like the
 //! declarative interpreter. Long host calls (`net.fetch`,
 //! `ai.complete`) run on a worker thread with their own session and
 //! resolve the JS Promise from the app's 120ms plugin tick, so the

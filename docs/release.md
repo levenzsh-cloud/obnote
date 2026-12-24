@@ -133,14 +133,13 @@ scripts/package-linux.sh --appimage # + AppImage（需 appimagetool）
 
 `Cargo.toml` 的 `[profile.release]`：`opt-level=3`、thin LTO、
 `codegen-units=4`、`strip="symbols"`、`panic="unwind"`
-（插件宿主/GPUI 依赖 unwind，abort 会把插件 trap 变成整应用崩溃；
-fat LTO + codegen-units=1 在 wasmtime/cranelift 在树时链接极慢且
-吃数 GB 内存，thin LTO 取大部分收益）。
+（插件宿主/GPUI 依赖 unwind，abort 会把插件错误变成整应用崩溃；
+fat LTO + codegen-units=1 链接极慢且吃数 GB 内存，thin LTO 取
+大部分收益）。
 
-体积大头是 wasmtime+cranelift（WASM 插件 JIT）。若将来要瘦身，
-选项：wasmtime pulley 解释器（无 JIT、体积小、插件慢）、或把
-插件宿主拆成可选 feature。当前先量化、后决策（数据见 CHANGELOG
-P6 条目与交付汇报）。
+体积实测（Linux x86_64，2026-12-24 TSX 单轨收敛后）：release
+45,074,520 字节；移除 wasmtime/cranelift 前为 53,720,968，
+减 8,646,448（-16.1%）。剩余大头为 GPUI/wgpu 渲染栈。
 
 ## 首次运行与更新体验
 

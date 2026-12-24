@@ -1,11 +1,11 @@
 {
   "id": "daily-review",
   "name": "每日回顾",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "ObNote 示例",
-  "description": "声明式插件示例：显示今日日期与笔记总数，每天轮换抽一篇旧笔记回顾。",
+  "description": "TSX 示例插件：显示今日日期与笔记总数，每天轮换抽一篇旧笔记回顾。",
   "minAppVersion": "0.1.0",
-  "kind": "declarative",
+  "kind": "tsx",
   "permissions": [
     "vault:read"
   ],

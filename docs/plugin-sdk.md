@@ -1,38 +1,48 @@
 # ObNote 插件 SDK v1
 
-第三方插件有三种形态，同一注册表、同一权限审批与逐调用复检：
+**TSX 是 ObNote 唯一公开插件轨道。** 插件是 React 式 TSX 源码
+（`kind: "tsx"`，入口 `main.tsx`），宿主 QuickJS 沙箱运行，JSX 映射
+宿主组件原生渲染，见文末「TSX 插件」节。零构建：改 `.tsx` 即装，
+开发期热重载保 hook 状态。
 
-- **WASM 沙箱模块**（`kind` 缺省或 `"wasm"`）：无 WASI、无文件/网络直通，
-  唯一能力面是宿主 `env.host_call`。示例：`examples/plugins/word-stats/`
-  （Rust，零依赖，展示原始 ABI；正式开发建议用 serde_json）。示例的预编译
-  模块以 base64 文本 `main.wasm.b64` 随仓（仓库不放二进制），`build.sh`
-  构建后可再生该文件，应用内「安装示例插件」时解码写出真 `main.wasm`。
-- **声明式插件**（`kind: "declarative"`，P4）：无任意代码，`plugin.json`
-  动作 DSL 由宿主解释执行，见「声明式插件」节。示例：
-  `examples/plugins/note-browser/`、`examples/plugins/daily-quote/`
-  （network+events+schedules+菜单/热键/状态栏点击）。
-- **TSX 插件**（`kind: "tsx"`，主力形态）：React 式 TSX 源码，宿主
-  QuickJS 沙箱运行，JSX 映射宿主组件原生渲染，见文末「TSX 插件」节。
-  AI 生成插件的 TSX 目标产出的就是这种形态。示例：
-  `examples/plugins/task-board/`（任务看板）。
+分发走 GitHub / 市场注册表（类似 Obsidian）：作者把源码包
+（manifest + `.tsx`，`.obnote-plugin` 格式）发到 GitHub，用户在
+应用内市场浏览安装；注册表钉 commit + Ed25519 签名 + 逐文件摘要 +
+吊销列表，安装不自动启用，启用时逐项审批权限。源码包可审计是
+刻意的设计：安装前能读代码、版本间能 diff，恶意插件藏不住。
+外部 AI 工具（Claude Code 等）可按本文 + `docs/obnote.d.ts` 直接
+写插件；应用内不再提供 AI 生成插件入口（AI 聊天/Agent/MCP 与
+生成数据库视图保留）。
 
-UI 均走声明式 Schema，宿主用原生组件渲染并跟随主题。
+历史轨道处置：
+
+- **WASM 已移除**：`kind: "wasm"`（`main.wasm`）拒载，宿主给出迁移
+  提示——改用 TSX 重写（`obnote plugin scaffold <id>` 生成骨架）。
+- **声明式退出公开面**：`kind: "declarative"`（`plugin.json` 动作
+  DSL）为内部兼容轨道，已装插件保留运行（安全模型不变），但不再
+  提供 scaffold、市场新装与 SDK 宣传；新插件一律 TSX。原声明式
+  示例（daily-quote 等）已改写为 TSX。
+
+示例（全部 TSX）：`examples/plugins/task-board/`（任务看板）、
+`word-stats/`（字数统计）、`note-browser/`、`daily-review/`、
+`tag-cloud/`、`random-note/`、`daily-quote/`（网络+事件+定时+
+菜单/热键/片段/字符串表）。
+
+UI 由组件渲染为 Schema，宿主用原生组件渲染并跟随主题。
 
 ## 插件包
 
 ```
 <vault>/.obnote/plugins/<id>/
-├── manifest.json   # 必需
-├── main.wasm       # WASM 插件必需，wasm32 核心模块（非 component）
-├── plugin.json     # 声明式插件必需（kind: "declarative"）
-├── main.tsx        # TSX 插件必需（kind: "tsx"），可带同目录 .ts/.tsx 模块
+├── manifest.json   # 必需（kind: "tsx"）
+├── main.tsx        # 必需，可带同目录 .ts/.tsx 模块
 ├── README.md       # 可选
 └── data.json       # 宿主维护：storage.get/set 的插件私有 KV
 ```
 
-启动时扫描发现；坏 manifest、缺 `main.wasm`/`plugin.json`/`main.tsx`、id
-与文件夹不一致、未知权限、`minAppVersion` 过高、声明式/TSX 包静态校验
-不过（见下）
+启动时扫描发现；坏 manifest、缺 `main.tsx`、`kind: "wasm"`（拒载并
+提示迁移 TSX）、id 与文件夹不一致、未知权限、`minAppVersion` 过高、
+TSX 包静态校验不过（见下）
 都会在「设置 → 第三方插件」灰显并给出原因，不会崩溃。
 
 **受限模式**：每 Vault 默认不运行第三方插件代码。信任开关存在 Vault 之外
@@ -78,7 +88,7 @@ Vault 不能自行开启。安装不自动启用；启用时逐项审批权限�
   用户可改绑/解绑，改绑按 `plugin:<插件id>:<命令id>` 持久化。
 - `editorMenu`/`fileMenu`：编辑器/文件树右键菜单项，`command` 必须是已声明
   命令；触发时命令 payload 带 `context`（editor：`{path, selection}`；
-  file：`{path, isDir}`），声明式插件在 `{{args.context.path}}` 读取。
+  file：`{path, isDir}`），handler 参数 `args.context` 读取。
 - `events`：订阅宿主事件，见下「事件与定时任务」。
 - `schedules`：定时任务，见下。
 - `when`：`commands`/`ribbon`/`statusBar`/`editorMenu`/`fileMenu`/
@@ -135,10 +145,7 @@ Esc 关闭），选中后触发词被 `body` 替换，一步 undo；命令面板
 （宿主界面暂未全量翻译，只影响插件文案）；回退顺序
 应用语言 → en → zh → 任一表 → key 本身。取用方式：
 
-- 声明式：`{{t.title}}`（另有 `{{language}}` 变量），或
-  `{"call": "i18n.t", "params": {"key": "title"}}`；
 - TSX：`await obnote.t("title")`、`await obnote.locale()`；
-- WASM/任意轨 Schema UI 文本中的 `{{t.title}}` 由宿主渲染时替换；
 - host 方法 `i18n.t` 无需权限（只读插件自己的字符串表）。
 - `networkDomains` / `allowLocalNetwork`：网络范围声明，见「网络围栏」。
 - `views[].placement`：`sidebar`（右侧边栏）或 `center`（中央标签页）。
@@ -161,7 +168,7 @@ Esc 关闭），选中后触发词被 `body` 替换，一步 undo；命令面板
 收窄永不超出 manifest 声明上限）。撤销不是卸载：插件继续运行，
 需要该权限的 host 调用在每次调用复检时被拒
 （`permission_denied`），其余功能不受影响；插件应优雅处理拒绝。
-WASM / 声明式 / TSX / Agent 四个入口共用同一 effective grants
+TSX / 声明式兼容 / Agent 入口共用同一 effective grants
 （manifest ∩ 已批准）。旧版整包批准记录自动迁移为逐项全开。
 
 未知权限字符串会使 manifest 解析失败并拒绝加载。无权限方法：`ui.notice`、
@@ -173,39 +180,6 @@ WASM / 声明式 / TSX / Agent 四个入口共用同一 effective grants
 `vault.deleteNote/renameNote` 的每次调用（成功/拒绝）记入内存日志
 （方法/时间/结果摘要，绝不记录正文、剪贴板内容或凭据），设置 → 第三方
 插件的插件卡片显示最近 8 条。
-
-## ABI
-
-导出（必需）：
-
-| 导出 | 签名 | 说明 |
-|---|---|---|
-| `memory` | memory | 线性内存 |
-| `obnote_alloc` | `(len: i32) -> i32` | 分配 len 字节，返回指针 |
-| `obnote_free` | `(ptr: i32, len: i32)` | 释放 alloc 的内存 |
-
-导出（按贡献点可选）：
-
-| 导出 | 入参 JSON | 返回 JSON |
-|---|---|---|
-| `obnote_on_load` / `obnote_on_unload` | `() -> i32` | 0 = 成功 |
-| `obnote_on_command` | `{"commandId": "...", "context"?: {...}}`（菜单触发带 context） | `{"ok": true}`，可带 `{"openView": "<viewId>"}` 让宿主打开视图 |
-| `obnote_on_view_render` | `{"viewId": "..."}` | Schema 树；`viewId="__settings"` 为插件设置页 |
-| `obnote_on_event` | `{"viewId": "...", "eventId": "...", "payload": {...}}`；宿主事件时 `viewId="__event"`、`eventId` 为事件名 | 新的 Schema 树（重渲染）；宿主事件可返回任意 JSON |
-| `obnote_on_code_block` | `{"language": "...", "source": "..."}` | Schema 树 |
-
-JSON 进出约定：宿主把入参 JSON 写入 `obnote_alloc` 的内存后调用
-`fn(ptr, len) -> i64`，返回值打包 `(ptr << 32) | len` 指向响应 JSON，
-宿主读完后调 `obnote_free`。插件调宿主同理：导入
-`env.host_call(ptr, len) -> i64`，请求
-`{"method": "vault.listNotes", "params": {...}}`，响应信封
-`{"ok": true, "result": ...}` 或
-`{"ok": false, "error": {"code": "...", "message": "..."}}`
-（code：`permission_denied` / `invalid_path` / `invalid_property` / `not_found` /
-`not_implemented` / `unknown_method` / `bad_request` / `io`）。
-
-资源限额：每次入口调用有 fuel 上限（超时 trap 并停用插件、设置页显示
-错误）、内存上限 16 MiB。插件 panic/trap 被隔离，不拖垮宿主。
 
 ## Host API v1
 
@@ -237,7 +211,7 @@ JSON 进出约定：宿主把入参 JSON 写入 `obnote_alloc` 的内存后调�
 | `data.query` | `{"filter"?, "folder"?, "tag"?, "sort"?, "order"?: "asc"\|"desc", "limit"?: 100, "offset"?: 0}` | `{"notes": [...], "total": N}`；sort 可为 `title/path/mtime/ctime/size` 或属性名（数字按数值）；filter 为 .base 表达式语言 |
 | `data.getProperties` | `{"path": "文件夹/笔记.md"}` | `{"path", "properties": {...}}`（P2） |
 | `data.setProperty` | `{"path", "key", "value"}` | `{"path","key","queued": true}`（P2；value 类型决定属性类型，`null` 删除属性；只改该 key 的 frontmatter 行，复杂 YAML 拒绝） |
-| `ai.complete` | `{"prompt", "system"?, "maxTokens"?, "stream"?: false}` | `{"text", "chunks": [...], "model", "provider"}`；`stream:true` 时 chunks 为 Provider 流式分片数组（同步 ABI 无法中途回调，分片随结果返回）；prompt ≤20000 字符、20 次/分钟 |
+| `ai.complete` | `{"prompt", "system"?, "maxTokens"?, "stream"?: false}` | `{"text", "chunks": [...], "model", "provider"}`；`stream:true` 时 chunks 为 Provider 流式分片数组（分片随结果返回）；prompt ≤20000 字符、20 次/分钟 |
 
 路径规则：必须是 Vault 相对 `.md` 路径，`..` 逃逸、绝对路径、配置目录
 （`.obnote/`、`.obsidian/`）一律拒绝。写操作经宿主原子写 + 索引增量更新。
@@ -269,8 +243,7 @@ JSON 进出约定：宿主把入参 JSON 写入 `obnote_alloc` 的内存后调�
 - 已知限制：纯逻辑围栏防不了 **DNS rebinding**（公网域名解析到内网 IP）；
   v1 未做解析后复检，不要把白名单当作内网隔离的唯一防线。
 
-声明式插件同样可用 `net.fetch`；离线降级用 `"optional": true` +
-`{{#if}}` 式条件（见 daily-quote 示例）。
+离线降级：`try/catch` 捕获 `net.fetch` 失败后用本地数据（见 daily-quote 示例）。
 
 ## 剪贴板
 
@@ -291,10 +264,7 @@ JSON 进出约定：宿主把入参 JSON 写入 `obnote_alloc` 的内存后调�
 | `activeNoteChanged` | `{"path"}` | 当前笔记切换 |
 
 投递经宿主节流：每插件每事件 500ms 最多一次，风暴期间合并，
-`coalesced` 告知被合并次数。WASM 在 `obnote_on_event`
-（`viewId="__event"`）接收；声明式在 `plugin.json` 的
-`events: {"noteChanged": {"actions": [...]}}` 定义处理器，
-变量 `{{event.path}}`、`{{eventId}}`。
+`coalesced` 告知被合并次数。TSX 用 `obnote.events.on("noteChanged", (e) => ...)` 接收。
 
 `contributes.schedules` 定时任务：`spec` 支持
 `every:15m`（`s/m/h/d`，最小钳制 60s）或 5 段 cron
@@ -306,8 +276,8 @@ UTC 偏移（固定偏移，不处理夏令时切换瞬间）。
 ## 声明式 UI Schema
 
 节点是 JSON 对象，`type` 决定渲染；未知节点降级为占位，不崩溃。
-事件节点带 `event`（事件 id）与可选 `payload`，宿主回调
-`obnote_on_event` 并用返回的新 Schema 重渲染。
+事件节点带 `event`（事件 id）与可选 `payload`，宿主回调插件并用
+返回的新 Schema 重渲染（TSX 组件的 onClick 等由运行时映射到此）。
 
 | type | 字段 | 事件 payload |
 |---|---|---|
@@ -335,89 +305,42 @@ UTC 偏移（固定偏移，不处理夏令时切换瞬间）。
 ## 示例走通
 
 ```sh
-# 构建示例插件并安装到 sample-vault（或在设置页点「安装示例插件」）
-examples/plugins/word-stats/build.sh
 cargo run
-# 设置 → 第三方插件：打开「信任此 Vault」→ 启用「字数统计」→ 批准权限
+# 设置 → 第三方插件：点「安装示例插件（字数统计）」，打开「信任此 Vault」
+# → 启用「字数统计」→ 逐项批准权限
 # Ribbon 点「字数统计」看侧边栏视图；命令面板执行「插入字数统计到当前笔记」；
 # 打开「项目/插件系统设计」看 wordstats 代码块渲染。
+# 或从市场安装任意内置 TSX 示例（任务看板/每日一句/标签云…）。
 ```
 
-## 声明式插件（kind: "declarative"，P4）
+## 声明式兼容轨道（kind: "declarative"，内部）
 
-manifest 与 WASM 插件相同，仅多 `"kind": "declarative"`，包内以
-`plugin.json` 代替 `main.wasm`。`contributes` 声明的每个
-command/view/codeBlockProcessor/settingsPage 必须在 `plugin.json`
-有对应定义，否则拒绝加载。
-
-```json
-{
-  "commands":   { "<commandId>": { "actions": [ ... ] } },
-  "views":      { "<viewId>":    { "actions": [ ... ], "schema": { ... } } },
-  "codeBlocks": { "<language>":  { "actions": [ ... ], "schema": { ... } } },
-  "settingsPage": { "actions": [ ... ], "schema": { ... } },
-  "events":     { "<eventId>":   { "actions": [ ... ], "schema": { ... } } }
-}
-```
-
-入口执行顺序：先跑 `actions`，再以变量表渲染 `schema` 模板（视图/
-设置页/代码块）。事件：Schema 控件事件带 `payload` 变量进入
-`events[<eventId>]`；未定义该事件时重跑当前视图（表单提交语义）。
-
-### 动作 DSL
-
-| 动作 | 形状 | 说明 |
-|---|---|---|
-| host 调用 | `{"call": "vault.listNotes", "params": {...}, "as": "notes"}` | 白名单方法见下；`"optional": true` 时失败置 null 不中断 |
-| 赋值 | `{"set": "x", "value": <模板>}` | |
-| 通知 | `{"notice": "文本 {{x}}"}` | |
-| 打开视图 | `{"openView": "<viewId>"}` | |
-| 条件 | `{"if": "n > 0", "then": [...], "else": [...]}` | |
-| 循环 | `{"forEach": "{{notes}}", "as": "n", "do": [...], "collect": "rows", "value": {...}}` | `index` 变量可用；collect 收集每轮 value |
-| 返回 | `{"return": <模板>}` | 命令返回值 |
-
-模板 `{{expr}}`：变量路径（`a.b.0`、`a.length`）、字面量、`!`、
-比较 `== != > < >= <=`、`contains`、算术 `+ - * /`（`+` 可拼字符串）、
-布尔 `&& ||`、括号。整串模板保留 JSON 类型，嵌入字符串时转文本。
-内置变量 `today`（UTC 日期 `YYYY-MM-DD`）。无 eval、无函数调用。
-
-host 方法白名单（与权限映射同 WASM 插件）：`vault.listNotes/readNote/
-createNote/updateNote/deleteNote/renameNote/search`、
-`data.query/getProperties/setProperty`、
-`editor.getActiveNote/getSelection/insertText/replaceSelection/setCursor`、
-`ui.notice/setStatusBar/openNote/openView/setViewTitle`、
-`storage.get/set`、`net.fetch`、`clipboard.read/write`、`ai.complete`、`log`。
-事件处理器写在 `events` 键下（键名即事件名，如 `noteChanged`）；
-菜单/定时触发的命令在 `{{args.context.*}}` 读上下文。
-
-**权限最小化（静态校验）**：manifest `permissions` 必须恰好等于动作
-实际用到的权限集合（事件订阅映射的权限计入），多要或少要都拒绝加载并说明。运行时每次 host
-调用仍按批准权限复检。上限：包 ≤512KB、动作步数 ≤500、嵌套深度 ≤8、
-Schema 深度 ≤16、forEach ≤500 项。
-
-**沙箱试运行（dry-run）**：AI 生成插件安装前在 dry-run 模式执行全部
-入口——写操作只记录为待应用效果不落盘，`storage.set` 不持久化，
-`ai.complete` 返回模拟文本；视图 Schema 真实预览。试运行通过也仍需
-用户审核权限、安装后默认不启用。
+已退出公开面：不再生成 scaffold、市场不再新装、本文不再宣传。
+已装声明式插件保留运行兼容，安全模型不变（restricted、逐权限
+审批/逐项撤销、签名/吊销、网络围栏、权限最小化静态校验）。
+`obnote plugin check` 对声明式包仍做兼容校验并警告迁移 TSX。
+新插件请用 TSX；原声明式示例均已改写为 TSX 可作参照。
 
 ## 市场、签名与主题（P5）
 
 ### 插件包 `.obnote-plugin`
 
 未压缩 ustar tar（选 tar 不选 zip：可审计、无压缩炸弹面），根目录
-白名单文件：`manifest.json` + `main.wasm`/`plugin.json`/`main.tsx`
-（TSX 可带同目录扁平 `*.ts`/`*.tsx` 模块）+ 可选 `README.md` +
+白名单文件：`manifest.json` + `main.tsx`（可带同目录扁平
+`*.ts`/`*.tsx` 模块；旧声明式包的 `plugin.json` 兼容保留，
+`main.wasm` 已拒）+ 可选 `README.md` +
 可选 `signature.json`。解包严格围栏：普通文件 only、
 无路径穿越/嵌套/重复、单文件 ≤16MB、整包 ≤32MB。
 
 开发者 CLI（作者工具链）：
 
 ```sh
-obnote plugin scaffold <id> [--kind tsx|declarative|wasm] [--out 目录]
-# 生成可直接装的示例插件（默认 tsx；拒绝覆盖非空目录）
+obnote plugin scaffold <id> [--out 目录]
+# 生成可直接装的 TSX 示例插件（唯一公开轨道；拒绝覆盖非空目录；
+# --kind wasm/declarative 报错并提示迁移 TSX）
 obnote plugin check <插件目录>
 # 静态校验：manifest schema、权限最小化、contributes 对齐、
-# TSX 转译、声明式 DSL；错误带定位，有错误退出码非零
+# TSX 转译；kind "wasm" 报错给迁移提示；错误带定位，退出码非零
 obnote plugin keygen [--out 密钥文件]          # Ed25519 密钥（私钥勿入库）
 obnote plugin pack <插件目录> [--key 密钥] [--out 包]
 # 打包前自动 check；输出 packageSha256/filesSha256 可直接填注册表
@@ -478,13 +401,13 @@ Obsidian `theme.css` 导入只支持变量子集映射
 （可暂停）与权限使用日志（最近调用方法/时间/结果）。JS 社区插件兼容评估见
 `docs/js-compat-evaluation.md`（结论：完整兼容不可行，子集 shim 待决策）。
 
-## TSX 插件（kind: "tsx"，主力形态）
+## TSX 插件（kind: "tsx"，唯一公开轨道）
 
 TSX 插件用 React 式函数组件 + hooks 写界面，用 `async/await` 调 Host
 API。源码在加载时由宿主转译（JSX → 宿主组件调用、剥除 TS 类型），在
 每插件独立的 QuickJS 沙箱里运行：32MiB 内存、512KiB 栈、单次入口
 执行超时中断（渲染 1.5s、命令/事件/加载 5s），无文件/网络直通，
-唯一能力面与另外两轨相同——`HostSession` 逐调用权限复检。崩溃/超时
+唯一能力面是 `HostSession` 逐调用权限复检。崩溃/超时
 只停用该插件并写入插件日志，视图渲染出错显示错误态卡片。
 
 类型声明随仓：`docs/obnote.d.ts`（编辑器提示用；运行时非浏览器，
@@ -503,7 +426,7 @@ tsconfig `lib` 不要带 DOM）。
 manifest 未声明的命令/视图/代码块/设置页，或声明了却没注册命令/
 视图/代码块/设置页，都是加载错误（灰显并给出原因）。这样审批与
 注册表读到的永远是完整表面。Ribbon/状态栏/菜单/热键/定时任务仍走
-manifest contributes，与另外两轨完全一致。
+manifest contributes。
 
 只允许相对 import（同目录扁平文件，`./util` 自动补 `.tsx`/`.ts`）
 与 `import ... from "obnote"`（`"react"` 为别名）；裸模块、URL import
@@ -630,7 +553,7 @@ reject，`error.message` 为宿主错误文案，`error.code` 如
 应用退出或插件卸载即停。命令 handler 返回的 Promise 完成后，
 返回值里的 `{openView}` 仍会生效。
 
-Agent 调用 TSX 插件命令与另外两轨同规则：同步写效果转 ChangeSet
+Agent 调用 TSX 插件命令同规则：同步写效果转 ChangeSet
 待审核；Agent 触发的异步工作产生的写效果同样隔离进审核中心，
 删除/重命名/编辑器/剪贴板请求忽略。
 
@@ -641,11 +564,10 @@ Agent 调用 TSX 插件命令与另外两轨同规则：同步写效果转 Chang
 可选参数等）、import/export → 宿主模块系统。其余 ES2020 语法
 （async/await、class、私有字段、`?.`/`??`、展开、模板字符串、
 解构）原样交给 QuickJS。`enum`/`namespace`/装饰器不支持，报错带
-行列。复杂拖拽/Canvas 类交互不在 Schema UI 表面内，仍属核心或
-WASM 轨；面板型插件是 TSX 的主场。
+行列。复杂拖拽/Canvas 类交互不在 Schema UI 表面内，仍属核心功能；
+面板型插件是 TSX 的主场。
 
-市场包格式与签名同另外两轨：`.obnote-plugin` 内允许扁平
-`*.tsx`/`*.ts` 源码文件，签名覆盖全部文件；安装不自动启用，
-信任 + 逐权限审批不变。AI 侧边栏「✦ TSX 插件」可按描述生成
-TSX 插件：生成 → 转译与注册对齐校验 → 沙箱试运行预览 → 审核
-权限安装（默认不启用）。
+市场包格式与签名：`.obnote-plugin` 内允许扁平 `*.tsx`/`*.ts`
+源码文件，签名覆盖全部文件；安装不自动启用，信任 + 逐权限审批
+不变。分发走 GitHub / 市场注册表（见文首）；应用内 AI 生成插件
+入口已移除，外部 AI 工具按本文与 `docs/obnote.d.ts` 写源码包。

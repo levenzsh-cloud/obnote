@@ -86,7 +86,7 @@ use icons::icon;
 use index::{NoteEntry, VaultIndex};
 use markdown::{Block, Span};
 use plugin::{CommandAction, PluginOptions, Registry, ViewPlacement};
-use plugin_host::{DiscoveredPlugin, Effect, HostContext, PluginHost, PluginRuntime, TrustStore};
+use plugin_host::{DiscoveredPlugin, Effect, HostContext, PluginRuntime, TrustStore};
 use settings::{DefaultMode, LinkFormat, Settings, ThemeKind, WorkspaceState};
 use vault::TreeNode;
 use workspace::{Leaf, NavHistory, Node, OpenMode, SplitDir, TabMode};
@@ -1046,7 +1046,6 @@ struct AppView {
     /// Note being renamed via the palette input.
     rename_target: Option<String>,
     // --- P1 plugin platform state ---
-    plugin_host: Option<PluginHost>,
     discovered_plugins: Vec<DiscoveredPlugin>,
     trust_store: TrustStore,
     loaded_plugins: HashMap<String, PluginRuntime>,
@@ -1612,7 +1611,6 @@ impl AppView {
             conflicts: HashMap::new(),
             deleted_open: HashSet::new(),
             rename_target: None,
-            plugin_host: PluginHost::new().ok(),
             discovered_plugins: Vec::new(),
             trust_store: TrustStore::load(),
             loaded_plugins: HashMap::new(),
@@ -2243,7 +2241,7 @@ impl AppView {
                         .unwrap_or_default();
                     let after = before.replace(
                         "吃自己的狗粮。",
-                        "吃自己的狗粮。P4 起声明式插件与 AI 生成插件走同一注册表。",
+                        "吃自己的狗粮。TSX 插件与核心功能走同一注册表。",
                     );
                     let _ = changeset_store::submit(
                         &root,
@@ -2268,11 +2266,11 @@ impl AppView {
                     }
                 }
                 _ => {
-                    // p4-ai-plugin
+                    // p4-ai-base (AI .base view generation demo)
                     view.right_width = 400.;
                     view.ai.config = ai::AiConfig::default();
-                    view.open_generate(mcp_ui::GenerateKind::Plugin);
-                    view.mcp.demo_generate = Some("统计 Vault 字数并列出每篇".into());
+                    view.open_generate();
+                    view.mcp.demo_generate = Some("项目看板，按状态分组".into());
                 }
             }
         }
@@ -3595,7 +3593,7 @@ impl AppView {
     /// Substitute `{{t.key}}` in a plugin Schema UI tree with the
     /// plugin's localization strings (app language). Declarative
     /// plugins already render {{t.*}} in the interpreter; this
-    /// covers WASM/TSX schemas.
+    /// covers TSX/declarative-compat schemas.
     fn localize_schema(&self, plugin_id: &str, schema: &serde_json::Value) -> serde_json::Value {
         let Some((_, tables)) = self
             .registry
@@ -4355,7 +4353,6 @@ impl AppView {
                 self.settings_open = true;
                 self.settings_page = SettingsPage::Mcp;
             }
-            CommandAction::GeneratePlugin => self.open_generate(mcp_ui::GenerateKind::Plugin),
             CommandAction::InsertInspiration => {
                 if let Some(note) = self.active_note() {
                     let rel = note.rel_path.clone();
@@ -16071,7 +16068,7 @@ impl AppView {
                         .line_height(px(18.))
                         .text_color(c(t.text_faint))
                         .child(
-                            "文件浏览器、搜索、命令面板等核心功能始终启用。核心插件与第三方 WASM 插件走同一贡献注册表；第三方插件在「第三方插件」页管理（受限模式 + 权限审批 + 沙箱）。",
+                            "文件浏览器、搜索、命令面板等核心功能始终启用。核心插件与第三方 TSX 插件走同一贡献注册表；第三方插件在「第三方插件」页管理（受限模式 + 权限审批 + 沙箱）。",
                         ),
                 ),
             ),
@@ -16392,7 +16389,7 @@ impl AppView {
                             .line_height(px(20.))
                             .text_color(c(t.text_faint))
                             .child(
-                                "把插件放进 Vault 的 .obnote/plugins/<id>/（WASM：manifest.json + main.wasm；声明式：manifest.json + plugin.json），或先安装内置示例插件、或用 AI 生成一个。",
+                                "TSX 是唯一公开插件轨道：从市场/GitHub 安装 TSX 源码包，或把插件放进 Vault 的 .obnote/plugins/<id>/（manifest.json + main.tsx），或先安装内置示例插件。",
                             ),
                     )
                     .child(self.small_button(
@@ -18418,31 +18415,16 @@ impl AppView {
     }
 
     fn install_example_plugin(&mut self) {
-        let manifest = include_str!("../examples/plugins/word-stats/manifest.json");
-        // The example wasm ships as base64 text in the repo; decode to
-        // real bytes so the installed plugin dir holds a true main.wasm.
-        let wasm = match plugin_host::decode_base64(include_str!(
-            "../examples/plugins/word-stats/main.wasm.b64"
-        )) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                self.status_msg = format!("安装示例插件失败：内置 wasm 解码错误：{e}");
-                return;
-            }
-        };
-        let base = ".obnote/plugins/word-stats";
-        let a = vaultfs::atomic_write(
-            &self.index.root,
-            &format!("{base}/manifest.json"),
-            manifest.as_bytes(),
-        );
-        let b = vaultfs::atomic_write(&self.index.root, &format!("{base}/main.wasm"), &wasm);
-        match (a, b) {
-            (Ok(()), Ok(())) => {
-                self.status_msg = "示例插件已安装（未启用）".into();
-                self.discovered_plugins = plugin_host::discover(&self.index.root);
-            }
-            (Err(e), _) | (_, Err(e)) => self.status_msg = format!("安装示例插件失败：{e}"),
+        // Built-in TSX example (word-stats); never auto-enabled.
+        self.install_builtin_plugin("word-stats");
+        if self
+            .discovered_plugins
+            .iter()
+            .any(|d| d.id() == "word-stats" && d.error.is_none())
+        {
+            self.status_msg = "示例插件已安装（未启用）".into();
+        } else {
+            self.status_msg = "安装示例插件失败".into();
         }
     }
 
@@ -18487,7 +18469,6 @@ impl AppView {
             }
             let grants = plugin_host::PluginGrants::effective(manifest, &trust);
             match plugin_host::load_plugin_with_state(
-                self.plugin_host.as_ref(),
                 &self.index.root,
                 entry,
                 tsx_states.get(&manifest.id),

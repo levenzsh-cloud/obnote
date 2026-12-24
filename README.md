@@ -12,13 +12,16 @@
   重命名更新双链）、全文搜索/反链/标签/图谱
 - **数据层**：typed Properties（保守 YAML）、Bases 式 `.base` 数据库视图
   （表格/看板/公式）、附件管理、CSV 导入
-- **插件系统**：三轨并存——TSX 插件（React 式组件+hooks，QuickJS 沙箱，
-  主力形态）+ WASM 沙箱插件（wasmtime）+ 声明式插件（动作 DSL），同一
-  注册表/能力权限审批/受限模式/逐调用复检；插件市场与 Ed25519 签名信任模型；
+- **插件系统**：**TSX 是唯一公开插件轨道**（React 式组件+hooks，
+  QuickJS 沙箱，零构建源码包）；经 GitHub / 市场注册表分发（类似
+  Obsidian，源码可审计、安装前可读可 diff），同一注册表/能力权限
+  审批/受限模式/逐调用复检；插件市场与 Ed25519 签名信任模型；
+  WASM 轨道已移除（拒载并提示迁移 TSX），声明式为内部兼容轨道
+  （已装保留运行，不再新装）；
   Host API 含宿主代理网络（域名白名单审批绑定）、剪贴板、事件订阅、定时任务、
   右键菜单/状态栏点击/Ribbon 右键/命令热键建议等贡献点
 - **AI 原生**：AI 侧边栏 Ask/Edit/Agent（带引用 RAG、ChangeSet diff 审核）、
-  行内 AI、AI 生成插件/数据库视图；OpenAI 兼容 Provider + Ollama + Mock
+  行内 AI、AI 生成数据库视图；OpenAI 兼容 Provider + Ollama + Mock
 - **MCP 双向**：MCP Server（typed intents，写操作待审核）+ MCP Client
   （外部工具进 Agent，逐次确认）
 - **图谱**：全局/局部力导向图谱（自研物理、过滤/设置面板、按文件夹/标签
@@ -86,10 +89,10 @@ cargo test             # 单元测试（Vault 扫描 / Markdown 解析 / 插件�
 5. 改代码热更新：先在设置 → 第三方插件打开「开发者热重载」（默认关），
    再编辑 `<Vault>/.obnote/plugins/task-board/main.tsx` 保存即自动重载
    （改坏保留旧版并报错）；不开热重载则改完重新启用插件。
-6. AI 生成：Ribbon sparkles 打开 AI 侧边栏 →「✦ TSX 插件」→ 描述需求
-   （如「标签云，按频次显示」）→ 校验与沙箱试运行预览 → 审核权限后安装，
-   启用仍走信任 + 逐项审批。无 API Key 时 Mock Provider 也能走通全流程
-   （确定性模板，界面明确标注 Mock）。
+6. 写自己的插件：`obnote plugin scaffold acme.demo` 生成 TSX 骨架，
+   `obnote plugin check/pack` 校验打包，经 GitHub / 市场注册表分发
+   （外部 AI 工具可按 `docs/plugin-sdk.md` + `docs/obnote.d.ts` 写）。
+   应用内 AI 生成数据库视图：Ribbon sparkles →「✦ 生成数据库视图」。
 
 手动安装等价路径：`cp -r examples/plugins/task-board <Vault>/.obnote/plugins/`，
 其余步骤同上。每日一句（`daily-quote`，网络权限演示）同样在内置市场目录里。
@@ -161,17 +164,16 @@ Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重
   渲染（标题放大、任务框、引用线），光标行显示原文；源码模式等宽字体语法着色
 - **中文 IME**：实现 GPUI `EntityInputHandler`（UTF-16 区间换算、marked text
   下划线、候选窗 bounds、组字期快捷键挂起、确认入撤销栈一步）
-- **插件平台 v1**（`src/plugin.rs` 注册表 + `src/plugin_host.rs` WASM 宿主 +
-  `src/schema_ui.rs` 声明式 UI）：核心插件（图谱/日记/灵感卡片）与第三方
-  WASM 插件走同一 manifest/contributes 注册表（命令/Ribbon/状态栏/视图/
-  设置页/代码块处理器，命令带权限标注）；第三方插件放
-  `<vault>/.obnote/plugins/<id>/`（manifest.json + main.wasm），受限模式
-  默认不运行，信任开关与权限审批记录存 Vault 之外，启用时逐项审批；
-  wasmtime 沙箱（无 WASI、fuel 超时、16MiB 内存上限、host_call 唯一能力面
-  且逐次复检权限）；插件视图/设置/代码块走声明式 Schema 由宿主渲染；
-  示例插件 `examples/plugins/word-stats/`（预编译 wasm 以 base64 文本
-  `main.wasm.b64` 随仓，`build.sh` 可再生，设置页可一键安装），
-  SDK 文档 `docs/plugin-sdk.md`
+- **插件平台**（`src/plugin.rs` 注册表 + `src/plugin_host.rs` 宿主
+  信任/审批/Host API + `src/tsx.rs` TSX 运行时 + `src/schema_ui.rs`
+  Schema UI）：核心插件（图谱/日记/灵感卡片）与第三方 TSX 插件走
+  同一 manifest/contributes 注册表（命令/Ribbon/状态栏/视图/设置页/
+  代码块处理器，命令带权限标注）；第三方插件放
+  `<vault>/.obnote/plugins/<id>/`（manifest.json + main.tsx），受限
+  模式默认不运行，信任开关与权限审批记录存 Vault 之外，启用时逐项
+  审批；QuickJS 沙箱逐次复检权限；插件视图/设置/代码块走 Schema
+  由宿主渲染；示例插件 `examples/plugins/` 全部 TSX（设置页/市场
+  可一键安装），SDK 文档 `docs/plugin-sdk.md`
 - 示例 Vault：`sample-vault/` 8 篇中文笔记（双链/标签/frontmatter/callout/代码块/表格）
 - **分屏工作区**：递归 Split 树（向右/向下分屏、关闭分屏），每分屏独立 Tab 栏，
   点击切换焦点（焦点分屏 Tab 栏更亮），分隔条拖拽调比例；打开文件进入焦点分屏，
@@ -254,10 +256,10 @@ src/vaultfs.rs   安全写（原子替换、confined、拒符号链接）
 src/vault.rs     frontmatter/标题/标签解析、字数
 src/markdown.rs  Markdown 块/行内解析 → 渲染模型
 src/plugin.rs    插件注册表与核心插件 manifest
-src/plugin_host.rs WASM 插件宿主（沙箱/审批/host_call）
+src/plugin_host.rs 插件宿主（信任/审批/Host API dispatch）
 src/tsx.rs       TSX 插件运行时（QuickJS 沙箱/hooks/Host 桥/异步长调用）
 src/tsx_transpile.rs TSX 转译器（JSX→宿主组件、剥 TS 类型、import/export）
-src/schema_ui.rs 声明式 Schema UI 渲染
+src/schema_ui.rs Schema UI 渲染
 src/properties.rs typed Properties（保守 YAML 解析/就地编辑）
 src/base.rs      .base 数据库定义解析 + 查询/公式求值
 src/assets.rs    附件分类/引用提取与统计/重命名改写
@@ -336,7 +338,7 @@ sample-vault/    示例笔记库
 - **网络** `net.fetch`（权限 `network`）：宿主代理 HTTPS，manifest
   `networkDomains` 白名单在审批时展示并绑定（扩大需重新审批），禁内网/
   localhost（`allowLocalNetwork` 显式批准才开本机），重定向逐跳复检、
-  响应 ≤1MB、超时 10s、60 次/分钟、请求头白名单；声明式 DSL 同步可用。
+  响应 ≤1MB、超时 10s、60 次/分钟、请求头白名单。
 - **剪贴板** `clipboard.read/write`（权限 `clipboard`）：读取仅命令/事件
   入口、记入权限使用日志（设置页插件卡片可见最近调用）。
 - **扩面**：`vault.deleteNote`（走 .trash）/`renameNote`（链接重写）/
@@ -367,7 +369,7 @@ sample-vault/    示例笔记库
 - **Agent**：function calling 工具循环（上限 6 步，每步轨迹可见、可停止）：
   `vault_search` / `note_read` / `data_query` 只读工具，`note_create` /
   `note_update` 只生成待审核 ChangeSet，写操作必经批准。P4 再深化
-  （MCP server/client、AI 生成插件）。
+  （MCP server/client）。
 
 上下文芯片（当前笔记/选区/打开的 Tab/整个 Vault 检索）明示 AI 能看到什么，
 可逐个开关。输入框多行、Enter 发送、Shift+Enter 换行，复用编辑器内核
@@ -396,7 +398,7 @@ rustls + webpki-roots。错误分类展示：未配置 / 401 鉴权 / 429 限流
 插件 `ai.complete`（权限 `ai:invoke`，逐调用复检）：走用户配置的
 Provider，插件拿不到 Key；prompt 上限 20000 字符、20 次/分钟限流。
 
-## P4 MCP 双向 + AI 生成插件
+## P4 MCP 双向 + AI 生成数据库视图
 
 ### MCP Server（`src/mcp_server.rs`，默认关闭）
 
@@ -441,29 +443,23 @@ token），配置存 Vault 外 `mcp-clients.json`（0600）。连接后发现工
 开关免确认；轨迹写入会话。子进程显式命令+参数（无 shell）、20 秒
 超时、单行输出上限 1MB、崩溃隔离不拖垮应用；断开即移除工具。
 
-### 声明式插件（`src/declarative.rs`）
+### 声明式兼容轨道（`src/declarative.rs`，内部）
 
-manifest 增加 `kind: "declarative"`，包内 `plugin.json` 以动作 DSL
-定义 commands/views/codeBlocks/settingsPage/events：host API 调用
-序列 + 模板变量 `{{expr}}`（路径/比较/contains/算术/布尔，无 eval）+
-`if` / `forEach` / `set` / `return`。宿主解释执行，与 WASM 插件同一
-注册表、同一权限审批与逐调用复检；静态校验强制权限最小化（多要或
-少要都拒绝加载）、动作白名单、包大小/步数/嵌套上限。规格见
-`docs/plugin-sdk.md`，示例见 `examples/plugins/note-browser/`。
+`kind: "declarative"` 动作 DSL 已退出公开面：不再 scaffold、市场
+不再新装、SDK 不再宣传；已装声明式插件保留运行兼容，安全模型
+不变（注册表、逐权限审批/撤销、逐调用复检、权限最小化静态校验）。
+原声明式示例已改写为 TSX。
 
-### AI 生成插件与数据库视图（`src/ai_generate.rs`）
+### AI 生成数据库视图（`src/ai_generate.rs`）
 
-AI 侧边栏「生成插件」：自然语言描述 → 声明式插件包（真实 Provider
-输出 JSON，校验失败自动让 AI 修复一轮；Mock 为确定性模板并明确
-标注）→ 静态校验（schema/权限最小化/动作白名单）→ 沙箱试运行
-（dry-run：写操作只记录不落盘、ai.complete 返回模拟文本，视图
-Schema 真实预览）→ 用户审核权限后安装，默认不启用，启用走既有
-信任+逐权限审批。「生成数据库视图」同理：描述 → `.base` YAML
-预览 → 确认写入并打开。
+AI 侧边栏「生成数据库视图」：自然语言描述 → `.base` YAML（真实
+Provider 或 Mock 模板）→ 静态校验（失败自动修复一轮）→ 预览 →
+确认写入并打开。应用内 AI 生成插件入口已移除：插件经 GitHub /
+市场以 TSX 源码包分发，外部 AI 工具按 SDK 文档写。
 
 ### TSX 插件（`src/tsx.rs` + `src/tsx_transpile.rs`）
 
-主力插件形态：`kind: "tsx"` + `main.tsx`（可带同目录相对模块），
+唯一公开插件轨道：`kind: "tsx"` + `main.tsx`（可带同目录相对模块），
 React 式函数组件 + hooks（useState/useEffect/useMemo/useRef/
 useCallback），JSX 映射宿主组件（View/Row/Column/Card/Text/
 Heading/Button/Input/Textarea/Toggle/Checkbox/Select/List/Table/
@@ -473,11 +469,9 @@ API 全部 Promise 化（async/await），net.fetch/ai.complete 工作
 不对齐即加载错误。引擎 QuickJS（rquickjs =0.15.0，每插件独立
 Runtime/Context，32MiB 内存/512KiB 栈/入口超时中断），转译自研
 轻量实现（JSX→宿主组件、剥 TS 类型、import/export→宿主模块，
-错误带行列）。安全模型与另外两轨完全一致：受限模式、逐权限
-审批、HostSession 逐调用复检、市场签名、热重载（改 .tsx 保存
-重载，hooks 状态尽力保留）。AI 侧边栏「✦ TSX 插件」按描述生成
-TSX 插件（组件/API 规格进 prompt，生成→转译与注册对齐校验→
-沙箱试运行预览→审核安装）。示例 `examples/plugins/task-board/`
+错误带行列）。安全模型：受限模式、逐权限审批、HostSession 逐
+调用复检、市场签名、热重载（改 .tsx 保存重载，hooks 状态尽力
+保留）。示例 `examples/plugins/task-board/`
 （任务看板：聚合全 Vault 任务，勾选写回原笔记），类型声明
 `docs/obnote.d.ts`，规格见 `docs/plugin-sdk.md` TSX 节。
 
@@ -498,7 +492,8 @@ TSX 插件（组件/API 规格进 prompt，生成→转译与注册对齐校验�
 - **市场**：设置 → 第三方插件 → 浏览市场（卡片列表+搜索+详情：
   描述/权限清单/版本/作者/下载量占位）；注册表远程 JSON catalog
   （URL 可配，默认占位地址，离线用内置示例目录：字数统计、笔记浏览器、
-  每日回顾、标签云、随机笔记）；安装走下载→验签→静态校验→默认不启用；
+  每日回顾、标签云、随机笔记、每日一句、任务看板，全部 TSX）；
+  安装走下载→验签→静态校验→默认不启用；
   更新检查+权限扩张重新审批+旧版备份回滚；卸载保留/删除数据可选。
 - **主题系统**：design tokens JSON 主题包（内置深/浅 + 暖纸/墨绿/极简蓝）
   + Snippets token 覆盖；导入主题文件，Obsidian `theme.css` 变量子集

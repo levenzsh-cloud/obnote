@@ -16,9 +16,6 @@ serde_json = "=1.0.157"
 notify = "=9.0.1"
 # Find & replace regex mode (already in the tree transitively).
 regex = "=1.13.2"
-# WASM plugin sandbox. Trimmed: no WASI/component-model/GC/async — core
-# modules + cranelift JIT + fuel/memory limits only (see plugin_host.rs).
-wasmtime = { version = "=52.0.1", default-features = false, features = ["std", "runtime", "cranelift"] }
 # AI provider HTTP (P3): blocking client on a worker thread, no async
 # runtime. TLS via rustls + webpki-roots (pure Rust, no OpenSSL).
 ureq = { version = "=3.6.0", default-features = false, features = ["rustls", "json"] }
@@ -36,7 +33,7 @@ rquickjs = "=0.15.0"
 debug = 1
 
 # P6 release profile. Thin LTO (fat LTO + codegen-units=1 links very
-# slowly and needs multiple GB with wasmtime/cranelift in the tree;
+# slowly and needs multiple GB;
 # thin LTO gets most of the size/speed win at a fraction of the link
 # cost). panic stays "unwind": the plugin host and GPUI rely on
 # unwinding across FFI-ish boundaries, and abort would turn a plugin

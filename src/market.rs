@@ -3,9 +3,12 @@
 //! Package format: `.obnote-plugin` is an uncompressed ustar **tar**
 //! (chosen over zip: trivially auditable, no compression-bomb surface,
 //! hand-rolled reader/writer with strict path confinement). Contents
-//! are whitelisted: `manifest.json`, `main.wasm` (WASM kind) or
-//! `plugin.json` (declarative kind), optional `README.md`, optional
-//! `signature.json`.
+//! are whitelisted: `manifest.json`, TSX sources (`main.tsx` + flat
+//! sibling modules; TSX is the only public plugin track), optional
+//! `README.md`, optional `signature.json`. Legacy declarative
+//! packages (`plugin.json`) still verify/install so already-installed
+//! plugins keep working; `kind: "wasm"` packages are refused with a
+//! migration message.
 //!
 //! Signing: Ed25519 over a canonical file-hash manifest
 //! (`path␣sha256hex` lines). `signature.json` carries the public key,
@@ -45,7 +48,7 @@ const MAX_PACKAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 const ALLOWED_FILES: &[&str] = &[
     "manifest.json",
-    "main.wasm",
+    // Legacy declarative compatibility track only; new plugins are TSX.
     "plugin.json",
     "README.md",
     "signature.json",
@@ -187,6 +190,9 @@ pub fn tar_read(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
             || name.starts_with('.')
             || !allowed_package_file(&name)
         {
+            if name == "main.wasm" {
+                return Err(crate::plugin::WASM_MIGRATION_MSG.into());
+            }
             return Err(format!("插件包含不允许的文件：{name}"));
         }
         if files.iter().any(|(n, _)| n == &name) {
@@ -423,8 +429,9 @@ pub struct VerifiedPackage {
 }
 
 /// Parse + statically validate a package (signature verified if
-/// present; manifest/kind checks; declarative DSL validation; wasm
-/// magic). Does not write anything.
+/// present; manifest/kind checks; TSX transpile validation; legacy
+/// declarative DSL validation; WASM refused with a migration
+/// message). Does not write anything.
 pub fn verify_package(bytes: &[u8]) -> Result<VerifiedPackage, String> {
     let files = tar_read(bytes)?;
     let signer = verify_signature(&files)?;
@@ -438,14 +445,9 @@ pub fn verify_package(bytes: &[u8]) -> Result<VerifiedPackage, String> {
     manifest.validate(plugin_host::APP_VERSION)?;
     match manifest.kind {
         PluginKind::Wasm => {
-            let wasm = files
-                .iter()
-                .find(|(n, _)| n == "main.wasm")
-                .map(|(_, b)| b)
-                .ok_or("WASM 插件包缺少 main.wasm")?;
-            if !wasm.starts_with(b"\0asm") {
-                return Err("main.wasm 不是有效的 WASM 模块".into());
-            }
+            // Unreachable in practice: manifest.validate() above
+            // already refuses kind "wasm" with the migration message.
+            return Err(crate::plugin::WASM_MIGRATION_MSG.into());
         }
         PluginKind::Declarative => {
             let text = files
@@ -689,7 +691,7 @@ impl Default for CatalogEntry {
             author: String::new(),
             description: String::new(),
             permissions: Vec::new(),
-            kind: PluginKind::Wasm,
+            kind: PluginKind::Tsx,
             downloads: 0,
             package_url: None,
             homepage: None,
@@ -873,57 +875,59 @@ fn builtin_entry(
     }
 }
 
-/// Offline catalog bundled with the app.
+/// Offline catalog bundled with the app. TSX only: the built-in
+/// market promotes the single public track (legacy declarative
+/// installs keep running but are no longer offered for new install).
 pub fn builtin_catalog() -> Vec<CatalogEntry> {
     vec![
         builtin_entry(
             "word-stats",
             "字数统计",
-            "0.1.0",
-            "示例 WASM 插件：统计 Vault 笔记数、总字数与标签分布，侧边栏视图 + 插入统计命令 + wordstats 代码块。",
+            "1.0.0",
+            "TSX 示例插件：统计 Vault 笔记数、总字数与标签分布，侧边栏视图 + 插入统计命令 + wordstats 代码块。",
             vec![Permission::VaultRead, Permission::EditorWrite],
-            PluginKind::Wasm,
+            PluginKind::Tsx,
             1280,
         ),
         builtin_entry(
             "note-browser",
-            "笔记浏览器（声明式示例）",
-            "1.0.0",
-            "声明式插件示例：无代码，plugin.json 动作 DSL 列出全部笔记。",
+            "笔记浏览器",
+            "1.1.0",
+            "TSX 示例插件：列出全部笔记及字数，点击打开。最小 TSX 示例。",
             vec![Permission::VaultRead],
-            PluginKind::Declarative,
+            PluginKind::Tsx,
             860,
         ),
         builtin_entry(
             "daily-review",
             "每日回顾",
-            "1.0.0",
-            "声明式示例：今日日期、笔记计数与每日一篇回顾。",
+            "1.1.0",
+            "TSX 示例插件：今日日期、笔记计数与每日一篇回顾。",
             vec![Permission::VaultRead],
-            PluginKind::Declarative,
+            PluginKind::Tsx,
             640,
         ),
         builtin_entry(
             "tag-cloud",
             "标签云",
-            "1.0.0",
-            "声明式示例：按笔记列出标签分布。",
+            "1.1.0",
+            "TSX 示例插件：按标签聚合频次，并逐篇列出笔记标签。",
             vec![Permission::VaultRead],
-            PluginKind::Declarative,
+            PluginKind::Tsx,
             512,
         ),
         builtin_entry(
             "daily-quote",
             "每日一句",
-            "1.0.0",
-            "声明式示例：net.fetch 域名白名单取一句（离线降级）+ 事件订阅 + 定时任务 + 编辑器菜单。",
+            "1.1.0",
+            "TSX 示例：net.fetch 域名白名单取一句（离线降级）+ 事件订阅 + 定时任务 + 编辑器菜单。",
             vec![
                 Permission::VaultRead,
                 Permission::EditorRead,
                 Permission::EditorWrite,
                 Permission::Network,
             ],
-            PluginKind::Declarative,
+            PluginKind::Tsx,
             96,
         ),
         builtin_entry(
@@ -938,10 +942,10 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
         builtin_entry(
             "random-note",
             "随机笔记",
-            "1.0.0",
-            "声明式示例：轮换抽一篇笔记重读。",
+            "1.1.0",
+            "TSX 示例插件：真随机抽一篇笔记重读。",
             vec![Permission::VaultRead],
-            PluginKind::Declarative,
+            PluginKind::Tsx,
             430,
         ),
     ]
@@ -949,151 +953,49 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
 
 /// Embedded package files for a built-in catalog entry.
 pub fn builtin_package_files(id: &str) -> Option<Vec<(String, Vec<u8>)>> {
-    let files: Vec<(&str, Vec<u8>)> = match id {
-        "word-stats" => vec![
-            (
-                "manifest.json",
-                include_str!("../examples/plugins/word-stats/manifest.json")
-                    .as_bytes()
-                    .to_vec(),
-            ),
-            (
-                "main.wasm",
-                plugin_host::decode_base64(include_str!(
-                    "../examples/plugins/word-stats/main.wasm.b64"
-                ))
-                .ok()?,
-            ),
-            (
-                "README.md",
-                include_str!("../examples/plugins/word-stats/README.md")
-                    .as_bytes()
-                    .to_vec(),
-            ),
-        ],
-        "note-browser" => vec![
-            (
-                "manifest.json",
-                include_str!("../examples/plugins/note-browser/manifest.json")
-                    .as_bytes()
-                    .to_vec(),
-            ),
-            (
-                "plugin.json",
-                include_str!("../examples/plugins/note-browser/plugin.json")
-                    .as_bytes()
-                    .to_vec(),
-            ),
-            (
-                "README.md",
-                include_str!("../examples/plugins/note-browser/README.md")
-                    .as_bytes()
-                    .to_vec(),
-            ),
-        ],
-        "daily-review" => vec![
-            (
-                "manifest.json",
-                include_str!("../examples/plugins/daily-review/manifest.json")
-                    .as_bytes()
-                    .to_vec(),
-            ),
-            (
-                "plugin.json",
-                include_str!("../examples/plugins/daily-review/plugin.json")
-                    .as_bytes()
-                    .to_vec(),
-            ),
-            (
-                "README.md",
-                include_str!("../examples/plugins/daily-review/README.md")
-                    .as_bytes()
-                    .to_vec(),
-            ),
-        ],
-        "tag-cloud" => vec![
-            (
-                "manifest.json",
-                include_str!("../examples/plugins/tag-cloud/manifest.json")
-                    .as_bytes()
-                    .to_vec(),
-            ),
-            (
-                "plugin.json",
-                include_str!("../examples/plugins/tag-cloud/plugin.json")
-                    .as_bytes()
-                    .to_vec(),
-            ),
-            (
-                "README.md",
-                include_str!("../examples/plugins/tag-cloud/README.md")
-                    .as_bytes()
-                    .to_vec(),
-            ),
-        ],
-        "daily-quote" => vec![
-            (
-                "manifest.json",
-                include_str!("../examples/plugins/daily-quote/manifest.json")
-                    .as_bytes()
-                    .to_vec(),
-            ),
-            (
-                "plugin.json",
-                include_str!("../examples/plugins/daily-quote/plugin.json")
-                    .as_bytes()
-                    .to_vec(),
-            ),
-            (
-                "README.md",
-                include_str!("../examples/plugins/daily-quote/README.md")
-                    .as_bytes()
-                    .to_vec(),
-            ),
-        ],
-        "task-board" => vec![
-            (
-                "manifest.json",
-                include_str!("../examples/plugins/task-board/manifest.json")
-                    .as_bytes()
-                    .to_vec(),
-            ),
-            (
-                "main.tsx",
-                include_str!("../examples/plugins/task-board/main.tsx")
-                    .as_bytes()
-                    .to_vec(),
-            ),
-            (
-                "README.md",
-                include_str!("../examples/plugins/task-board/README.md")
-                    .as_bytes()
-                    .to_vec(),
-            ),
-        ],
-        "random-note" => vec![
-            (
-                "manifest.json",
-                include_str!("../examples/plugins/random-note/manifest.json")
-                    .as_bytes()
-                    .to_vec(),
-            ),
-            (
-                "plugin.json",
-                include_str!("../examples/plugins/random-note/plugin.json")
-                    .as_bytes()
-                    .to_vec(),
-            ),
-            (
-                "README.md",
-                include_str!("../examples/plugins/random-note/README.md")
-                    .as_bytes()
-                    .to_vec(),
-            ),
-        ],
+    let (manifest, main_tsx, readme): (&str, &str, &str) = match id {
+        "word-stats" => (
+            include_str!("../examples/plugins/word-stats/manifest.json"),
+            include_str!("../examples/plugins/word-stats/main.tsx"),
+            include_str!("../examples/plugins/word-stats/README.md"),
+        ),
+        "note-browser" => (
+            include_str!("../examples/plugins/note-browser/manifest.json"),
+            include_str!("../examples/plugins/note-browser/main.tsx"),
+            include_str!("../examples/plugins/note-browser/README.md"),
+        ),
+        "daily-review" => (
+            include_str!("../examples/plugins/daily-review/manifest.json"),
+            include_str!("../examples/plugins/daily-review/main.tsx"),
+            include_str!("../examples/plugins/daily-review/README.md"),
+        ),
+        "tag-cloud" => (
+            include_str!("../examples/plugins/tag-cloud/manifest.json"),
+            include_str!("../examples/plugins/tag-cloud/main.tsx"),
+            include_str!("../examples/plugins/tag-cloud/README.md"),
+        ),
+        "daily-quote" => (
+            include_str!("../examples/plugins/daily-quote/manifest.json"),
+            include_str!("../examples/plugins/daily-quote/main.tsx"),
+            include_str!("../examples/plugins/daily-quote/README.md"),
+        ),
+        "task-board" => (
+            include_str!("../examples/plugins/task-board/manifest.json"),
+            include_str!("../examples/plugins/task-board/main.tsx"),
+            include_str!("../examples/plugins/task-board/README.md"),
+        ),
+        "random-note" => (
+            include_str!("../examples/plugins/random-note/manifest.json"),
+            include_str!("../examples/plugins/random-note/main.tsx"),
+            include_str!("../examples/plugins/random-note/README.md"),
+        ),
         _ => return None,
     };
-    Some(files.into_iter().map(|(n, b)| (n.to_string(), b)).collect())
+    Some(vec![
+        ("manifest.json".to_string(), manifest.as_bytes().to_vec()),
+        ("main.tsx".to_string(), main_tsx.as_bytes().to_vec()),
+        ("README.md".to_string(), readme.as_bytes().to_vec()),
+    ])
 }
 
 // ---------------------------------------------------------------------------
@@ -1229,7 +1131,7 @@ fn load_signing_key(path: &Path) -> Result<SigningKey, String> {
 
 fn collect_package_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut files = Vec::new();
-    for name in ["manifest.json", "main.wasm", "plugin.json", "README.md"] {
+    for name in ["manifest.json", "plugin.json", "README.md"] {
         let path = dir.join(name);
         if path.is_file() {
             files.push((
@@ -1337,8 +1239,9 @@ const MANIFEST_FIELDS: &[&str] = &[
 /// Static validation of a plugin directory, the same checks the
 /// loader/market apply, surfaced for authors before packing:
 /// manifest schema (docs/schemas/manifest.schema.json), permission
-/// minimization, contributes alignment, TSX transpilation,
-/// declarative DSL validation. Errors carry file/line locations
+/// minimization, contributes alignment, TSX transpilation (legacy
+/// declarative DSL still validated for compatibility; WASM refused
+/// with a migration message). Errors carry file/line locations
 /// where the underlying parser provides them.
 pub fn check_plugin_dir(dir: &Path) -> CheckReport {
     let mut report = CheckReport::default();
@@ -1509,14 +1412,20 @@ pub fn check_plugin_dir(dir: &Path) -> CheckReport {
     // Kind-specific validation — reuse the loader's own validators
     // so `check` can never drift from what install accepts.
     match manifest.kind {
-        PluginKind::Declarative => match std::fs::read_to_string(dir.join("plugin.json")) {
-            Ok(plugin_json) => {
-                if let Err(e) = crate::declarative::validate_package(&manifest, &plugin_json) {
-                    report.errors.push(format!("plugin.json {e}"));
+        PluginKind::Declarative => {
+            report.warnings.push(
+                "声明式为内部兼容轨道，已退出公开面：新插件请改用 TSX（kind: \"tsx\" + main.tsx，见 docs/plugin-sdk.md）"
+                    .into(),
+            );
+            match std::fs::read_to_string(dir.join("plugin.json")) {
+                Ok(plugin_json) => {
+                    if let Err(e) = crate::declarative::validate_package(&manifest, &plugin_json) {
+                        report.errors.push(format!("plugin.json {e}"));
+                    }
                 }
+                Err(e) => report.errors.push(format!("plugin.json 读取失败：{e}")),
             }
-            Err(e) => report.errors.push(format!("plugin.json 读取失败：{e}")),
-        },
+        }
         PluginKind::Tsx => {
             if let Err(e) = crate::tsx::discover_validate(&manifest, dir) {
                 report.errors.push(e);
@@ -1570,23 +1479,8 @@ pub fn check_plugin_dir(dir: &Path) -> CheckReport {
             }
         }
         PluginKind::Wasm => {
-            let wasm_path = dir.join("main.wasm");
-            match std::fs::read(&wasm_path) {
-                Ok(bytes) => {
-                    if bytes.len() < 8 || &bytes[..4] != b"\0asm" {
-                        report
-                            .errors
-                            .push("main.wasm 不是合法的 WebAssembly 模块（魔数不符）".into());
-                    }
-                    if bytes.len() > MAX_FILE_BYTES {
-                        report.errors.push("main.wasm 超过单文件大小上限".into());
-                    }
-                }
-                Err(e) => report.errors.push(format!("main.wasm 读取失败：{e}")),
-            }
-            report
-                .warnings
-                .push("WASM 插件无法静态核对权限最小化，请人工确认 manifest 只申请必需权限".into());
+            // manifest.validate() above already recorded the
+            // migration refusal; nothing else to check.
         }
     }
     // Stray files that pack would silently drop.
@@ -1609,54 +1503,32 @@ pub fn check_plugin_dir(dir: &Path) -> CheckReport {
     report
 }
 
-fn scaffold_files(id: &str, kind: PluginKind) -> Vec<(&'static str, String)> {
+/// TSX is the only public plugin track, so scaffold only generates
+/// TSX. `--kind wasm` / `--kind declarative` are refused in the CLI
+/// with a pointer here.
+fn scaffold_files(id: &str) -> Vec<(&'static str, String)> {
     let name = id.rsplit(['.', '-']).next().unwrap_or(id);
-    let manifest = match kind {
-        PluginKind::Tsx => serde_json::json!({
-            "id": id, "name": name, "version": "0.1.0", "author": "",
-            "description": "一句话说明这个插件做什么。",
-            "minAppVersion": "0.1.0", "kind": "tsx",
-            "permissions": ["vault:read"],
-            "contributes": {
-                "commands": [{"id": "open", "title": format!("打开 {name}")}],
-                "ribbon": [{"icon": "puzzle", "tooltip": name, "command": "open"}],
-                "views": [{"id": "main", "title": name, "icon": "puzzle", "placement": "sidebar"}]
-            }
-        }),
-        PluginKind::Declarative => serde_json::json!({
-            "id": id, "name": name, "version": "0.1.0", "author": "",
-            "description": "一句话说明这个插件做什么。",
-            "minAppVersion": "0.1.0", "kind": "declarative",
-            "permissions": ["vault:read"],
-            "contributes": {
-                "commands": [{"id": "open", "title": format!("打开 {name}")}],
-                "ribbon": [{"icon": "puzzle", "tooltip": name, "command": "open"}],
-                "views": [{"id": "main", "title": name, "icon": "puzzle", "placement": "sidebar"}]
-            }
-        }),
-        PluginKind::Wasm => serde_json::json!({
-            "id": id, "name": name, "version": "0.1.0", "author": "",
-            "description": "一句话说明这个插件做什么。",
-            "minAppVersion": "0.1.0", "kind": "wasm",
-            "permissions": ["vault:read"],
-            "contributes": {
-                "commands": [{"id": "open", "title": format!("打开 {name}")}],
-                "views": [{"id": "main", "title": name, "icon": "puzzle", "placement": "sidebar"}]
-            }
-        }),
-    };
+    let manifest = serde_json::json!({
+        "id": id, "name": name, "version": "0.1.0", "author": "",
+        "description": "一句话说明这个插件做什么。",
+        "minAppVersion": "0.1.0", "kind": "tsx",
+        "permissions": ["vault:read"],
+        "contributes": {
+            "commands": [{"id": "open", "title": format!("打开 {name}")}],
+            "ribbon": [{"icon": "puzzle", "tooltip": name, "command": "open"}],
+            "views": [{"id": "main", "title": name, "icon": "puzzle", "placement": "sidebar"}]
+        }
+    });
     let readme = format!(
-        "# {name}\n\n一句话说明这个插件做什么。\n\n## 开发\n\n```bash\nobnote plugin check .     # 静态校验\nobnote plugin pack .      # 打包（自动先 check，输出 registry 摘要）\n```\n\n把本目录复制到 `<vault>/.obnote/plugins/{id}/` 即可在 ObNote 里启用\n（设置 → 第三方插件 → 信任此 Vault → 启用并批准权限）。\n\nSDK 文档：ObNote 仓库 `docs/plugin-sdk.md`；manifest 字段定义：\n`docs/schemas/manifest.schema.json`。\n"
+        "# {name}\n\n一句话说明这个插件做什么。\n\n## 开发\n\nTSX 是 ObNote 唯一公开插件轨道：入口 `main.tsx`，零构建，\n源码包经 GitHub / 市场注册表分发，安装前可读、可 diff。\n\n```bash\nobnote plugin check .     # 静态校验\nobnote plugin pack .      # 打包（自动先 check，输出 registry 摘要）\n```\n\n把本目录复制到 `<vault>/.obnote/plugins/{id}/` 即可在 ObNote 里启用\n（设置 → 第三方插件 → 信任此 Vault → 启用并批准权限）。\n\nSDK 文档：ObNote 仓库 `docs/plugin-sdk.md`；manifest 字段定义：\n`docs/schemas/manifest.schema.json`。\n"
     );
-    let mut files = vec![
+    vec![
         (
             "manifest.json",
             serde_json::to_string_pretty(&manifest).unwrap() + "\n",
         ),
         ("README.md", readme),
-    ];
-    match kind {
-        PluginKind::Tsx => files.push((
+        (
             "main.tsx",
             format!(
                 r#"/**
@@ -1684,34 +1556,13 @@ obnote.views.register("main", () => {{
 }});
 "#
             ),
-        )),
-        PluginKind::Declarative => files.push((
-            "plugin.json",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "commands": {"open": {"actions": [{"openView": "main"}]}},
-                "views": {"main": {
-                    "actions": [{"call": "vault.listNotes", "as": "notes"}],
-                    "schema": {"type": "column", "children": [
-                        {"type": "heading", "level": 2, "text": name},
-                        {"type": "text", "text": "当前 Vault 共 {{notes.notes.length}} 篇笔记。"}
-                    ]}
-                }}
-            }))
-            .unwrap()
-                + "\n",
-        )),
-        PluginKind::Wasm => files.push((
-            "BUILD.md",
-            "# 构建 WASM 插件\n\n入口模块需导出 `memory`、`obnote_alloc`、`obnote_free`，\n并实现 `obnote_on_load` / `obnote_on_command` /\n`obnote_on_view_render`（JSON 信封，见 SDK 文档 ABI 一节）。\n\n参考实现：ObNote 仓库 `examples/plugins/word-stats/`\n（零依赖 Rust，`build.sh` 产出 main.wasm）。\n\n构建产物命名为 `main.wasm` 放到本目录后：\n\n```bash\nobnote plugin check .\nobnote plugin pack .\n```\n"
-                .to_string(),
-        )),
-    }
-    files
+        ),
+    ]
 }
 
-/// `obnote plugin scaffold <id> [--kind tsx|declarative|wasm]
-/// [--out 目录]`. Refuses to write into a non-empty directory.
-pub fn scaffold_plugin(id: &str, kind: PluginKind, out: &Path) -> Result<String, String> {
+/// `obnote plugin scaffold <id> [--out 目录]` — TSX only.
+/// Refuses to write into a non-empty directory.
+pub fn scaffold_plugin(id: &str, out: &Path) -> Result<String, String> {
     let probe = Manifest {
         id: id.to_string(),
         name: "probe".into(),
@@ -1731,16 +1582,13 @@ pub fn scaffold_plugin(id: &str, kind: PluginKind, out: &Path) -> Result<String,
         }
     }
     std::fs::create_dir_all(out).map_err(|e| format!("创建目录失败：{e}"))?;
-    let files = scaffold_files(id, kind);
+    let files = scaffold_files(id);
     for (name, content) in &files {
         std::fs::write(out.join(name), content).map_err(|e| format!("写入 {name} 失败：{e}"))?;
     }
-    let mut message = format!("已生成 {} 插件骨架 → {}\n", kind.label(), out.display());
+    let mut message = format!("已生成 TSX 插件骨架 → {}\n", out.display());
     for (name, _) in &files {
         message.push_str(&format!("  {name}\n"));
-    }
-    if kind == PluginKind::Wasm {
-        message.push_str("WASM 需先按 BUILD.md 构建出 main.wasm 才能 check/pack。\n");
     }
     message.push_str(&format!(
         "下一步：obnote plugin check {} && obnote plugin pack {}",
@@ -1754,10 +1602,10 @@ const CLI_HELP: &str = "\
 usage: obnote plugin <子命令> …
 
 作者工具链：
-  scaffold <id> [--kind tsx|declarative|wasm] [--out 目录]
-      生成可直接装的示例插件（默认 tsx，目录默认 ./<id>）
+  scaffold <id> [--out 目录]
+      生成可直接装的 TSX 示例插件（唯一公开轨道，目录默认 ./<id>）
   check <插件目录>
-      静态校验 manifest/权限最小化/contributes 对齐/转译/DSL，
+      静态校验 manifest/权限最小化/contributes 对齐/TSX 转译，
       有错误退出码非零
   pack <插件目录> [--key 密钥文件] [--out 输出包]
       打包前自动 check，输出可填 registry 的摘要
@@ -1777,19 +1625,27 @@ pub fn run_cli(args: &[String]) -> i32 {
     let result: Result<String, String> = (|| {
         match command {
             "scaffold" => {
-                let id = args.get(3).filter(|a| !a.starts_with("--")).ok_or(
-                    "usage: obnote plugin scaffold <id> [--kind tsx|declarative|wasm] [--out 目录]",
-                )?;
-                let kind = match arg_value(args, "--kind").as_deref() {
-                    None | Some("tsx") => PluginKind::Tsx,
-                    Some("declarative") => PluginKind::Declarative,
-                    Some("wasm") => PluginKind::Wasm,
-                    Some(other) => {
-                        return Err(format!("未知 --kind {other}（tsx|declarative|wasm）"))
+                let id = args
+                    .get(3)
+                    .filter(|a| !a.starts_with("--"))
+                    .ok_or("usage: obnote plugin scaffold <id> [--out 目录]")?;
+                match arg_value(args, "--kind").as_deref() {
+                    None | Some("tsx") => {}
+                    Some("wasm") => return Err(crate::plugin::WASM_MIGRATION_MSG.into()),
+                    Some("declarative") => {
+                        return Err(
+                            "声明式为内部兼容轨道，已退出公开面，不再生成新骨架；请改用 TSX（去掉 --kind 即生成 TSX 骨架）"
+                                .into(),
+                        )
                     }
-                };
+                    Some(other) => {
+                        return Err(format!(
+                            "未知 --kind {other}（TSX 是唯一公开插件轨道，去掉 --kind 即生成 TSX 骨架）"
+                        ))
+                    }
+                }
                 let out = arg_value(args, "--out").unwrap_or_else(|| id.clone());
-                scaffold_plugin(id, kind, Path::new(&out))
+                scaffold_plugin(id, Path::new(&out))
             }
             "check" => {
                 let dir = args.get(3).ok_or("usage: obnote plugin check <插件目录>")?;
@@ -2111,6 +1967,8 @@ mod tests {
         // Every built-in catalog entry's embedded package verifies and
         // its manifest matches the catalog metadata.
         for entry in builtin_catalog() {
+            // Built-in market promotes TSX only.
+            assert_eq!(entry.kind, PluginKind::Tsx, "{}", entry.id);
             let files = builtin_package_files(&entry.id)
                 .unwrap_or_else(|| panic!("{} 缺少内置包文件", entry.id));
             let verified = verify_package(&tar_write(&files))
@@ -2222,25 +2080,53 @@ mod tests {
 
     #[test]
     fn scaffold_output_passes_check() {
-        for (kind, tag) in [
-            (PluginKind::Tsx, "scaffold-tsx"),
-            (PluginKind::Declarative, "scaffold-decl"),
-        ] {
-            let dir = temp_vault(tag).join("acme.demo");
-            scaffold_plugin("acme.demo", kind, &dir).unwrap();
-            let report = check_plugin_dir(&dir);
-            assert!(report.ok(), "{kind:?}: {:?}", report.errors);
-            assert!(
-                report.warnings.is_empty(),
-                "{kind:?}: {:?}",
-                report.warnings
-            );
-            // Refuses to overwrite a non-empty directory.
-            assert!(scaffold_plugin("acme.demo", kind, &dir).is_err());
-            let _ = std::fs::remove_dir_all(dir.parent().unwrap());
-        }
+        // TSX is the only scaffold track.
+        let dir = temp_vault("scaffold-tsx").join("acme.demo");
+        scaffold_plugin("acme.demo", &dir).unwrap();
+        assert!(dir.join("main.tsx").is_file());
+        let report = check_plugin_dir(&dir);
+        assert!(report.ok(), "{:?}", report.errors);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        // Refuses to overwrite a non-empty directory.
+        assert!(scaffold_plugin("acme.demo", &dir).is_err());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
         // Bad id refused before touching disk.
-        assert!(scaffold_plugin("Bad Id!", PluginKind::Tsx, Path::new("/tmp/nope")).is_err());
+        assert!(scaffold_plugin("Bad Id!", Path::new("/tmp/nope")).is_err());
+    }
+
+    #[test]
+    fn wasm_packages_refused_with_migration_message() {
+        // check: kind "wasm" is a hard error pointing at TSX.
+        let dir = temp_vault("check-wasm").join("acme.legacy");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            r#"{"id":"acme.legacy","name":"旧插件","version":"1.0.0","kind":"wasm","permissions":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("main.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        let report = check_plugin_dir(&dir);
+        assert!(!report.ok());
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("WASM 插件轨道已移除") && e.contains("TSX")),
+            "{:?}",
+            report.errors
+        );
+        // verify_package (market install path) refuses the same way,
+        // and main.wasm is no longer a whitelisted package file.
+        let files = vec![
+            (
+                "manifest.json".to_string(),
+                std::fs::read(dir.join("manifest.json")).unwrap(),
+            ),
+            ("main.wasm".to_string(), b"\0asm\x01\0\0\0".to_vec()),
+        ];
+        let err = verify_package(&tar_write(&files)).unwrap_err();
+        assert!(err.contains("WASM") || err.contains("main.wasm"), "{err}");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]
@@ -2270,14 +2156,14 @@ mod tests {
             report.errors
         );
 
-        // Declarative over-permission fails minimization.
-        let dir2 = temp_vault("check-overperm").join("acme.decl");
-        scaffold_plugin("acme.decl", PluginKind::Declarative, &dir2).unwrap();
-        let manifest_path = dir2.join("manifest.json");
-        let mut manifest: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
-        manifest["permissions"] = serde_json::json!(["vault:read", "network", "clipboard"]);
-        std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+        // Legacy declarative over-permission still fails minimization
+        // (compatibility track keeps its static checks), and check
+        // warns that declarative left the public surface.
+        let dir2 = temp_vault("check-overperm").join("acme.demo");
+        std::fs::create_dir_all(&dir2).unwrap();
+        for (name, bytes) in declarative_files("1.0.0", &["vault:read", "network", "clipboard"]) {
+            std::fs::write(dir2.join(name), bytes).unwrap();
+        }
         let report = check_plugin_dir(&dir2);
         assert!(!report.ok());
         assert!(
@@ -2285,10 +2171,15 @@ mod tests {
             "{:?}",
             report.errors
         );
+        assert!(
+            report.warnings.iter().any(|w| w.contains("内部兼容轨道")),
+            "{:?}",
+            report.warnings
+        );
 
         // TSX syntax error surfaces with file:line:col.
         let dir3 = temp_vault("check-tsx-err").join("acme.demo");
-        scaffold_plugin("acme.demo", PluginKind::Tsx, &dir3).unwrap();
+        scaffold_plugin("acme.demo", &dir3).unwrap();
         std::fs::write(dir3.join("main.tsx"), "enum Color { Red }\n").unwrap();
         let report = check_plugin_dir(&dir3);
         assert!(!report.ok());

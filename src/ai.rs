@@ -1544,7 +1544,7 @@ mod tests {
         let dir = temp_vault("bm25");
         std::fs::write(
             dir.join("插件系统设计.md"),
-            "---\ntags: [插件]\n---\n# 插件系统设计\n\n插件运行在 WASM 沙箱中，权限逐项审批，宿主复检每一次调用。\n",
+            "---\ntags: [插件]\n---\n# 插件系统设计\n\n插件运行在 TSX 沙箱中，权限逐项审批，宿主复检每一次调用。\n",
         )
         .unwrap();
         std::fs::write(
@@ -1574,7 +1574,7 @@ mod tests {
             rel_path: "项目/插件系统设计.md".into(),
             title: "插件系统设计".into(),
             heading: "沙箱".into(),
-            snippet: "插件运行在 WASM 沙箱中，权限逐项审批。".into(),
+            snippet: "插件运行在 TSX 沙箱中，权限逐项审批。".into(),
             score: 3.0,
         }];
         let system = rag_system_prompt(&citations, "");
@@ -1655,11 +1655,11 @@ mod tests {
         let mut assistant = ChatMessage::new("assistant", "");
         assistant.tool_calls = out.tool_calls.clone();
         msgs.push(assistant);
-        let mut tool_msg = ChatMessage::new("tool", "《插件系统设计》插件运行在 WASM 沙箱中");
+        let mut tool_msg = ChatMessage::new("tool", "《插件系统设计》插件运行在 TSX 沙箱中");
         tool_msg.tool_call_id = Some("mock-call-1".into());
         msgs.push(tool_msg);
         let out = stream_chat(&config, &msgs, Some(&tools), &cancel, &mut |_| {}).unwrap();
-        assert!(out.text.contains("WASM 沙箱"));
+        assert!(out.text.contains("TSX 沙箱"));
         // Inline transform.
         let out = complete(
             &config,

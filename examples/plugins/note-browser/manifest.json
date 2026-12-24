@@ -1,11 +1,11 @@
 {
   "id": "note-browser",
-  "name": "笔记浏览器（声明式示例）",
-  "version": "1.0.0",
+  "name": "笔记浏览器",
+  "version": "1.1.0",
   "author": "ObNote 示例",
-  "description": "声明式插件示例：无代码，plugin.json 动作 DSL 列出全部笔记。",
+  "description": "TSX 示例插件：列出全部笔记及字数，点击打开。最小 TSX 示例。",
   "minAppVersion": "0.1.0",
-  "kind": "declarative",
+  "kind": "tsx",
   "permissions": [
     "vault:read"
   ],

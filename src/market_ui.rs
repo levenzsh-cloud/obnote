@@ -12,6 +12,7 @@ use gpui::{div, px, rgb, Context, Div, FontWeight, SharedString};
 
 use crate::icons::icon;
 use crate::market::{self, CatalogEntry, TrustLevel, VerifiedPackage};
+use crate::plugin::PluginKind;
 use crate::settings::ThemeKind;
 use crate::theme::{self, ThemePack};
 use crate::{
@@ -198,6 +199,19 @@ impl AppView {
 
     pub fn market_install(&mut self, entry: CatalogEntry) {
         self.market.message = None;
+        // Track gate (defense in depth behind the catalog filter):
+        // WASM refused with migration guidance; declarative is a
+        // compatibility track, no new installs.
+        if entry.kind == PluginKind::Wasm {
+            self.market.message = Some(crate::plugin::WASM_MIGRATION_MSG.into());
+            return;
+        }
+        if entry.kind == PluginKind::Declarative && self.installed_version(&entry.id).is_none() {
+            self.market.message = Some(
+                "声明式为内部兼容轨道，已退出公开面，不再提供新安装；请改用 TSX 版本。".into(),
+            );
+            return;
+        }
         if let Some(revoked) = self.revocation(&entry.id, &entry.version).cloned() {
             self.market.message = Some(format!(
                 "⛔「{}」v{} 已被吊销，拒绝安装{}",
@@ -970,10 +984,15 @@ impl AppView {
         } else {
             let mut grid = div().flex().flex_wrap().gap(px(12.));
             for entry in self.market.entries.iter().filter(|e| {
-                query.is_empty()
-                    || e.name.to_lowercase().contains(&query)
-                    || e.description.to_lowercase().contains(&query)
-                    || e.author.to_lowercase().contains(&query)
+                // TSX is the only public track: non-TSX entries are
+                // not offered for new install. Already-installed
+                // declarative plugins still see their entry so updates
+                // (e.g. a TSX rewrite) remain reachable.
+                (e.kind == PluginKind::Tsx || self.installed_version(&e.id).is_some())
+                    && (query.is_empty()
+                        || e.name.to_lowercase().contains(&query)
+                        || e.description.to_lowercase().contains(&query)
+                        || e.author.to_lowercase().contains(&query))
             }) {
                 grid = grid.child(self.market_card(entry, cx));
             }
@@ -1674,7 +1693,7 @@ fn plugin_file_mtimes(vault_root: &std::path::Path) -> HashMap<String, u64> {
             let id = entry.file_name().to_string_lossy().into_owned();
             let mut latest = 0u64;
             // Fixed entry files plus TSX source modules.
-            let mut names: Vec<String> = ["manifest.json", "main.wasm", "plugin.json"]
+            let mut names: Vec<String> = ["manifest.json", "plugin.json"]
                 .iter()
                 .map(|n| n.to_string())
                 .collect();

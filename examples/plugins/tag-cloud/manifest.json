@@ -1,11 +1,11 @@
 {
   "id": "tag-cloud",
   "name": "标签云",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "ObNote 示例",
-  "description": "声明式插件示例：逐篇列出笔记标签（badge 行），统计有标签篇数与标签总次数。",
+  "description": "TSX 示例插件：按标签聚合频次，并逐篇列出笔记标签。",
   "minAppVersion": "0.1.0",
-  "kind": "declarative",
+  "kind": "tsx",
   "permissions": [
     "vault:read"
   ],

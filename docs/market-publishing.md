@@ -7,18 +7,17 @@
 
 ## 插件形态回顾
 
-市场接受三种原生形态，同一注册表、同一权限审批与逐调用复检：
+**TSX 是唯一公开插件轨道**，市场只收录 TSX 源码包：`manifest.json`
++ `main.tsx`（可带同目录 `.ts`/`.tsx` 模块），React 式组件 +
+hooks，宿主 QuickJS 沙箱运行，转译与注册对齐在包校验期完成。
+源码包可审计：安装前可读、版本间可 diff。
 
-- **TSX**（`kind: "tsx"`，主力）：`manifest.json` + `main.tsx`
-  （可带同目录 `.ts`/`.tsx` 模块），React 式组件 + hooks，宿主
-  QuickJS 沙箱运行，转译与注册对齐在包校验期完成。
-- **声明式**（`kind: "declarative"`）：`manifest.json` + `plugin.json`
-  动作 DSL，无任意代码，静态校验 + 权限最小化 + 沙箱试运行。
-- **WASM**（`kind` 缺省或 `"wasm"`）：`manifest.json` + `main.wasm`
-  （wasm32 核心模块，无 WASI），唯一能力面是宿主 `env.host_call`。
-
-Obsidian JS 插件兼容层不在市场范围内（评估见
-`docs/js-compat-evaluation.md`）；TSX 轨是原生替代。
+WASM 轨道已移除（`kind: "wasm"` 拒载并提示迁移 TSX）；声明式
+（`kind: "declarative"`）为内部兼容轨道，已装保留运行、市场不再
+新装收录。Obsidian JS 插件兼容层不在市场范围内（评估见
+`docs/js-compat-evaluation.md`）；TSX 是原生替代。分发走 GitHub：
+作者在自己仓库发布源码包（Release 资产或注册表 `packageUrl`
+钉 commit），用户在应用内市场浏览安装。
 
 ## 打包：`.obnote-plugin`
 
@@ -27,10 +26,8 @@ Obsidian JS 插件兼容层不在市场范围内（评估见
 
 ```
 <id>.obnote-plugin            # tar
-├── manifest.json             # 必需
-├── plugin.json               # 声明式必需（三轨入口三选一）
-├── main.wasm                 # WASM 必需
-├── main.tsx                  # TSX 必需，可带同目录 *.ts/*.tsx 模块
+├── manifest.json             # 必需（kind: "tsx"）
+├── main.tsx                  # 必需，可带同目录 *.ts/*.tsx 模块
 ├── README.md                 # 强烈建议：市场详情页展示
 ├── LICENSE                   # 建议
 └── signature.json            # 签名后由 CLI 写入（见下）
@@ -42,8 +39,7 @@ Obsidian JS 插件兼容层不在市场范围内（评估见
   三者一致；id 只允许小写字母/数字/`-_.`。
 - 不打包 `data.json`（插件私有 KV，宿主在用户机器上维护）、
   构建中间产物、源码目录。源码放你的仓库，`homepage` 指向它。
-- 声明式包上限 512 KB（与运行时校验一致）；TSX 源码单文件 ≤512KB、
-  ≤32 个文件、总计 ≤2MB；WASM 包建议控制在数 MB 量级。
+- TSX 源码单文件 ≤512KB、≤32 个文件、总计 ≤2MB。
 - `version` 用语义化版本；`minAppVersion` 如实填写，宿主版本不足时
   插件灰显并说明原因，不会崩溃。
 
@@ -65,8 +61,8 @@ obnote plugin verify my-plugin.obnote-plugin
 ```
 
 `pack` 与 `verify` 应复用宿主同一套校验（与应用内发现插件时一致）：
-坏 manifest、id 不一致、未知权限、`minAppVersion` 过高、声明式包
-静态校验不过（动作白名单、Schema 白名单、权限最小化）都在打包期
+坏 manifest、id 不一致、未知权限、`minAppVersion` 过高、`kind:
+"wasm"`（迁移提示）、TSX 转译/注册对齐/权限静态校验不过都在打包期
 报错，而不是等用户安装时灰显。
 
 签名内容（设计）：`signature.json` 含算法（Ed25519）、公钥、
@@ -101,9 +97,9 @@ obnote plugin verify my-plugin.obnote-plugin
       "name": "每日回顾",
       "version": "1.0.0",
       "author": "ObNote 示例",
-      "description": "声明式插件示例：显示今日日期与笔记总数，每天轮换抽一篇旧笔记回顾。",
+      "description": "TSX 示例插件：显示今日日期与笔记总数，每天轮换抽一篇旧笔记回顾。",
       "permissions": ["vault:read"],
-      "kind": "declarative",
+      "kind": "tsx",
       "downloads": 0,
       "packageUrl": "https://raw.githubusercontent.com/levenzsh-cloud/obnote/main/market/packages/daily-review.obnote-plugin",
       "homepage": "https://github.com/levenzsh-cloud/obnote/tree/main/examples/plugins/daily-review"
@@ -169,10 +165,10 @@ obnote plugin verify my-plugin.obnote-plugin
 
 这是市场审核的硬性项，也是 ObNote 插件模型的核心：
 
-- **只申请实际调用的权限。** 声明式插件由静态校验强制：manifest
-  权限必须恰好等于动作实际用到的集合，多要或少要都拒绝加载。
-  WASM 插件无法静态分析，审核时人工核对；申请了用不到的权限
-  （如只读统计却申请 `editor:write`）会被要求删减。
+- **只申请实际调用的权限。** TSX 静态可见的 Host 调用若用了未
+  声明权限，包校验直接拒绝；`plugin check` 警告已声明未静态使用
+  的权限。申请了用不到的权限（如只读统计却申请 `editor:write`）
+  会被要求删减。
 - 无权限方法不要误报：`ui.notice`、`ui.setStatusBar`、
   `storage.get/set`、`log` 不需要任何权限。
 - 权限与 host 方法的映射见 `docs/plugin-sdk.md`「权限」表；
@@ -185,9 +181,7 @@ obnote plugin verify my-plugin.obnote-plugin
 ## 发布前自检清单
 
 - [ ] `manifest.json`：id 与文件夹/包名一致、版本与 `minAppVersion` 如实
-- [ ] 声明式：`contributes` 每项在 `plugin.json` 都有定义；权限恰好最小集
-- [ ] WASM：`main.wasm` 为 wasm32 核心模块，导出齐全，fuel/内存不超限
-- [ ] TSX：`main.tsx` 转译通过、注册与 manifest contributes 对齐、只用相对 import
+- [ ] TSX：`main.tsx` 转译通过、注册与 manifest contributes 对齐、只用相对 import、权限最小集
 - [ ] 空 Vault、大 Vault、未批准权限时均不崩溃（灰显/报错有原因）
 - [ ] README：功能、权限及用途、安装/构建说明
 - [ ] 打包不含 `data.json`、密钥、构建中间产物

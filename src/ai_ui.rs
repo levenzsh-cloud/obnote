@@ -1155,70 +1155,29 @@ impl AppView {
         }
         root = root.child(modes);
 
-        // Generation entries (P4): declarative plugin / .base view.
+        // Generation entry: .base database view only (in-app AI
+        // plugin generation removed; plugins are TSX source from
+        // GitHub / the market).
         root = root.child(
-            div()
-                .mx(px(12.))
-                .mt(px(8.))
-                .flex()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .id("ai-gen-plugin")
-                        .flex_1()
-                        .py(px(5.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(c(t.border))
-                        .hover(|s| s.bg(c(t.bg_hover)))
-                        .flex()
-                        .justify_center()
-                        .text_size(px(12.))
-                        .text_color(c(t.text_muted))
-                        .child("✦ 生成插件")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_generate(crate::mcp_ui::GenerateKind::Plugin);
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .id("ai-gen-tsx")
-                        .flex_1()
-                        .py(px(5.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(c(t.border))
-                        .hover(|s| s.bg(c(t.bg_hover)))
-                        .flex()
-                        .justify_center()
-                        .text_size(px(12.))
-                        .text_color(c(t.text_muted))
-                        .child("✦ TSX 插件")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_generate(crate::mcp_ui::GenerateKind::TsxPlugin);
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .id("ai-gen-base")
-                        .flex_1()
-                        .py(px(5.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(c(t.border))
-                        .hover(|s| s.bg(c(t.bg_hover)))
-                        .flex()
-                        .justify_center()
-                        .text_size(px(12.))
-                        .text_color(c(t.text_muted))
-                        .child("✦ 生成数据库视图")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_generate(crate::mcp_ui::GenerateKind::Base);
-                            cx.notify();
-                        })),
-                ),
+            div().mx(px(12.)).mt(px(8.)).flex().gap(px(6.)).child(
+                div()
+                    .id("ai-gen-base")
+                    .flex_1()
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(c(t.border))
+                    .hover(|s| s.bg(c(t.bg_hover)))
+                    .flex()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .text_color(c(t.text_muted))
+                    .child("✦ 生成数据库视图")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_generate();
+                        cx.notify();
+                    })),
+            ),
         );
         if self.mcp.generate_open {
             root = root.child(self.render_generate_panel(cx));
@@ -1577,17 +1536,7 @@ impl AppView {
         let text = self.ai.input.text.clone();
         let marked = self.ai.input.marked.clone();
         let placeholder = if self.mcp.generate_open {
-            match self.mcp.generate.kind {
-                crate::mcp_ui::GenerateKind::Plugin => {
-                    "描述想要的插件，如「统计字数并列出每篇」…（Enter 生成）"
-                }
-                crate::mcp_ui::GenerateKind::TsxPlugin => {
-                    "描述想要的 TSX 插件，如「任务看板，勾选写回」…（Enter 生成）"
-                }
-                crate::mcp_ui::GenerateKind::Base => {
-                    "描述数据库视图，如「项目看板按状态分组」…（Enter 生成）"
-                }
-            }
+            "描述数据库视图，如「项目看板按状态分组」…（Enter 生成）"
         } else {
             match self.ai.mode {
                 AiMode::Ask => "问 Vault 里的任何事…（Enter 发送）",

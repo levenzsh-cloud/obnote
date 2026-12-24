@@ -1,7 +1,15 @@
 //! Declarative plugin runtime (P4): `kind: "declarative"` packages.
 //!
+//! INTERNAL COMPATIBILITY TRACK: TSX is the only public plugin
+//! track. Declarative left the public surface (no scaffold, no market
+//! new installs, no SDK promotion); this runtime is kept so
+//! already-installed declarative plugins keep running unchanged,
+//! with the same security model (restricted mode, per-permission
+//! approval/revocation, signing, network fence). Do not build new
+//! public features on it.
+//!
 //! A declarative plugin is data, not code: `manifest.json` (same
-//! contributes/permissions contract as WASM plugins) + `plugin.json`
+//! contributes/permissions contract as TSX plugins) + `plugin.json`
 //! describing behavior as an action DSL the host interprets:
 //!
 //! ```json
@@ -25,14 +33,11 @@
 //! ```
 //!
 //! Steps: `call` (host API, whitelist + per-call permission recheck via
-//! the same dispatch WASM plugins use), `set`, `notice`, `openView`,
+//! the same dispatch TSX plugins use), `set`, `notice`, `openView`,
 //! `if`/`then`/`else`, `forEach`/`do`/`collect`, `return`. Templates
 //! `{{expr}}` read variables; a whole-string template preserves the
 //! value's JSON type. No eval, no loops beyond bounded forEach, step
-//! budget enforced. This is the format AI-generated plugins use: the
-//! package can be statically validated (schema, permission
-//! minimization, action whitelist) and trial-run in dry-run mode
-//! before the user ever approves it.
+//! budget enforced.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -45,7 +50,7 @@ use crate::plugin_host::{
 };
 
 /// Host methods a declarative plugin may call. Deliberately the same
-/// surface as WASM plugins minus nothing — permission recheck is what
+/// surface as TSX plugins minus nothing — permission recheck is what
 /// gates them, and validation computes the minimal permission set.
 pub const HOST_METHODS: &[&str] = &[
     "vault.listNotes",
@@ -748,7 +753,7 @@ pub fn run_entry(
 }
 
 // ---------------------------------------------------------------------------
-// Loaded declarative plugin (same entry surface as WASM exports)
+// Loaded declarative plugin (same entry surface as TSX plugins)
 // ---------------------------------------------------------------------------
 
 pub struct DeclarativePlugin {
@@ -803,7 +808,8 @@ impl DeclarativePlugin {
         std::mem::take(&mut self.last_usage)
     }
 
-    /// Construct directly (AI-generation trial runs, tests).
+    /// Construct directly (tests).
+    #[cfg(test)]
     pub fn from_package(
         vault_root: &Path,
         dir: &Path,
@@ -923,7 +929,7 @@ impl DeclarativePlugin {
                 );
                 vars.insert("eventId".into(), json!(event_id));
                 // Named event handler wins; otherwise re-run the view so
-                // state (storage etc.) refreshes, like WASM on_event.
+                // state (storage etc.) refreshes on event.
                 if let Some(entry) = self.def.events.get(event_id) {
                     entry.clone()
                 } else if view_id == "__settings" {
@@ -1132,15 +1138,52 @@ mod tests {
         assert_eq!(render_template(&vars, &json!("{{n.count}}")), json!(3));
     }
     #[test]
-    fn daily_quote_example_validates_and_degrades_offline() {
-        let manifest: Manifest = serde_json::from_str(include_str!(
-            "../examples/plugins/daily-quote/manifest.json"
-        ))
+    fn legacy_declarative_package_still_validates_and_runs() {
+        // Compatibility track: an already-installed declarative
+        // package (daily-quote-shaped fixture; the shipped example is
+        // TSX now) must keep validating and running unchanged.
+        let manifest: Manifest = serde_json::from_str(
+            r#"{
+              "id": "daily-quote", "name": "每日一句", "version": "1.0.0",
+              "kind": "declarative",
+              "permissions": ["vault:read", "editor:read", "editor:write", "network"],
+              "networkDomains": ["v1.hitokoto.cn"],
+              "contributes": {
+                "commands": [{"id": "insert-quote", "title": "插入每日一句"}],
+                "views": [{"id": "main", "title": "每日一句", "placement": "sidebar"}],
+                "events": ["noteChanged", "activeNoteChanged"]
+              }
+            }"#,
+        )
         .unwrap();
         manifest.validate("0.1.0").unwrap();
         let def = validate_package(
             &manifest,
-            include_str!("../examples/plugins/daily-quote/plugin.json"),
+            r#"{
+              "commands": {
+                "insert-quote": { "actions": [
+                  { "call": "net.fetch", "params": { "url": "https://v1.hitokoto.cn/?c=d" }, "as": "resp", "optional": true },
+                  { "set": "quote", "value": "离线降级：把今天过成值得记录的一天。" },
+                  { "if": "resp != null", "then": [ { "set": "quote", "value": "{{resp.json.hitokoto}}" } ] },
+                  { "call": "editor.insertText", "params": { "text": "> {{quote}}\n" } },
+                  { "call": "ui.notice", "params": { "message": "已插入每日一句" } }
+                ] }
+              },
+              "views": {
+                "main": {
+                  "actions": [],
+                  "schema": { "type": "text", "text": "每日一句" }
+                }
+              },
+              "events": {
+                "noteChanged": { "actions": [
+                  { "call": "ui.setStatusBar", "params": { "text": "每日一句 · 笔记已更新" } }
+                ] },
+                "activeNoteChanged": { "actions": [
+                  { "call": "log", "params": { "message": "activeNoteChanged 事件收到" } }
+                ] }
+              }
+            }"#,
         )
         .unwrap();
         let dir = temp_vault("daily-quote");

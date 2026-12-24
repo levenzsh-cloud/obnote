@@ -1,7 +1,8 @@
 //! P4 UI surfaces: MCP settings page (server switch/token/clients),
-//! ChangeSet review center (right sidebar), AI plugin/base generation
+//! ChangeSet review center (right sidebar), AI .base view generation
 //! panel, and Agent external-tool confirmation. Logic lives in
-//! mcp_server / mcp_client / ai_generate / changeset_store.
+//! mcp_server / mcp_client / ai_generate / changeset_store. (In-app
+//! AI plugin generation was removed with the TSX-only track.)
 
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver};
@@ -10,49 +11,34 @@ use gpui::prelude::*;
 use gpui::{div, px, rgb, ClipboardItem, Context, Div, FontWeight, SharedString};
 
 use crate::ai::{self, HunkState};
-use crate::ai_generate::{self, GeneratedPackage, TrialReport};
+use crate::ai_generate;
 use crate::changeset_store::{self, ReviewItem, ReviewStatus};
 use crate::icons::icon;
 use crate::mcp_client::{ExtTool, McpClient, McpClientConfig, McpClientsFile, McpTransport};
 use crate::mcp_server::{self, HttpServerHandle, McpServerConfig};
 use crate::{c, icon_button, AppView, RightView, TextField};
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum GenerateKind {
-    Plugin,
-    TsxPlugin,
-    Base,
-}
-
 pub enum GenerateEvent {
-    Plugin(Result<(GeneratedPackage, TrialReport), String>),
     Base(Result<(String, bool), String>),
 }
 
+/// AI .base view generation panel state (plugin generation removed).
 pub struct GenerateState {
-    pub kind: GenerateKind,
     pub busy: bool,
     pub rx: Option<Receiver<GenerateEvent>>,
-    pub package: Option<GeneratedPackage>,
-    pub trial: Option<TrialReport>,
     pub base_yaml: Option<String>,
     pub base_mock: bool,
     pub error: Option<String>,
-    pub installed: bool,
 }
 
 impl Default for GenerateState {
     fn default() -> Self {
         GenerateState {
-            kind: GenerateKind::Plugin,
             busy: false,
             rx: None,
-            package: None,
-            trial: None,
             base_yaml: None,
             base_mock: false,
             error: None,
-            installed: false,
         }
     }
 }
@@ -155,15 +141,6 @@ impl AppView {
                 self.mcp.generate.busy = false;
                 self.mcp.generate.rx = None;
                 match event {
-                    GenerateEvent::Plugin(Ok((package, trial))) => {
-                        self.mcp.generate.package = Some(package);
-                        self.mcp.generate.trial = Some(trial);
-                        self.mcp.generate.error = None;
-                        self.mcp.generate.installed = false;
-                    }
-                    GenerateEvent::Plugin(Err(err)) => {
-                        self.mcp.generate.error = Some(err);
-                    }
                     GenerateEvent::Base(Ok((yaml, mock))) => {
                         self.mcp.generate.base_yaml = Some(yaml);
                         self.mcp.generate.base_mock = mock;
@@ -402,13 +379,14 @@ impl AppView {
     // -----------------------------------------------------------------
     // AI generation panel actions
     // -----------------------------------------------------------------
-    pub fn open_generate(&mut self, kind: GenerateKind) {
+    pub fn open_generate(&mut self) {
         self.open_ai_sidebar(None);
         self.mcp.generate_open = true;
-        self.mcp.generate.kind = kind;
     }
 
     /// Enter in the AI input while the generation panel is open.
+    /// Generates a .base database view only (plugin generation was
+    /// removed; plugins come from GitHub / the market as TSX source).
     pub fn generate_submit(&mut self, _cx: &mut Context<Self>) {
         let description = self.ai.input.text.trim().to_string();
         if description.is_empty() || self.mcp.generate.busy {
@@ -417,59 +395,19 @@ impl AppView {
         self.ai.input = crate::editor::EditorState::new(String::new());
         self.mcp.generate.busy = true;
         self.mcp.generate.error = None;
-        self.mcp.generate.package = None;
-        self.mcp.generate.trial = None;
         self.mcp.generate.base_yaml = None;
-        self.mcp.generate.installed = false;
         let config = self.ai.config.clone();
-        let kind = self.mcp.generate.kind;
-        let vault_root = self.index.root.clone();
-        let ctx = self.host_context();
         let (tx, rx) = channel::<GenerateEvent>();
         self.mcp.generate.rx = Some(rx);
         std::thread::Builder::new()
             .name("obnote-ai-generate".into())
             .spawn(move || {
-                let event = match kind {
-                    GenerateKind::Plugin | GenerateKind::TsxPlugin => {
-                        let generated = if kind == GenerateKind::TsxPlugin {
-                            ai_generate::generate_tsx_package(&config, &description)
-                        } else {
-                            ai_generate::generate_package(&config, &description)
-                        };
-                        match generated {
-                            Ok(package) => {
-                                let trial = ai_generate::trial_run(&vault_root, &package, ctx);
-                                GenerateEvent::Plugin(Ok((package, trial)))
-                            }
-                            Err(err) => GenerateEvent::Plugin(Err(err)),
-                        }
-                    }
-                    GenerateKind::Base => {
-                        GenerateEvent::Base(ai_generate::generate_base(&config, &description))
-                    }
-                };
-                let _ = tx.send(event);
+                let _ = tx.send(GenerateEvent::Base(ai_generate::generate_base(
+                    &config,
+                    &description,
+                )));
             })
             .ok();
-    }
-
-    fn generate_install(&mut self, cx: &mut Context<Self>) {
-        let Some(package) = self.mcp.generate.package.clone() else {
-            return;
-        };
-        match ai_generate::install_package(&self.index.root, &package) {
-            Ok(()) => {
-                self.mcp.generate.installed = true;
-                self.status_msg = format!(
-                    "插件 {} 已安装（未启用）。到设置 → 第三方插件信任 Vault 并批准权限后启用。",
-                    package.manifest.name
-                );
-                self.reload_plugins();
-            }
-            Err(err) => self.mcp.generate.error = Some(err),
-        }
-        cx.notify();
     }
 
     fn generate_write_base(&mut self, cx: &mut Context<Self>) {
@@ -1241,11 +1179,7 @@ impl AppView {
                         .text_size(px(self.ui_fs()))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c(t.text))
-                        .child(match gen.kind {
-                            GenerateKind::Plugin => "AI 生成插件（声明式，无代码）",
-                            GenerateKind::TsxPlugin => "AI 生成 TSX 插件（React 式）",
-                            GenerateKind::Base => "AI 生成数据库视图（.base）",
-                        }),
+                        .child("AI 生成数据库视图（.base）"),
                 )
                 .child(
                     icon_button(&t, "gen-close", "x", false, "关闭 (Esc)").on_click(cx.listener(
@@ -1258,71 +1192,19 @@ impl AppView {
         );
         panel = panel.child(
             div()
-                .flex()
-                .gap(px(6.))
-                .child(
-                    small_button(
-                        &t,
-                        "gen-kind-plugin".into(),
-                        "生成插件",
-                        gen.kind == GenerateKind::Plugin,
-                        false,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.mcp.generate.kind = GenerateKind::Plugin;
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    small_button(
-                        &t,
-                        "gen-kind-tsx".into(),
-                        "生成 TSX 插件",
-                        gen.kind == GenerateKind::TsxPlugin,
-                        false,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.mcp.generate.kind = GenerateKind::TsxPlugin;
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    small_button(
-                        &t,
-                        "gen-kind-base".into(),
-                        "生成数据库视图",
-                        gen.kind == GenerateKind::Base,
-                        false,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.mcp.generate.kind = GenerateKind::Base;
-                        cx.notify();
-                    })),
-                ),
-        );
-        panel = panel.child(
-            div()
                 .text_size(px(11.))
                 .line_height(px(16.))
                 .text_color(c(t.text_faint))
-                .child(match gen.kind {
-                    GenerateKind::Plugin => {
-                        "在下方输入框描述需求并回车。生成包先过静态校验（权限最小化/动作白名单）与沙箱试运行，你审核权限后安装（默认不启用）。"
-                    }
-                    GenerateKind::TsxPlugin => {
-                        "在下方输入框描述需求并回车。生成的 TSX 先过转译校验与沙箱试运行（写操作只捕获不落盘），你审核权限后安装（默认不启用）。"
-                    }
-                    GenerateKind::Base => {
-                        "在下方输入框描述需求并回车。生成的 .base 先预览，确认后才写入 Vault。"
-                    }
-                }),
+                .child(
+                    "在下方输入框描述需求并回车。生成的 .base 先预览，确认后才写入 Vault。插件请从市场/GitHub 安装 TSX 源码包。",
+                ),
         );
         if gen.busy {
             panel = panel.child(
                 div()
                     .text_size(px(12.))
                     .text_color(c(t.accent))
-                    .child("生成中…（校验 + 试运行）"),
+                    .child("生成中…"),
             );
         }
         if let Some(err) = &gen.error {
@@ -1333,97 +1215,6 @@ impl AppView {
                     .text_color(c(0xe5534b))
                     .child(err.clone()),
             );
-        }
-        if let (Some(package), Some(trial)) = (&gen.package, &gen.trial) {
-            let perms: Vec<&str> = package
-                .manifest
-                .permissions
-                .iter()
-                .map(|p| p.as_str())
-                .collect();
-            panel = panel.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_size(px(self.ui_fs()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c(t.text))
-                            .child(format!(
-                                "{} · {}{}",
-                                package.manifest.name,
-                                package.manifest.id,
-                                if package.mock { " · Mock 模板" } else { "" }
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .line_height(px(16.))
-                            .text_color(c(t.text_muted))
-                            .child(format!(
-                                "申请权限：{}",
-                                if perms.is_empty() {
-                                    "无".into()
-                                } else {
-                                    perms.join("、")
-                                }
-                            )),
-                    ),
-            );
-            let mut lines = div().flex().flex_col().gap(px(2.));
-            for line in &trial.lines {
-                lines = lines.child(
-                    div()
-                        .text_size(px(11.))
-                        .line_height(px(16.))
-                        .text_color(c(t.text_muted))
-                        .child(line.clone()),
-                );
-            }
-            panel = panel.child(lines);
-            if let Some(schema) = &trial.preview_schema {
-                panel = panel.child(
-                    div()
-                        .p(px(10.))
-                        .rounded(px(8.))
-                        .bg(c(t.bg_secondary))
-                        .border_1()
-                        .border_color(c(t.border))
-                        .child(crate::schema_ui::render_schema(
-                            schema,
-                            &self.schema_theme(),
-                            &self.plugin_input,
-                            &(std::rc::Rc::new(
-                                |_: String,
-                                 _: serde_json::Value,
-                                 _: &mut gpui::Window,
-                                 _: &mut gpui::App| {},
-                            ) as crate::schema_ui::EventHandler),
-                        )),
-                );
-            }
-            panel = panel.child(if gen.installed {
-                div()
-                    .text_size(px(12.))
-                    .text_color(c(0x3fb950))
-                    .child("已安装（未启用）。设置 → 第三方插件中信任并批准后启用。")
-                    .into_any_element()
-            } else {
-                small_button(
-                    &t,
-                    "gen-install".into(),
-                    "审核无误，安装（不启用）",
-                    true,
-                    false,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.generate_install(cx);
-                }))
-                .into_any_element()
-            });
         }
         if let Some(yaml) = &gen.base_yaml {
             panel = panel

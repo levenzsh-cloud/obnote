@@ -1,6 +1,6 @@
 //! Plugin contribution registry + manifest contract (P1).
 //!
-//! Everything — core features and third-party WASM plugins — contributes
+//! Everything — core features and third-party TSX plugins — contributes
 //! through the same registry shape: commands, ribbon icons, status bar
 //! items, views, a settings page, and code-block processors. A third-party
 //! plugin declares the same shape in `manifest.json` (see
@@ -258,20 +258,30 @@ pub struct Contributes {
     pub localizations: Localizations,
 }
 
-/// Plugin implementation kind. `wasm` = sandboxed core module
-/// (`main.wasm`); `declarative` = no code at all, behavior is an action
-/// DSL in `plugin.json` interpreted by the host (see declarative.rs);
-/// `tsx` = React-style TSX (`main.tsx`) in a QuickJS sandbox, the
-/// main authoring track (see tsx.rs). All three share the registry,
-/// approval flow, and per-call permission recheck.
+/// Plugin implementation kind. TSX is the only public plugin track
+/// (React-style `main.tsx` in a QuickJS sandbox, see tsx.rs; plugins
+/// are distributed via GitHub / the market registry as auditable
+/// source packages). `declarative` (action DSL in `plugin.json`, see
+/// declarative.rs) is an internal compatibility track: already
+/// installed declarative plugins keep running, but it is no longer
+/// offered to new authors. `wasm` is retained only so old manifests
+/// parse and can be refused with a migration message — the WASM
+/// runtime was removed (see [`WASM_MIGRATION_MSG`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PluginKind {
-    #[default]
     Wasm,
     Declarative,
+    #[default]
     Tsx,
 }
+
+/// Refusal shown wherever a `kind: "wasm"` package surfaces (discovery,
+/// market install, `plugin check`): the track is gone, TSX is the way.
+pub const WASM_MIGRATION_MSG: &str = "WASM 插件轨道已移除，不再支持 kind: \"wasm\"（main.wasm）。\
+请改用 TSX 插件轨道重写：manifest 里写 kind: \"tsx\"，入口为 main.tsx\
+（React 式组件 + obnote.* Host API，见 docs/plugin-sdk.md）；\
+可用 `obnote plugin scaffold <id>` 生成骨架后迁移逻辑。";
 
 impl PluginKind {
     pub fn label(&self) -> &'static str {
@@ -324,6 +334,9 @@ impl Manifest {
     /// Validate identity fields and the minimum app version. Returns a
     /// user-visible reason on failure (shown greyed in settings).
     pub fn validate(&self, app_version: &str) -> Result<(), String> {
+        if self.kind == PluginKind::Wasm {
+            return Err(WASM_MIGRATION_MSG.into());
+        }
         if self.id.is_empty()
             || !self
                 .id
@@ -498,7 +511,7 @@ impl Manifest {
 }
 
 /// What running a command does. Core actions are a closed enum; plugin
-/// commands dispatch into the WASM host by (plugin_id, command_id).
+/// commands dispatch into the plugin host by (plugin_id, command_id).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandAction {
     OpenGraph,
@@ -522,7 +535,6 @@ pub enum CommandAction {
     InsertTemplate,
     OpenReviewCenter,
     OpenMcpSettings,
-    GeneratePlugin,
     PluginCommand {
         plugin_id: String,
         command_id: String,
@@ -642,7 +654,7 @@ pub struct Registry {
 impl Registry {
     /// Fold one manifest's contributions into the registry. `action_for`
     /// maps a declared command id to its dispatch action (core enum for
-    /// built-ins, WASM dispatch for third-party plugins).
+    /// built-ins, host dispatch for third-party plugins).
     pub fn add_manifest(
         &mut self,
         manifest: &Manifest,
@@ -793,7 +805,7 @@ fn core_manifest(id: &str, name: &str, description: &str, contributes: Contribut
         author: "ObNote".into(),
         description: description.into(),
         min_app_version: String::new(),
-        kind: PluginKind::Wasm,
+        kind: PluginKind::Tsx,
         permissions: Vec::new(),
         network_domains: Vec::new(),
         allow_local_network: false,
@@ -907,12 +919,11 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
         core_manifest(
             "core.mcp",
             "MCP 与审核",
-            "MCP Server/Client、ChangeSet 审核中心与 AI 生成插件",
+            "MCP Server/Client 与 ChangeSet 审核中心",
             Contributes {
                 commands: vec![
                     cmd("open-review", "打开审核中心", "Open review center"),
                     cmd("open-mcp", "打开 MCP 设置", "Open MCP settings"),
-                    cmd("generate-plugin", "AI 生成插件", "Generate plugin with AI"),
                 ],
                 ribbon: vec![RibbonContrib {
                     icon: "shield-check".into(),
@@ -927,7 +938,6 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
         vec![
             ("open-review", CommandAction::OpenReviewCenter),
             ("open-mcp", CommandAction::OpenMcpSettings),
-            ("generate-plugin", CommandAction::GeneratePlugin),
         ],
     ));
     if opts.graph {

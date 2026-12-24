@@ -1,4 +1,11 @@
-//! Third-party WASM plugin host (P1).
+//! Third-party plugin host: trust, approvals and the shared Host API.
+//!
+//! TSX is the only public plugin track (tsx.rs); declarative packages
+//! (declarative.rs) keep running as an internal compatibility track.
+//! Both drive the same [`HostSession`] dispatch with the same per-call
+//! permission recheck. The former WASM track was removed: a
+//! `kind: "wasm"` manifest is refused with a migration message
+//! ([`crate::plugin::WASM_MIGRATION_MSG`]).
 //!
 //! Security model: a vault's plugins never run until (1) the user trusts
 //! the vault — the trust switch lives *outside* the vault in the user
@@ -7,86 +14,18 @@
 //! permission set the manifest declares. Approvals are also stored
 //! outside the vault; if a later manifest asks for more, approval is
 //! required again. Installation never auto-enables.
-//!
-//! Sandbox: wasmtime with fuel + memory limits, no WASI. The single
-//! `env.host_call` import is the entire capability surface; every call is
-//! re-checked against the approved permissions. Requests/responses are
-//! JSON. Guest ABI (docs/plugin-sdk.md): exports `memory`,
-//! `obnote_alloc(len)->ptr`, `obnote_free(ptr,len)`, and
-//! `obnote_on_command/on_view_render/on_event/on_code_block(ptr,len)->i64`
-//! where the i64 packs `(ptr<<32)|len` of a JSON response; optional
-//! `obnote_on_load/on_unload()->i32`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use wasmtime::{
-    Caller, Config, Engine, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
-    TypedFunc,
-};
-
 use crate::base::{self, BaseDef, Filter, NoteData};
 use crate::plugin::{Manifest, Permission, PluginKind};
 use crate::properties::{self, PropType, PropValue};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// Decode standard base64 (RFC 4648, with padding), ignoring ASCII
-/// whitespace so 76-column wrapped text works. The bundled example
-/// plugin ships as `main.wasm.b64` text in the repo (binary files do
-/// not survive every distribution channel); it is decoded at install
-/// time and written out as real `main.wasm` bytes. Hand-rolled to
-/// avoid a dependency for one call site.
-pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
-    fn value(byte: u8) -> Option<u32> {
-        match byte {
-            b'A'..=b'Z' => Some((byte - b'A') as u32),
-            b'a'..=b'z' => Some((byte - b'a' + 26) as u32),
-            b'0'..=b'9' => Some((byte - b'0' + 52) as u32),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let mut out = Vec::with_capacity(input.len() / 4 * 3);
-    let mut acc: u32 = 0;
-    let mut acc_bits: u32 = 0;
-    let mut padding = 0usize;
-    for byte in input.bytes() {
-        if byte.is_ascii_whitespace() {
-            continue;
-        }
-        if byte == b'=' {
-            padding += 1;
-            continue;
-        }
-        if padding > 0 {
-            return Err("base64 数据在填充符之后仍有内容".into());
-        }
-        let v = value(byte).ok_or_else(|| format!("非法 base64 字符：{}", byte as char))?;
-        acc = (acc << 6) | v;
-        acc_bits += 6;
-        if acc_bits >= 8 {
-            acc_bits -= 8;
-            out.push((acc >> acc_bits) as u8);
-        }
-    }
-    if padding > 2 {
-        return Err("base64 填充符过多".into());
-    }
-    // Leftover bits must be zero and fewer than a full byte, and the
-    // total length (data + padding) must complete a 4-char quantum.
-    if acc_bits >= 6 || (acc & ((1u32 << acc_bits) - 1)) != 0 {
-        return Err("base64 长度不合法".into());
-    }
-    Ok(out)
-}
-/// Fuel per host entry call; a runaway plugin traps instead of hanging UI.
-const FUEL_PER_CALL: u64 = 50_000_000;
-const MEMORY_LIMIT: usize = 16 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Discovery
@@ -98,7 +37,7 @@ pub struct DiscoveredPlugin {
     /// Folder name (used as id hint when the manifest is unreadable).
     pub folder: String,
     pub manifest: Option<Manifest>,
-    /// Why this plugin cannot load (bad manifest, missing wasm, …).
+    /// Why this plugin cannot load (bad manifest, removed track, …).
     pub error: Option<String>,
 }
 
@@ -176,8 +115,11 @@ pub fn discover(vault_root: &Path) -> Vec<DiscoveredPlugin> {
                             Ok(()) => {}
                             Err(err) => discovered.error = Some(err),
                         }
-                    } else if !folder_path.join("main.wasm").is_file() {
-                        discovered.error = Some("缺少 main.wasm".into());
+                    } else {
+                        // kind: "wasm" — validate() above already
+                        // refuses it; keep the migration message here
+                        // too so discovery never loads it by accident.
+                        discovered.error = Some(crate::plugin::WASM_MIGRATION_MSG.into());
                     }
                     discovered.manifest = Some(manifest);
                 }
@@ -531,7 +473,7 @@ pub fn needs_approval(manifest: &Manifest, trust: &VaultTrust) -> bool {
 /// Effective grants handed to a runtime: manifest ∩ approved, with
 /// the (possibly user-narrowed) network scope. This is what per-call
 /// recheck enforces, so revoking one item denies exactly that item
-/// across WASM / declarative / TSX / Agent entry points.
+/// across TSX / declarative-compat / Agent entry points.
 #[derive(Debug, Clone)]
 pub struct PluginGrants {
     pub permissions: Vec<Permission>,
@@ -704,7 +646,6 @@ struct HostState {
     usage: Vec<crate::plugin_api::UsageEntry>,
     ctx: HostContext,
     effects: Vec<Effect>,
-    limits: StoreLimits,
     /// ai.complete rate limit: (window start, calls in window).
     ai_calls: (std::time::Instant, u32),
     /// Trial/preview mode: writes are captured as effects only,
@@ -712,10 +653,9 @@ struct HostState {
     dry_run: bool,
 }
 
-/// Host-call session shared by the WASM sandbox and the declarative
-/// interpreter (P4): same dispatch, same per-call permission recheck,
-/// same effects. The declarative runtime and AI-generation trial runs
-/// drive this directly; WASM reaches it via `env.host_call`.
+/// Host-call session shared by the TSX runtime and the declarative
+/// compatibility interpreter: same dispatch, same per-call permission
+/// recheck, same effects.
 pub struct HostSession {
     state: HostState,
 }
@@ -762,7 +702,6 @@ impl HostSession {
                 usage: Vec::new(),
                 ctx,
                 effects: Vec::new(),
-                limits: StoreLimitsBuilder::new().build(),
                 ai_calls: (std::time::Instant::now(), 0),
                 dry_run,
             },
@@ -1802,267 +1741,10 @@ fn write_plugin_data(
         .map_err(|e| format!("写入插件数据失败：{e}"))
 }
 
-// ---------------------------------------------------------------------------
-// WASM runtime
-// ---------------------------------------------------------------------------
-
-pub struct PluginHost {
-    engine: Engine,
-}
-
-impl PluginHost {
-    pub fn new() -> Result<PluginHost, String> {
-        let mut config = Config::new();
-        config.consume_fuel(true);
-        // No WASI, no component model: core modules + one host import.
-        let engine = Engine::new(&config).map_err(|e| format!("wasmtime 初始化失败：{e}"))?;
-        Ok(PluginHost { engine })
-    }
-
-    /// Compile + instantiate a discovered plugin. Caller must have passed
-    /// [`can_load`] first; this only checks the module itself.
-    pub fn load(
-        &self,
-        vault_root: &Path,
-        discovered: &DiscoveredPlugin,
-        grants: &PluginGrants,
-    ) -> Result<LoadedPlugin, String> {
-        let manifest = discovered
-            .manifest
-            .clone()
-            .ok_or_else(|| "manifest 不可用".to_string())?;
-        if let Some(err) = &discovered.error {
-            return Err(err.clone());
-        }
-        let bytes = std::fs::read(discovered.dir.join("main.wasm"))
-            .map_err(|e| format!("读取 main.wasm 失败：{e}"))?;
-        let module =
-            Module::new(&self.engine, &bytes).map_err(|e| format!("main.wasm 编译失败：{e}"))?;
-
-        let limits = StoreLimitsBuilder::new()
-            .memory_size(MEMORY_LIMIT)
-            .table_elements(10_000)
-            .instances(1)
-            .memories(1)
-            .build();
-        let state = HostState {
-            vault_root: vault_root.to_path_buf(),
-            plugin_dir: discovered.dir.clone(),
-            plugin_id: manifest.id.clone(),
-            localizations: manifest.contributes.localizations.clone(),
-            permissions: grants.permissions.clone(),
-            net_policy: grants.net_policy(&manifest),
-            net_limiter: crate::plugin_api::RateLimiter::new(60),
-            clipboard_limiter: crate::plugin_api::RateLimiter::new(30),
-            usage: Vec::new(),
-            ctx: HostContext::default(),
-            effects: Vec::new(),
-            limits,
-            ai_calls: (std::time::Instant::now(), 0),
-            dry_run: false,
-        };
-        let mut store = Store::new(&self.engine, state);
-        store.limiter(|s: &mut HostState| &mut s.limits);
-        store
-            .set_fuel(FUEL_PER_CALL)
-            .map_err(|e| format!("fuel 设置失败：{e}"))?;
-
-        let mut linker = Linker::new(&self.engine);
-        linker
-            .func_wrap(
-                "env",
-                "host_call",
-                |mut caller: Caller<'_, HostState>, ptr: i32, len: i32| -> i64 {
-                    host_call(&mut caller, ptr, len)
-                },
-            )
-            .map_err(|e| format!("host import 注册失败：{e}"))?;
-        let instance = linker
-            .instantiate(&mut store, &module)
-            .map_err(|e| format!("插件实例化失败：{e}"))?;
-        // ABI surface check up front so a malformed plugin fails at load,
-        // not on first command.
-        for export in ["memory", "obnote_alloc", "obnote_free"] {
-            if instance.get_export(&mut store, export).is_none() {
-                return Err(format!("插件缺少必需导出 {export}（见 plugin-sdk ABI）"));
-            }
-        }
-        let mut plugin = LoadedPlugin {
-            manifest,
-            store,
-            instance,
-        };
-        // on_load is optional; a trap here fails the load visibly.
-        if plugin
-            .instance
-            .get_typed_func::<(), i32>(&mut plugin.store, "obnote_on_load")
-            .is_ok()
-        {
-            plugin.call_void("obnote_on_load")?;
-        }
-        Ok(plugin)
-    }
-}
-
-/// `env.host_call(ptr, len) -> packed(ptr, len)`: read JSON request from
-/// guest memory, dispatch, write JSON response into guest-allocated
-/// memory. Any failure becomes an error envelope, never a host panic.
-fn host_call(caller: &mut Caller<'_, HostState>, ptr: i32, len: i32) -> i64 {
-    let response = match read_guest(caller, ptr, len) {
-        Ok(text) => match serde_json::from_str::<Value>(&text) {
-            Ok(request) => dispatch(caller.data_mut(), &request),
-            Err(e) => err_response("bad_request", format!("请求 JSON 无效：{e}")),
-        },
-        Err(e) => err_response("bad_request", e),
-    };
-    let bytes = response.to_string().into_bytes();
-    match write_guest(caller, &bytes) {
-        Ok((out_ptr, out_len)) => ((out_ptr as i64) << 32) | (out_len as i64),
-        Err(_) => 0,
-    }
-}
-
-fn guest_memory(caller: &mut Caller<'_, HostState>) -> Result<Memory, String> {
-    caller
-        .get_export("memory")
-        .and_then(|e| e.into_memory())
-        .ok_or_else(|| "插件未导出 memory".to_string())
-}
-
-fn read_guest(caller: &mut Caller<'_, HostState>, ptr: i32, len: i32) -> Result<String, String> {
-    if ptr < 0 || len < 0 || len > 4 * 1024 * 1024 {
-        return Err("guest 指针/长度不合法".into());
-    }
-    let memory = guest_memory(caller)?;
-    let mut buf = vec![0u8; len as usize];
-    memory
-        .read(&*caller, ptr as usize, &mut buf)
-        .map_err(|e| format!("读取 guest 内存失败：{e}"))?;
-    String::from_utf8(buf).map_err(|_| "guest 数据不是 UTF-8".to_string())
-}
-
-fn write_guest(caller: &mut Caller<'_, HostState>, bytes: &[u8]) -> Result<(i32, i32), String> {
-    let alloc: TypedFunc<i32, i32> = caller
-        .get_export("obnote_alloc")
-        .and_then(|e| e.into_func())
-        .ok_or_else(|| "插件未导出 obnote_alloc".to_string())?
-        .typed(&*caller)
-        .map_err(|e| format!("obnote_alloc 签名错误：{e}"))?;
-    let ptr = alloc
-        .call(&mut *caller, bytes.len() as i32)
-        .map_err(|e| format!("obnote_alloc 调用失败：{e}"))?;
-    if ptr <= 0 {
-        return Err("obnote_alloc 返回空指针".into());
-    }
-    let memory = guest_memory(caller)?;
-    memory
-        .write(&mut *caller, ptr as usize, bytes)
-        .map_err(|e| format!("写入 guest 内存失败：{e}"))?;
-    Ok((ptr, bytes.len() as i32))
-}
-
-pub struct LoadedPlugin {
-    pub manifest: Manifest,
-    store: Store<HostState>,
-    instance: wasmtime::Instance,
-}
-
-impl LoadedPlugin {
-    fn call_void(&mut self, export: &str) -> Result<(), String> {
-        self.store
-            .set_fuel(FUEL_PER_CALL)
-            .map_err(|e| e.to_string())?;
-        let func: TypedFunc<(), i32> = self
-            .instance
-            .get_typed_func(&mut self.store, export)
-            .map_err(|e| format!("{export} 不可用：{e}"))?;
-        func.call(&mut self.store, ())
-            .map_err(|e| trap_message(export, &e))?;
-        Ok(())
-    }
-
-    pub fn take_usage(&mut self) -> Vec<crate::plugin_api::UsageEntry> {
-        std::mem::take(&mut self.store.data_mut().usage)
-    }
-
-    pub fn unload(&mut self) {
-        if self
-            .instance
-            .get_typed_func::<(), i32>(&mut self.store, "obnote_on_unload")
-            .is_ok()
-        {
-            let _ = self.call_void("obnote_on_unload");
-        }
-    }
-
-    /// Call a JSON-in/JSON-out export (`obnote_on_command` etc.) with a
-    /// fresh host context; returns the plugin's JSON response plus the
-    /// effects it queued through host calls.
-    pub fn call_json(
-        &mut self,
-        export: &str,
-        payload: &Value,
-        ctx: HostContext,
-    ) -> Result<(Value, Vec<Effect>), String> {
-        self.store.data_mut().ctx = ctx;
-        self.store.data_mut().effects.clear();
-        self.store
-            .set_fuel(FUEL_PER_CALL)
-            .map_err(|e| e.to_string())?;
-        let func: TypedFunc<(i32, i32), i64> = self
-            .instance
-            .get_typed_func(&mut self.store, export)
-            .map_err(|_| format!("插件未导出 {export}"))?;
-        let alloc: TypedFunc<i32, i32> = self
-            .instance
-            .get_typed_func(&mut self.store, "obnote_alloc")
-            .map_err(|e| format!("obnote_alloc 不可用：{e}"))?;
-        let free: TypedFunc<(i32, i32), ()> = self
-            .instance
-            .get_typed_func(&mut self.store, "obnote_free")
-            .map_err(|e| format!("obnote_free 不可用：{e}"))?;
-        let memory = self
-            .instance
-            .get_memory(&mut self.store, "memory")
-            .ok_or_else(|| "插件未导出 memory".to_string())?;
-
-        let input = payload.to_string().into_bytes();
-        let in_ptr = alloc
-            .call(&mut self.store, input.len() as i32)
-            .map_err(|e| trap_message("obnote_alloc", &e))?;
-        if in_ptr <= 0 {
-            return Err("obnote_alloc 返回空指针".into());
-        }
-        memory
-            .write(&mut self.store, in_ptr as usize, &input)
-            .map_err(|e| format!("写入插件内存失败：{e}"))?;
-        let packed = func
-            .call(&mut self.store, (in_ptr, input.len() as i32))
-            .map_err(|e| trap_message(export, &e))?;
-        let _ = free.call(&mut self.store, (in_ptr, input.len() as i32));
-        let out_ptr = (packed >> 32) as i32;
-        let out_len = (packed & 0xffff_ffff) as i32;
-        if out_ptr <= 0 || out_len < 0 || out_len > 4 * 1024 * 1024 {
-            return Err(format!("{export} 返回了不合法的响应指针/长度"));
-        }
-        let mut buf = vec![0u8; out_len as usize];
-        memory
-            .read(&self.store, out_ptr as usize, &mut buf)
-            .map_err(|e| format!("读取插件响应失败：{e}"))?;
-        let _ = free.call(&mut self.store, (out_ptr, out_len));
-        let text = String::from_utf8(buf).map_err(|_| "插件响应不是 UTF-8".to_string())?;
-        let value: Value =
-            serde_json::from_str(&text).map_err(|e| format!("插件响应不是合法 JSON：{e}"))?;
-        let effects = std::mem::take(&mut self.store.data_mut().effects);
-        Ok((value, effects))
-    }
-}
-
-/// A loaded third-party plugin, either kind. The app only ever sees
-/// this surface: manifest + JSON entry calls + effects, so WASM and
+/// A loaded third-party plugin. The app only ever sees this surface:
+/// manifest + JSON entry calls + effects, so TSX and (compatibility)
 /// declarative plugins share registry, settings and approval flows.
 pub enum PluginRuntime {
-    Wasm(LoadedPlugin),
     Declarative(Box<crate::declarative::DeclarativePlugin>),
     Tsx(Box<crate::tsx::TsxPlugin>),
 }
@@ -2070,7 +1752,6 @@ pub enum PluginRuntime {
 impl PluginRuntime {
     pub fn manifest(&self) -> &Manifest {
         match self {
-            PluginRuntime::Wasm(p) => &p.manifest,
             PluginRuntime::Declarative(p) => &p.manifest,
             PluginRuntime::Tsx(p) => &p.manifest,
         }
@@ -2082,21 +1763,18 @@ impl PluginRuntime {
         ctx: HostContext,
     ) -> Result<(Value, Vec<Effect>), String> {
         match self {
-            PluginRuntime::Wasm(p) => p.call_json(export, payload, ctx),
             PluginRuntime::Declarative(p) => p.call_json(export, payload, ctx),
             PluginRuntime::Tsx(p) => p.call_json(export, payload, ctx),
         }
     }
     pub fn unload(&mut self) {
         match self {
-            PluginRuntime::Wasm(p) => p.unload(),
             PluginRuntime::Tsx(p) => p.unload(),
             PluginRuntime::Declarative(_) => {}
         }
     }
     pub fn take_usage(&mut self) -> Vec<crate::plugin_api::UsageEntry> {
         match self {
-            PluginRuntime::Wasm(p) => p.take_usage(),
             PluginRuntime::Declarative(p) => p.take_usage(),
             PluginRuntime::Tsx(p) => p.take_usage(),
         }
@@ -2124,12 +1802,11 @@ impl PluginRuntime {
     }
 }
 
-/// Load either kind. Caller must have passed [`can_load`] first.
-/// Declarative/TSX plugins need no WASM engine, so they still load
-/// when wasmtime initialization failed.
+/// Load a plugin. Caller must have passed [`can_load`] first.
 /// `restored_state` carries a TSX hooks snapshot across hot reload.
+/// `kind: "wasm"` is refused with the migration message (the runtime
+/// was removed); declarative loads as the compatibility track.
 pub fn load_plugin_with_state(
-    host: Option<&PluginHost>,
     vault_root: &Path,
     discovered: &DiscoveredPlugin,
     restored_state: Option<&Value>,
@@ -2151,47 +1828,13 @@ pub fn load_plugin_with_state(
             plugin.set_grants(grants.clone());
             Ok(PluginRuntime::Tsx(Box::new(plugin)))
         }
-        PluginKind::Wasm => {
-            let host = host.ok_or_else(|| "WASM 运行时初始化失败".to_string())?;
-            Ok(PluginRuntime::Wasm(
-                host.load(vault_root, discovered, grants)?,
-            ))
-        }
-    }
-}
-
-fn trap_message(export: &str, err: &wasmtime::Error) -> String {
-    let text = format!("{err}");
-    if err.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::OutOfFuel)
-        || text.contains("fuel")
-    {
-        format!("插件 {export} 超时被终止（fuel 耗尽）")
-    } else {
-        format!("插件 {export} 执行失败：{text}")
+        PluginKind::Wasm => Err(crate::plugin::WASM_MIGRATION_MSG.into()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn decode_base64_round_trip_and_rejects_garbage() {
-        assert_eq!(decode_base64("").unwrap(), b"");
-        assert_eq!(decode_base64("Zg==").unwrap(), b"f");
-        assert_eq!(decode_base64("Zm8=").unwrap(), b"fo");
-        assert_eq!(decode_base64("Zm9v").unwrap(), b"foo");
-        // 76-column wrapping and other whitespace are ignored.
-        assert_eq!(decode_base64("Zm9v\nYmFy\r\n").unwrap(), b"foobar");
-        assert_eq!(
-            decode_base64("AAEC/f7/").unwrap(),
-            vec![0u8, 1, 2, 0xfd, 0xfe, 0xff]
-        );
-        assert!(decode_base64("Zm9v!").is_err(), "illegal character");
-        assert!(decode_base64("Zg==Zg==").is_err(), "data after padding");
-        assert!(decode_base64("Z===").is_err(), "too much padding");
-        assert!(decode_base64("Z").is_err(), "truncated quantum");
-    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir =
@@ -2201,138 +1844,21 @@ mod tests {
         dir
     }
 
-    fn write_plugin(vault: &Path, id: &str, manifest: &str, wasm: Option<&[u8]>) -> PathBuf {
+    fn write_plugin(vault: &Path, id: &str, manifest: &str, extra: &[(&str, &str)]) -> PathBuf {
         let dir = plugins_dir(vault).join(id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("manifest.json"), manifest).unwrap();
-        if let Some(bytes) = wasm {
-            std::fs::write(dir.join("main.wasm"), bytes).unwrap();
+        for (name, content) in extra {
+            std::fs::write(dir.join(name), content).unwrap();
         }
         dir
     }
 
-    // --- minimal hand-encoded wasm modules for sandbox tests -------------
-    fn leb(mut n: u32) -> Vec<u8> {
-        let mut out = Vec::new();
-        loop {
-            let mut byte = (n & 0x7f) as u8;
-            n >>= 7;
-            if n != 0 {
-                byte |= 0x80;
-            }
-            out.push(byte);
-            if n == 0 {
-                break;
-            }
-        }
-        out
-    }
-    fn section(id: u8, payload: &[u8]) -> Vec<u8> {
-        let mut out = vec![id];
-        out.extend(leb(payload.len() as u32));
-        out.extend_from_slice(payload);
-        out
-    }
-    fn vec_of(items: &[Vec<u8>]) -> Vec<u8> {
-        let mut out = leb(items.len() as u32);
-        for item in items {
-            out.extend_from_slice(item);
-        }
-        out
-    }
-    fn name(s: &str) -> Vec<u8> {
-        let mut out = leb(s.len() as u32);
-        out.extend_from_slice(s.as_bytes());
-        out
-    }
-    /// Types: 0:(i32,i32)->i64  1:(i32)->i32  2:(i32,i32)->()
-    fn types() -> Vec<u8> {
-        section(
-            1,
-            &vec_of(&[
-                vec![0x60, 2, 0x7f, 0x7f, 1, 0x7e],
-                vec![0x60, 1, 0x7f, 1, 0x7f],
-                vec![0x60, 2, 0x7f, 0x7f, 0],
-            ]),
-        )
-    }
-    fn exports(extra: &[(&str, u8, u32)]) -> Vec<u8> {
-        let mut items = vec![{
-            let mut e = name("memory");
-            e.push(0x02);
-            e.extend(leb(0));
-            e
-        }];
-        for (n, kind, idx) in extra {
-            let mut e = name(n);
-            e.push(*kind);
-            e.extend(leb(*idx));
-            items.push(e);
-        }
-        section(7, &vec_of(&items))
-    }
-    fn func_body(code: &[u8]) -> Vec<u8> {
-        let mut body = vec![0x00]; // no locals
-        body.extend_from_slice(code);
-        body.push(0x0b); // end
-        let mut out = leb(body.len() as u32);
-        out.extend_from_slice(&body);
-        out
-    }
-    /// Module whose on_command forwards a fixed host request and returns
-    /// the host response verbatim.
-    fn host_caller_module(request: &str) -> Vec<u8> {
-        let mut module = b"\0asm\x01\0\0\0".to_vec();
-        module.extend(types());
-        // import env.host_call : type 0
-        let mut import = name("env");
-        import.extend(name("host_call"));
-        import.push(0x00);
-        import.extend(leb(0));
-        module.extend(section(2, &vec_of(&[import])));
-        // functions: alloc(1) free(2) on_command(0)
-        module.extend(section(3, &vec_of(&[vec![1], vec![2], vec![0]])));
-        module.extend(section(5, &vec_of(&[vec![0x00, 1]]))); // memory 1 page
-        module.extend(exports(&[
-            ("obnote_alloc", 0, 1),
-            ("obnote_free", 0, 2),
-            ("obnote_on_command", 0, 3),
-        ]));
-        let alloc = func_body(&[0x41, 0x80, 0xc0, 0x00]); // i32.const 8192
-        let free = func_body(&[]);
-        let mut on_cmd = vec![0x41, 0x80, 0x08]; // i32.const 1024
-        on_cmd.push(0x41);
-        on_cmd.extend(leb(request.len() as u32));
-        on_cmd.extend([0x10, 0x00]); // call 0
-        module.extend(section(10, &vec_of(&[alloc, free, func_body(&on_cmd)])));
-        // data segment at 1024
-        let mut seg = vec![0x00, 0x41, 0x80, 0x08, 0x0b];
-        seg.extend(leb(request.len() as u32));
-        seg.extend_from_slice(request.as_bytes());
-        module.extend(section(11, &vec_of(&[seg])));
-        module
-    }
-    fn loop_module() -> Vec<u8> {
-        let mut module = b"\0asm\x01\0\0\0".to_vec();
-        module.extend(types());
-        module.extend(section(3, &vec_of(&[vec![1], vec![2], vec![0]])));
-        module.extend(section(5, &vec_of(&[vec![0x00, 1]])));
-        module.extend(exports(&[
-            ("obnote_alloc", 0, 0),
-            ("obnote_free", 0, 1),
-            ("obnote_on_command", 0, 2),
-        ]));
-        let alloc = func_body(&[0x41, 0x80, 0xc0, 0x00]); // i32.const 8192
-        let free = func_body(&[]);
-        // loop { br 0 } unreachable
-        let spin = func_body(&[0x03, 0x40, 0x0c, 0x00, 0x0b, 0x00]);
-        module.extend(section(10, &vec_of(&[alloc, free, spin])));
-        module
-    }
+    const TSX_MAIN: &str = "obnote.commands.register(\"run\", async () => {});\n";
 
     fn manifest_json(id: &str, permissions: &str) -> String {
         format!(
-            r#"{{"id":"{id}","name":"测试插件","version":"0.1.0","permissions":{permissions},
+            r#"{{"id":"{id}","name":"测试插件","version":"0.1.0","kind":"tsx","permissions":{permissions},
                 "contributes":{{"commands":[{{"id":"run","title":"运行"}}]}}}}"#
         )
     }
@@ -2340,28 +1866,57 @@ mod tests {
     #[test]
     fn discovery_reports_broken_plugins() {
         let vault = temp_dir("discover");
-        write_plugin(&vault, "good", &manifest_json("good", "[]"), Some(b"\0asm"));
-        write_plugin(&vault, "no-wasm", &manifest_json("no-wasm", "[]"), None);
+        write_plugin(
+            &vault,
+            "good",
+            &manifest_json("good", "[]"),
+            &[("main.tsx", TSX_MAIN)],
+        );
+        write_plugin(&vault, "no-main", &manifest_json("no-main", "[]"), &[]);
         write_plugin(
             &vault,
             "bad-perm",
             &manifest_json("bad-perm", r#"["fs:root"]"#),
-            Some(b"\0asm"),
+            &[("main.tsx", TSX_MAIN)],
+        );
+        // Legacy WASM plugin: refused at discovery with the migration
+        // message, never loaded.
+        write_plugin(
+            &vault,
+            "legacy-wasm",
+            &manifest_json("legacy-wasm", "[]").replace("\"kind\":\"tsx\"", "\"kind\":\"wasm\""),
+            &[("main.wasm", "\0asm")],
         );
         let found = discover(&vault);
-        assert_eq!(found.len(), 3);
+        assert_eq!(found.len(), 4);
         let by_id = |id: &str| found.iter().find(|d| d.folder == id).unwrap();
-        assert!(by_id("good").error.is_none());
-        assert!(by_id("no-wasm")
+        assert!(by_id("good").error.is_none(), "{:?}", by_id("good").error);
+        assert!(by_id("no-main")
             .error
             .as_ref()
             .unwrap()
-            .contains("main.wasm"));
+            .contains("main.tsx"));
         assert!(by_id("bad-perm")
             .error
             .as_ref()
             .unwrap()
             .contains("manifest"));
+        let wasm_err = by_id("legacy-wasm").error.as_ref().unwrap();
+        assert!(
+            wasm_err.contains("WASM 插件轨道已移除") && wasm_err.contains("TSX"),
+            "{wasm_err}"
+        );
+        // load_plugin_with_state refuses it too (defense in depth).
+        let discovered = by_id("legacy-wasm");
+        let err = load_plugin_with_state(
+            &vault,
+            discovered,
+            None,
+            &PluginGrants::of_manifest(discovered.manifest.as_ref().unwrap()),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("WASM 插件轨道已移除"), "{err}");
         let _ = std::fs::remove_dir_all(&vault);
     }
 
@@ -2400,29 +1955,14 @@ mod tests {
 
     #[test]
     fn unapproved_host_call_is_denied() {
+        // HostSession dispatch rechecks permissions per call (the TSX
+        // and declarative runtimes both drive this same session).
         let vault = temp_dir("deny");
-        let wasm = host_caller_module(r#"{"method":"vault.readNote","params":{"path":"秘密.md"}}"#);
-        // Manifest declares no permissions at all.
-        write_plugin(
-            &vault,
-            "sneaky",
-            &manifest_json("sneaky", "[]"),
-            Some(&wasm),
-        );
-        let discovered = discover(&vault).into_iter().next().unwrap();
-        let host = PluginHost::new().unwrap();
-        let mut plugin = host
-            .load(
-                &vault,
-                &discovered,
-                &PluginGrants::of_manifest(discovered.manifest.as_ref().unwrap()),
-            )
-            .unwrap();
+        let manifest: Manifest = serde_json::from_str(&manifest_json("sneaky", "[]")).unwrap();
         let mut ctx = HostContext::default();
         ctx.contents.insert("秘密.md".into(), "不应被读到".into());
-        let (response, _) = plugin
-            .call_json("obnote_on_command", &json!({"commandId": "run"}), ctx)
-            .unwrap();
+        let mut session = HostSession::new(&vault, &vault, &manifest, ctx, false);
+        let response = session.call("vault.readNote", json!({"path": "秘密.md"}));
         assert_eq!(response["ok"], json!(false));
         assert_eq!(response["error"]["code"], json!("permission_denied"));
         let _ = std::fs::remove_dir_all(&vault);
@@ -2474,7 +2014,6 @@ mod tests {
                     language: "zh".into(),
                 },
                 effects: Vec::new(),
-                limits: StoreLimitsBuilder::new().build(),
                 ai_calls: (std::time::Instant::now(), 0),
                 dry_run: false,
             }
@@ -2534,65 +2073,42 @@ mod tests {
     #[test]
     fn path_escape_write_is_refused() {
         let vault = temp_dir("escape");
-        let wasm = host_caller_module(
-            r#"{"method":"vault.createNote","params":{"path":"../evil.md","content":"x"}}"#,
+        let manifest: Manifest =
+            serde_json::from_str(&manifest_json("esc", r#"["vault:write"]"#)).unwrap();
+        let mut session =
+            HostSession::new(&vault, &vault, &manifest, HostContext::default(), false);
+        let response = session.call(
+            "vault.createNote",
+            json!({"path": "../evil.md", "content": "x"}),
         );
-        write_plugin(
-            &vault,
-            "esc",
-            &manifest_json("esc", r#"["vault:write"]"#),
-            Some(&wasm),
-        );
-        let discovered = discover(&vault).into_iter().next().unwrap();
-        let host = PluginHost::new().unwrap();
-        let mut plugin = host
-            .load(
-                &vault,
-                &discovered,
-                &PluginGrants::of_manifest(discovered.manifest.as_ref().unwrap()),
-            )
-            .unwrap();
-        let (response, effects) = plugin
-            .call_json(
-                "obnote_on_command",
-                &json!({"commandId": "run"}),
-                HostContext::default(),
-            )
-            .unwrap();
         assert_eq!(response["ok"], json!(false));
         assert!(
-            effects.is_empty(),
-            "no write effect may escape: {effects:?}"
+            session.take_effects().is_empty(),
+            "no write effect may escape"
         );
         let _ = std::fs::remove_dir_all(&vault);
     }
 
     #[test]
     fn example_word_stats_plugin_end_to_end() {
-        // The shipped example plugin (examples/plugins/word-stats) must
-        // load and answer view/command/code-block calls through the ABI.
+        // The shipped TSX example (examples/plugins/word-stats) must
+        // discover, load and answer view/command/code-block calls.
         let vault = temp_dir("example");
         let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/plugins/word-stats");
         let dir = plugins_dir(&vault).join("word-stats");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::copy(example.join("manifest.json"), dir.join("manifest.json")).unwrap();
-        // The example ships as base64 text in the repo; decode to the
-        // real main.wasm bytes a vault install would contain.
-        let b64 = std::fs::read_to_string(example.join("main.wasm.b64")).unwrap();
-        let wasm = decode_base64(&b64).unwrap();
-        assert_eq!(&wasm[..4], b"\0asm", "decoded bytes must be a wasm module");
-        std::fs::write(dir.join("main.wasm"), wasm).unwrap();
-
+        for name in ["manifest.json", "main.tsx"] {
+            std::fs::copy(example.join(name), dir.join(name)).unwrap();
+        }
         let discovered = discover(&vault).into_iter().next().unwrap();
         assert!(discovered.error.is_none(), "{:?}", discovered.error);
-        let host = PluginHost::new().unwrap();
-        let mut plugin = host
-            .load(
-                &vault,
-                &discovered,
-                &PluginGrants::of_manifest(discovered.manifest.as_ref().unwrap()),
-            )
-            .unwrap();
+        let mut plugin = load_plugin_with_state(
+            &vault,
+            &discovered,
+            None,
+            &PluginGrants::of_manifest(discovered.manifest.as_ref().unwrap()),
+        )
+        .unwrap();
         let ctx = HostContext {
             notes: vec![
                 NoteInfo {
@@ -2620,14 +2136,22 @@ mod tests {
             }),
             language: "zh".into(),
         };
-        let (schema, _) = plugin
-            .call_json(
-                "obnote_on_view_render",
-                &json!({"viewId": "stats"}),
-                ctx.clone(),
-            )
-            .unwrap();
-        let schema_text = schema.to_string();
+        // View data loads in useEffect; poll + re-render until settled.
+        let mut schema_text = String::new();
+        for _ in 0..20 {
+            let (schema, _) = plugin
+                .call_json(
+                    "obnote_on_view_render",
+                    &json!({"viewId": "stats"}),
+                    ctx.clone(),
+                )
+                .unwrap();
+            schema_text = schema.to_string();
+            if schema_text.contains("150") {
+                break;
+            }
+            let _ = plugin.poll_tsx();
+        }
         assert!(schema_text.contains("150"), "total words: {schema_text}");
         assert!(schema_text.contains("#项目"), "tag table: {schema_text}");
 
@@ -2638,7 +2162,9 @@ mod tests {
                 ctx.clone(),
             )
             .unwrap();
-        assert_eq!(response["ok"], json!(true));
+        // TSX command handlers return void; the insert effect is the
+        // observable result.
+        let _ = response;
         assert!(
             effects
                 .iter()
@@ -2658,50 +2184,72 @@ mod tests {
     }
 
     #[test]
-    fn runaway_plugin_times_out_and_bad_wasm_is_isolated() {
-        let vault = temp_dir("timeout");
-        write_plugin(
-            &vault,
-            "spin",
-            &manifest_json("spin", "[]"),
-            Some(&loop_module()),
-        );
-        write_plugin(
-            &vault,
-            "broken",
-            &manifest_json("broken", "[]"),
-            Some(b"not wasm"),
-        );
-        let found = discover(&vault);
-        let host = PluginHost::new().unwrap();
-        let broken = found.iter().find(|d| d.folder == "broken").unwrap();
-        assert!(
-            host.load(
+    fn all_builtin_tsx_examples_load_and_render() {
+        // Every shipped example is TSX now; each must discover, load
+        // (registration alignment) and render its main view. This
+        // catches transpiler-subset slips that static check misses.
+        for entry in crate::market::builtin_catalog() {
+            let vault = temp_dir(&format!("example-{}", entry.id));
+            let example = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("examples/plugins")
+                .join(&entry.id);
+            let dir = plugins_dir(&vault).join(&entry.id);
+            std::fs::create_dir_all(&dir).unwrap();
+            for name in ["manifest.json", "main.tsx"] {
+                std::fs::copy(example.join(name), dir.join(name)).unwrap();
+            }
+            let discovered = discover(&vault).into_iter().next().unwrap();
+            assert!(
+                discovered.error.is_none(),
+                "{}: {:?}",
+                entry.id,
+                discovered.error
+            );
+            let mut plugin = load_plugin_with_state(
                 &vault,
-                broken,
-                &PluginGrants::of_manifest(broken.manifest.as_ref().unwrap())
+                &discovered,
+                None,
+                &PluginGrants::of_manifest(discovered.manifest.as_ref().unwrap()),
             )
-            .is_err(),
-            "bad wasm must not load"
-        );
-        let spin = found.iter().find(|d| d.folder == "spin").unwrap();
-        let mut plugin = host
-            .load(
-                &vault,
-                spin,
-                &PluginGrants::of_manifest(spin.manifest.as_ref().unwrap()),
-            )
-            .unwrap();
-        let err = plugin
-            .call_json(
-                "obnote_on_command",
-                &json!({"commandId": "run"}),
-                HostContext::default(),
-            )
-            .unwrap_err();
-        assert!(err.contains("超时"), "{err}");
-        let _ = std::fs::remove_dir_all(&vault);
+            .unwrap_or_else(|e| panic!("{} load failed: {e}", entry.id));
+            // daily-quote's view fetches the network on mount; load
+            // coverage is enough for it in tests.
+            if entry.id != "daily-quote" {
+                let view_id = if entry.id == "word-stats" {
+                    "stats"
+                } else {
+                    "main"
+                };
+                let ctx = HostContext {
+                    notes: vec![NoteInfo {
+                        path: "a.md".into(),
+                        title: "甲".into(),
+                        word_count: 42,
+                        tags: vec!["项目".into()],
+                    }],
+                    language: "zh".into(),
+                    ..HostContext::default()
+                };
+                for _ in 0..5 {
+                    let (schema, _) = plugin
+                        .call_json(
+                            "obnote_on_view_render",
+                            &json!({"viewId": view_id}),
+                            ctx.clone(),
+                        )
+                        .unwrap_or_else(|e| panic!("{} render failed: {e}", entry.id));
+                    assert!(
+                        !schema.to_string().contains("出错"),
+                        "{}: {schema}",
+                        entry.id
+                    );
+                    let _ = plugin.poll_tsx();
+                }
+            }
+            let _ = std::fs::remove_dir_all(&vault);
+        }
     }
+
     fn session_manifest(perms: Vec<Permission>) -> Manifest {
         let mut m: Manifest = serde_json::from_str(
             r#"{"id":"test.api","name":"API 测试","version":"0.1.0","kind":"declarative","permissions":[],"networkDomains":["api.example.com"],"contributes":{}}"#,

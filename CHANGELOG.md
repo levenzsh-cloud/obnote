@@ -5,6 +5,22 @@ ObNote 的切片式开发记录。版本号以 `Cargo.toml` 为准（当前 0.1.
 
 ## 未发布（0.1.0 开发中）
 
+### TSX 单轨收敛（插件轨道收敛第一批）
+
+- **TSX 成为唯一公开插件轨道**，经 GitHub / 市场注册表分发源码包
+  （可审计、安装前可读可 diff）。WASM 轨道移除：删 wasmtime 依赖与
+  执行路径，`kind: "wasm"` 在发现/市场安装/`plugin check` 拒载并
+  给出中文迁移提示；word-stats 示例改 TSX 功能等价实现。
+- 声明式退出公开面：不再 scaffold、市场不再新装、SDK 不再宣传；
+  已装声明式插件保留运行兼容（安全模型不变）。daily-quote /
+  daily-review / note-browser / random-note / tag-cloud 示例改 TSX，
+  内置市场与 `market/registry.json` 只推 TSX 示例。
+- 移除应用内 AI 生成插件入口（侧栏「生成插件/✦ TSX 插件」与生成
+  管线）；AI 聊天/Agent/MCP/ChangeSet 与生成数据库视图保留。
+- `obnote plugin scaffold` 只生成 TSX（`--kind wasm/declarative`
+  报错提示迁移）；README/SDK 定位落字。release 体积实测
+  53,720,968 → 45,074,520 字节（-8,646,448，-16.1%）。
+
 ### TSX 运行时插件轨
 
 - 插件三轨并存：声明式/WASM/**TSX（主力）**。`kind: "tsx"` +
