@@ -385,6 +385,47 @@ impl VaultIndex {
         let mut deleted_hashes: Vec<(String, u64, u64)> = Vec::new(); // rel, hash, size
         let mut to_read: Vec<String> = Vec::new();
         for path in paths {
+            if self.is_root_path(path) {
+                // Full rescan (watcher error / lost events): diff the
+                // whole vault against the index. Unchanged notes are
+                // suppressed by hash in the second pass.
+                let mut sub_dirs = BTreeSet::new();
+                let mut sub_notes = Vec::new();
+                let mut sub_others = Vec::new();
+                walk_vault(
+                    &self.root,
+                    &self.root.clone(),
+                    &mut sub_dirs,
+                    &mut sub_notes,
+                    &mut sub_others,
+                );
+                if self.dirs != sub_dirs {
+                    self.dirs = sub_dirs;
+                    report.dirs_changed = true;
+                }
+                let other_set: BTreeSet<&String> = sub_others.iter().collect();
+                self.attachments.retain(|a| other_set.contains(&a.rel_path));
+                self.bases.retain(|b| other_set.contains(b));
+                self.canvases.retain(|c| other_set.contains(c));
+                for o in &sub_others {
+                    self.upsert_other_file(o);
+                }
+                let note_set: BTreeSet<&String> = sub_notes.iter().collect();
+                let gone: Vec<String> = self
+                    .entries
+                    .keys()
+                    .filter(|k| !note_set.contains(k))
+                    .cloned()
+                    .collect();
+                for g in gone {
+                    if let Some(e) = self.entries.remove(&g) {
+                        deleted_hashes.push((g.clone(), e.hash, e.size));
+                        report.deleted.push(g);
+                    }
+                }
+                to_read.extend(sub_notes);
+                continue;
+            }
             let Some(rel) = self.rel_of(path) else {
                 continue;
             };
@@ -469,6 +510,8 @@ impl VaultIndex {
             }
         }
         // Second pass: read creates/modifies, matching renames by hash.
+        to_read.sort();
+        to_read.dedup();
         for rel in to_read {
             let Some(entry) = read_entry(&self.root, &rel) else {
                 continue;
@@ -608,10 +651,48 @@ impl VaultIndex {
     }
 
     pub fn rel_of(&self, path: &Path) -> Option<String> {
-        path.strip_prefix(&self.root)
+        if let Ok(p) = path.strip_prefix(&self.root) {
+            let rel = p.to_string_lossy().replace('\\', "/");
+            if !rel.is_empty() {
+                return Some(rel);
+            }
+            return None;
+        }
+        // Watcher event paths may not share the root's exact spelling:
+        // Windows can report long names where the root came in as an 8.3
+        // short path (RUNNER~1), verbatim `\\?\` prefixes, or different
+        // drive-letter case; Unix roots may go through symlinks. A plain
+        // strip_prefix would silently drop those events, so fall back to
+        // comparing canonicalized paths. Deleted files cannot be
+        // canonicalized themselves — canonicalize the parent instead.
+        let root_c = std::fs::canonicalize(&self.root).ok()?;
+        let path_c = std::fs::canonicalize(path).ok().or_else(|| {
+            let parent = path.parent()?;
+            let name = path.file_name()?;
+            Some(std::fs::canonicalize(parent).ok()?.join(name))
+        })?;
+        path_c
+            .strip_prefix(&root_c)
             .ok()
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .filter(|s| !s.is_empty())
+    }
+
+    /// True when `path` is the vault root itself (exact or canonical
+    /// spelling). The watcher sends the root as a "rescan everything"
+    /// signal when the platform watcher reports an error (e.g. Windows
+    /// ReadDirectoryChangesW buffer overflow, where events were lost).
+    fn is_root_path(&self, path: &Path) -> bool {
+        if path == self.root {
+            return true;
+        }
+        match (
+            std::fs::canonicalize(path),
+            std::fs::canonicalize(&self.root),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
     }
 
     /// Resolve a link target to a note rel_path. `from_rel` is the

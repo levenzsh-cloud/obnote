@@ -70,7 +70,15 @@ pub fn start(root: &Path) -> WatcherHandle {
 
 fn start_notify(root: &Path, raw_tx: Sender<Vec<PathBuf>>) -> Option<notify::RecommendedWatcher> {
     use notify::{EventKind, RecursiveMode, Watcher};
+    let root_owned = root.to_path_buf();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if res.is_err() {
+            // Platform watcher error (e.g. Windows buffer overflow):
+            // events were lost. Send the root as a full-rescan signal
+            // instead of silently dropping the change.
+            let _ = raw_tx.send(vec![root_owned.clone()]);
+            return;
+        }
         if let Ok(event) = res {
             // Access events (reads) are noise; everything else may
             // change the index.
@@ -308,17 +316,76 @@ mod tests {
         // Give the platform watcher a moment to arm.
         std::thread::sleep(Duration::from_millis(300));
         write(&root, "外部.md", "# 外部写入\n\n[[a]]\n");
-        let batch = watcher
-            .batches
-            .recv_timeout(Duration::from_secs(5))
-            .expect("watcher batch within 5s");
-        let report = index.reconcile_paths(&batch, &HashMap::new());
-        assert!(
-            report.created.contains(&"外部.md".to_string()),
-            "mode={:?} report={report:?}",
-            watcher.mode
-        );
+        // Windows may split one write into several debounced batches
+        // (parent-dir event first, file event later, AV scanning delays),
+        // so reconcile batches as they arrive — exactly what the UI
+        // drain loop does — until the create shows up or we time out.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut seen_batches: Vec<Vec<PathBuf>> = Vec::new();
+        let mut created = false;
+        while !created && std::time::Instant::now() < deadline {
+            let wait = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .min(Duration::from_millis(500));
+            match watcher.batches.recv_timeout(wait) {
+                Ok(batch) => {
+                    seen_batches.push(batch.clone());
+                    let report = index.reconcile_paths(&batch, &HashMap::new());
+                    created = report.created.contains(&"外部.md".to_string());
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(created, "mode={:?} batches={seen_batches:?}", watcher.mode);
         assert_eq!(index.backlinks("a.md").len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Root path in a batch = full rescan (watcher lost events):
+    /// creates, modifies and deletes since the index was built are
+    /// all picked up, unchanged notes stay quiet.
+    #[test]
+    fn root_batch_triggers_full_rescan() {
+        let root = temp_vault("rescan");
+        write(&root, "a.md", "# A\n");
+        write(&root, "gone.md", "# G\n");
+        let mut index = VaultIndex::build(&root);
+        write(&root, "a.md", "# A 改过\n");
+        write(&root, "new.md", "# N\n");
+        std::fs::remove_file(root.join("gone.md")).unwrap();
+        let report = index.reconcile_paths(&[root.clone()], &HashMap::new());
+        assert_eq!(report.created, vec!["new.md".to_string()]);
+        assert_eq!(report.modified, vec!["a.md".to_string()]);
+        assert_eq!(report.deleted, vec!["gone.md".to_string()]);
+        // Second rescan with no changes is empty.
+        let report = index.reconcile_paths(&[root.clone()], &HashMap::new());
+        assert!(report.is_empty(), "{report:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Event paths whose spelling differs from the root (symlink alias
+    /// here; 8.3 short vs long names on Windows) must still resolve to
+    /// a vault-relative path instead of being silently dropped.
+    #[cfg(unix)]
+    #[test]
+    fn rel_of_resolves_through_symlink_alias() {
+        let root = temp_vault("alias");
+        write(&root, "a.md", "# A\n");
+        let index = VaultIndex::build(&root);
+        let alias = root.with_file_name(format!(
+            "{}-alias",
+            root.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = std::fs::remove_file(&alias);
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        assert_eq!(index.rel_of(&alias.join("a.md")).as_deref(), Some("a.md"));
+        // Deleted file under the alias: parent canonicalization path.
+        assert_eq!(
+            index.rel_of(&alias.join("deleted.md")).as_deref(),
+            Some("deleted.md")
+        );
+        let _ = std::fs::remove_file(&alias);
         let _ = std::fs::remove_dir_all(&root);
     }
 
