@@ -104,5 +104,6 @@
       "packageUrl": "https://raw.githubusercontent.com/levenzsh-cloud/obnote/main/market/packages/task-board.obnote-plugin",
       "homepage": "https://github.com/levenzsh-cloud/obnote/tree/main/examples/plugins/task-board"
     }
-  ]
+  ],
+  "revoked": []
 }

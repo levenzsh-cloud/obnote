@@ -27,6 +27,9 @@ pub enum MarketEvent {
 pub struct PendingInstall {
     pub package: VerifiedPackage,
     pub trust: TrustLevel,
+    /// Degradation warning shown in the confirm dialog (e.g.
+    /// revocation status could not be checked this session).
+    pub warning: Option<String>,
 }
 
 pub struct MarketState {
@@ -43,10 +46,20 @@ pub struct MarketState {
     pub log_filter: Option<String>,
     pub theme_import_path: String,
     pub theme_preview: Option<(ThemePack, String)>,
+    /// Last-known revocation list (persisted across sessions,
+    /// refreshed on registry fetch).
+    pub revoked: Vec<market::RevokedEntry>,
+    /// True only when this session fetched the registry (and thus
+    /// the revocation list) successfully. When false, installs
+    /// warn that revocation status could not be checked; the
+    /// cached list is still enforced and installed plugins are
+    /// warned about, never auto-disabled.
+    pub revocation_known: bool,
 }
 
 impl Default for MarketState {
     fn default() -> Self {
+        let (revoked, _fetched_at) = market::load_revocations();
         MarketState {
             open: false,
             query: String::new(),
@@ -61,6 +74,8 @@ impl Default for MarketState {
             log_filter: None,
             theme_import_path: String::new(),
             theme_preview: None,
+            revoked,
+            revocation_known: false,
         }
     }
 }
@@ -106,6 +121,9 @@ impl AppView {
             self.market.busy = false;
             match event {
                 MarketEvent::Registry(Ok(registry)) => {
+                    market::save_revocations(&registry.revoked);
+                    self.market.revoked = registry.revoked.clone();
+                    self.market.revocation_known = true;
                     // Remote entries merge over the built-in catalog;
                     // built-in ids keep offline install capability.
                     let mut entries = market::builtin_catalog();
@@ -119,11 +137,22 @@ impl AppView {
                         }
                     }
                     self.market.entries = entries;
-                    self.market.source_note = "远程注册表 + 内置目录".into();
+                    self.market.source_note = if self.market.revoked.is_empty() {
+                        "远程注册表 + 内置目录".into()
+                    } else {
+                        format!(
+                            "远程注册表 + 内置目录 · 吊销 {} 条",
+                            self.market.revoked.len()
+                        )
+                    };
                 }
                 MarketEvent::Registry(Err(err)) => {
                     eprintln!("obnote: market registry fetch failed: {err}");
-                    self.market.source_note = "远程注册表不可用，显示内置示例目录（离线）".into();
+                    // Degradation: keep enforcing the cached list,
+                    // but installs must warn the status is unchecked.
+                    self.market.revocation_known = false;
+                    self.market.source_note =
+                        "远程注册表不可用，显示内置示例目录（离线）；吊销状态无法核对".into();
                 }
                 MarketEvent::Package(Ok(package)) => {
                     let trust = market::trust_level(
@@ -131,7 +160,11 @@ impl AppView {
                         market::OFFICIAL_PUBLIC_KEYS,
                         &self.author_trust.keys(),
                     );
-                    self.market.pending = Some(PendingInstall { package, trust });
+                    self.market.pending = Some(PendingInstall {
+                        package,
+                        trust,
+                        warning: self.revocation_warning(),
+                    });
                 }
                 MarketEvent::Package(Err(err)) => {
                     self.market.message = Some(format!("下载/校验失败：{err}"));
@@ -148,8 +181,40 @@ impl AppView {
             .and_then(|d| d.manifest.as_ref().map(|m| m.version.clone()))
     }
 
+    pub fn revocation(&self, id: &str, version: &str) -> Option<&market::RevokedEntry> {
+        market::revocation_for(&self.market.revoked, id, version)
+    }
+
+    fn revocation_warning(&self) -> Option<String> {
+        if self.market.revocation_known {
+            None
+        } else {
+            Some(
+                "⚠️ 本次未能核对吊销状态（注册表不可达或未配置）。已按本地缓存的吊销列表拦截；若该插件刚被吊销，这里无法得知。"
+                    .into(),
+            )
+        }
+    }
+
     pub fn market_install(&mut self, entry: CatalogEntry) {
         self.market.message = None;
+        if let Some(revoked) = self.revocation(&entry.id, &entry.version).cloned() {
+            self.market.message = Some(format!(
+                "⛔「{}」v{} 已被吊销，拒绝安装{}",
+                entry.name,
+                entry.version,
+                if revoked.reason.is_empty() {
+                    String::new()
+                } else {
+                    format!("：{}", revoked.reason)
+                }
+            ));
+            return;
+        }
+        if let Err(err) = market::check_commit_pin(&entry) {
+            self.market.message = Some(format!("拒绝安装：{err}"));
+            return;
+        }
         if entry.builtin {
             match market::builtin_package_files(&entry.id) {
                 Some(files) => match market::verify_package(&market::tar_write(&files)) {
@@ -158,6 +223,7 @@ impl AppView {
                         self.market.pending = Some(PendingInstall {
                             package,
                             trust: TrustLevel::Official,
+                            warning: self.revocation_warning(),
                         });
                     }
                     Err(err) => {
@@ -178,8 +244,10 @@ impl AppView {
         let (tx, rx) = channel();
         self.market.rx = Some(rx);
         std::thread::spawn(move || {
-            let result =
-                market::download_package(&url).and_then(|bytes| market::verify_package(&bytes));
+            let result = market::download_package(&url).and_then(|bytes| {
+                market::check_entry_digest(&entry, &bytes)?;
+                market::verify_package(&bytes)
+            });
             let _ = tx.send(MarketEvent::Package(result));
         });
     }
@@ -190,6 +258,27 @@ impl AppView {
         let Some(pending) = self.market.pending.take() else {
             return;
         };
+        // Re-check revocation at confirm time (list may have
+        // refreshed while the dialog was open).
+        if let Some(revoked) = self
+            .revocation(
+                &pending.package.manifest.id,
+                &pending.package.manifest.version,
+            )
+            .cloned()
+        {
+            self.market.message = Some(format!(
+                "⛔「{}」v{} 已被吊销，拒绝安装{}",
+                pending.package.manifest.name,
+                pending.package.manifest.version,
+                if revoked.reason.is_empty() {
+                    String::new()
+                } else {
+                    format!("：{}", revoked.reason)
+                }
+            ));
+            return;
+        }
         if trust_author {
             if let Some(signer) = &pending.package.signer {
                 self.author_trust
@@ -1053,11 +1142,16 @@ impl AppView {
     fn market_card(&self, entry: &CatalogEntry, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let t = self.theme();
         let installed = self.installed_version(&entry.id);
+        let revoked = self.revocation(&entry.id, &entry.version).cloned();
         let has_update = installed
             .as_ref()
-            .map(|v| market::version_tuple(&entry.version) > market::version_tuple(v))
+            .map(|v| market::update_available(entry, v, &self.market.revoked))
             .unwrap_or(false);
-        let (badge, badge_color) = self.trust_badge(entry);
+        let (badge, badge_color) = if revoked.is_some() {
+            ("已吊销", 0xe06a5a)
+        } else {
+            self.trust_badge(entry)
+        };
         let entry_detail = entry.clone();
         let entry_install = entry.clone();
         div()
@@ -1070,14 +1164,26 @@ impl AppView {
             .rounded(px(t.radius.max(8.)))
             .bg(c(t.bg_secondary))
             .border_1()
-            .border_color(c(t.border))
+            .border_color(c(if revoked.is_some() {
+                0xe06a5a
+            } else {
+                t.border
+            }))
             .hover(|s| s.border_color(c(t.accent)))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(icon("puzzle", 17., c(t.accent)))
+                    .child(icon(
+                        "puzzle",
+                        17.,
+                        c(if revoked.is_some() {
+                            0xe06a5a
+                        } else {
+                            t.accent
+                        }),
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -1105,6 +1211,19 @@ impl AppView {
                     .text_color(c(t.text_muted))
                     .child(entry.description.clone()),
             )
+            .when_some(revoked.clone(), |d, revoked| {
+                d.child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(c(0xe06a5a))
+                        .child(if revoked.reason.is_empty() {
+                            "此版本已被吊销，不可安装。".to_string()
+                        } else {
+                            format!("吊销原因：{}", revoked.reason)
+                        }),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -1132,7 +1251,15 @@ impl AppView {
                             this.market.detail_id = Some(entry_detail.id.clone());
                         },
                     ))
-                    .child(if has_update {
+                    .child(if revoked.is_some() {
+                        self.small_button(
+                            format!("market-revoked-{}", entry.id),
+                            "已吊销",
+                            false,
+                            cx,
+                            |_this, _cx| {},
+                        )
+                    } else if has_update {
                         self.small_button(
                             format!("market-update-{}", entry.id),
                             "更新",
@@ -1163,11 +1290,16 @@ impl AppView {
     fn market_detail(&self, entry: &CatalogEntry, cx: &mut Context<Self>) -> Div {
         let t = self.theme();
         let installed = self.installed_version(&entry.id);
+        let revoked = self.revocation(&entry.id, &entry.version).cloned();
         let has_update = installed
             .as_ref()
-            .map(|v| market::version_tuple(&entry.version) > market::version_tuple(v))
+            .map(|v| market::update_available(entry, v, &self.market.revoked))
             .unwrap_or(false);
-        let (badge, badge_color) = self.trust_badge(entry);
+        let (badge, badge_color) = if revoked.is_some() {
+            ("已吊销", 0xe06a5a)
+        } else {
+            self.trust_badge(entry)
+        };
         let entry_install = entry.clone();
         let mut permissions = div().flex().flex_wrap().gap(px(6.));
         if entry.permissions.is_empty() {
@@ -1227,7 +1359,15 @@ impl AppView {
                             .text_color(c(badge_color))
                             .child(badge),
                     )
-                    .child(if has_update {
+                    .child(if revoked.is_some() {
+                        self.small_button(
+                            format!("market-detail-revoked-{}", entry.id),
+                            "已吊销，不可安装",
+                            false,
+                            cx,
+                            |_this, _cx| {},
+                        )
+                    } else if has_update {
                         self.small_button(
                             format!("market-detail-update-{}", entry.id),
                             &format!("更新到 v{}", entry.version),
@@ -1270,12 +1410,59 @@ impl AppView {
                             .unwrap_or_default()
                     )),
             )
+            .when_some(revoked.clone(), |d, revoked| {
+                d.child(
+                    div()
+                        .px(px(12.))
+                        .py(px(9.))
+                        .rounded(px(8.))
+                        .bg(rgb(0xe06a5a).opacity(0.12))
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(c(0xe06a5a))
+                        .child(if revoked.reason.is_empty() {
+                            "⛔ 此版本已被吊销，不可安装；已安装的副本请在第三方插件页禁用。"
+                                .to_string()
+                        } else {
+                            format!("⛔ 此版本已被吊销：{}。已安装的副本请在第三方插件页禁用。", revoked.reason)
+                        }),
+                )
+            })
             .child(
                 div()
                     .text_size(px(self.ui_fs()))
                     .line_height(px(20.))
                     .text_color(c(t.text))
                     .child(entry.description.clone()),
+            )
+            .when(
+                entry.commit.is_some() || entry.package_sha256.is_some() || entry.files_sha256.is_some(),
+                |d| {
+                    d.child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(c(t.text_muted))
+                            .child(format!(
+                                "钉住校验：{}{}{}",
+                                entry
+                                    .commit
+                                    .as_ref()
+                                    .map(|commit| format!("commit {} ", &commit[..commit.len().min(12)]))
+                                    .unwrap_or_default(),
+                                if entry.package_sha256.is_some() {
+                                    "包摘要 SHA-256 "
+                                } else {
+                                    ""
+                                },
+                                if entry.files_sha256.is_some() {
+                                    "逐文件摘要"
+                                } else {
+                                    ""
+                                },
+                            )),
+                    )
+                },
             )
             .child(
                 div()
@@ -1408,6 +1595,19 @@ impl AppView {
                     .text_color(c(banner_color))
                     .child(banner),
             )
+            .when_some(pending.warning.clone(), |d, warning| {
+                d.child(
+                    div()
+                        .px(px(12.))
+                        .py(px(9.))
+                        .rounded(px(8.))
+                        .bg(rgb(0xe8a13a).opacity(0.12))
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(c(0xe8a13a))
+                        .child(warning),
+                )
+            })
             .child(permissions)
             .child(
                 div()

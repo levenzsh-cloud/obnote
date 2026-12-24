@@ -94,6 +94,14 @@ Vault 不能自行开启。安装不自动启用；启用时逐项审批权限�
 | `clipboard` | 读取或写入系统剪贴板（读取记入权限使用日志） | `clipboard.read`、`clipboard.write` |
 | `ai:invoke` | 通过宿主调用用户配置的大模型（拿不到 Key） | `ai.complete` |
 
+**逐项撤销**：批准后用户可在设置 → 第三方插件对每个权限单独
+撤销/恢复（网络域名与 `allowLocalNetwork` 也可单独收窄/恢复，
+收窄永不超出 manifest 声明上限）。撤销不是卸载：插件继续运行，
+需要该权限的 host 调用在每次调用复检时被拒
+（`permission_denied`），其余功能不受影响；插件应优雅处理拒绝。
+WASM / 声明式 / TSX / Agent 四个入口共用同一 effective grants
+（manifest ∩ 已批准）。旧版整包批准记录自动迁移为逐项全开。
+
 未知权限字符串会使 manifest 解析失败并拒绝加载。无权限方法：`ui.notice`、
 `ui.setStatusBar`、`ui.openNote`、`ui.openView`、`ui.setViewTitle`、
 `storage.get`、`storage.set`、`log`。
@@ -364,6 +372,13 @@ obnote plugin verify <插件包>                  # 验签 + 信任等级
 JSON catalog（设置可配 URL，离线用内置示例目录）；更新时旧版备份到
 `.obnote/plugin-backups/` 可回滚，权限扩张需重新审批；卸载可保留/
 删除插件数据。发布流程见 `docs/market-publishing.md`。
+
+注册表条目可钉住 `commit`（packageUrl 必须引用该 commit）、
+`packageSha256`（整包摘要）、`filesSha256`（逐文件摘要），下载后
+任一不符拒绝安装；顶层 `revoked` 吊销列表使被吊销版本不可安装、
+更新检查跳过、已装副本红色警告 + 一键禁用。digest/吊销是签名
+之外的补充，签名仍是主信任。注册表不可达时按本地缓存吊销列表
+拦截并提示无法核对，已装插件不自动禁用。
 
 ### 主题包与 Snippets
 

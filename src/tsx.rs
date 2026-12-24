@@ -60,7 +60,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::plugin::{Manifest, Permission};
-use crate::plugin_host::{DiscoveredPlugin, Effect, HostContext, HostSession};
+use crate::plugin_host::{DiscoveredPlugin, Effect, HostContext, HostSession, PluginGrants};
 
 const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 const STACK_LIMIT: usize = 512 * 1024;
@@ -136,6 +136,9 @@ struct Shared {
     /// async jobs spawned then are quarantined on completion.
     agent_dispatch: bool,
     quarantined_jobs: std::collections::HashSet<u64>,
+    /// Effective grants (manifest ∩ approved) for entry + async
+    /// worker sessions; per-item revocation narrows this.
+    grants: Option<PluginGrants>,
 }
 
 pub struct TsxPlugin {
@@ -246,6 +249,7 @@ impl TsxPlugin {
             async_in_flight: 0,
             agent_dispatch: false,
             quarantined_jobs: std::collections::HashSet::new(),
+            grants: None,
         }));
 
         let mut plugin = TsxPlugin {
@@ -382,12 +386,19 @@ impl TsxPlugin {
 
     /// Install a fresh host session + deadline for one entry call.
     fn begin_entry(&mut self, ctx: HostContext, timeout: Duration) {
-        let mut session = HostSession::new(
+        let grants = self
+            .shared
+            .borrow()
+            .grants
+            .clone()
+            .unwrap_or_else(|| PluginGrants::of_manifest(&self.manifest));
+        let mut session = HostSession::new_with_grants(
             &self.vault_root,
             &self.dir,
             &self.manifest,
             ctx.clone(),
             self.shared.borrow().dry_run,
+            &grants,
         );
         let limiters = self
             .shared
@@ -604,6 +615,10 @@ impl TsxPlugin {
 
     /// Mark the next dispatch as Agent-invoked so async work it
     /// spawns stays quarantined (writes go to review).
+    pub fn set_grants(&mut self, grants: PluginGrants) {
+        self.shared.borrow_mut().grants = Some(grants);
+    }
+
     pub fn set_agent_dispatch(&mut self, on: bool) {
         self.shared.borrow_mut().agent_dispatch = on;
     }
@@ -760,7 +775,7 @@ fn host_bridge(shared: &Rc<RefCell<Shared>>, method: &str, params_json: &str) ->
 }
 
 fn spawn_async(shared: &Rc<RefCell<Shared>>, method: &str, params: Value) -> String {
-    let (id, tx, vault_root, dir, manifest, ctx, dry_run, limiters) = {
+    let (id, tx, vault_root, dir, manifest, ctx, dry_run, limiters, grants) = {
         let mut shared = shared.borrow_mut();
         let id = shared.next_async_id;
         shared.next_async_id += 1;
@@ -783,13 +798,18 @@ fn spawn_async(shared: &Rc<RefCell<Shared>>, method: &str, params: Value) -> Str
             shared.async_ctx.clone(),
             shared.dry_run,
             limiters,
+            shared
+                .grants
+                .clone()
+                .unwrap_or_else(|| PluginGrants::of_manifest(&shared.manifest)),
         )
     };
     let method = method.to_string();
     std::thread::Builder::new()
         .name("obnote-tsx-async".into())
         .spawn(move || {
-            let mut session = HostSession::new(&vault_root, &dir, &manifest, ctx, dry_run);
+            let mut session =
+                HostSession::new_with_grants(&vault_root, &dir, &manifest, ctx, dry_run, &grants);
             session.set_limiters(limiters.0, limiters.1, limiters.2);
             let envelope = session.call(&method, params);
             let effects = session.take_effects();

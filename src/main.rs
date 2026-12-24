@@ -1849,6 +1849,45 @@ impl AppView {
                 view.settings_open = true;
                 view.settings_page = SettingsPage::CommunityPlugins;
                 view.settings_scroll.set_offset(point(px(0.), px(-420.)));
+            } else if demo == "plugin-permissions" {
+                // Screenshot: per-item permission management — one
+                // grant revoked, network scope rows, plus a revoked
+                // installed plugin warning on word-stats.
+                let root = view.index.root.clone();
+                view.trust_store.set_trusted(&root, true);
+                if let Some(manifest) = view
+                    .discovered_plugins
+                    .iter()
+                    .find(|d| d.id() == "daily-quote")
+                    .and_then(|d| d.manifest.clone())
+                {
+                    view.trust_store.approve_manifest(&root, &manifest);
+                }
+                view.trust_store.revoke_permission(
+                    &root,
+                    "daily-quote",
+                    plugin::Permission::EditorWrite,
+                );
+                if !view
+                    .settings
+                    .enabled_plugins
+                    .iter()
+                    .any(|id| id == "daily-quote")
+                {
+                    view.settings
+                        .enabled_plugins
+                        .push("daily-quote".to_string());
+                }
+                view.market.revoked = vec![market::RevokedEntry {
+                    id: "word-stats".into(),
+                    version: None,
+                    reason: "示例吊销：旧版存在数据外泄风险".into(),
+                }];
+                view.market.revocation_known = true;
+                view.reload_plugins();
+                view.settings_open = true;
+                view.settings_page = SettingsPage::CommunityPlugins;
+                view.settings_scroll.set_offset(point(px(0.), px(-560.)));
             } else if demo == "plugin-view" {
                 let root = view.index.root.clone();
                 view.trust_store.set_trusted(&root, true);
@@ -1914,6 +1953,34 @@ impl AppView {
                 view.last_hot_reload_check = Instant::now() - std::time::Duration::from_secs(2);
                 view.hot_reload_check();
             }
+        }
+        if demo == "market-revoked" {
+            // Screenshot: revoked market card (red, not installable)
+            // next to normal built-in entries.
+            view.settings.market_registry_url = String::new();
+            view.open_market();
+            let mut evil = market::CatalogEntry::default();
+            evil.id = "acme.evil".into();
+            evil.name = "快速同步助手".into();
+            evil.version = "2.3.1".into();
+            evil.author = "Acme".into();
+            evil.description = "把笔记同步到云端（示例条目）。".into();
+            evil.permissions = vec![plugin::Permission::VaultRead, plugin::Permission::Network];
+            evil.kind = plugin::PluginKind::Declarative;
+            evil.downloads = 4210;
+            evil.commit = Some("0123456789abcdef0123456789abcdef01234567".into());
+            evil.package_url = Some(
+                "https://raw.githubusercontent.com/acme/evil/0123456789abcdef0123456789abcdef01234567/evil.obnote-plugin"
+                    .into(),
+            );
+            view.market.entries.insert(0, evil);
+            view.market.revoked = vec![market::RevokedEntry {
+                id: "acme.evil".into(),
+                version: Some("2.3.1".into()),
+                reason: "该版本被发现把笔记内容发送到未声明的服务器".into(),
+            }];
+            view.market.revocation_known = true;
+            view.market.source_note = "远程注册表 + 内置目录 · 吊销 1 条".into();
         }
         // Screenshot states for the editor slice.
         if demo.starts_with("editor-") {
@@ -15895,7 +15962,7 @@ impl AppView {
             };
             let unapproved = entry.manifest.as_ref().map(|m| {
                 if plugin_host::needs_approval(m, &trust) {
-                    plugin_host::unapproved_permissions(m, trust.approvals.get(&pid))
+                    plugin_host::pending_permissions(m, &trust)
                 } else {
                     Vec::new()
                 }
@@ -15905,8 +15972,7 @@ impl AppView {
                 .as_ref()
                 .map(|m| {
                     plugin_host::needs_approval(m, &trust)
-                        && plugin_host::unapproved_permissions(m, trust.approvals.get(&pid))
-                            .is_empty()
+                        && plugin_host::pending_permissions(m, &trust).is_empty()
                 })
                 .unwrap_or(false);
             let status = if broken {
@@ -16016,28 +16082,296 @@ impl AppView {
                     );
                 }
             }
-            if !permissions.is_empty() {
-                let mut chips = div().flex().flex_wrap().gap(px(6.)).items_center().child(
+            // Revoked installed plugin: red warning + one-click disable.
+            // Never auto-disabled (stale revocation data must not
+            // kill a working plugin); the user decides.
+            if let Some(revoked) = entry
+                .manifest
+                .as_ref()
+                .and_then(|m| self.revocation(&pid, &m.version).cloned())
+            {
+                let pid_disable = pid.clone();
+                card = card.child(
                     div()
-                        .text_size(px(11.))
-                        .text_color(c(t.text_faint))
-                        .child("权限"),
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(12.))
+                        .py(px(9.))
+                        .rounded(px(8.))
+                        .bg(rgb(0xe06a5a).opacity(0.12))
+                        .border_1()
+                        .border_color(c(0xe06a5a))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(c(0xe06a5a))
+                                .child(if revoked.reason.is_empty() {
+                                    "⛔ 此已安装版本已被市场吊销，建议立即禁用。".to_string()
+                                } else {
+                                    format!(
+                                        "⛔ 此已安装版本已被市场吊销：{}。建议立即禁用。",
+                                        revoked.reason
+                                    )
+                                }),
+                        )
+                        .when(enabled, |d| {
+                            d.child(self.small_button(
+                                format!("plugin-disable-revoked-{pid}"),
+                                "一键禁用",
+                                true,
+                                cx,
+                                move |this, _cx| {
+                                    this.set_plugin_enabled(&pid_disable, false);
+                                    this.status_msg = format!("已禁用被吊销插件 {pid_disable}");
+                                },
+                            ))
+                        }),
                 );
-                for perm in &permissions {
-                    chips = chips.child(
+            }
+            if !permissions.is_empty() {
+                // Per-item grants once anything was approved/revoked:
+                // each permission can be revoked/restored on its own;
+                // the plugin keeps running, denied calls fail per-call.
+                let approved = trust.approvals.get(&pid).cloned().unwrap_or_default();
+                let revoked_perms = trust.revoked.get(&pid).cloned().unwrap_or_default();
+                if approved.is_empty() && revoked_perms.is_empty() {
+                    let mut chips = div().flex().flex_wrap().gap(px(6.)).items_center().child(
                         div()
-                            .px(px(7.))
-                            .py(px(1.))
-                            .rounded_full()
-                            .bg(c(t.bg_hover))
-                            .border_1()
-                            .border_color(c(t.border))
                             .text_size(px(11.))
-                            .text_color(c(t.text_muted))
-                            .child(format!("{} · {}", perm.as_str(), perm.describe().0)),
+                            .text_color(c(t.text_faint))
+                            .child("权限（启用时逐项审批）"),
                     );
+                    for perm in &permissions {
+                        chips = chips.child(
+                            div()
+                                .px(px(7.))
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(c(t.bg_hover))
+                                .border_1()
+                                .border_color(c(t.border))
+                                .text_size(px(11.))
+                                .text_color(c(t.text_muted))
+                                .child(format!("{} · {}", perm.as_str(), perm.describe().0)),
+                        );
+                    }
+                    card = card.child(chips);
+                } else {
+                    let mut rows = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .p(px(10.))
+                        .rounded(px(8.))
+                        .bg(c(t.bg_secondary))
+                        .border_1()
+                        .border_color(c(t.border))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(t.text_faint))
+                                .child("权限逐项管理（撤销后该项调用立即被拒，插件其余功能继续）"),
+                        );
+                    for perm in &permissions {
+                        let perm = *perm;
+                        let dangerous = matches!(
+                            perm,
+                            plugin::Permission::VaultWrite
+                                | plugin::Permission::Network
+                                | plugin::Permission::Clipboard
+                        );
+                        let (state_label, state_color) = if approved.contains(&perm) {
+                            ("已批准", 0x4caf7d)
+                        } else if revoked_perms.contains(&perm) {
+                            ("已撤销", 0xe06a5a)
+                        } else {
+                            ("待审批", 0xe8a13a)
+                        };
+                        let pid_row = pid.clone();
+                        let pid_row2 = pid.clone();
+                        let is_approved = approved.contains(&perm);
+                        let is_revoked = revoked_perms.contains(&perm);
+                        rows = rows.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_size(px(12.))
+                                        .text_color(c(if dangerous { 0xe06a5a } else { t.text }))
+                                        .child(format!(
+                                            "{} · {}{}",
+                                            perm.as_str(),
+                                            perm.describe().0,
+                                            if dangerous { "（高风险）" } else { "" }
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(7.))
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(rgb(state_color).opacity(0.16))
+                                        .text_size(px(11.))
+                                        .text_color(c(state_color))
+                                        .child(state_label),
+                                )
+                                .when(is_approved, |d| {
+                                    d.child(self.small_button(
+                                        format!("perm-revoke-{pid}-{}", perm.as_str()),
+                                        "撤销",
+                                        false,
+                                        cx,
+                                        move |this, _cx| {
+                                            let root = this.index.root.clone();
+                                            this.trust_store
+                                                .revoke_permission(&root, &pid_row, perm);
+                                            this.status_msg = format!(
+                                                "已撤销 {pid_row} 的 {} 权限",
+                                                perm.as_str()
+                                            );
+                                            this.reload_plugins();
+                                        },
+                                    ))
+                                })
+                                .when(is_revoked, |d| {
+                                    d.child(self.small_button(
+                                        format!("perm-restore-{pid}-{}", perm.as_str()),
+                                        "恢复批准",
+                                        false,
+                                        cx,
+                                        move |this, _cx| {
+                                            let root = this.index.root.clone();
+                                            this.trust_store
+                                                .restore_permission(&root, &pid_row2, perm);
+                                            this.status_msg = format!(
+                                                "已恢复 {pid_row2} 的 {} 权限",
+                                                perm.as_str()
+                                            );
+                                            this.reload_plugins();
+                                        },
+                                    ))
+                                }),
+                        );
+                        // Network scope narrowing rows under the
+                        // network permission.
+                        if perm == plugin::Permission::Network && is_approved {
+                            if let Some(m) = &entry.manifest {
+                                let ceiling = plugin_host::NetworkScope::of(m);
+                                let scope = trust
+                                    .network_scopes
+                                    .get(&pid)
+                                    .cloned()
+                                    .unwrap_or_else(|| ceiling.clone());
+                                for domain in &ceiling.domains {
+                                    let domain = domain.clone();
+                                    let active = scope.domains.contains(&domain);
+                                    let manifest_scope = m.clone();
+                                    let scope_now = scope.clone();
+                                    rows = rows.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .pl(px(16.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .text_size(px(11.))
+                                                    .text_color(c(t.text_muted))
+                                                    .child(format!(
+                                                        "域名 {domain}{}",
+                                                        if active {
+                                                            ""
+                                                        } else {
+                                                            "（已收窄移除）"
+                                                        }
+                                                    )),
+                                            )
+                                            .child(self.small_button(
+                                                format!("net-domain-{pid}-{domain}"),
+                                                if active { "移除" } else { "恢复" },
+                                                false,
+                                                cx,
+                                                move |this, _cx| {
+                                                    let mut next = scope_now.clone();
+                                                    if active {
+                                                        next.domains.retain(|d| d != &domain);
+                                                    } else if !next.domains.contains(&domain) {
+                                                        next.domains.push(domain.clone());
+                                                    }
+                                                    let root = this.index.root.clone();
+                                                    this.trust_store.set_network_scope(
+                                                        &root,
+                                                        &manifest_scope,
+                                                        next,
+                                                    );
+                                                    this.reload_plugins();
+                                                },
+                                            )),
+                                    );
+                                }
+                                if ceiling.allow_local {
+                                    let manifest_scope = m.clone();
+                                    let scope_now = scope.clone();
+                                    rows = rows.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .pl(px(16.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .text_size(px(11.))
+                                                    .text_color(c(0xe06a5a))
+                                                    .child(format!(
+                                                        "本机网络访问（高风险）{}",
+                                                        if scope.allow_local {
+                                                            ""
+                                                        } else {
+                                                            "（已收窄关闭）"
+                                                        }
+                                                    )),
+                                            )
+                                            .child(self.small_button(
+                                                format!("net-local-{pid}"),
+                                                if scope.allow_local {
+                                                    "关闭"
+                                                } else {
+                                                    "恢复"
+                                                },
+                                                false,
+                                                cx,
+                                                move |this, _cx| {
+                                                    let mut next = scope_now.clone();
+                                                    next.allow_local = !next.allow_local;
+                                                    let root = this.index.root.clone();
+                                                    this.trust_store.set_network_scope(
+                                                        &root,
+                                                        &manifest_scope,
+                                                        next,
+                                                    );
+                                                    this.reload_plugins();
+                                                },
+                                            )),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    card = card.child(rows);
                 }
-                card = card.child(chips);
             }
             // Actions row.
             let mut actions = div().flex().gap(px(8.)).items_center();
@@ -17533,11 +17867,13 @@ impl AppView {
                 }
                 continue;
             }
+            let grants = plugin_host::PluginGrants::effective(manifest, &trust);
             match plugin_host::load_plugin_with_state(
                 self.plugin_host.as_ref(),
                 &self.index.root,
                 entry,
                 tsx_states.get(&manifest.id),
+                &grants,
             ) {
                 Ok(plugin) => {
                     self.loaded_plugins.insert(manifest.id.clone(), plugin);

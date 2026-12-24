@@ -122,8 +122,34 @@ obnote plugin verify my-plugin.obnote-plugin
 - `packageUrl`：`.obnote-plugin` 包的 HTTPS 直链。示例注册表中的
   URL 是占位（`market/packages/` 下暂无真实包）。
 - `homepage`：源码/主页链接。
-- 规划中的扩展字段（v1 示例未含，实现时再定）：作者公钥、
-  包 SHA-256、最低应用版本、截图与分类标签。
+- `commit`（可选，钉住）：源码 commit（7–64 位 hex）。填写后
+  `packageUrl` 必须引用该 commit（如
+  `raw.githubusercontent.com/<o>/<r>/<commit>/…`），浮动分支
+  地址会被客户端拒绝安装。
+- `packageSha256`（可选，钉住）：整个 `.obnote-plugin` 包字节的
+  SHA-256 hex；下载后摘要不符拒绝安装。
+- `filesSha256`（可选，钉住）：逐文件 SHA-256 map
+  （`文件名 -> hash`，与 `signature.json` 的 files 同形）；
+  任一不符拒绝安装。digest 是签名之外的补充校验（防下载被
+  替换/损坏），不替代 Ed25519 签名与信任分级。
+
+顶层 `revoked` 数组（吊销列表）：
+
+```json
+"revoked": [
+  {"id": "acme.evil", "version": "2.3.1", "reason": "该版本把笔记发送到未声明服务器"},
+  {"id": "acme.gone", "reason": "全版本吊销（省略 version）"}
+]
+```
+
+- 被吊销的插件/版本：市场卡片标红不可安装、更新检查跳过该
+  版本；已安装副本在设置 → 第三方插件红色警告 + 一键禁用
+  （不自动禁用，用户决定）。
+- 客户端把最近一次成功拉取的吊销列表缓存在 Vault 外
+  （`market-revocations.json`）。注册表不可达时：已装插件只
+  警告不误杀；新装按缓存列表拦截，并在确认框提示「本次未能
+  核对吊销状态」。离线内置目录本身不受影响。
+- 规划中的扩展字段：作者公钥、最低应用版本、截图与分类标签。
 
 ## 提交方式（规划）
 

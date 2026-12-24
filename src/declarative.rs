@@ -40,7 +40,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 
 use crate::plugin::{Manifest, Permission, PluginKind};
-use crate::plugin_host::{required_permission, DiscoveredPlugin, Effect, HostContext, HostSession};
+use crate::plugin_host::{
+    required_permission, DiscoveredPlugin, Effect, HostContext, HostSession, PluginGrants,
+};
 
 /// Host methods a declarative plugin may call. Deliberately the same
 /// surface as WASM plugins minus nothing — permission recheck is what
@@ -759,9 +761,16 @@ pub struct DeclarativePlugin {
     net_limiter: crate::plugin_api::RateLimiter,
     clipboard_limiter: crate::plugin_api::RateLimiter,
     ai_calls: (std::time::Instant, u32),
+    /// Effective grants (manifest ∩ approved); per-item revocation
+    /// narrows this without unloading the plugin.
+    grants: Option<PluginGrants>,
 }
 
 impl DeclarativePlugin {
+    pub fn set_grants(&mut self, grants: PluginGrants) {
+        self.grants = Some(grants);
+    }
+
     pub fn load(
         vault_root: &Path,
         discovered: &DiscoveredPlugin,
@@ -785,6 +794,7 @@ impl DeclarativePlugin {
             net_limiter: crate::plugin_api::RateLimiter::new(60),
             clipboard_limiter: crate::plugin_api::RateLimiter::new(30),
             ai_calls: (std::time::Instant::now(), 0),
+            grants: None,
         })
     }
 
@@ -808,6 +818,7 @@ impl DeclarativePlugin {
             net_limiter: crate::plugin_api::RateLimiter::new(60),
             clipboard_limiter: crate::plugin_api::RateLimiter::new(30),
             ai_calls: (std::time::Instant::now(), 0),
+            grants: None,
         }
     }
 
@@ -827,8 +838,18 @@ impl DeclarativePlugin {
         ctx: HostContext,
         dry_run: bool,
     ) -> Result<(Value, Vec<Effect>), String> {
-        let mut session =
-            HostSession::new(&self.vault_root, &self.dir, &self.manifest, ctx, dry_run);
+        let grants = self
+            .grants
+            .clone()
+            .unwrap_or_else(|| PluginGrants::of_manifest(&self.manifest));
+        let mut session = HostSession::new_with_grants(
+            &self.vault_root,
+            &self.dir,
+            &self.manifest,
+            ctx,
+            dry_run,
+            &grants,
+        );
         session.set_limiters(
             std::mem::replace(
                 &mut self.net_limiter,

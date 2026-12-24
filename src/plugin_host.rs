@@ -226,6 +226,19 @@ pub struct VaultTrust {
     /// network permission was approved).
     #[serde(default)]
     pub network_scopes: BTreeMap<String, NetworkScope>,
+    /// plugin id -> permissions the user explicitly revoked after
+    /// approval. Distinct from "never approved": a revoked grant
+    /// does not block loading (the plugin keeps running), but every
+    /// host call needing it is denied per-call. Legacy records
+    /// without this field migrate as "nothing revoked" (the old
+    /// whole-package approval becomes per-item all-on).
+    #[serde(default)]
+    pub revoked: BTreeMap<String, Vec<Permission>>,
+    /// plugin id -> manifest network scope at approval time (the
+    /// ceiling). The live scope may be user-narrowed below it; a
+    /// manifest that later exceeds the ceiling needs re-approval.
+    #[serde(default)]
+    pub network_ceilings: BTreeMap<String, NetworkScope>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -319,6 +332,8 @@ impl TrustStore {
                 trusted: false,
                 approvals: BTreeMap::new(),
                 network_scopes: BTreeMap::new(),
+                revoked: BTreeMap::new(),
+                network_ceilings: BTreeMap::new(),
             },
         }
     }
@@ -348,13 +363,89 @@ impl TrustStore {
         record
             .approvals
             .insert(manifest.id.clone(), manifest.permissions.clone());
+        record.revoked.remove(&manifest.id);
         if manifest.permissions.contains(&Permission::Network) {
             record
                 .network_scopes
                 .insert(manifest.id.clone(), NetworkScope::of(manifest));
+            record
+                .network_ceilings
+                .insert(manifest.id.clone(), NetworkScope::of(manifest));
         } else {
             record.network_scopes.remove(&manifest.id);
+            record.network_ceilings.remove(&manifest.id);
         }
+        self.save();
+    }
+
+    fn record_mut(&mut self, vault_root: &Path) -> &mut VaultTrust {
+        let key = vault_key(vault_root);
+        let created = vault_created_secs(vault_root);
+        let record = self.file.vaults.entry(key).or_default();
+        if record.created != created {
+            *record = VaultTrust::default();
+            record.created = created;
+        }
+        record
+    }
+
+    /// Revoke one previously approved permission. The plugin keeps
+    /// loading; host calls needing the permission are denied.
+    pub fn revoke_permission(
+        &mut self,
+        vault_root: &Path,
+        plugin_id: &str,
+        permission: Permission,
+    ) {
+        let record = self.record_mut(vault_root);
+        if let Some(approved) = record.approvals.get_mut(plugin_id) {
+            approved.retain(|p| *p != permission);
+        }
+        let revoked = record.revoked.entry(plugin_id.to_string()).or_default();
+        if !revoked.contains(&permission) {
+            revoked.push(permission);
+        }
+        self.save();
+    }
+
+    /// Restore one revoked permission (re-approve just that item).
+    pub fn restore_permission(
+        &mut self,
+        vault_root: &Path,
+        plugin_id: &str,
+        permission: Permission,
+    ) {
+        let record = self.record_mut(vault_root);
+        if let Some(revoked) = record.revoked.get_mut(plugin_id) {
+            revoked.retain(|p| *p != permission);
+        }
+        let approved = record.approvals.entry(plugin_id.to_string()).or_default();
+        if !approved.contains(&permission) {
+            approved.push(permission);
+        }
+        self.save();
+    }
+
+    /// Narrow (or restore) the approved network scope: drop one
+    /// domain, or turn allow-local off/on within the manifest's
+    /// declared ceiling. Never widens beyond `manifest`.
+    pub fn set_network_scope(
+        &mut self,
+        vault_root: &Path,
+        manifest: &Manifest,
+        scope: NetworkScope,
+    ) {
+        let ceiling = NetworkScope::of(manifest);
+        let narrowed = NetworkScope {
+            domains: scope
+                .domains
+                .into_iter()
+                .filter(|d| ceiling.domains.contains(d))
+                .collect(),
+            allow_local: scope.allow_local && ceiling.allow_local,
+        };
+        let record = self.record_mut(vault_root);
+        record.network_scopes.insert(manifest.id.clone(), narrowed);
         self.save();
     }
 
@@ -390,17 +481,93 @@ pub fn unapproved_permissions(
 /// or a network scope that differs from the approved one (domain list
 /// expanded/changed, local-network newly requested, or a legacy
 /// approval recorded before scopes existed).
-pub fn needs_approval(manifest: &Manifest, trust: &VaultTrust) -> bool {
-    if !unapproved_permissions(manifest, trust.approvals.get(&manifest.id)).is_empty() {
-        return true;
+/// Permissions neither approved nor explicitly revoked: these are
+/// what still needs the approval dialog. Revoked items were decided
+/// by the user and must not re-trigger whole-package approval.
+pub fn pending_permissions(manifest: &Manifest, trust: &VaultTrust) -> Vec<Permission> {
+    let revoked = trust.revoked.get(&manifest.id);
+    unapproved_permissions(manifest, trust.approvals.get(&manifest.id))
+        .into_iter()
+        .filter(|p| !revoked.map(|r| r.contains(p)).unwrap_or(false))
+        .collect()
+}
+
+/// True when the approved network scope exceeds what the manifest
+/// now declares (scope expansion). A user-narrowed scope (subset of
+/// the manifest) is fine and does not need re-approval.
+pub fn network_scope_expanded(manifest: &Manifest, trust: &VaultTrust) -> bool {
+    if !manifest.permissions.contains(&Permission::Network) {
+        return false;
     }
-    if manifest.permissions.contains(&Permission::Network) {
-        match trust.network_scopes.get(&manifest.id) {
-            Some(scope) => *scope != NetworkScope::of(manifest),
-            None => true,
+    // Network revoked outright: no scope decision pending.
+    if trust
+        .revoked
+        .get(&manifest.id)
+        .map(|r| r.contains(&Permission::Network))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    // Legacy records have no ceiling: fall back to the approved
+    // scope itself (pre-narrowing records always equalled it).
+    let approved_ceiling = trust
+        .network_ceilings
+        .get(&manifest.id)
+        .or_else(|| trust.network_scopes.get(&manifest.id));
+    match approved_ceiling {
+        Some(approved) => {
+            let now = NetworkScope::of(manifest);
+            now.domains.iter().any(|d| !approved.domains.contains(d))
+                || (now.allow_local && !approved.allow_local)
         }
-    } else {
-        false
+        None => true,
+    }
+}
+
+pub fn needs_approval(manifest: &Manifest, trust: &VaultTrust) -> bool {
+    !pending_permissions(manifest, trust).is_empty() || network_scope_expanded(manifest, trust)
+}
+
+/// Effective grants handed to a runtime: manifest ∩ approved, with
+/// the (possibly user-narrowed) network scope. This is what per-call
+/// recheck enforces, so revoking one item denies exactly that item
+/// across WASM / declarative / TSX / Agent entry points.
+#[derive(Debug, Clone)]
+pub struct PluginGrants {
+    pub permissions: Vec<Permission>,
+    pub net_scope: Option<NetworkScope>,
+}
+
+impl PluginGrants {
+    /// Full manifest grants (trial runs, tests, AI-generation dry-run).
+    pub fn of_manifest(manifest: &Manifest) -> PluginGrants {
+        PluginGrants {
+            permissions: manifest.permissions.clone(),
+            net_scope: Some(NetworkScope::of(manifest)),
+        }
+    }
+
+    pub fn effective(manifest: &Manifest, trust: &VaultTrust) -> PluginGrants {
+        let approved = trust.approvals.get(&manifest.id);
+        PluginGrants {
+            permissions: manifest
+                .permissions
+                .iter()
+                .filter(|p| approved.map(|a| a.contains(p)).unwrap_or(false))
+                .copied()
+                .collect(),
+            net_scope: trust.network_scopes.get(&manifest.id).cloned(),
+        }
+    }
+
+    pub fn net_policy(&self, manifest: &Manifest) -> crate::plugin_api::NetPolicy {
+        match &self.net_scope {
+            Some(scope) => crate::plugin_api::NetPolicy {
+                allowed_domains: scope.domains.clone(),
+                allow_local: scope.allow_local,
+            },
+            None => net_policy_of(manifest),
+        }
     }
 }
 
@@ -412,7 +579,7 @@ pub fn can_load(trust: &VaultTrust, enabled: bool, manifest: &Manifest) -> Resul
     if !enabled {
         return Err("插件未启用".into());
     }
-    let missing = unapproved_permissions(manifest, trust.approvals.get(&manifest.id));
+    let missing = pending_permissions(manifest, trust);
     if !missing.is_empty() {
         return Err(format!(
             "权限待审批：{}",
@@ -423,8 +590,8 @@ pub fn can_load(trust: &VaultTrust, enabled: bool, manifest: &Manifest) -> Resul
                 .join(", ")
         ));
     }
-    if needs_approval(manifest, trust) {
-        return Err("网络范围待审批：域名列表或本地网络访问与已批准范围不一致".into());
+    if network_scope_expanded(manifest, trust) {
+        return Err("网络范围待审批：域名列表或本地网络访问超出已批准范围".into());
     }
     Ok(())
 }
@@ -551,6 +718,9 @@ pub struct HostSession {
 }
 
 impl HostSession {
+    /// Full-manifest grants (trial runs/tests). Real loads use
+    /// `new_with_grants` with the effective approved set.
+    #[allow(dead_code)]
     pub fn new(
         vault_root: &Path,
         plugin_dir: &Path,
@@ -558,13 +728,31 @@ impl HostSession {
         ctx: HostContext,
         dry_run: bool,
     ) -> HostSession {
+        Self::new_with_grants(
+            vault_root,
+            plugin_dir,
+            manifest,
+            ctx,
+            dry_run,
+            &PluginGrants::of_manifest(manifest),
+        )
+    }
+
+    pub fn new_with_grants(
+        vault_root: &Path,
+        plugin_dir: &Path,
+        manifest: &Manifest,
+        ctx: HostContext,
+        dry_run: bool,
+        grants: &PluginGrants,
+    ) -> HostSession {
         HostSession {
             state: HostState {
                 vault_root: vault_root.to_path_buf(),
                 plugin_dir: plugin_dir.to_path_buf(),
                 plugin_id: manifest.id.clone(),
-                permissions: manifest.permissions.clone(),
-                net_policy: net_policy_of(manifest),
+                permissions: grants.permissions.clone(),
+                net_policy: grants.net_policy(manifest),
                 net_limiter: crate::plugin_api::RateLimiter::new(60),
                 clipboard_limiter: crate::plugin_api::RateLimiter::new(30),
                 usage: Vec::new(),
@@ -1618,6 +1806,7 @@ impl PluginHost {
         &self,
         vault_root: &Path,
         discovered: &DiscoveredPlugin,
+        grants: &PluginGrants,
     ) -> Result<LoadedPlugin, String> {
         let manifest = discovered
             .manifest
@@ -1641,8 +1830,8 @@ impl PluginHost {
             vault_root: vault_root.to_path_buf(),
             plugin_dir: discovered.dir.clone(),
             plugin_id: manifest.id.clone(),
-            permissions: manifest.permissions.clone(),
-            net_policy: net_policy_of(&manifest),
+            permissions: grants.permissions.clone(),
+            net_policy: grants.net_policy(&manifest),
             net_limiter: crate::plugin_api::RateLimiter::new(60),
             clipboard_limiter: crate::plugin_api::RateLimiter::new(30),
             usage: Vec::new(),
@@ -1924,21 +2113,29 @@ pub fn load_plugin_with_state(
     vault_root: &Path,
     discovered: &DiscoveredPlugin,
     restored_state: Option<&Value>,
+    grants: &PluginGrants,
 ) -> Result<PluginRuntime, String> {
     let manifest = discovered
         .manifest
         .clone()
         .ok_or_else(|| "manifest 不可用".to_string())?;
     match manifest.kind {
-        PluginKind::Declarative => Ok(PluginRuntime::Declarative(Box::new(
-            crate::declarative::DeclarativePlugin::load(vault_root, discovered)?,
-        ))),
-        PluginKind::Tsx => Ok(PluginRuntime::Tsx(Box::new(
-            crate::tsx::TsxPlugin::load_with_state(vault_root, discovered, restored_state)?,
-        ))),
+        PluginKind::Declarative => {
+            let mut plugin = crate::declarative::DeclarativePlugin::load(vault_root, discovered)?;
+            plugin.set_grants(grants.clone());
+            Ok(PluginRuntime::Declarative(Box::new(plugin)))
+        }
+        PluginKind::Tsx => {
+            let mut plugin =
+                crate::tsx::TsxPlugin::load_with_state(vault_root, discovered, restored_state)?;
+            plugin.set_grants(grants.clone());
+            Ok(PluginRuntime::Tsx(Box::new(plugin)))
+        }
         PluginKind::Wasm => {
             let host = host.ok_or_else(|| "WASM 运行时初始化失败".to_string())?;
-            Ok(PluginRuntime::Wasm(host.load(vault_root, discovered)?))
+            Ok(PluginRuntime::Wasm(
+                host.load(vault_root, discovered, grants)?,
+            ))
         }
     }
 }
@@ -2194,7 +2391,13 @@ mod tests {
         );
         let discovered = discover(&vault).into_iter().next().unwrap();
         let host = PluginHost::new().unwrap();
-        let mut plugin = host.load(&vault, &discovered).unwrap();
+        let mut plugin = host
+            .load(
+                &vault,
+                &discovered,
+                &PluginGrants::of_manifest(discovered.manifest.as_ref().unwrap()),
+            )
+            .unwrap();
         let mut ctx = HostContext::default();
         ctx.contents.insert("秘密.md".into(), "不应被读到".into());
         let (response, _) = plugin
@@ -2320,7 +2523,13 @@ mod tests {
         );
         let discovered = discover(&vault).into_iter().next().unwrap();
         let host = PluginHost::new().unwrap();
-        let mut plugin = host.load(&vault, &discovered).unwrap();
+        let mut plugin = host
+            .load(
+                &vault,
+                &discovered,
+                &PluginGrants::of_manifest(discovered.manifest.as_ref().unwrap()),
+            )
+            .unwrap();
         let (response, effects) = plugin
             .call_json(
                 "obnote_on_command",
@@ -2355,7 +2564,13 @@ mod tests {
         let discovered = discover(&vault).into_iter().next().unwrap();
         assert!(discovered.error.is_none(), "{:?}", discovered.error);
         let host = PluginHost::new().unwrap();
-        let mut plugin = host.load(&vault, &discovered).unwrap();
+        let mut plugin = host
+            .load(
+                &vault,
+                &discovered,
+                &PluginGrants::of_manifest(discovered.manifest.as_ref().unwrap()),
+            )
+            .unwrap();
         let ctx = HostContext {
             notes: vec![
                 NoteInfo {
@@ -2437,9 +2652,23 @@ mod tests {
         let found = discover(&vault);
         let host = PluginHost::new().unwrap();
         let broken = found.iter().find(|d| d.folder == "broken").unwrap();
-        assert!(host.load(&vault, broken).is_err(), "bad wasm must not load");
+        assert!(
+            host.load(
+                &vault,
+                broken,
+                &PluginGrants::of_manifest(broken.manifest.as_ref().unwrap())
+            )
+            .is_err(),
+            "bad wasm must not load"
+        );
         let spin = found.iter().find(|d| d.folder == "spin").unwrap();
-        let mut plugin = host.load(&vault, spin).unwrap();
+        let mut plugin = host
+            .load(
+                &vault,
+                spin,
+                &PluginGrants::of_manifest(spin.manifest.as_ref().unwrap()),
+            )
+            .unwrap();
         let err = plugin
             .call_json(
                 "obnote_on_command",
@@ -2565,6 +2794,109 @@ mod tests {
         assert!(effects
             .iter()
             .any(|e| matches!(e, Effect::RenameNote { .. })));
+        let _ = std::fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn per_item_revocation_denies_only_that_permission() {
+        let vault = temp_dir("revoke");
+        let manifest = session_manifest(vec![Permission::VaultRead, Permission::VaultWrite]);
+        let mut store = TrustStore::load_from(vault.join("trust.json"));
+        store.set_trusted(&vault, true);
+        store.approve_manifest(&vault, &manifest);
+
+        // Revoke vault:write only: plugin still loads, no re-approval.
+        store.revoke_permission(&vault, "test.api", Permission::VaultWrite);
+        let trust = store.trust_for(&vault);
+        assert!(!needs_approval(&manifest, &trust));
+        assert!(can_load(&trust, true, &manifest).is_ok());
+        let grants = PluginGrants::effective(&manifest, &trust);
+        assert_eq!(grants.permissions, vec![Permission::VaultRead]);
+
+        // Host call needing the revoked item is denied; others work.
+        let mut session = HostSession::new_with_grants(
+            &vault,
+            &vault,
+            &manifest,
+            HostContext::default(),
+            false,
+            &grants,
+        );
+        let denied = session.call("vault.createNote", json!({"path": "x.md", "content": "hi"}));
+        assert_eq!(denied["ok"], json!(false));
+        assert_eq!(denied["error"]["code"], json!("permission_denied"));
+        let allowed = session.call("vault.listNotes", json!({}));
+        assert_eq!(allowed["ok"], json!(true));
+
+        // Restore brings the grant back without whole re-approval.
+        store.restore_permission(&vault, "test.api", Permission::VaultWrite);
+        let trust = store.trust_for(&vault);
+        let grants = PluginGrants::effective(&manifest, &trust);
+        assert!(grants.permissions.contains(&Permission::VaultWrite));
+        assert!(!needs_approval(&manifest, &trust));
+        let _ = std::fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn legacy_approval_record_migrates_to_per_item_all_on() {
+        // Pre-revocation record shape: no revoked / network_ceilings.
+        let vault = temp_dir("legacy");
+        let manifest = session_manifest(vec![Permission::VaultRead, Permission::Network]);
+        let created = vault_created_secs(&vault);
+        let legacy = format!(
+            r#"{{"vaults":{{{}:{{"created":{created},"trusted":true,"approvals":{{"test.api":["vault:read","network"]}},"network_scopes":{{"test.api":{{"domains":["api.example.com"],"allow_local":false}}}}}}}}}}"#,
+            serde_json::to_string(&vault_key(&vault)).unwrap()
+        );
+        std::fs::write(vault.join("trust.json"), legacy).unwrap();
+        let store = TrustStore::load_from(vault.join("trust.json"));
+        let trust = store.trust_for(&vault);
+        assert!(trust.revoked.is_empty());
+        assert!(!needs_approval(&manifest, &trust));
+        assert!(can_load(&trust, true, &manifest).is_ok());
+        let grants = PluginGrants::effective(&manifest, &trust);
+        assert_eq!(grants.permissions.len(), 2);
+        let _ = std::fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn narrowed_network_scope_stays_approved_and_enforced() {
+        let vault = temp_dir("narrow");
+        let mut manifest = session_manifest(vec![Permission::Network]);
+        manifest.network_domains = vec!["api.example.com".into(), "cdn.example.com".into()];
+        manifest.allow_local_network = true;
+        let mut store = TrustStore::load_from(vault.join("trust.json"));
+        store.set_trusted(&vault, true);
+        store.approve_manifest(&vault, &manifest);
+        // User narrows: drop cdn + local. No re-approval, policy shrinks.
+        store.set_network_scope(
+            &vault,
+            &manifest,
+            NetworkScope {
+                domains: vec!["api.example.com".into()],
+                allow_local: false,
+            },
+        );
+        let trust = store.trust_for(&vault);
+        assert!(!needs_approval(&manifest, &trust));
+        let grants = PluginGrants::effective(&manifest, &trust);
+        let policy = grants.net_policy(&manifest);
+        assert_eq!(policy.allowed_domains, vec!["api.example.com".to_string()]);
+        assert!(!policy.allow_local);
+        // Narrowing can never widen beyond the manifest ceiling.
+        store.set_network_scope(
+            &vault,
+            &manifest,
+            NetworkScope {
+                domains: vec!["evil.example.com".into()],
+                allow_local: true,
+            },
+        );
+        let trust = store.trust_for(&vault);
+        let scope = trust.network_scopes.get("test.api").unwrap();
+        assert!(scope.domains.is_empty());
+        // Manifest expanding past the approved ceiling re-approves.
+        manifest.network_domains.push("new.example.com".into());
+        assert!(needs_approval(&manifest, &trust));
         let _ = std::fs::remove_dir_all(&vault);
     }
 

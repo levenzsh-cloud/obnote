@@ -665,6 +665,17 @@ pub struct CatalogEntry {
     pub downloads: u64,
     pub package_url: Option<String>,
     pub homepage: Option<String>,
+    /// Pinned source commit (7–64 hex). When present, `package_url`
+    /// must reference this exact commit; a floating branch URL is
+    /// refused at install time.
+    pub commit: Option<String>,
+    /// SHA-256 hex of the whole `.obnote-plugin` package bytes.
+    /// Downloaded bytes that do not match are refused. Complements
+    /// (never replaces) the Ed25519 signature inside the package.
+    pub package_sha256: Option<String>,
+    /// Per-file SHA-256 hex (`name -> hash`), same shape as
+    /// signature.json's file map. Any mismatch refuses install.
+    pub files_sha256: Option<BTreeMap<String, String>>,
     /// Ships inside the app; installs offline from embedded files.
     pub builtin: bool,
 }
@@ -682,7 +693,30 @@ impl Default for CatalogEntry {
             downloads: 0,
             package_url: None,
             homepage: None,
+            commit: None,
+            package_sha256: None,
+            files_sha256: None,
             builtin: false,
+        }
+    }
+}
+
+/// One revocation record. `version: None` revokes every version of
+/// the plugin; otherwise only that exact version.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RevokedEntry {
+    pub id: String,
+    pub version: Option<String>,
+    pub reason: String,
+}
+
+impl Default for RevokedEntry {
+    fn default() -> Self {
+        RevokedEntry {
+            id: String::new(),
+            version: None,
+            reason: String::new(),
         }
     }
 }
@@ -693,6 +727,87 @@ pub struct Registry {
     pub version: u32,
     #[serde(default)]
     pub plugins: Vec<CatalogEntry>,
+    /// Revoked plugins/versions. Checked before install/update and
+    /// surfaced as a red warning for already-installed copies.
+    #[serde(default)]
+    pub revoked: Vec<RevokedEntry>,
+}
+
+/// The revocation record covering `id`@`version`, if any.
+pub fn revocation_for<'a>(
+    revoked: &'a [RevokedEntry],
+    id: &str,
+    version: &str,
+) -> Option<&'a RevokedEntry> {
+    revoked
+        .iter()
+        .find(|r| r.id == id && r.version.as_deref().map(|v| v == version).unwrap_or(true))
+}
+
+fn is_hex(s: &str, min: usize, max: usize) -> bool {
+    (min..=max).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Commit pinning: a pinned entry's package URL must reference the
+/// pinned commit (e.g. raw.githubusercontent.com/<o>/<r>/<commit>/…),
+/// never a floating branch.
+pub fn check_commit_pin(entry: &CatalogEntry) -> Result<(), String> {
+    let Some(commit) = &entry.commit else {
+        return Ok(());
+    };
+    if !is_hex(commit, 7, 64) {
+        return Err(format!("注册表 commit 字段不合法：{commit}"));
+    }
+    match &entry.package_url {
+        Some(url) if url.contains(commit.as_str()) => Ok(()),
+        _ => Err(format!(
+            "packageUrl 未钉住 commit {commit}（浮动分支地址拒绝安装）"
+        )),
+    }
+}
+
+/// Digest pinning: verify downloaded package bytes (and, when given,
+/// the per-file map) against the registry entry. Signature remains
+/// the primary trust anchor; this catches a swapped/corrupted
+/// download even before signature verification.
+pub fn check_entry_digest(entry: &CatalogEntry, package_bytes: &[u8]) -> Result<(), String> {
+    if let Some(expected) = &entry.package_sha256 {
+        let actual = sha256_hex(package_bytes);
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "包摘要不符：注册表 {expected}，下载实际 {actual}，拒绝安装"
+            ));
+        }
+    }
+    if let Some(expected_files) = &entry.files_sha256 {
+        let files = tar_read(package_bytes)?;
+        let actual: BTreeMap<String, String> = files
+            .iter()
+            .map(|(n, b)| (n.clone(), sha256_hex(b)))
+            .collect();
+        for (name, expected) in expected_files {
+            match actual.get(name) {
+                Some(hash) if hash.eq_ignore_ascii_case(expected) => {}
+                _ => {
+                    return Err(format!(
+                        "文件摘要不符：{name} 与注册表 filesSha256 不一致，拒绝安装"
+                    ))
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// True when `entry` is a usable update for `installed_version`:
+/// newer and not revoked (update checks skip revoked versions).
+pub fn update_available(
+    entry: &CatalogEntry,
+    installed_version: &str,
+    revoked: &[RevokedEntry],
+) -> bool {
+    version_tuple(&entry.version) > version_tuple(installed_version)
+        && revocation_for(revoked, &entry.id, &entry.version).is_none()
 }
 
 pub fn parse_registry(text: &str) -> Result<Registry, String> {
@@ -701,6 +816,31 @@ pub fn parse_registry(text: &str) -> Result<Registry, String> {
     for entry in &registry.plugins {
         if entry.id.is_empty() || entry.name.is_empty() {
             return Err("注册表条目缺少 id/name".into());
+        }
+        if let Some(commit) = &entry.commit {
+            if !is_hex(commit, 7, 64) {
+                return Err(format!("注册表条目 {} commit 不合法", entry.id));
+            }
+        }
+        if let Some(digest) = &entry.package_sha256 {
+            if !is_hex(digest, 64, 64) {
+                return Err(format!("注册表条目 {} packageSha256 不合法", entry.id));
+            }
+        }
+        if let Some(files) = &entry.files_sha256 {
+            for (name, digest) in files {
+                if !is_hex(digest, 64, 64) {
+                    return Err(format!(
+                        "注册表条目 {} filesSha256[{name}] 不合法",
+                        entry.id
+                    ));
+                }
+            }
+        }
+    }
+    for revoked in &registry.revoked {
+        if revoked.id.is_empty() {
+            return Err("吊销记录缺少 id".into());
         }
     }
     Ok(registry)
@@ -726,6 +866,9 @@ fn builtin_entry(
         downloads,
         package_url: None,
         homepage: None,
+        commit: None,
+        package_sha256: None,
+        files_sha256: None,
         builtin: true,
     }
 }
@@ -951,6 +1094,64 @@ pub fn builtin_package_files(id: &str) -> Option<Vec<(String, Vec<u8>)>> {
         _ => return None,
     };
     Some(files.into_iter().map(|(n, b)| (n.to_string(), b)).collect())
+}
+
+// ---------------------------------------------------------------------------
+// Last-known revocation list (persisted outside the vault so the
+// settings page can warn about installed revoked plugins offline;
+// refreshed on every successful registry fetch)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct RevocationFile {
+    #[serde(default)]
+    revoked: Vec<RevokedEntry>,
+    /// Unix secs of the fetch that produced this list.
+    #[serde(default)]
+    fetched_at: u64,
+}
+
+fn revocation_path() -> PathBuf {
+    plugin_host::user_config_dir().join("market-revocations.json")
+}
+
+/// (revoked, fetched_at) from the last successful registry fetch;
+/// empty + 0 when never fetched. Fetch failure never clears this:
+/// stale revocation data warns, it does not silently un-revoke.
+pub fn load_revocations() -> (Vec<RevokedEntry>, u64) {
+    load_revocations_from(&revocation_path())
+}
+
+pub fn load_revocations_from(path: &Path) -> (Vec<RevokedEntry>, u64) {
+    let file: RevocationFile = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    (file.revoked, file.fetched_at)
+}
+
+pub fn save_revocations(revoked: &[RevokedEntry]) {
+    save_revocations_to(&revocation_path(), revoked);
+}
+
+pub fn save_revocations_to(path: &Path, revoked: &[RevokedEntry]) {
+    let fetched_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let file = RevocationFile {
+        revoked: revoked.to_vec(),
+        fetched_at,
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&file) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
 }
 
 /// Fetch a remote registry catalog (https only, except localhost for
@@ -1378,6 +1579,87 @@ mod tests {
             assert_eq!(verified.manifest.version, entry.version);
             assert_eq!(verified.manifest.permissions, entry.permissions);
         }
+    }
+
+    #[test]
+    fn digest_and_commit_pinning_refuse_mismatch() {
+        let files = declarative_files("1.0.0", &["vault:read"]);
+        let bytes = tar_write(&files);
+        let mut entry = CatalogEntry::default();
+        entry.id = "acme.demo".into();
+        entry.version = "1.0.0".into();
+
+        // Correct package + per-file digests pass; wrong ones refuse.
+        entry.package_sha256 = Some(sha256_hex(&bytes));
+        entry.files_sha256 = Some(
+            files
+                .iter()
+                .map(|(n, b)| (n.clone(), sha256_hex(b)))
+                .collect(),
+        );
+        assert!(check_entry_digest(&entry, &bytes).is_ok());
+        entry.package_sha256 = Some("0".repeat(64));
+        assert!(check_entry_digest(&entry, &bytes).is_err());
+        entry.package_sha256 = None;
+        entry
+            .files_sha256
+            .as_mut()
+            .unwrap()
+            .insert("plugin.json".into(), "f".repeat(64));
+        assert!(check_entry_digest(&entry, &bytes).is_err());
+
+        // Commit pin: URL must reference the pinned commit.
+        entry.commit = Some("0123456789abcdef0123456789abcdef01234567".into());
+        entry.package_url =
+            Some("https://raw.githubusercontent.com/acme/demo/main/demo.obnote-plugin".into());
+        assert!(check_commit_pin(&entry).is_err(), "floating branch refused");
+        entry.package_url = Some(
+            "https://raw.githubusercontent.com/acme/demo/0123456789abcdef0123456789abcdef01234567/demo.obnote-plugin"
+                .into(),
+        );
+        assert!(check_commit_pin(&entry).is_ok());
+        entry.commit = Some("not-hex!".into());
+        assert!(check_commit_pin(&entry).is_err());
+    }
+
+    #[test]
+    fn revocation_blocks_install_and_skips_update() {
+        let registry = parse_registry(
+            r#"{"version":1,"plugins":[
+                 {"id":"acme.evil","name":"Evil","version":"2.0.0","kind":"declarative",
+                  "commit":"0123456789abcdef0123456789abcdef01234567",
+                  "packageSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],
+               "revoked":[
+                 {"id":"acme.evil","version":"2.0.0","reason":"数据外泄"},
+                 {"id":"acme.gone","reason":"全版本吊销"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(registry.revoked.len(), 2);
+        // Exact-version revocation hits only that version.
+        assert!(revocation_for(&registry.revoked, "acme.evil", "2.0.0").is_some());
+        assert!(revocation_for(&registry.revoked, "acme.evil", "1.9.0").is_none());
+        // Version-less revocation hits everything.
+        assert!(revocation_for(&registry.revoked, "acme.gone", "9.9.9").is_some());
+        // Update check skips the revoked newer version.
+        let entry = &registry.plugins[0];
+        assert!(!update_available(entry, "1.0.0", &registry.revoked));
+        assert!(update_available(entry, "1.0.0", &[]));
+        // Malformed pinning fields refuse the whole registry.
+        assert!(
+            parse_registry(r#"{"plugins":[{"id":"x","name":"X","packageSha256":"zz"}]}"#).is_err()
+        );
+        assert!(parse_registry(r#"{"revoked":[{"reason":"no id"}]}"#).is_err());
+
+        // Last-known list persists for offline settings warnings.
+        let dir = temp_vault("revoked");
+        let path = dir.join("market-revocations.json");
+        save_revocations_to(&path, &registry.revoked);
+        let (loaded, fetched_at) = load_revocations_from(&path);
+        assert_eq!(loaded.len(), 2);
+        assert!(fetched_at > 0);
+        let (empty, zero) = load_revocations_from(&dir.join("missing.json"));
+        assert!(empty.is_empty() && zero == 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
