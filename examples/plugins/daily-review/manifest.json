@@ -5,6 +5,7 @@
   "author": "ObNote 示例",
   "description": "TSX 示例插件：显示今日日期与笔记总数，每天轮换抽一篇旧笔记回顾。",
   "minAppVersion": "0.1.0",
+  "apiVersion": "1.0",
   "kind": "tsx",
   "permissions": [
     "vault:read"

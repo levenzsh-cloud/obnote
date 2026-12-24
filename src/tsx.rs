@@ -717,31 +717,9 @@ pub fn validate_tsx_package(manifest: &Manifest, files: &[(String, String)]) -> 
 /// Permissions implied by statically visible `obnote.<ns>.<fn>` /
 /// host-method string usage. Best effort by design.
 pub(crate) fn static_permissions(source: &str) -> Vec<Permission> {
-    const MAP: &[(&str, Permission)] = &[
-        ("vault.listNotes", Permission::VaultRead),
-        ("vault.readNote", Permission::VaultRead),
-        ("vault.search", Permission::VaultRead),
-        ("vault.createNote", Permission::VaultWrite),
-        ("vault.updateNote", Permission::VaultWrite),
-        ("vault.deleteNote", Permission::VaultWrite),
-        ("vault.renameNote", Permission::VaultWrite),
-        ("data.query", Permission::VaultRead),
-        ("data.getProperties", Permission::VaultRead),
-        ("data.setProperty", Permission::VaultWrite),
-        ("editor.getActiveNote", Permission::EditorRead),
-        ("editor.getSelection", Permission::EditorRead),
-        ("editor.insertText", Permission::EditorWrite),
-        ("editor.replaceSelection", Permission::EditorWrite),
-        ("editor.setCursor", Permission::EditorWrite),
-        ("net.fetch", Permission::Network),
-        ("network.fetch", Permission::Network),
-        ("clipboard.read", Permission::Clipboard),
-        ("clipboard.write", Permission::Clipboard),
-        ("ai.complete", Permission::AiInvoke),
-        ("ai.invoke", Permission::AiInvoke),
-    ];
     let mut out: Vec<Permission> = Vec::new();
-    for (needle, perm) in MAP {
+    for (needle, perm) in crate::contract_gen::HOST_METHOD_PERMISSIONS {
+        let Some(perm) = perm else { continue };
         if source.contains(needle) && !out.contains(perm) {
             out.push(*perm);
         }
@@ -754,6 +732,227 @@ pub(crate) fn static_permissions(source: &str) -> Vec<Permission> {
     }
     out
 }
+
+/// Author unit-test runner (`obnote plugin test <file.ts>`): runs a
+/// test module (plus flat sibling .ts/.tsx modules, same module rules
+/// as plugins) in QuickJS with the host transpiler — no Node needed.
+/// Tests register via global `test(name, fn)` and use `assert` /
+/// `assertEqual`; the mock host (examples/mock-host/obnote-mock.ts)
+/// is imported by the test itself. Returns a human report; Err when
+/// any test fails or the module does not load.
+pub fn run_plugin_test_file(path: &Path) -> Result<String, String> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let entry = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or("测试文件路径不合法")?;
+    let mut modules: HashMap<String, String> = HashMap::new();
+    for item in std::fs::read_dir(dir).map_err(|e| format!("读取 {} 失败：{e}", dir.display()))?
+    {
+        let item = item.map_err(|e| e.to_string())?;
+        let name = item.file_name().to_string_lossy().into_owned();
+        if (name.ends_with(".ts") || name.ends_with(".tsx")) && item.path().is_file() {
+            let source = std::fs::read_to_string(item.path())
+                .map_err(|e| format!("读取 {name} 失败：{e}"))?;
+            let js = crate::tsx_transpile::transpile(&source, &name)
+                .map_err(|e| format!("{name}:{}:{} {}", e.line, e.col, e.message))?;
+            modules.insert(name, js);
+        }
+    }
+    if !modules.contains_key(&entry) {
+        return Err(format!("找不到测试文件 {}", path.display()));
+    }
+    let runtime = rquickjs::Runtime::new().map_err(|e| format!("QuickJS 运行时初始化失败：{e}"))?;
+    runtime.set_memory_limit(MEMORY_LIMIT);
+    runtime.set_max_stack_size(STACK_LIMIT);
+    let deadline = Rc::new(Cell::new(Some(Instant::now() + Duration::from_secs(30))));
+    {
+        let deadline = deadline.clone();
+        runtime.set_interrupt_handler(Some(Box::new(move || {
+            deadline
+                .get()
+                .map(|limit| Instant::now() > limit)
+                .unwrap_or(false)
+        })));
+    }
+    let context =
+        rquickjs::Context::full(&runtime).map_err(|e| format!("QuickJS 上下文初始化失败：{e}"))?;
+    let modules_json = serde_json::to_string(&modules).map_err(|e| e.to_string())?;
+    let entry_json = serde_json::to_string(&entry).unwrap();
+    context.with(|ctx| {
+        ctx.globals()
+            .set("__modulesJson", modules_json)
+            .map_err(|e| js_error(&ctx, e))?;
+        ctx.globals()
+            .set("__entryName", entry_json)
+            .map_err(|e| js_error(&ctx, e))?;
+        ctx.eval::<(), _>(TEST_HARNESS)
+            .map_err(|e| format!("测试运行器初始化失败：{}", js_error(&ctx, e)))?;
+        Ok::<(), String>(())
+    })?;
+    // Pump microtasks + timers until the harness reports done.
+    let started = Instant::now();
+    loop {
+        let done = context.with(|ctx| {
+            let _ = ctx.drain_jobs();
+            ctx.eval::<bool, _>("__pumpTimers(); __testState.done")
+                .map_err(|e| js_error(&ctx, e))
+        })?;
+        if done {
+            break;
+        }
+        if started.elapsed() > Duration::from_secs(30) {
+            return Err("插件测试超时（30s）：有 Promise/timer 一直未完成".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let logs = context.with(|ctx| {
+        ctx.eval::<String, _>("JSON.stringify(__testState.logs)")
+            .map_err(|e| js_error(&ctx, e))
+    })?;
+    let report = context.with(|ctx| {
+        ctx.eval::<String, _>("JSON.stringify(__testState.results)")
+            .map_err(|e| js_error(&ctx, e))
+    })?;
+    let results: Value = serde_json::from_str(&report).map_err(|e| e.to_string())?;
+    let rows = results.as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        return Err(format!(
+            "{entry} 没有注册任何 test(...) 用例（用全局 test(name, fn) 注册）"
+        ));
+    }
+    let mut out = String::new();
+    if let Ok(lines) = serde_json::from_str::<Vec<String>>(&logs) {
+        for line in lines {
+            out.push_str(&format!("  log: {line}\n"));
+        }
+    }
+    let mut failed = 0;
+    for row in &rows {
+        let name = row.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+        match row.get("error").and_then(|v| v.as_str()) {
+            None => out.push_str(&format!("✓ {name}\n")),
+            Some(err) => {
+                failed += 1;
+                out.push_str(&format!("✗ {name}\n  {err}\n"));
+            }
+        }
+    }
+    out.push_str(&format!(
+        "{} 个用例，{} 通过，{} 失败",
+        rows.len(),
+        rows.len() - failed,
+        failed
+    ));
+    if failed > 0 {
+        Err(out)
+    } else {
+        Ok(out)
+    }
+}
+
+const TEST_HARNESS: &str = r#"
+const __modules = JSON.parse(__modulesJson);
+const __moduleCache = {};
+const __testState = { done: false, results: [], logs: [] };
+const __tests = [];
+function test(name, fn) { __tests.push({ name: String(name), fn: fn }); }
+function assert(cond, msg) {
+  if (!cond) throw new Error(msg || "断言失败");
+}
+function assertEqual(actual, expected, msg) {
+  const a = JSON.stringify(actual), b = JSON.stringify(expected);
+  if (a !== b) throw new Error((msg || "assertEqual 失败") + "：期望 " + b + "，实际 " + a);
+}
+const console = {
+  log: function () { __testState.logs.push(Array.prototype.map.call(arguments, String).join(" ")); },
+  warn: function () {}, error: function () {},
+};
+const __timers = new Map();
+let __timerSeq = 1;
+function setTimeout(fn, delay) {
+  const id = __timerSeq++;
+  __timers.set(id, { fn: fn, due: Date.now() + Math.max(0, Number(delay) || 0), interval: 0 });
+  return id;
+}
+function setInterval(fn, delay) {
+  const every = Math.max(50, Number(delay) || 0);
+  const id = __timerSeq++;
+  __timers.set(id, { fn: fn, due: Date.now() + every, interval: every });
+  return id;
+}
+function clearTimeout(id) { __timers.delete(id); }
+function clearInterval(id) { __timers.delete(id); }
+function __pumpTimers() {
+  const now = Date.now();
+  for (const entry of Array.from(__timers.entries())) {
+    const id = entry[0], t = entry[1];
+    if (t.due <= now) {
+      if (t.interval) t.due = now + t.interval; else __timers.delete(id);
+      t.fn();
+    }
+  }
+}
+function __h(type, props) {
+  const children = [];
+  for (let i = 2; i < arguments.length; i++) children.push(arguments[i]);
+  return { __vnode: true, type: type, props: props || {}, children: children };
+}
+const __Fragment = "__fragment";
+// "obnote" 模块在测试里只有组件/hooks 桩：真正的 host 行为请用
+// mock-host 的 createMockHost 注入被测逻辑，不要 import 全局 obnote。
+function __stubComponent(name) {
+  const fn = function () { return { __vnode: true, type: name, props: {}, children: [] }; };
+  fn.__hostName = name;
+  return fn;
+}
+const __obnoteModule = { Fragment: __Fragment };
+for (const n of ["View","Row","Column","Card","Text","Heading","Button","Input","Textarea","Toggle","Checkbox","Select","List","Table","Badge","Progress","Divider","Image"]) {
+  __obnoteModule[n] = __stubComponent(n);
+}
+for (const n of ["useState","useEffect","useMemo","useRef","useCallback"]) {
+  __obnoteModule[n] = function () { throw new Error(n + " 需要视图渲染运行时，mock-host 不渲染组件；请把逻辑抽成纯函数再测"); };
+}
+function __require(spec) {
+  if (spec === "obnote" || spec === "react") return __obnoteModule;
+  const base = String(spec).split("/").pop();
+  const candidates = [base, base + ".tsx", base + ".ts",
+    base.replace(/\.jsx?$/, ".tsx"), base.replace(/\.jsx?$/, ".ts")];
+  let name = null;
+  for (const c of candidates) if (__modules[c] !== undefined) { name = c; break; }
+  if (!name) throw new Error("找不到模块 " + spec + "（只支持同目录相对模块）");
+  if (__moduleCache[name]) return __moduleCache[name];
+  const exports = {};
+  __moduleCache[name] = exports;
+  const module = { exports: exports };
+  const factory = new Function("__exports", "__require", "__h", "__Fragment", "module",
+    __modules[name] + "\n//# sourceURL=" + name);
+  factory(exports, __require, __h, __Fragment, module);
+  if (module.exports !== exports) __moduleCache[name] = module.exports;
+  return __moduleCache[name];
+}
+(async function () {
+  try {
+    __require("./" + JSON.parse(__entryName));
+  } catch (e) {
+    __testState.results.push({ name: "加载测试模块", error: String(e && e.message || e) + "\n" + String(e && e.stack || "") });
+    __testState.done = true;
+    return;
+  }
+  for (const t of __tests) {
+    try {
+      await t.fn();
+      __testState.results.push({ name: t.name });
+    } catch (e) {
+      __testState.results.push({ name: t.name, error: String(e && e.message || e) });
+    }
+  }
+  __testState.done = true;
+})();
+"#;
 
 /// The one bridge from JS to the host. Returns an envelope JSON
 /// string: `{ok,result}` / `{ok:false,error:{code,message}}` /
@@ -1901,5 +2100,35 @@ mod tests {
         .unwrap();
         let schema = render(&mut reloaded);
         assert!(schema.to_string().contains("计数 1"), "{schema}");
+    }
+
+    #[test]
+    fn mock_host_example_tests_pass() {
+        // The shipped mock-host example must run green through the
+        // same runner authors use (`obnote plugin test`).
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/mock-host/example.test.ts");
+        let report = run_plugin_test_file(&file).unwrap();
+        assert!(report.contains("4 通过"), "{report}");
+    }
+
+    #[test]
+    fn plugin_test_runner_reports_failures() {
+        let dir = std::env::temp_dir().join(format!("obnote-plugin-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("bad.test.ts");
+        std::fs::write(
+            &file,
+            "test('会失败', () => { assertEqual(1, 2, '一不等于二'); });",
+        )
+        .unwrap();
+        let err = run_plugin_test_file(&file).unwrap_err();
+        assert!(
+            err.contains("会失败") && err.contains("一不等于二"),
+            "{err}"
+        );
+        std::fs::write(&file, "const x = 1;").unwrap();
+        let err = run_plugin_test_file(&file).unwrap_err();
+        assert!(err.contains("没有注册"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

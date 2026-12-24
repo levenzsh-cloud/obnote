@@ -49,39 +49,12 @@ use crate::plugin_host::{
     required_permission, DiscoveredPlugin, Effect, HostContext, HostSession, PluginGrants,
 };
 
-/// Host methods a declarative plugin may call. Deliberately the same
-/// surface as TSX plugins minus nothing — permission recheck is what
-/// gates them, and validation computes the minimal permission set.
-pub const HOST_METHODS: &[&str] = &[
-    "vault.listNotes",
-    "vault.readNote",
-    "vault.createNote",
-    "vault.updateNote",
-    "vault.deleteNote",
-    "vault.renameNote",
-    "vault.search",
-    "data.query",
-    "data.getProperties",
-    "data.setProperty",
-    "editor.getActiveNote",
-    "editor.getSelection",
-    "editor.insertText",
-    "editor.replaceSelection",
-    "editor.setCursor",
-    "ui.notice",
-    "ui.setStatusBar",
-    "ui.openNote",
-    "ui.openView",
-    "ui.setViewTitle",
-    "storage.get",
-    "storage.set",
-    "net.fetch",
-    "clipboard.read",
-    "clipboard.write",
-    "ai.complete",
-    "i18n.t",
-    "log",
-];
+/// Host methods a declarative plugin may call: the contract subset
+/// flagged `declarative` in docs/contract.json (generated into
+/// src/contract_gen.rs). Deliberately the same surface as TSX
+/// plugins — permission recheck is what gates them, and validation
+/// computes the minimal permission set.
+pub use crate::contract_gen::DECLARATIVE_HOST_METHODS as HOST_METHODS;
 
 pub const SCHEMA_TYPES: &[&str] = &[
     "column", "row", "card", "heading", "text", "badge", "divider", "progress", "button", "toggle",

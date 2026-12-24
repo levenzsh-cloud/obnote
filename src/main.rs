@@ -18,6 +18,7 @@ mod bench;
 mod canvas;
 mod canvas_ui;
 mod changeset_store;
+mod contract_gen;
 mod csv_import;
 mod data_ui;
 mod declarative;

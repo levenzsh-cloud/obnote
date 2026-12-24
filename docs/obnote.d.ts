@@ -8,6 +8,7 @@
  * 注意 lib 不要带 DOM：插件运行时不是浏览器，且全局组件 Text / Image
  * 会与 DOM lib 的同名声明冲突。
  * 本文件只供编辑器提示，运行时由宿主注入实现，不需要打包进插件。
+ * Host 接口段由 docs/contract.json 生成（单一事实源），勿手改生成段。
  *
  * 两种写法都成立：
  *   import { useState, View, Button } from "obnote";   // 显式 import
@@ -303,46 +304,63 @@ declare namespace ObNote {
       register(language: string, component: Component<CodeBlockProps>): void;
     };
 
+    // <contract:host> 由 scripts/gen-contract.py 从 docs/contract.json 生成，勿手改；改 contract 后重跑生成器。
     vault: {
+      /** 列出 Vault 全部笔记（路径/标题/字数/标签）。 */
       listNotes(): Promise<{ notes: NoteInfo[] }>;
+      /** 读取一篇笔记全文。 */
       readNote(path: string): Promise<{ path: string; content: string }>;
+      /** 新建笔记（经宿主安全写通道）。 */
       createNote(path: string, content: string): Promise<void>;
+      /** 覆盖写一篇笔记全文。 */
       updateNote(path: string, content: string): Promise<void>;
+      /** 删除笔记（移入 .trash，可恢复）。 */
       deleteNote(path: string): Promise<void>;
+      /** 重命名/移动笔记并重写全库链接。 */
       renameNote(from: string, to: string): Promise<void>;
+      /** 全文搜索（标题/标签/正文）。 */
       search(query: string, limit?: number): Promise<{ hits: SearchHit[] }>;
     };
 
     data: {
-      /** 按标签 / 属性等条件查询笔记（Bases 式数据查询）。 */
+      /** 按标签/属性等条件查询笔记（Bases 式数据查询）。 */
       query(params: DataQueryParams): Promise<{ notes: DataNote[]; total: number }>;
+      /** 读取笔记 frontmatter 属性表。 */
       getProperties(path: string): Promise<{ properties: Record<string, unknown> }>;
+      /** 写单个 frontmatter 属性（null 删除）。 */
       setProperty(path: string, key: string, value: unknown): Promise<void>;
     };
 
     editor: {
-      /** 当前活动笔记，无则为 null。 */
+      /** 当前活动笔记，无则为 null（TSX 侧另带 selection）。 */
       getActiveNote(): Promise<ActiveNote | null>;
+      /** 编辑器当前选区文本。 */
       getSelection(): Promise<{ text: string }>;
+      /** 在光标处插入文本。 */
       insertText(text: string): Promise<void>;
+      /** 以文本替换当前选区。 */
       replaceSelection(text: string): Promise<void>;
-      /** 按字符偏移或行列定位光标。 */
+      /** 按字节偏移或行列定位光标。 */
       setCursor(pos: { offset: number } | { line: number; column: number }): Promise<void>;
     };
 
     ui: {
+      /** 在状态栏显示一条提示。 */
       notice(message: string): Promise<void>;
       /** 设置本插件状态栏项文本（manifest 需声明 contributes.statusBar）。 */
       setStatusBar(text: string): Promise<void>;
+      /** 打开一篇笔记。 */
       openNote(path: string, options?: { newTab?: boolean }): Promise<void>;
       /** 打开 manifest contributes.views 里声明的视图。 */
       openView(viewId: string): Promise<void>;
+      /** 动态更新本插件视图标题/图标。 */
       setViewTitle(viewId: string, title: string, icon?: string): Promise<void>;
     };
 
     storage: {
-      /** 插件私有键值存储；键不存在返回 null。 */
+      /** 插件私有键值存储读取；键不存在返回 null（TSX 侧直接返回 value）。 */
       get<T = unknown>(key: string): Promise<T | null>;
+      /** 插件私有键值存储写入（更新/重装保留）。 */
       set(key: string, value: unknown): Promise<void>;
     };
 
@@ -352,25 +370,24 @@ declare namespace ObNote {
     };
 
     clipboard: {
+      /** 读取系统剪贴板（仅命令/事件/定时入口）。 */
       read(): Promise<{ text: string }>;
+      /** 写入系统剪贴板。 */
       write(text: string): Promise<void>;
     };
 
     ai: {
-      /** 调用宿主配置的 AI 模型做一次补全。 */
-      complete(options: { prompt: string; system?: string }): Promise<{ text: string }>;
+      /** 调用宿主配置的 AI 模型做一次补全（插件拿不到 Key）。 */
+      complete(options: { prompt: string; system?: string; maxTokens?: number; stream?: boolean }): Promise<{ text: string; chunks?: string[]; model?: string; provider?: string }>;
     };
 
-    /** 同步日志（唯一不返回 Promise 的 Host API）。 */
-    log(message: string): void;
-
-    /**
-     * 插件字符串表（manifest contributes.localizations）按应用语言
-     * （设置 → 外观 → 插件界面语言）取文案；回退 en → zh → key 本身。
-     */
+    /** 插件字符串表（manifest contributes.localizations）按应用语言取文案；obnote.locale() 取当前应用语言（"zh" | "en"）。 */
     t(key: string): Promise<string>;
-    /** 当前应用语言："zh" | "en"。 */
+    /** 插件字符串表（manifest contributes.localizations）按应用语言取文案；obnote.locale() 取当前应用语言（"zh" | "en"）。 */
     locale(): Promise<string>;
+    /** 同步日志（唯一不返回 Promise 的 Host API；console.log/warn/error 同路）。 */
+    log(message: string): void;
+    // </contract:host>
   }
 }
 

@@ -5,6 +5,7 @@
   "author": "ObNote 示例",
   "description": "TSX 示例插件：命令真随机抽一篇笔记并通知，侧边栏视图展示当前抽中篇目。",
   "minAppVersion": "0.1.0",
+  "apiVersion": "1.0",
   "kind": "tsx",
   "permissions": [
     "vault:read"

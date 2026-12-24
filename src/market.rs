@@ -1229,6 +1229,7 @@ const MANIFEST_FIELDS: &[&str] = &[
     "author",
     "description",
     "minAppVersion",
+    "apiVersion",
     "kind",
     "permissions",
     "networkDomains",
@@ -1319,6 +1320,16 @@ pub fn check_plugin_dir(dir: &Path) -> CheckReport {
             "minAppVersion {} 高于当前 ObNote {}，本机装不上",
             manifest.min_app_version,
             plugin_host::APP_VERSION
+        ));
+    }
+    if manifest.api_version.is_none() {
+        report.warnings.push(format!(
+            "manifest 未声明 apiVersion（按最低支持版 {}.{} 兼容运行）；\
+             建议声明 \"apiVersion\": \"{}.{}\" 锁定所针对的 Host API contract",
+            crate::contract_gen::API_VERSION_MIN_SUPPORTED.0,
+            crate::contract_gen::API_VERSION_MIN_SUPPORTED.1,
+            crate::contract_gen::API_VERSION_CURRENT.0,
+            crate::contract_gen::API_VERSION_CURRENT.1
         ));
     }
     // Duplicate contribution ids / dangling references the loader
@@ -1440,6 +1451,15 @@ pub fn check_plugin_dir(dir: &Path) -> CheckReport {
                             && entry.path().is_file()
                         {
                             if let Ok(source) = std::fs::read_to_string(entry.path()) {
+                                for (method, since, remove_in) in
+                                    crate::contract_gen::DEPRECATED_HOST_METHODS
+                                {
+                                    if source.contains(method) {
+                                        report.warnings.push(format!(
+                                            "{name} 使用了已弃用的 host 方法 {method}（{since} 起弃用，{remove_in} 移除），请迁移"
+                                        ));
+                                    }
+                                }
                                 for p in crate::tsx::static_permissions(&source) {
                                     if !used.contains(&p) {
                                         used.push(p);
@@ -1511,7 +1531,9 @@ fn scaffold_files(id: &str) -> Vec<(&'static str, String)> {
     let manifest = serde_json::json!({
         "id": id, "name": name, "version": "0.1.0", "author": "",
         "description": "一句话说明这个插件做什么。",
-        "minAppVersion": "0.1.0", "kind": "tsx",
+        "minAppVersion": "0.1.0",
+        "apiVersion": format!("{}.{}", crate::contract_gen::API_VERSION_CURRENT.0, crate::contract_gen::API_VERSION_CURRENT.1),
+        "kind": "tsx",
         "permissions": ["vault:read"],
         "contributes": {
             "commands": [{"id": "open", "title": format!("打开 {name}")}],
@@ -1611,7 +1633,9 @@ usage: obnote plugin <子命令> …
       打包前自动 check，输出可填 registry 的摘要
   keygen [--out 密钥文件]     生成 Ed25519 签名密钥
   sign <插件包> --key 密钥文件 [--out 输出包]
-  verify <插件包>             校验包完整性与信任等级";
+  verify <插件包>             校验包完整性与信任等级
+  test <测试文件.ts>          跑插件单测（宿主 QuickJS + mock-host，无 Node 依赖；
+                              用例用全局 test/assert 注册，见 examples/mock-host）";
 
 pub fn run_cli(args: &[String]) -> i32 {
     let Some(command) = args.get(2).map(|s| s.as_str()) else {
@@ -1655,6 +1679,12 @@ pub fn run_cli(args: &[String]) -> i32 {
                 } else {
                     Err(format!("校验未通过\n{}", report.render(Path::new(dir))))
                 }
+            }
+            "test" => {
+                let file = args
+                    .get(3)
+                    .ok_or("usage: obnote plugin test <测试文件.ts>")?;
+                crate::tsx::run_plugin_test_file(Path::new(file))
             }
             "keygen" => {
                 let out =
@@ -2191,5 +2221,66 @@ mod tests {
         for d in [dir, dir2, dir3] {
             let _ = std::fs::remove_dir_all(&d);
         }
+    }
+
+    #[test]
+    fn api_version_refused_in_check_and_market_install() {
+        // plugin check: out-of-range apiVersion is a hard error.
+        let dir = temp_vault("check-api").join("acme.future");
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = r#"{"id":"acme.future","name":"未来插件","version":"1.0.0","kind":"tsx","apiVersion":"1.99","permissions":[],"contributes":{"commands":[{"id":"open","title":"打开"}],"views":[{"id":"main","title":"主","icon":"puzzle","placement":"sidebar"}]}}"#;
+        std::fs::write(dir.join("manifest.json"), manifest).unwrap();
+        std::fs::write(
+            dir.join("main.tsx"),
+            "obnote.commands.register('open', async () => {}); obnote.views.register('main', () => null);",
+        )
+        .unwrap();
+        std::fs::write(dir.join("README.md"), "# x").unwrap();
+        let report = check_plugin_dir(&dir);
+        assert!(!report.ok());
+        assert!(
+            report.errors.iter().any(|e| e.contains("apiVersion")),
+            "{:?}",
+            report.errors
+        );
+        // Market install path (verify_package) refuses identically.
+        let files = vec![
+            ("manifest.json".to_string(), manifest.as_bytes().to_vec()),
+            (
+                "main.tsx".to_string(),
+                std::fs::read(dir.join("main.tsx")).unwrap(),
+            ),
+        ];
+        let err = verify_package(&tar_write(&files)).unwrap_err();
+        assert!(err.contains("apiVersion"), "{err}");
+        // Missing apiVersion only warns in check (legacy compat).
+        std::fs::write(
+            dir.join("manifest.json"),
+            manifest.replace(r#","apiVersion":"1.99""#, ""),
+        )
+        .unwrap();
+        let report = check_plugin_dir(&dir);
+        assert!(report.ok(), "{:?}", report.errors);
+        assert!(
+            report.warnings.iter().any(|w| w.contains("apiVersion")),
+            "{:?}",
+            report.warnings
+        );
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn scaffold_declares_current_api_version() {
+        let dir = temp_vault("scaffold-api").join("acme.demo");
+        scaffold_plugin("acme.demo", &dir).unwrap();
+        let manifest: Manifest =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap())
+                .unwrap();
+        let (a, b) = crate::contract_gen::API_VERSION_CURRENT;
+        assert_eq!(
+            manifest.api_version.as_deref(),
+            Some(format!("{a}.{b}").as_str())
+        );
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 }

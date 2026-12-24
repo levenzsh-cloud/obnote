@@ -61,6 +61,7 @@ Vault 不能自行开启。安装不自动启用；启用时逐项审批权限�
   "author": "ObNote",
   "description": "统计 Vault 字数与标签",
   "minAppVersion": "0.1.0",
+  "apiVersion": "1.0",
   "permissions": ["vault:read", "editor:read", "editor:write"],
   "contributes": {
     "commands": [{"id": "insert-stats", "title": "插入字数统计", "hint": "可选", "hotkey": "mod+shift+j"}],
@@ -151,17 +152,50 @@ Esc 关闭），选中后触发词被 `body` 替换，一步 undo；命令面板
 - `views[].placement`：`sidebar`（右侧边栏）或 `center`（中央标签页）。
 - `icon`：宿主图标名（search/file-search/graph/git-fork/calendar/calendar-days/calendar-clock/command/terminal/file/file-plus/folder/bookmark/settings/panel-left/panel-right/square-pen/pen-line/folder-plus/arrow-down-up/arrow-up-down/arrow-up-narrow-wide/fold/chevrons-down-up/chevrons-up-down/arrow-left/arrow-right/ellipsis/book-open/x/chevron-down/chevron-up/chevron-right/plus/link/list/tag/tags/sparkles/lightbulb/pen/eye/check/arrow-up-right/vault/columns/rows/keyboard/puzzle/plug/server/info/sliders/type/palette/sun/moon/table/lock/pin/hash/square-check/shield-check/image/paperclip/database/layout-grid/layout-dashboard/square-kanban/trash/filter/arrow-up/arrow-down/sigma/clock/upload/music/video/refresh-cw/crosshair/clipboard-list/circle-check/flame/circle-help/triangle-alert/circle-x/zap/bug/quote），未知图标渲染为圆圈。
 
+## apiVersion 与弃用策略
+
+manifest 声明 `"apiVersion": "1.0"`（`"主.次"` 字符串），表示插件
+针对的 Host API contract 版本。选字符串而非整数：次版本承载
+「只加不改」的增量（新方法/新可选参数），整数表达不了
+「声明 1.0 的插件在 1.3 宿主照常跑、声明 1.3 的插件在 1.0 宿主
+必须拒载」这组方向。
+
+- **1.x 只加不改**：同一主版本内只新增方法/可选参数/新事件，
+  不改已有方法的参数、结果与权限映射。任意 1.x 宿主可运行声明
+  更低 1.y 的插件。
+- **超范围拒载**：声明次版本高于宿主（可能用了宿主还没有的
+  方法）、主版本不同、或低于宿主仍支持的最低版
+  （当前宿主 contract 1.0，最低支持 1.0），发现（设置灰显）、
+  市场安装、`obnote plugin check` 三处都拒载并给出中文原因与
+  出路（升级 ObNote / 安装兼容版本）。格式不合法同样拒载。
+- **缺省兼容**：未声明 `apiVersion` 的旧插件按最低支持版处理，
+  照常运行；`plugin check` 会警告建议补声明，scaffold 与全部
+  内置示例已带 `"apiVersion": "1.0"`。
+- **弃用节奏**：方法弃用先在 contract 标记 `deprecated`
+  （起始版本 + 计划移除版本 + 替代说明），d.ts/SDK 表同步标注，
+  `plugin check` 对使用处警告；弃用方法至少保留一个次版本周期，
+  只在主版本升级（2.0）时真正移除，移除时最低支持版随之上抬、
+  旧声明插件按上条拒载并提示。当前无弃用方法；
+  `network.fetch`/`ai.invoke` 为兼容别名（同权限同实现），
+  新代码用 `net.fetch`/`ai.complete`。
+
+`apiVersion` 与 `minAppVersion` 分工：前者管 Host API 形状，
+后者管应用版本下限（主题/贡献点等非 API 变化），可同时声明。
+
 ## 权限
 
+<!-- <contract:permissions> 由 scripts/gen-contract.py 从 docs/contract.json 生成，勿手改；改 contract 后重跑生成器。 -->
 | 权限 | 含义 | 对应 host 方法 |
 |---|---|---|
 | `vault:read` | 列出/读取/搜索笔记 | `vault.listNotes`、`vault.readNote`、`vault.search`、`data.query`、`data.getProperties`；`noteChanged/noteCreated/noteDeleted` 事件 |
 | `vault:write` | 新建/修改/删除/重命名笔记（安全写通道） | `vault.createNote`、`vault.updateNote`、`vault.deleteNote`、`vault.renameNote`、`data.setProperty` |
 | `editor:read` | 当前笔记与选区 | `editor.getActiveNote`、`editor.getSelection`；`activeNoteChanged` 事件 |
 | `editor:write` | 插入/替换选区/移动光标 | `editor.insertText`、`editor.replaceSelection`、`editor.setCursor` |
-| `network` | 经宿主代理向已批准域名发起 HTTPS 请求 | `net.fetch`（别名 `network.fetch`） |
+| `network` | 经宿主代理向已批准域名发起 HTTPS 请求 | `net.fetch`（别名 `network.fetch`）；域名受 manifest `networkDomains` 白名单约束，见 SDK「网络围栏」 |
 | `clipboard` | 读取或写入系统剪贴板（读取记入权限使用日志） | `clipboard.read`、`clipboard.write` |
-| `ai:invoke` | 通过宿主调用用户配置的大模型（拿不到 Key） | `ai.complete` |
+| `ai:invoke` | 通过宿主调用用户配置的大模型（拿不到 Key） | `ai.complete`（别名 `ai.invoke`） |
+<!-- </contract:permissions> -->
+
 
 **逐项撤销**：批准后用户可在设置 → 第三方插件对每个权限单独
 撤销/恢复（网络域名与 `allowLocalNetwork` 也可单独收窄/恢复，
@@ -171,47 +205,58 @@ Esc 关闭），选中后触发词被 `body` 替换，一步 undo；命令面板
 TSX / 声明式兼容 / Agent 入口共用同一 effective grants
 （manifest ∩ 已批准）。旧版整包批准记录自动迁移为逐项全开。
 
-未知权限字符串会使 manifest 解析失败并拒绝加载。无权限方法：`ui.notice`、
-`ui.setStatusBar`、`ui.openNote`、`ui.openView`、`ui.setViewTitle`、
-`storage.get`、`storage.set`、`i18n.t`、`log`。贡献 `snippets`
-必须声明 `editor:write`（见「文本片段」）。
+未知权限字符串会使 manifest 解析失败并拒绝加载。无权限方法见
+下「Host API」表中权限为「无」者（`ui.*`、`storage.*`、`i18n.t`、
+`log`）。贡献 `snippets` 必须声明 `editor:write`（见「文本片段」）。
 
 **权限使用日志**：`net.fetch`、`clipboard.read/write`、`ai.complete`、
 `vault.deleteNote/renameNote` 的每次调用（成功/拒绝）记入内存日志
 （方法/时间/结果摘要，绝不记录正文、剪贴板内容或凭据），设置 → 第三方
 插件的插件卡片显示最近 8 条。
 
-## Host API v1
+## Host API（contract 1.0）
 
-| 方法 | 参数 | 结果 |
-|---|---|---|
-| `vault.listNotes` | `{}` | `{"notes": [{"path","title","wordCount","tags"}]}` |
-| `vault.readNote` | `{"path": "文件夹/笔记.md"}` | `{"path", "content"}` |
-| `vault.createNote` | `{"path", "content"}` | `{"path", "queued": true}`（已存在则宿主报错提示） |
-| `vault.updateNote` | `{"path", "content"}` | 同上；打开中且有未保存修改时走冲突横幅，不静默覆盖 |
-| `vault.deleteNote` | `{"path"}` | `{"path","queued":true,"trash":true}`；移入 Vault `.trash`（可恢复），关闭相关标签/收藏 |
-| `vault.renameNote` | `{"from", "to"}`（别名 `path`/`newPath`） | 跨文件夹移动 + 全库链接重写（同 UI 重命名）；目标已存在则宿主报错 |
-| `vault.search` | `{"query", "limit"?: 20}`（≤100） | `{"hits": [{"path","title","hits","snippet"}]}`；复用常驻索引（标题/标签/全文，`#tag` 按标签） |
-| `editor.getActiveNote` | `{}` | `{"path", "title"}` 或 `null` |
-| `editor.getSelection` | `{}` | `{"text": "..."}` |
-| `editor.insertText` | `{"text": "..."}` | 在光标处插入（入撤销栈、自动保存） |
-| `editor.replaceSelection` | `{"text": "..."}` | 替换选区（无选区即插入） |
-| `editor.setCursor` | `{"offset": 字节偏移}` 或 `{"line": 1, "column": 1}`（1 基） | 移动光标并清除选区/多光标 |
-| `ui.notice` | `{"message": "..."}` | 状态栏提示 |
-| `ui.setStatusBar` | `{"text": "..."}` | 更新本插件状态栏项 |
-| `ui.openNote` | `{"path", "newTab"?: false}` | 打开笔记（复用标签或新标签） |
-| `ui.openView` | `{"viewId"}` | 打开本插件视图（按 placement） |
-| `ui.setViewTitle` | `{"viewId", "title", "icon"?}` | 动态更新视图标题/图标（侧边栏头 + 中央标签） |
-| `net.fetch` | `{"url", "method"?, "headers"?, "body"? \| "json"?}` | `{"status","headers","body","json","finalUrl","redirects"}`；围栏见下 |
-| `clipboard.read` | `{}` | `{"text"}`；仅命令/事件/定时入口可用，渲染期间拒绝（`unavailable`）；≤256KB |
-| `clipboard.write` | `{"text"}` | 写系统剪贴板（≤256KB） |
-| `storage.get` | `{"key": "..."}` | `{"value": ...}`（无则 null） |
-| `storage.set` | `{"key": "...", "value": ...}` | 存入插件目录 `data.json` |
-| `log` | `{"message": "..."}` | 写宿主日志 |
-| `data.query` | `{"filter"?, "folder"?, "tag"?, "sort"?, "order"?: "asc"\|"desc", "limit"?: 100, "offset"?: 0}` | `{"notes": [...], "total": N}`；sort 可为 `title/path/mtime/ctime/size` 或属性名（数字按数值）；filter 为 .base 表达式语言 |
-| `data.getProperties` | `{"path": "文件夹/笔记.md"}` | `{"path", "properties": {...}}`（P2） |
-| `data.setProperty` | `{"path", "key", "value"}` | `{"path","key","queued": true}`（P2；value 类型决定属性类型，`null` 删除属性；只改该 key 的 frontmatter 行，复杂 YAML 拒绝） |
-| `ai.complete` | `{"prompt", "system"?, "maxTokens"?, "stream"?: false}` | `{"text", "chunks": [...], "model", "provider"}`；`stream:true` 时 chunks 为 Provider 流式分片数组（分片随结果返回）；prompt ≤20000 字符、20 次/分钟 |
+下表、权限表、事件表与 `docs/obnote.d.ts` 的 Host 段、
+`docs/schemas/manifest.schema.json` 的权限/事件枚举与
+`apiVersion` 字段、宿主方法→权限表、声明式内部兼容轨白名单，
+全部由单一事实源 `docs/contract.json` 经
+`python3 scripts/gen-contract.py` 生成（生成段勿手改；
+`scripts/gate.sh` 以 `--check` 校验未漂移）。加方法/改权限只改
+contract 再重跑生成器。
+
+<!-- <contract:host-api> 由 scripts/gen-contract.py 从 docs/contract.json 生成，勿手改；改 contract 后重跑生成器。 -->
+| 方法 | 权限 | 参数 | 结果 |
+|---|---|---|---|
+| `vault.listNotes` | `vault:read` | `{}` | `{"notes": [{"path","title","wordCount","tags"}]}` |
+| `vault.readNote` | `vault:read` | `{"path": "文件夹/笔记.md"}` | `{"path", "content"}` |
+| `vault.createNote` | `vault:write` | `{"path", "content"}` | `{"path", "queued": true}`（已存在则宿主报错提示） |
+| `vault.updateNote` | `vault:write` | `{"path", "content"}` | 同 createNote；打开中且有未保存修改时走冲突横幅，不静默覆盖 |
+| `vault.deleteNote` | `vault:write` | `{"path"}` | `{"path","queued":true,"trash":true}`；移入 Vault `.trash`（可恢复），关闭相关标签/收藏 |
+| `vault.renameNote` | `vault:write` | `{"from", "to"}`（别名 `path`/`newPath`） | 跨文件夹移动 + 全库链接重写（同 UI 重命名）；目标已存在则宿主报错 |
+| `vault.search` | `vault:read` | `{"query", "limit"?: 20}`（≤100） | `{"hits": [{"path","title","hits","snippet"}]}`；复用常驻索引（标题/标签/全文，`#tag` 按标签） |
+| `data.query` | `vault:read` | `{"filter"?, "folder"?, "tag"?, "sort"?, "order"?: "asc"\|"desc", "limit"?: 100, "offset"?: 0}` | `{"notes": [...], "total": N}`；sort 可为 `title/path/mtime/ctime/size` 或属性名（数字按数值）；filter 为 .base 表达式语言 |
+| `data.getProperties` | `vault:read` | `{"path": "文件夹/笔记.md"}` | `{"path", "properties": {...}}` |
+| `data.setProperty` | `vault:write` | `{"path", "key", "value"}` | `{"path","key","queued": true}`（value 类型决定属性类型，`null` 删除属性；只改该 key 的 frontmatter 行，复杂 YAML 拒绝） |
+| `editor.getActiveNote` | `editor:read` | `{}` | `{"path", "title"}` 或 `null` |
+| `editor.getSelection` | `editor:read` | `{}` | `{"text": "..."}` |
+| `editor.insertText` | `editor:write` | `{"text": "..."}` | 在光标处插入（入撤销栈、自动保存） |
+| `editor.replaceSelection` | `editor:write` | `{"text": "..."}` | 替换选区（无选区即插入） |
+| `editor.setCursor` | `editor:write` | `{"offset": 字节偏移}` 或 `{"line": 1, "column": 1}`（1 基） | 移动光标并清除选区/多光标 |
+| `ui.notice` | 无 | `{"message": "..."}` | 状态栏提示 |
+| `ui.setStatusBar` | 无 | `{"text": "..."}` | 更新本插件状态栏项 |
+| `ui.openNote` | 无 | `{"path", "newTab"?: false}` | 打开笔记（复用标签或新标签） |
+| `ui.openView` | 无 | `{"viewId"}` | 打开本插件视图（按 placement） |
+| `ui.setViewTitle` | 无 | `{"viewId", "title", "icon"?}` | 动态更新视图标题/图标（侧边栏头 + 中央标签） |
+| `storage.get` | 无 | `{"key": "..."}` | `{"value": ...}`（无则 null） |
+| `storage.set` | 无 | `{"key": "...", "value": ...}` | 存入插件目录 `data.json` |
+| `net.fetch`（别名 `network.fetch`） | `network` | `{"url", "method"?, "headers"?, "body"? \| "json"?}` | `{"status","headers","body","json","finalUrl","redirects"}`；围栏见 SDK「网络围栏」 |
+| `clipboard.read` | `clipboard` | `{}` | `{"text"}`；仅命令/事件/定时入口可用，渲染期间拒绝（`unavailable`）；≤256KB |
+| `clipboard.write` | `clipboard` | `{"text"}` | 写系统剪贴板（≤256KB） |
+| `ai.complete`（别名 `ai.invoke`） | `ai:invoke` | `{"prompt", "system"?, "maxTokens"?, "stream"?: false}` | `{"text", "chunks": [...], "model", "provider"}`；`stream:true` 时 chunks 为 Provider 流式分片数组（分片随结果返回）；prompt ≤20000 字符、20 次/分钟 |
+| `i18n.t` | 无 | `{"key": "..."}` | `{"text", "language"}`；回退应用语言 → en → zh → key 本身 |
+| `log` | 无 | `{"message": "..."}` | 写宿主日志（插件日志面板） |
+<!-- </contract:host-api> -->
+
 
 路径规则：必须是 Vault 相对 `.md` 路径，`..` 逃逸、绝对路径、配置目录
 （`.obnote/`、`.obsidian/`）一律拒绝。写操作经宿主原子写 + 索引增量更新。
@@ -256,12 +301,15 @@ TSX / 声明式兼容 / Agent 入口共用同一 effective grants
 
 `contributes.events` 订阅（权限映射见权限表，缺权限拒绝加载）：
 
-| 事件 | payload | 触发 |
-|---|---|---|
-| `noteChanged` | `{"path", "coalesced"?, "renamedFrom"?}` | 保存、插件更新/重命名 |
-| `noteCreated` | `{"path"}` | 新建（UI/插件） |
-| `noteDeleted` | `{"path"}` | 移入 .trash |
-| `activeNoteChanged` | `{"path"}` | 当前笔记切换 |
+<!-- <contract:events> 由 scripts/gen-contract.py 从 docs/contract.json 生成，勿手改；改 contract 后重跑生成器。 -->
+| 事件 | 权限 | payload | 触发 |
+|---|---|---|---|
+| `noteChanged` | `vault:read` | `{"path", "coalesced"?, "renamedFrom"?}` | 保存、插件更新/重命名时触发 |
+| `noteCreated` | `vault:read` | `{"path"}` | 新建笔记（UI/插件）时触发 |
+| `noteDeleted` | `vault:read` | `{"path"}` | 笔记移入 .trash 时触发 |
+| `activeNoteChanged` | `editor:read` | `{"path"}` | 当前笔记切换时触发 |
+<!-- </contract:events> -->
+
 
 投递经宿主节流：每插件每事件 500ms 最多一次，风暴期间合并，
 `coalesced` 告知被合并次数。TSX 用 `obnote.events.on("noteChanged", (e) => ...)` 接收。
@@ -346,6 +394,7 @@ obnote plugin pack <插件目录> [--key 密钥] [--out 包]
 # 打包前自动 check；输出 packageSha256/filesSha256 可直接填注册表
 obnote plugin sign <插件包> --key 密钥 [--out 包]
 obnote plugin verify <插件包>                  # 验签 + 信任等级
+obnote plugin test <测试文件.ts>               # 跑插件单测（mock-host，见下）
 ```
 
 manifest 字段的正式定义：`docs/schemas/manifest.schema.json`
@@ -564,10 +613,33 @@ Agent 调用 TSX 插件命令同规则：同步写效果转 ChangeSet
 可选参数等）、import/export → 宿主模块系统。其余 ES2020 语法
 （async/await、class、私有字段、`?.`/`??`、展开、模板字符串、
 解构）原样交给 QuickJS。`enum`/`namespace`/装饰器不支持，报错带
-行列。复杂拖拽/Canvas 类交互不在 Schema UI 表面内，仍属核心功能；
+行列。已知转译限制：嵌套三元或 `: null` 分支的三元表达式可能被
+误剥，复杂条件请写 `if`；`catch (e: any)` 注解不支持，用
+`catch (e)` 后 `(e as any)`。复杂拖拽/Canvas 类交互不在 Schema UI 表面内，仍属核心功能；
 面板型插件是 TSX 的主场。
 
 市场包格式与签名：`.obnote-plugin` 内允许扁平 `*.tsx`/`*.ts`
 源码文件，签名覆盖全部文件；安装不自动启用，信任 + 逐权限审批
 不变。分发走 GitHub / 市场注册表（见文首）；应用内 AI 生成插件
 入口已移除，外部 AI 工具按本文与 `docs/obnote.d.ts` 写源码包。
+
+## 插件单测（mock-host）
+
+`examples/mock-host/obnote-mock.ts` 是可复制的宿主模拟：覆盖
+contract 全部 host 方法、状态全内存、权限复检同宿主语义
+（缺权限 reject `permission_denied`）。把被测逻辑写成接收
+`obnote` 的普通函数，测试里 `createMockHost(seed)` 注入，
+断言 `host.state` / `host.calls` / `host.registry`。运行用宿主
+自带 QuickJS + 转译器，无 Node 依赖：
+
+```bash
+obnote plugin test <测试文件.ts>   # 全局 test/assert/assertEqual 注册用例
+cargo run -- plugin test examples/mock-host/example.test.ts  # 仓库内示例
+```
+
+边界：不渲染视图组件（hooks 不在 mock 内，组件逻辑抽纯函数测）、
+不落盘/不走安全写通道、`data.query` filter 不实现、
+`net.fetch`/`ai.complete` 用 seed handler 注入假响应、
+search/wordCount 为近似。细节见 `examples/mock-host/README.md`。
+mock 的方法覆盖与权限表由 contract 生成器校验，contract 加方法
+而 mock 未跟上时 gate 变红。

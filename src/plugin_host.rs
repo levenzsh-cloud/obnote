@@ -778,21 +778,15 @@ fn err_response(code: &str, message: impl Into<String>) -> Value {
     json!({"ok": false, "error": {"code": code, "message": message.into()}})
 }
 
+/// Permission a host method needs, from the contract table
+/// (docs/contract.json → src/contract_gen.rs). Unknown methods and
+/// no-permission methods both return None here; dispatch still
+/// refuses unknown methods by name.
 pub fn required_permission(method: &str) -> Option<Permission> {
-    match method {
-        "vault.listNotes" | "vault.readNote" | "vault.search" | "data.query"
-        | "data.getProperties" => Some(Permission::VaultRead),
-        "vault.createNote" | "vault.updateNote" | "vault.deleteNote" | "vault.renameNote"
-        | "data.setProperty" => Some(Permission::VaultWrite),
-        "editor.getActiveNote" | "editor.getSelection" => Some(Permission::EditorRead),
-        "editor.insertText" | "editor.replaceSelection" | "editor.setCursor" => {
-            Some(Permission::EditorWrite)
-        }
-        "net.fetch" | "network.fetch" => Some(Permission::Network),
-        "clipboard.read" | "clipboard.write" => Some(Permission::Clipboard),
-        "ai.invoke" | "ai.complete" => Some(Permission::AiInvoke),
-        _ => None,
-    }
+    crate::contract_gen::HOST_METHOD_PERMISSIONS
+        .iter()
+        .find(|(name, _)| *name == method)
+        .and_then(|(_, perm)| *perm)
 }
 
 /// Validate a plugin-supplied note path: confined, `.md`, not in a hidden
@@ -2487,6 +2481,35 @@ mod tests {
         manifest.network_domains = vec!["api.example.com".into()];
         manifest.allow_local_network = true;
         assert!(needs_approval(&manifest, &trust));
+        let _ = std::fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn discovery_greys_out_of_range_api_version() {
+        let vault = temp_dir("discover-api");
+        write_plugin(
+            &vault,
+            "future",
+            &manifest_json("future", "[]")
+                .replace(r#""kind":"tsx""#, r#""kind":"tsx","apiVersion":"2.0""#),
+            &[("main.tsx", TSX_MAIN)],
+        );
+        write_plugin(
+            &vault,
+            "legacy",
+            &manifest_json("legacy", "[]"),
+            &[("main.tsx", TSX_MAIN)],
+        );
+        let found = discover(&vault);
+        let by_id = |id: &str| found.iter().find(|d| d.folder == id).unwrap();
+        let err = by_id("future").error.as_ref().unwrap();
+        assert!(err.contains("apiVersion"), "{err}");
+        // No apiVersion declared: legacy plugin still discovers clean.
+        assert!(
+            by_id("legacy").error.is_none(),
+            "{:?}",
+            by_id("legacy").error
+        );
         let _ = std::fs::remove_dir_all(&vault);
     }
 }

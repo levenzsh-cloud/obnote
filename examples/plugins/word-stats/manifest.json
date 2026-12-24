@@ -43,6 +43,7 @@
   "description": "TSX 示例插件：统计 Vault 笔记数、总字数与标签分布，侧边栏视图 + 插入统计命令 + wordstats 代码块 + 设置页。",
   "id": "word-stats",
   "minAppVersion": "0.1.0",
+  "apiVersion": "1.0",
   "name": "字数统计",
   "permissions": [
     "vault:read",

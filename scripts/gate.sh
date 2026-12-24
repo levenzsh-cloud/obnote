@@ -19,6 +19,16 @@ step() { printf '\n==> %s\n' "$1"; }
 now() { date +%s; }
 T0=$(now)
 
+step "contract drift check (docs/contract.json -> generated surfaces)"
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "GATE FAIL: python3 not found (needed for scripts/gen-contract.py --check)." >&2
+    exit 1
+fi
+if ! python3 scripts/gen-contract.py --check; then
+    echo "GATE FAIL: contract generated files drifted. Run 'python3 scripts/gen-contract.py' and commit the result." >&2
+    exit 1
+fi
+
 step "cargo fmt --check"
 if ! cargo fmt --check; then
     echo "GATE FAIL: formatting. Run 'cargo fmt' and re-run." >&2

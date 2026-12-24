@@ -187,25 +187,70 @@ pub struct ScheduleContrib {
     pub command: String,
 }
 
-/// Vault events a plugin may subscribe to (contributes.events).
-/// Permission mapping: note* events need vault:read,
-/// activeNoteChanged needs editor:read.
-pub const PLUGIN_EVENTS: &[&str] = &[
-    "noteChanged",
-    "noteCreated",
-    "noteDeleted",
-    "activeNoteChanged",
-];
-
+/// Vault events a plugin may subscribe to (contributes.events) and
+/// their permission mapping come from the contract
+/// (docs/contract.json → src/contract_gen.rs).
 pub fn event_permission(event: &str) -> Option<Permission> {
-    if !PLUGIN_EVENTS.contains(&event) {
+    crate::contract_gen::EVENT_PERMISSIONS
+        .iter()
+        .find(|(name, _)| *name == event)
+        .map(|(_, perm)| *perm)
+}
+
+/// Parse a manifest `apiVersion` ("主.次"). None = malformed.
+pub fn parse_api_version(raw: &str) -> Option<(u32, u32)> {
+    let (major, minor) = raw.trim().split_once('.')?;
+    if minor.contains('.') {
         return None;
     }
-    match event {
-        "noteChanged" | "noteCreated" | "noteDeleted" => Some(Permission::VaultRead),
-        "activeNoteChanged" => Some(Permission::EditorRead),
-        _ => None,
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+/// Why a declared `apiVersion` cannot run on this host, if it cannot.
+/// Policy (docs/plugin-sdk.md「apiVersion 与弃用策略」): 1.x 只加不改 —
+/// a plugin declaring a lower 1.y runs on any newer 1.x host; a higher
+/// minor (uses methods this host does not have yet), a different
+/// major, or below the supported floor is refused. Missing
+/// apiVersion (pre-contract plugins) counts as the floor version.
+pub fn api_version_refusal(declared: Option<&str>) -> Option<String> {
+    use crate::contract_gen::{API_VERSION_CURRENT, API_VERSION_MIN_SUPPORTED};
+    let fmt = |(a, b): (u32, u32)| format!("{a}.{b}");
+    let Some(raw) = declared else {
+        return None;
+    };
+    let Some(version) = parse_api_version(raw) else {
+        return Some(format!(
+            "manifest apiVersion {raw:?} 格式不合法（应为 \"主.次\"，如 \"{}\"）",
+            fmt(API_VERSION_CURRENT)
+        ));
+    };
+    if version.0 != API_VERSION_CURRENT.0 {
+        return Some(format!(
+            "插件声明 apiVersion {}，与本机 ObNote 的插件 API {} 主版本不同，无法运行；\
+             请安装与 API {} 兼容的插件版本（作者需按新 contract 适配后重新发布）",
+            fmt(version),
+            fmt(API_VERSION_CURRENT),
+            fmt(API_VERSION_CURRENT)
+        ));
     }
+    if version > API_VERSION_CURRENT {
+        return Some(format!(
+            "插件声明 apiVersion {}，高于本机 ObNote 的插件 API {}（可能用了本机还没有的 Host 方法）；\
+             请先升级 ObNote，或安装声明 apiVersion ≤ {} 的插件版本",
+            fmt(version),
+            fmt(API_VERSION_CURRENT),
+            fmt(API_VERSION_CURRENT)
+        ));
+    }
+    if version < API_VERSION_MIN_SUPPORTED {
+        return Some(format!(
+            "插件声明 apiVersion {}，低于本机 ObNote 仍支持的最低插件 API {}，已停止兼容；\
+             请安装更新的插件版本",
+            fmt(version),
+            fmt(API_VERSION_MIN_SUPPORTED)
+        ));
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -307,6 +352,11 @@ pub struct Manifest {
     pub description: String,
     #[serde(default)]
     pub min_app_version: String,
+    /// Host API contract version the plugin targets ("主.次", see
+    /// docs/contract.json). Missing = pre-contract plugin, treated as
+    /// the supported floor (API_VERSION_MIN_SUPPORTED).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
     #[serde(default)]
     pub kind: PluginKind,
     #[serde(default)]
@@ -336,6 +386,9 @@ impl Manifest {
     pub fn validate(&self, app_version: &str) -> Result<(), String> {
         if self.kind == PluginKind::Wasm {
             return Err(WASM_MIGRATION_MSG.into());
+        }
+        if let Some(reason) = api_version_refusal(self.api_version.as_deref()) {
+            return Err(reason);
         }
         if self.id.is_empty()
             || !self
@@ -805,6 +858,11 @@ fn core_manifest(id: &str, name: &str, description: &str, contributes: Contribut
         author: "ObNote".into(),
         description: description.into(),
         min_app_version: String::new(),
+        api_version: Some(format!(
+            "{}.{}",
+            crate::contract_gen::API_VERSION_CURRENT.0,
+            crate::contract_gen::API_VERSION_CURRENT.1
+        )),
         kind: PluginKind::Tsx,
         permissions: Vec::new(),
         network_domains: Vec::new(),
@@ -1281,5 +1339,133 @@ mod tests {
             "",
         );
         assert!(m.validate("0.1.0").unwrap_err().contains("when 不合法"));
+    }
+
+    #[test]
+    fn api_version_policy() {
+        let base = |api: Option<&str>| -> Manifest {
+            let field = api
+                .map(|v| format!(r#","apiVersion":"{v}""#))
+                .unwrap_or_default();
+            serde_json::from_str(&format!(
+                r#"{{"id":"demo","name":"演示","version":"0.1.0"{field}}}"#
+            ))
+            .unwrap()
+        };
+        // Missing = pre-contract plugin, treated as the floor.
+        assert!(base(None).validate("0.1.0").is_ok());
+        // Current contract version runs.
+        let (a, b) = crate::contract_gen::API_VERSION_CURRENT;
+        assert!(base(Some(&format!("{a}.{b}"))).validate("0.1.0").is_ok());
+        // Higher minor: uses methods this host does not have yet.
+        let err = base(Some(&format!("{a}.{}", b + 1)))
+            .validate("0.1.0")
+            .unwrap_err();
+        assert!(
+            err.contains("apiVersion") && err.contains("升级 ObNote"),
+            "{err}"
+        );
+        // Different major (too new or too old) refused.
+        let err = base(Some(&format!("{}.0", a + 1)))
+            .validate("0.1.0")
+            .unwrap_err();
+        assert!(err.contains("主版本不同"), "{err}");
+        // Malformed refused with the expected shape.
+        for bad in ["1", "v1.0", "1.0.0", "x.y", ""] {
+            let err = base(Some(bad)).validate("0.1.0").unwrap_err();
+            assert!(err.contains("格式不合法"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn contract_json_matches_generated_tables() {
+        // docs/contract.json is the single source of truth; the
+        // generated Rust table (and, via gen-contract.py --check in
+        // the gate, d.ts/SDK/schema/mock) must not drift from it.
+        // This test keeps CI honest even where the gate script's
+        // python check does not run.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/contract.json");
+        let contract: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let methods = contract["methods"].as_array().unwrap();
+        let names: Vec<&str> = methods
+            .iter()
+            .map(|m| m["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, crate::contract_gen::HOST_METHODS);
+        for m in methods {
+            let expected = m["permission"].as_str();
+            for name in std::iter::once(m["name"].as_str().unwrap()).chain(
+                m["aliases"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|a| a.as_str().unwrap()),
+            ) {
+                let got = crate::contract_gen::HOST_METHOD_PERMISSIONS
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .unwrap_or_else(|| panic!("生成表缺方法 {name}"))
+                    .1
+                    .map(|p| p.as_str());
+                assert_eq!(got, expected, "{name} 权限与 contract 不一致");
+            }
+            assert!(
+                !m["zh"].as_str().unwrap().is_empty(),
+                "{} 缺中文说明",
+                m["name"]
+            );
+        }
+        let declarative: Vec<&str> = methods
+            .iter()
+            .filter(|m| m["declarative"].as_bool() == Some(true))
+            .map(|m| m["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(declarative, crate::contract_gen::DECLARATIVE_HOST_METHODS);
+        let events: Vec<(&str, &str)> = contract["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["name"].as_str().unwrap(),
+                    e["permission"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        let generated: Vec<(&str, &str)> = crate::contract_gen::EVENT_PERMISSIONS
+            .iter()
+            .map(|(n, p)| (*n, p.as_str()))
+            .collect();
+        assert_eq!(events, generated);
+        let fmt = |(a, b): (u32, u32)| format!("{a}.{b}");
+        assert_eq!(
+            contract["apiVersion"]["current"].as_str().unwrap(),
+            fmt(crate::contract_gen::API_VERSION_CURRENT)
+        );
+        assert_eq!(
+            contract["apiVersion"]["minSupported"].as_str().unwrap(),
+            fmt(crate::contract_gen::API_VERSION_MIN_SUPPORTED)
+        );
+        // Every shipped example declares the current apiVersion.
+        let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/plugins");
+        let mut count = 0;
+        for entry in std::fs::read_dir(examples).unwrap().flatten() {
+            let manifest_path = entry.path().join("manifest.json");
+            if !manifest_path.is_file() {
+                continue;
+            }
+            count += 1;
+            let manifest: Manifest =
+                serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+            assert_eq!(
+                manifest.api_version.as_deref(),
+                Some(fmt(crate::contract_gen::API_VERSION_CURRENT).as_str()),
+                "{} 未声明当前 apiVersion",
+                manifest_path.display()
+            );
+            manifest.validate("9999.0.0").unwrap();
+        }
+        assert_eq!(count, 7, "TSX 示例数量变化时同步更新本断言");
     }
 }
