@@ -260,9 +260,9 @@ plugin 字段：commands {id:{actions:[步骤]}}, views {main:{actions:[步骤],
 {\"forEach\":\"{{变量}}\",\"as\":\"item\",\"do\":[...],\"collect\":\"rows\",\"value\":模板}、{\"return\":值}。\
 host 方法白名单：vault.listNotes/vault.readNote/vault.createNote/vault.updateNote/vault.deleteNote/vault.renameNote/vault.search/data.query/data.getProperties/\
 data.setProperty/editor.getActiveNote/editor.getSelection/editor.insertText/editor.replaceSelection/editor.setCursor/ui.notice/ui.setStatusBar/ui.openNote/ui.openView/ui.setViewTitle/\
-storage.get/storage.set/net.fetch/clipboard.read/clipboard.write/ai.complete/log。权限映射：vault.listNotes/readNote/search/data.query/data.getProperties=vault:read；vault.deleteNote/renameNote=vault:write；net.fetch=network（manifest 需 networkDomains 限定域名）；clipboard.read/write=clipboard；\
+storage.get/storage.set/net.fetch/clipboard.read/clipboard.write/ai.complete/i18n.t/log。权限映射：vault.listNotes/readNote/search/data.query/data.getProperties=vault:read；vault.deleteNote/renameNote=vault:write；net.fetch=network（manifest 需 networkDomains 限定域名）；clipboard.read/write=clipboard；\
 vault.createNote/updateNote/data.setProperty=vault:write；editor.getActiveNote/getSelection=editor:read；\
-editor.insertText=editor:write；ai.complete=ai:invoke；ui/storage/log 无需权限。\
+editor.insertText=editor:write；ai.complete=ai:invoke；ui/storage/i18n.t/log 无需权限。commands/ribbon 可带 when 条件（如 \"view == 'markdown' && mode != 'reading'\"、editorHasSelection、noteHasTag('x')）；contributes 可带 snippets:[{id,name,trigger,body}] 文本片段（需 editor:write）与 localizations:{zh:{},en:{}} 字符串表（模板 {{t.key}}）。\
 模板 {{变量.字段}}、{{变量.length}}、{{today}}；整串模板保留类型。\
 schema 节点 type 只能是 column/row/card/heading/text/badge/divider/progress/button/toggle/input/textarea/select/list/table，\
 children/items/rows 用模板填充。vault.listNotes 结果为 {notes:[{path,title,wordCount,tags}]}；\

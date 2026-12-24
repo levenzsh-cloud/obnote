@@ -644,6 +644,8 @@ pub struct HostContext {
     /// Resident-index search closure for `vault.search`
     /// (query, limit) -> hits. None in trial runs.
     pub search: Option<std::sync::Arc<dyn Fn(&str, usize) -> Vec<SearchHitLite> + Send + Sync>>,
+    /// App language ("zh" | "en") for plugin localizations.
+    pub language: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -694,6 +696,7 @@ struct HostState {
     vault_root: PathBuf,
     plugin_dir: PathBuf,
     plugin_id: String,
+    localizations: crate::plugin::Localizations,
     permissions: Vec<Permission>,
     net_policy: crate::plugin_api::NetPolicy,
     net_limiter: crate::plugin_api::RateLimiter,
@@ -751,6 +754,7 @@ impl HostSession {
                 vault_root: vault_root.to_path_buf(),
                 plugin_dir: plugin_dir.to_path_buf(),
                 plugin_id: manifest.id.clone(),
+                localizations: manifest.contributes.localizations.clone(),
                 permissions: grants.permissions.clone(),
                 net_policy: grants.net_policy(manifest),
                 net_limiter: crate::plugin_api::RateLimiter::new(60),
@@ -1249,6 +1253,21 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
                 .to_string();
             state.effects.push(Effect::Log(message));
             ok(json!({}))
+        }
+        // Plugin string tables (contributes.localizations); no
+        // permission needed — it only reads the plugin's own
+        // manifest strings in the app language.
+        "i18n.t" => {
+            let key = params.get("key").and_then(|k| k.as_str()).unwrap_or("");
+            let language = if state.ctx.language.is_empty() {
+                "zh"
+            } else {
+                state.ctx.language.as_str()
+            };
+            ok(json!({
+                "text": crate::plugin::localize(&state.localizations, language, key),
+                "language": language,
+            }))
         }
         "ai.complete" | "ai.invoke" => {
             // params: {prompt: string, system?: string, maxTokens?: n}
@@ -1830,6 +1849,7 @@ impl PluginHost {
             vault_root: vault_root.to_path_buf(),
             plugin_dir: discovered.dir.clone(),
             plugin_id: manifest.id.clone(),
+            localizations: manifest.contributes.localizations.clone(),
             permissions: grants.permissions.clone(),
             net_policy: grants.net_policy(&manifest),
             net_limiter: crate::plugin_api::RateLimiter::new(60),
@@ -2437,6 +2457,7 @@ mod tests {
                 vault_root: vault.clone(),
                 plugin_dir: vault.clone(),
                 plugin_id: "test".into(),
+                localizations: Default::default(),
                 permissions,
                 net_policy: crate::plugin_api::NetPolicy::new(Vec::new()),
                 net_limiter: crate::plugin_api::RateLimiter::new(60),
@@ -2450,6 +2471,7 @@ mod tests {
                     ai_config: Some(crate::ai::AiConfig::default()),
                     clipboard: None,
                     search: None,
+                    language: "zh".into(),
                 },
                 effects: Vec::new(),
                 limits: StoreLimitsBuilder::new().build(),
@@ -2596,6 +2618,7 @@ mod tests {
                 title: "甲".into(),
                 selection: String::new(),
             }),
+            language: "zh".into(),
         };
         let (schema, _) = plugin
             .call_json(

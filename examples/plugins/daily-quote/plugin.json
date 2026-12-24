@@ -35,15 +35,15 @@
       "schema": {
         "type": "column",
         "children": [
-          { "type": "heading", "level": 2, "text": "每日一句" },
-          { "type": "card", "title": "今日", "children": [
+          { "type": "heading", "level": 2, "text": "{{t.title}}" },
+          { "type": "card", "title": "{{t.today}}", "children": [
             { "type": "text", "text": "{{quote}}" },
             { "type": "text", "muted": true, "text": "{{source}}" }
           ] },
           { "type": "text", "muted": true, "text": "经宿主 net.fetch 请求 v1.hitokoto.cn（审批时限定域名）；离线自动降级。每天 9 点定时刷新，笔记变更事件会更新状态栏。" },
           { "type": "row", "children": [
-            { "type": "button", "label": "换一句", "variant": "primary", "event": "again" },
-            { "type": "button", "label": "插入到笔记", "event": "insert" }
+            { "type": "button", "label": "{{t.again}}", "variant": "primary", "event": "again" },
+            { "type": "button", "label": "{{t.insert}}", "event": "insert" }
           ] }
         ]
       }
@@ -63,14 +63,14 @@
       "schema": {
         "type": "column",
         "children": [
-          { "type": "heading", "level": 2, "text": "每日一句" },
-          { "type": "card", "title": "今日", "children": [
+          { "type": "heading", "level": 2, "text": "{{t.title}}" },
+          { "type": "card", "title": "{{t.today}}", "children": [
             { "type": "text", "text": "{{quote}}" },
             { "type": "text", "muted": true, "text": "{{source}}" }
           ] },
           { "type": "row", "children": [
-            { "type": "button", "label": "换一句", "variant": "primary", "event": "again" },
-            { "type": "button", "label": "插入到笔记", "event": "insert" }
+            { "type": "button", "label": "{{t.again}}", "variant": "primary", "event": "again" },
+            { "type": "button", "label": "{{t.insert}}", "event": "insert" }
           ] }
         ]
       }

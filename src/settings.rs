@@ -168,6 +168,11 @@ pub struct Settings {
     pub ui_font_size: f32,
     pub show_ribbon: bool,
     pub show_status_bar: bool,
+    /// App language for plugin localizations ("zh" | "en"). The
+    /// host UI itself is not fully translated yet; plugin string
+    /// tables (contributes.localizations) follow this.
+    #[serde(default = "default_language")]
+    pub language: String,
     // Files & links
     /// Folder (relative to vault) for new notes; "" = vault root.
     pub new_note_folder: String,
@@ -220,6 +225,10 @@ pub struct Settings {
     pub paused_schedules: Vec<String>,
 }
 
+fn default_language() -> String {
+    "zh".to_string()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -250,6 +259,7 @@ impl Default for Settings {
             ui_font_size: 13.,
             show_ribbon: true,
             show_status_bar: true,
+            language: default_language(),
             new_note_folder: String::new(),
             attachment_folder: "附件".to_string(),
             link_format: LinkFormat::Wikilink,

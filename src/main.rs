@@ -56,6 +56,7 @@ mod vault;
 mod vaultfs;
 mod watcher;
 mod welcome_ui;
+mod when;
 mod workspace;
 
 use std::cell::RefCell;
@@ -250,6 +251,17 @@ impl RightView {
             _ => RightView::Outline,
         }
     }
+}
+
+/// Editor snippet completion popup (contributes.snippets): items
+/// whose trigger starts with the typed prefix, the byte range the
+/// prefix occupies (replaced on accept), and the selection.
+#[derive(Clone)]
+struct SnippetPopup {
+    items: Vec<plugin::SnippetDef>,
+    selected: usize,
+    range: Range<usize>,
+    typed: String,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -882,6 +894,11 @@ struct AppView {
     suppress_tab_click: bool,
     /// leaf id -> window rect, refreshed each render (tab drop zones).
     leaf_rects: RefCell<HashMap<u64, (f32, f32, f32, f32)>>,
+    /// leaf id -> measured bottom y of the LP properties panel
+    /// wrapper (canvas paint callback). content_y must include the
+    /// panel or caret_point/offset_for_point (click mapping, IME
+    /// candidate anchor, snippet popup) drift by the panel height.
+    props_panel_bottom: Rc<RefCell<HashMap<u64, f32>>>,
     /// leaf id -> (x, y, width, tab width) of its tab bar.
     tab_bar_rects: RefCell<HashMap<u64, (f32, f32, f32, f32)>>,
     search_query: String,
@@ -938,6 +955,11 @@ struct AppView {
     /// not per render frame.
     search_cache: RefCell<Option<(String, u64, Vec<index::SearchHit>)>>,
     palette_open: bool,
+    /// Snippet completion popup while typing a trigger.
+    snippet_popup: Option<SnippetPopup>,
+    /// Trigger text the user Esc-dismissed; popup stays closed
+    /// until the typed prefix changes.
+    snippet_dismissed: Option<String>,
     palette_mode: PaletteMode,
     palette_query: String,
     palette_index: usize,
@@ -1503,6 +1525,7 @@ impl AppView {
             tab_drag: None,
             suppress_tab_click: false,
             leaf_rects: RefCell::new(HashMap::new()),
+            props_panel_bottom: Rc::new(RefCell::new(HashMap::new())),
             tab_bar_rects: RefCell::new(HashMap::new()),
             search_query: String::new(),
             tree_scroll: ScrollHandle::new(),
@@ -1534,6 +1557,8 @@ impl AppView {
             activation_sub: None,
             search_cache: RefCell::new(None),
             palette_open: demo == "palette",
+            snippet_popup: None,
+            snippet_dismissed: None,
             palette_mode: PaletteMode::Commands,
             palette_query: String::new(),
             palette_index: 0,
@@ -1954,6 +1979,69 @@ impl AppView {
                 }
                 view.last_hot_reload_check = Instant::now() - std::time::Duration::from_secs(2);
                 view.hot_reload_check();
+            }
+        }
+        if demo == "snippets" || demo == "when-palette" {
+            // Screenshot: snippet completion popup over the editor
+            // (daily-quote contributes ;quote / ;date).
+            view.install_builtin_plugin("daily-quote");
+            let root = view.index.root.clone();
+            view.trust_store.set_trusted(&root, true);
+            if let Some(manifest) = view
+                .discovered_plugins
+                .iter()
+                .find(|d| d.id() == "daily-quote")
+                .and_then(|d| d.manifest.clone())
+            {
+                view.trust_store.approve_manifest(&root, &manifest);
+            }
+            if !view
+                .settings
+                .enabled_plugins
+                .iter()
+                .any(|id| id == "daily-quote")
+            {
+                view.settings
+                    .enabled_plugins
+                    .push("daily-quote".to_string());
+            }
+            view.reload_plugins();
+            if demo == "when-palette" {
+                // Reading mode: insert-quote's when
+                // (mode != 'reading') hides it from the palette;
+                // the open command and snippets stay listed.
+                if let Some(leaf) = view.layout.leaf_mut(view.focused_leaf) {
+                    leaf.set_active_mode(tab_mode_of(EditorMode::Reading));
+                }
+                view.open_palette(PaletteMode::Commands);
+                view.palette_query = "每日".to_string();
+            }
+            if demo == "snippets" {
+                if let Some(rel) = view.active_rel() {
+                    let leaf = view.focused_leaf;
+                    view.ensure_editor(leaf, &rel);
+                    if let Some(ed) = view.editors.get_mut(&(leaf, rel)) {
+                        // Type the trigger right after the first heading
+                        // so the popup anchors on screen.
+                        let at = ed
+                            .text
+                            .find("\n# ")
+                            .and_then(|h| ed.text[h + 1..].find('\n').map(|e| h + 1 + e))
+                            .unwrap_or(ed.text.len());
+                        ed.text.insert_str(at, "\n;quo");
+                        ed.set_caret(at + 5, false);
+                    }
+                    view.refresh_snippet_popup();
+                    // Re-render once layout exists so the popup anchors
+                    // on the real caret (first frame has no layout).
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(800))
+                            .await;
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    })
+                    .detach();
+                }
             }
         }
         if demo == "market-revoked" {
@@ -3334,6 +3422,230 @@ impl AppView {
         self.active_rel().and_then(|rel| self.index.note(&rel))
     }
 
+    /// Context snapshot for `when` clauses (when.rs), built fresh
+    /// at render/dispatch so contribution visibility tracks the
+    /// current note/selection/mode in real time.
+    fn when_context(&self) -> when::Context {
+        let rel = self.active_rel();
+        let view = if self.graph_open() {
+            "graph"
+        } else {
+            match rel.as_deref() {
+                None => "empty",
+                Some(r) if is_empty_tab(r) => "empty",
+                Some(r) if r.starts_with("plugin:") => "plugin",
+                Some(r) if r.ends_with(".canvas") => "canvas",
+                Some(r) if r.ends_with(".base") => "base",
+                Some(_) => "markdown",
+            }
+        };
+        let mode = if view == "markdown" {
+            match self.mode_of(self.focused_leaf) {
+                EditorMode::Reading => "reading",
+                EditorMode::LivePreview => "livePreview",
+                EditorMode::Source => "source",
+            }
+        } else {
+            ""
+        };
+        let editor_has_selection = rel
+            .as_ref()
+            .and_then(|r| self.editors.get(&(self.focused_leaf, r.clone())))
+            .map(|ed| {
+                let sel = ed.selection();
+                sel.start != sel.end
+            })
+            .unwrap_or(false);
+        when::Context {
+            note_tags: rel
+                .as_deref()
+                .and_then(|r| self.index.note(r))
+                .map(|n| n.tags.clone())
+                .unwrap_or_default(),
+            active_note: rel.filter(|r| !is_empty_tab(r) && !r.starts_with("plugin:")),
+            view: view.to_string(),
+            mode: mode.to_string(),
+            editor_has_selection,
+            vault_trusted: self.trust_store.trust_for(&self.index.root).trusted,
+        }
+    }
+
+    fn when_visible(&self, when: Option<&str>, ctx: &when::Context) -> bool {
+        when::visible(when, ctx)
+    }
+
+    /// Snippets visible in the current context (when-filtered).
+    fn visible_snippets(&self, ctx: &when::Context) -> Vec<plugin::SnippetDef> {
+        self.registry
+            .snippets
+            .iter()
+            .filter(|s| self.when_visible(s.when.as_deref(), ctx))
+            .cloned()
+            .collect()
+    }
+
+    /// Recompute the snippet completion popup from the text before
+    /// the caret. Called after editor text commits and deletions;
+    /// never while composing (IME owns the text then).
+    fn refresh_snippet_popup(&mut self) {
+        self.snippet_popup = None;
+        if self.registry.snippets.is_empty()
+            || self.palette_open
+            || self.settings_open
+            || self.mode_of(self.focused_leaf) == EditorMode::Reading
+            || self.graph_open()
+        {
+            return;
+        }
+        let Some(rel) = self.active_rel() else { return };
+        if is_empty_tab(&rel) || rel.starts_with("plugin:") || !rel.ends_with(".md") {
+            return;
+        }
+        let Some(ed) = self.editors.get(&(self.focused_leaf, rel)) else {
+            return;
+        };
+        if ed.is_composing() || !ed.extra.is_empty() {
+            return;
+        }
+        let sel = ed.selection();
+        if sel.start != sel.end {
+            return;
+        }
+        let Some((start, typed)) = templates::trigger_prefix(&ed.text, sel.start) else {
+            self.snippet_dismissed = None;
+            return;
+        };
+        if self.snippet_dismissed.as_deref() == Some(typed.as_str()) {
+            return;
+        }
+        let ctx = self.when_context();
+        let mut items: Vec<plugin::SnippetDef> = self
+            .visible_snippets(&ctx)
+            .into_iter()
+            .filter(|s| s.trigger.starts_with(&typed))
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        // Exact trigger first, then shortest trigger, then name.
+        items.sort_by(|a, b| {
+            (b.trigger == typed)
+                .cmp(&(a.trigger == typed))
+                .then(a.trigger.len().cmp(&b.trigger.len()))
+                .then(a.name.cmp(&b.name))
+        });
+        items.truncate(8);
+        self.snippet_popup = Some(SnippetPopup {
+            items,
+            selected: 0,
+            range: start..sel.start,
+            typed,
+        });
+    }
+
+    /// Insert a snippet: expand template variables + $0, replace
+    /// `range` (the typed trigger, or the selection from the
+    /// palette) as one undo step, caret at $0.
+    fn insert_snippet(
+        &mut self,
+        snippet: &plugin::SnippetDef,
+        range: Option<Range<usize>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rel) = self.active_rel() else {
+            self.status_msg = "先打开一篇笔记，再插入片段".into();
+            return;
+        };
+        if is_empty_tab(&rel) || !rel.ends_with(".md") {
+            self.status_msg = "先打开一篇笔记，再插入片段".into();
+            return;
+        }
+        if self.mode_of(self.focused_leaf) == EditorMode::Reading {
+            self.set_mode(self.focused_leaf, EditorMode::LivePreview);
+        }
+        let title = index::title_of(&rel);
+        let (text, caret) =
+            templates::expand_snippet(&snippet.body, &title, &templates::now_parts());
+        let leaf = self.focused_leaf;
+        self.ensure_editor(leaf, &rel);
+        if let Some(ed) = self.editors.get_mut(&(leaf, rel.clone())) {
+            let range = range.unwrap_or_else(|| ed.selection());
+            let start = range.start.min(ed.text.len());
+            ed.replace_range_undo(range, &text);
+            ed.set_caret(start + caret, false);
+        }
+        self.snippet_popup = None;
+        self.snippet_dismissed = None;
+        self.after_edit(cx);
+        self.status_msg = format!("已插入片段「{}」", snippet.name);
+    }
+
+    /// Accept the selected snippet-popup item.
+    fn accept_snippet_popup(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(popup) = self.snippet_popup.take() else {
+            return false;
+        };
+        let Some(snippet) = popup.items.get(popup.selected).cloned() else {
+            return false;
+        };
+        self.insert_snippet(&snippet, Some(popup.range), cx);
+        true
+    }
+
+    /// Substitute `{{t.key}}` in a plugin Schema UI tree with the
+    /// plugin's localization strings (app language). Declarative
+    /// plugins already render {{t.*}} in the interpreter; this
+    /// covers WASM/TSX schemas.
+    fn localize_schema(&self, plugin_id: &str, schema: &serde_json::Value) -> serde_json::Value {
+        let Some((_, tables)) = self
+            .registry
+            .localizations
+            .iter()
+            .find(|(pid, _)| pid == plugin_id)
+        else {
+            return schema.clone();
+        };
+        fn walk(
+            value: &serde_json::Value,
+            tables: &plugin::Localizations,
+            language: &str,
+        ) -> serde_json::Value {
+            match value {
+                serde_json::Value::String(s) => {
+                    let mut out = String::new();
+                    let mut rest = s.as_str();
+                    while let Some(start) = rest.find("{{t.") {
+                        out.push_str(&rest[..start]);
+                        let after = &rest[start + 4..];
+                        match after.find("}}") {
+                            Some(end) => {
+                                let key = after[..end].trim();
+                                out.push_str(plugin::localize(tables, language, key));
+                                rest = &after[end + 2..];
+                            }
+                            None => {
+                                out.push_str("{{t.");
+                                rest = after;
+                            }
+                        }
+                    }
+                    out.push_str(rest);
+                    serde_json::Value::String(out)
+                }
+                serde_json::Value::Array(items) => serde_json::Value::Array(
+                    items.iter().map(|i| walk(i, tables, language)).collect(),
+                ),
+                serde_json::Value::Object(map) => serde_json::Value::Object(
+                    map.iter()
+                        .map(|(k, v)| (k.clone(), walk(v, tables, language)))
+                        .collect(),
+                ),
+                other => other.clone(),
+            }
+        }
+        walk(schema, tables, &self.settings.language)
+    }
+
     fn set_focus(&mut self, leaf_id: u64) {
         if self.focused_leaf != leaf_id {
             self.focused_leaf = leaf_id;
@@ -4465,19 +4777,45 @@ impl AppView {
         // Plugin command hotkey suggestions enter the rebind table;
         // suggestions colliding with existing bindings are dropped
         // (a plugin can never steal a key by installing).
-        let dynamic: Vec<hotkeys::DynamicCommand> = manifests
-            .iter()
-            .flat_map(|m| {
-                m.contributes
-                    .commands
-                    .iter()
-                    .map(move |cmd| hotkeys::DynamicCommand {
-                        id: format!("plugin:{}:{}", m.id, cmd.id),
-                        title: format!("{}：{}", m.name, cmd.title),
-                        default: cmd.hotkey.as_deref().and_then(hotkeys::parse_binding),
-                    })
-            })
-            .collect();
+        let mut dynamic: Vec<hotkeys::DynamicCommand> = Vec::new();
+        for m in &manifests {
+            for cmd in &m.contributes.commands {
+                dynamic.push(hotkeys::DynamicCommand {
+                    id: format!("plugin:{}:{}", m.id, cmd.id),
+                    title: format!("{}：{}", m.name, cmd.title),
+                    default: cmd.hotkey.as_deref().and_then(hotkeys::parse_binding),
+                    when: cmd.when.clone(),
+                });
+            }
+        }
+        // contributes.keybindings: extra bindings per command.
+        // Ids carry a #n suffix so several bindings for one
+        // command coexist in the rebind table; dispatch strips
+        // it. Same-key bindings with different `when` clauses
+        // share the key (hotkeys.rs), collisions never steal.
+        for (n, binding) in self.registry.keybindings.iter().enumerate() {
+            let manifest = manifests.iter().find(|m| m.id == binding.plugin_id);
+            let title = manifest
+                .and_then(|m| {
+                    m.contributes
+                        .commands
+                        .iter()
+                        .find(|c| c.id == binding.command_id)
+                        .map(|c| format!("{}：{}", m.name, c.title))
+                })
+                .unwrap_or_else(|| binding.command_id.clone());
+            dynamic.push(hotkeys::DynamicCommand {
+                id: format!(
+                    "plugin:{}:{}#{}",
+                    binding.plugin_id,
+                    binding.command_id,
+                    n + 1
+                ),
+                title,
+                default: hotkeys::parse_binding(&binding.key),
+                when: binding.when.clone(),
+            });
+        }
         self.hotkeys.set_dynamic(dynamic);
     }
 
@@ -5110,6 +5448,11 @@ impl AppView {
         actions: &mut HashMap<String, MenuAction>,
     ) {
         use menu::MenuItem as M;
+        let ctx = self.when_context();
+        let defs: Vec<&plugin::MenuItemDef> = defs
+            .iter()
+            .filter(|def| self.when_visible(def.when.as_deref(), &ctx))
+            .collect();
         for (i, def) in defs.iter().enumerate() {
             let key = format!("plugin-menu-{}-{}", def.plugin_id, def.id);
             let command_id = match &def.action {
@@ -7677,10 +8020,12 @@ impl AppView {
         let q = self.palette_query.trim().to_lowercase();
         match self.palette_mode {
             PaletteMode::Commands => {
+                let ctx = self.when_context();
                 let mut scored: Vec<(i32, String, String, String, PalettePick)> = self
                     .registry
                     .commands
                     .iter()
+                    .filter(|c| self.when_visible(c.when.as_deref(), &ctx))
                     .filter_map(|c| {
                         fuzzy_score(&q, &c.title).map(|score| {
                             (
@@ -7702,6 +8047,22 @@ impl AppView {
                         })
                     })
                     .collect();
+                // Plugin snippets are insertable from the palette
+                // too (trigger shown as the shortcut column).
+                for snippet in self.visible_snippets(&ctx) {
+                    let title = format!("插入片段：{}", snippet.name);
+                    if let Some(score) =
+                        fuzzy_score(&q, &title).or_else(|| fuzzy_score(&q, &snippet.trigger))
+                    {
+                        scored.push((
+                            score,
+                            title,
+                            snippet.plugin_name.clone(),
+                            snippet.trigger.clone(),
+                            PalettePick::Snippet(snippet),
+                        ));
+                    }
+                }
                 if !q.is_empty() {
                     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
                 }
@@ -7904,7 +8265,20 @@ impl AppView {
         // modals/menus except the palette/settings toggles, which
         // close their own overlay.
         if self.context_menu.is_none() {
-            if let Some(action) = self.hotkeys.route(&ks.key, secondary, shift, alt) {
+            // when-scoped plugin keybindings may share a key:
+            // dispatch the first candidate whose context matches.
+            let when_ctx = self.when_context();
+            let routed = self
+                .hotkeys
+                .route_all(&ks.key, secondary, shift, alt)
+                .into_iter()
+                .find(|id| {
+                    self.hotkeys
+                        .when_of(id)
+                        .map(|w| when::visible(Some(w), &when_ctx))
+                        .unwrap_or(true)
+                });
+            if let Some(action) = routed {
                 let allowed = match action.as_str() {
                     "palette" | "quick-switcher" | "settings" => {
                         !self.welcome
@@ -8015,8 +8389,9 @@ impl AppView {
                         }
                         other => {
                             // Plugin command hotkey:
-                            // plugin:<plugin-id>:<command-id>
+                            // plugin:<plugin-id>:<command-id>[#n]
                             if let Some(rest) = other.strip_prefix("plugin:") {
+                                let rest = rest.split('#').next().unwrap_or(rest);
                                 if let Some((pid, cmd)) = rest.rsplit_once(':') {
                                     let (pid, cmd) = (pid.to_string(), cmd.to_string());
                                     self.run_plugin_command(&pid, &cmd, cx);
@@ -8334,6 +8709,9 @@ impl AppView {
                         match pick {
                             PalettePick::Action(a) => self.run_action(a, cx),
                             PalettePick::Template(rel) => self.insert_template(&rel, cx),
+                            PalettePick::Snippet(snippet) => {
+                                self.insert_snippet(&snippet, None, cx)
+                            }
                             PalettePick::Note(rel) => self.open_note(&rel),
                             PalettePick::CreateNote(title) => {
                                 let folder = self
@@ -8528,6 +8906,40 @@ impl AppView {
             if composing {
                 // IME owns the keyboard while composing.
                 return;
+            }
+            // Snippet completion popup owns navigation keys while
+            // open; typing/backspace fall through and refresh it.
+            if self.snippet_popup.is_some() {
+                match ks.key.as_str() {
+                    "down" | "up" => {
+                        if let Some(popup) = &mut self.snippet_popup {
+                            let len = popup.items.len();
+                            if len > 0 {
+                                popup.selected = if ks.key == "down" {
+                                    (popup.selected + 1) % len
+                                } else {
+                                    (popup.selected + len - 1) % len
+                                };
+                            }
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    "enter" | "tab" if !secondary && !alt => {
+                        if self.accept_snippet_popup(cx) {
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    "escape" => {
+                        if let Some(popup) = self.snippet_popup.take() {
+                            self.snippet_dismissed = Some(popup.typed);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
+                }
             }
             let shift = ks.modifiers.shift;
             let alt = ks.modifiers.alt;
@@ -8744,8 +9156,13 @@ impl AppView {
             }
             if edited {
                 self.after_edit(cx);
+                if matches!(ks.key.as_str(), "backspace" | "delete") {
+                    self.refresh_snippet_popup();
+                    cx.notify();
+                }
             } else {
                 if moved {
+                    self.snippet_popup = None;
                     self.reset_blink();
                     self.caret_follow.insert(self.focused_leaf);
                 }
@@ -8762,6 +9179,8 @@ enum PalettePick {
     MergeTarget(String),
     /// Insert this template (rel path) at the caret.
     Template(String),
+    /// Insert this plugin snippet at the caret.
+    Snippet(plugin::SnippetDef),
     /// Quick switcher: create a note with this title.
     CreateNote(String),
 }
@@ -9175,7 +9594,14 @@ impl AppView {
                 })),
             );
         }
-        for item in self.registry.ribbon.clone() {
+        let when_ctx = self.when_context();
+        for item in self
+            .registry
+            .ribbon
+            .clone()
+            .into_iter()
+            .filter(|item| self.when_visible(item.when.as_deref(), &when_ctx))
+        {
             let action = item.action.clone();
             let context_action = item.context_action.clone();
             let active = (item.icon == "graph" && self.graph_open())
@@ -12005,7 +12431,15 @@ impl AppView {
             (rect.2 - 48.).max(200.)
         };
         let content_x = rect.0 + (rect.2 - inner_w) / 2.;
-        let content_y = rect.1 + if top { 0. } else { 32. } + 40. + 16.;
+        let content_y = if mode == EditorMode::LivePreview {
+            self.props_panel_bottom
+                .borrow()
+                .get(&leaf_id)
+                .map(|bottom| bottom + 16.)
+                .unwrap_or(rect.1 + if top { 0. } else { 32. } + 40. + 16.)
+        } else {
+            rect.1 + if top { 0. } else { 32. } + 40. + 16.
+        };
 
         let handle = self
             .editor_scrolls
@@ -13330,7 +13764,7 @@ impl AppView {
                         .py(px(16.))
                         .child(match schema {
                             Some(schema) => schema_ui::render_schema(
-                                &schema,
+                                &self.localize_schema(&pid, &schema),
                                 &self.schema_theme(),
                                 &self.plugin_input,
                                 &handler,
@@ -13368,6 +13802,7 @@ impl AppView {
             if mode == EditorMode::LivePreview {
                 if let Some(rel) = leaf.active_tab().map(|r| r.to_string()) {
                     let panel = self.render_properties_panel(&rel, cx);
+                    let bottoms = self.props_panel_bottom.clone();
                     div()
                         .flex_1()
                         .min_h(px(0.))
@@ -13375,6 +13810,7 @@ impl AppView {
                         .flex_col()
                         .child(
                             div()
+                                .relative()
                                 .w_full()
                                 .when(self.settings.readable_line_length, |d| {
                                     d.max_w(px(self.settings.line_width + 48.)).mx_auto()
@@ -13382,7 +13818,20 @@ impl AppView {
                                 .px(px(24.))
                                 .pt(px(12.))
                                 .flex_none()
-                                .child(panel),
+                                .child(panel)
+                                .child(
+                                    canvas(
+                                        |_, _, _| {},
+                                        move |bounds, _, _, _| {
+                                            bottoms.borrow_mut().insert(
+                                                leaf_id,
+                                                f32::from(bounds.origin.y + bounds.size.height),
+                                            );
+                                        },
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                ),
                         )
                         .child(editor)
                         .into_any_element()
@@ -13676,7 +14125,7 @@ impl AppView {
                             .pb(px(16.))
                             .child(match schema {
                                 Some(schema) => schema_ui::render_schema(
-                                    &schema,
+                                    &self.localize_schema(&pid, &schema),
                                     &self.schema_theme(),
                                     &self.plugin_input,
                                     &handler,
@@ -14668,7 +15117,14 @@ impl AppView {
                 format!("{} 篇笔记 · 索引构建中…", self.index.len())
             }));
         bar = bar.child(div().flex_1());
-        for item in self.registry.status.clone() {
+        let when_ctx = self.when_context();
+        for item in self
+            .registry
+            .status
+            .clone()
+            .into_iter()
+            .filter(|item| self.when_visible(item.when.as_deref(), &when_ctx))
+        {
             let text = self
                 .plugin_status
                 .get(&item.plugin_id)
@@ -14838,6 +15294,14 @@ impl AppView {
                             "mode-source" => this.settings.default_mode = DefaultMode::Source,
                             "link-wiki" => this.settings.link_format = LinkFormat::Wikilink,
                             "link-md" => this.settings.link_format = LinkFormat::Markdown,
+                            "lang-zh" | "lang-en" => {
+                                this.settings.language =
+                                    if action == "lang-zh" { "zh" } else { "en" }.into();
+                                // Plugin views re-render in the new
+                                // language on next open/refresh.
+                                this.plugin_view_cache.clear();
+                                this.plugin_settings_cache.clear();
+                            }
                             _ => {}
                         }
                         this.persist_settings();
@@ -15130,6 +15594,18 @@ impl AppView {
                         "最左侧图标栏。关闭后可用命令面板操作。",
                         self.toggle_control("ribbon", s.show_ribbon, cx)
                             .into_any_element(),
+                    ))
+                    .child(self.setting_row(
+                        "插件界面语言",
+                        "插件字符串表（localizations）与 {{t.*}} 文案跟随此设置；宿主界面暂未全量翻译。",
+                        self.segmented(
+                            vec![
+                                ("中文", s.language == "zh", "lang-zh"),
+                                ("English", s.language == "en", "lang-en"),
+                            ],
+                            cx,
+                        )
+                        .into_any_element(),
                     ))
                     .child(self.setting_row(
                         "显示状态栏",
@@ -16475,7 +16951,7 @@ impl AppView {
                             .border_1()
                             .border_color(c(t.border))
                             .child(schema_ui::render_schema(
-                                schema,
+                                &self.localize_schema(&pid, schema),
                                 &self.schema_theme(),
                                 &self.plugin_input,
                                 &handler,
@@ -16792,6 +17268,64 @@ impl AppView {
                             .child(parts.join("；")),
                     ),
             );
+        }
+        // Contribution surface the approval enables: snippets
+        // (editor writes), keybindings, when-scoped items,
+        // localization tables.
+        {
+            let mut parts = Vec::new();
+            if !manifest.contributes.snippets.is_empty() {
+                let triggers: Vec<&str> = manifest
+                    .contributes
+                    .snippets
+                    .iter()
+                    .map(|s| s.trigger.as_str())
+                    .collect();
+                parts.push(format!(
+                    "文本片段 {} 个（触发词 {}，选中即插入当前笔记）",
+                    triggers.len(),
+                    triggers.join("、")
+                ));
+            }
+            if !manifest.contributes.keybindings.is_empty() {
+                let keys: Vec<String> = manifest
+                    .contributes
+                    .keybindings
+                    .iter()
+                    .map(|k| match &k.when {
+                        Some(when) => format!("{}（when: {when}）", k.key),
+                        None => k.key.clone(),
+                    })
+                    .collect();
+                parts.push(format!(
+                    "快捷键建议 {}（不抢占已有绑定，可在设置中改）",
+                    keys.join("、")
+                ));
+            }
+            if !manifest.contributes.localizations.is_empty() {
+                let langs: Vec<&str> = manifest
+                    .contributes
+                    .localizations
+                    .keys()
+                    .map(|k| k.as_str())
+                    .collect();
+                parts.push(format!("界面字符串表：{}", langs.join("、")));
+            }
+            if !parts.is_empty() {
+                rows = rows.child(
+                    div()
+                        .flex()
+                        .gap(px(10.))
+                        .child(icon("scissors", 16., c(t.accent)))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(c(t.text_muted))
+                                .child(parts.join("；")),
+                        ),
+                );
+            }
         }
         let pid_approve = pid.clone();
         let modal = overlay_panel(cx)
@@ -17135,6 +17669,81 @@ impl AppView {
         ))
     }
 
+    /// Snippet completion popup anchored below the caret.
+    fn render_snippet_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let popup = self.snippet_popup.as_ref()?;
+        let (x, y, lh) = self.caret_point(self.focused_leaf, popup.range.end)?;
+        let t = self.theme();
+        let mut panel = div()
+            .id("snippet-popup")
+            .occlude()
+            .absolute()
+            .left(px(x.min((self.win_w - 340.).max(8.))))
+            .top(px((y + lh + 4.).min((self.win_h - 240.).max(8.))))
+            .w(px(320.))
+            .p(px(4.))
+            .rounded(px(10.))
+            .bg(c(t.modal_bg))
+            .border_1()
+            .border_color(c(t.modal_border))
+            .shadow_lg()
+            .flex()
+            .flex_col();
+        for (i, snippet) in popup.items.iter().enumerate() {
+            let selected = i == popup.selected;
+            let snippet_click = snippet.clone();
+            let range = popup.range.clone();
+            panel = panel.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "snippet-{}-{}",
+                        snippet.plugin_id, snippet.id
+                    )))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .when(selected, |d| d.bg(c(t.bg_active)))
+                    .hover(|st| st.bg(c(t.bg_hover)))
+                    .cursor_pointer()
+                    .child(icon("scissors", 14., c(t.accent)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(self.ui_fs()))
+                                    .text_color(c(t.text))
+                                    .child(snippet.name.clone()),
+                            )
+                            .child(div().text_size(px(11.)).text_color(c(t.text_faint)).child(
+                                if snippet.description.is_empty() {
+                                    snippet.plugin_name.clone()
+                                } else {
+                                    format!("{} · {}", snippet.plugin_name, snippet.description)
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(c(t.text_muted))
+                            .child(snippet.trigger.clone()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.insert_snippet(&snippet_click, Some(range.clone()), cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        Some(panel.into_any_element())
+    }
+
     fn render_palette(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let items = self.palette_items();
         if let Some(idx) = self.palette_scroll_to.borrow_mut().take() {
@@ -17177,6 +17786,7 @@ impl AppView {
                         match &pick {
                             PalettePick::CreateNote(_) => "file-plus",
                             PalettePick::Template(_) => "layout-template",
+                            PalettePick::Snippet(_) => "scissors",
                             _ => match self.palette_mode {
                                 PaletteMode::Commands => "terminal",
                                 PaletteMode::Notes => "file-search",
@@ -17230,6 +17840,10 @@ impl AppView {
                             PalettePick::Action(a) => this.run_action(a, cx),
                             PalettePick::Template(rel) => {
                                 this.insert_template(&rel, cx);
+                                cx.notify();
+                            }
+                            PalettePick::Snippet(snippet) => {
+                                this.insert_snippet(&snippet, None, cx);
                                 cx.notify();
                             }
                             PalettePick::Note(rel) => {
@@ -17563,6 +18177,8 @@ impl EntityInputHandler for AppView {
             ed.commit_text(byte_range, text);
         }
         self.after_edit(cx);
+        self.refresh_snippet_popup();
+        cx.notify();
     }
 
     fn replace_and_mark_text_in_range(
@@ -18031,6 +18647,7 @@ impl AppView {
             ai_config: Some(self.ai.config.clone()),
             clipboard,
             search,
+            language: self.settings.language.clone(),
         }
     }
 
@@ -18774,6 +19391,7 @@ impl Render for AppView {
             .children(self.render_confirm(cx))
             .children(self.render_tab_drag_ghost())
             .children(self.render_tree_drag_ghost())
+            .children(self.render_snippet_popup(cx))
             .when(self.palette_open, |d| d.child(self.render_palette(cx)))
             .when(self.settings_open, |d| {
                 d.child(self.render_settings(win_w, win_h, cx))

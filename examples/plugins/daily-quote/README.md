@@ -14,3 +14,13 @@
 
 权限：`vault:read`（noteChanged 事件）、`editor:read`
 （activeNoteChanged 事件）、`editor:write`（插入）、`network`（取句）。
+
+- `when` 条件：插入命令/编辑器菜单只在 Markdown 编辑态出现
+  （`view == 'markdown' && mode != 'reading'`）。
+- 文本片段：编辑器输入 `;quote` / `;date` 弹出补全，Enter 插入
+  （支持 `{{title}}`/`{{date}}` 变量与 `$0` 光标落点；需
+  `editor:write`，批准弹窗会展示）。
+- 快捷键贡献：`mod+shift+u` 插入一句（带 when，进重绑表，
+  不抢占已有绑定）。
+- 字符串表：`localizations` 中英两套，视图文案用 `{{t.title}}`
+  跟随设置 → 外观 → 插件界面语言。

@@ -265,6 +265,10 @@ pub struct DynamicCommand {
     pub id: String,
     pub title: String,
     pub default: Option<Binding>,
+    /// Context condition (when.rs); the app evaluates it at
+    /// dispatch. Two dynamic commands may share one key when
+    /// their `when` clauses differ.
+    pub when: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -292,10 +296,16 @@ impl Hotkeys {
     /// unbound until the user binds it) — a plugin can never steal
     /// an existing shortcut by installing.
     pub fn set_dynamic(&mut self, commands: Vec<DynamicCommand>) {
-        let mut taken: Vec<Binding> = Vec::new();
+        // (binding, when) pairs already owned. Built-ins own their
+        // key unconditionally; a dynamic suggestion may share a key
+        // with an earlier dynamic one only when both carry
+        // different `when` clauses (dispatch picks the matching
+        // context) — otherwise the suggestion is dropped, never
+        // stolen.
+        let mut taken: Vec<(Binding, Option<String>)> = Vec::new();
         for (cid, _, _) in COMMANDS {
             if let Some(b) = self.effective(cid) {
-                taken.push(b);
+                taken.push((b, None));
             }
         }
         let mut out = Vec::new();
@@ -304,18 +314,30 @@ impl Hotkeys {
                 let fixed = FIXED
                     .iter()
                     .any(|(f, _)| parse_binding(f).as_ref() == Some(b));
+                let collides = taken.iter().any(|(owned, owned_when)| {
+                    owned == b
+                        && !(owned_when.is_some() && cmd.when.is_some() && owned_when != &cmd.when)
+                });
                 // A user override for this command wins over the
                 // suggestion, so a colliding suggestion is harmless
                 // then; still drop it as the *default*.
-                if fixed || taken.contains(b) {
+                if fixed || collides {
                     cmd.default = None;
                 } else {
-                    taken.push(b.clone());
+                    taken.push((b.clone(), cmd.when.clone()));
                 }
             }
             out.push(cmd);
         }
         self.dynamic = out;
+    }
+
+    /// The `when` clause registered for a dynamic command id.
+    pub fn when_of(&self, id: &str) -> Option<&str> {
+        self.dynamic
+            .iter()
+            .find(|d| d.id == id)
+            .and_then(|d| d.when.as_deref())
     }
 
     pub fn dynamic(&self) -> &[DynamicCommand] {
@@ -386,16 +408,25 @@ impl Hotkeys {
     /// Route a keystroke to a command id. Exact modifier match:
     /// Shift/Alt variants never fall through to the unshifted
     /// binding (mod+shift+p is not the palette).
+    #[allow(dead_code)] // single-candidate convenience; dispatch uses route_all
     pub fn route(&self, key: &str, secondary: bool, shift: bool, alt: bool) -> Option<String> {
+        self.route_all(key, secondary, shift, alt)
+            .into_iter()
+            .next()
+    }
+
+    /// Every command bound to this keystroke, built-ins first.
+    /// Normally one; `when`-scoped plugin keybindings may share a
+    /// key, and the app dispatches the first whose context matches.
+    pub fn route_all(&self, key: &str, secondary: bool, shift: bool, alt: bool) -> Vec<String> {
         if !secondary && !alt {
-            return None;
+            return Vec::new();
         }
         let pressed = Binding::new(key, secondary, shift, alt);
-        // Built-ins first: a later user rebind of a built-in onto a
-        // plugin suggestion wins over the plugin.
         self.all_ids()
             .into_iter()
-            .find(|cid| self.effective(cid).as_ref() == Some(&pressed))
+            .filter(|cid| self.effective(cid).as_ref() == Some(&pressed))
+            .collect()
     }
 
     /// Display label for a command's current binding ("" = unbound).
@@ -660,16 +691,19 @@ mod tests {
                 id: "plugin:daily-quote:open".into(),
                 title: "每日一句".into(),
                 default: parse_binding("mod+shift+j"),
+                when: None,
             },
             DynamicCommand {
                 id: "plugin:evil:steal".into(),
                 title: "偷快捷键".into(),
                 default: parse_binding("mod+p"),
+                when: None,
             },
             DynamicCommand {
                 id: "plugin:evil:fixed".into(),
                 title: "固定键".into(),
                 default: parse_binding("mod+c"),
+                when: None,
             },
         ]);
         assert_eq!(
@@ -718,5 +752,45 @@ mod tests {
             parse_binding("mod+shift+f").unwrap().to_file_string(),
             "mod+shift+f"
         );
+    }
+
+    #[test]
+    fn when_scoped_keybindings_may_share_a_key() {
+        let mut hk = Hotkeys::default();
+        hk.set_dynamic(vec![
+            DynamicCommand {
+                id: "plugin:a:one".into(),
+                title: "A".into(),
+                default: parse_binding("mod+shift+j"),
+                when: Some("view == 'markdown'".into()),
+            },
+            DynamicCommand {
+                id: "plugin:b:two".into(),
+                title: "B".into(),
+                default: parse_binding("mod+shift+j"),
+                when: Some("view == 'canvas'".into()),
+            },
+            // Same key, same when: second suggestion dropped.
+            DynamicCommand {
+                id: "plugin:c:three".into(),
+                title: "C".into(),
+                default: parse_binding("mod+shift+j"),
+                when: Some("view == 'markdown'".into()),
+            },
+            // Same key, no when: dropped (would shadow the others).
+            DynamicCommand {
+                id: "plugin:d:four".into(),
+                title: "D".into(),
+                default: parse_binding("mod+shift+j"),
+                when: None,
+            },
+        ]);
+        assert_eq!(
+            hk.route_all("j", true, true, false),
+            vec!["plugin:a:one".to_string(), "plugin:b:two".to_string()]
+        );
+        assert_eq!(hk.effective("plugin:c:three"), None);
+        assert_eq!(hk.effective("plugin:d:four"), None);
+        assert_eq!(hk.when_of("plugin:b:two"), Some("view == 'canvas'"));
     }
 }

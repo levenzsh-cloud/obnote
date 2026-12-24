@@ -62,7 +62,10 @@ Vault 不能自行开启。安装不自动启用；启用时逐项审批权限�
     "editorMenu": [{"id": "insert", "title": "插入字数", "command": "insert-stats", "icon": "type"}],
     "fileMenu": [{"id": "count", "title": "统计此文件", "command": "insert-stats"}],
     "events": ["noteChanged", "activeNoteChanged"],
-    "schedules": [{"id": "morning", "title": "每天 9 点", "spec": "0 9 * * *", "command": "insert-stats"}]
+    "schedules": [{"id": "morning", "title": "每天 9 点", "spec": "0 9 * * *", "command": "insert-stats"}],
+    "snippets": [{"id": "quote", "name": "引用卡片", "trigger": ";quote", "body": "> [!quote] {{title}}\n> $0"}],
+    "keybindings": [{"command": "insert-stats", "key": "mod+shift+u", "when": "editorHasSelection"}],
+    "localizations": {"zh": {"title": "字数统计"}, "en": {"title": "Word Stats"}}
   }
 }
 ```
@@ -78,6 +81,65 @@ Vault 不能自行开启。安装不自动启用；启用时逐项审批权限�
   file：`{path, isDir}`），声明式插件在 `{{args.context.path}}` 读取。
 - `events`：订阅宿主事件，见下「事件与定时任务」。
 - `schedules`：定时任务，见下。
+- `when`：`commands`/`ribbon`/`statusBar`/`editorMenu`/`fileMenu`/
+  `snippets`/`keybindings` 每项可带上下文条件，false 时隐藏/不触发，
+  见下「when 条件」。
+- `snippets`：文本片段，见下「文本片段」。
+- `keybindings`：命令的额外快捷键建议，见下「快捷键贡献」。
+- `localizations`：中英字符串表，见下「本地化」。
+
+## when 条件
+
+贡献项的 `when` 是无副作用的上下文表达式，宿主在渲染/分发时
+求值，false 则该项隐藏（命令面板/Ribbon/菜单/状态栏/片段补全）
+或不触发（快捷键）。语法：`!`、`&&`、`||`、括号、
+`键 == '值'` / `键 != null` / `函数('参数')`，`&&` 优先于 `||`。
+
+| 键 | 类型 | 含义 |
+|---|---|---|
+| `activeNote` | string/null | 当前笔记 Vault 相对路径 |
+| `hasActiveNote` | bool | 是否有当前笔记 |
+| `view` | string | `markdown`/`canvas`/`base`/`graph`/`plugin`/`empty` |
+| `mode` | string | `reading`/`livePreview`/`source`（非 Markdown 为空串） |
+| `editorHasSelection` | bool | 编辑器有非空选区 |
+| `vaultTrusted` | bool | 当前 Vault 已信任（非受限模式） |
+| `noteHasTag('x')` | bool | 当前笔记带标签 x（`#` 可省，父标签匹配子标签） |
+| `noteInFolder('项目')` | bool | 当前笔记在该文件夹下 |
+
+例：`"when": "view == 'markdown' && mode != 'reading'"`、
+`"when": "editorHasSelection || noteHasTag('项目')"`。
+语法错误拒绝加载；未知键求值恒为 false（`plugin check` 警告）。
+
+## 文本片段
+
+`contributes.snippets`：`{id, name, trigger, body, description?, when?}`。
+编辑器输入 `trigger` 前缀时弹出补全（↑↓ 选择、Enter/Tab 插入、
+Esc 关闭），选中后触发词被 `body` 替换，一步 undo；命令面板
+「插入片段：<name>」也可插入（替换选区）。`body` 支持模板变量
+`{{title}}`/`{{date}}`/`{{time}}`（含 `{{date:YYYY-MM-DD}}` 格式）
+与 `$0` 光标落点（`$$` 为字面 `$`）。贡献片段必须声明
+`editor:write` 权限——插入是编辑器写，批准弹窗会展示触发词清单；
+触发词同插件内不可重复、不可含空白。
+
+## 快捷键贡献
+
+`contributes.keybindings`：`{command, key, when?}`，为已声明命令
+加额外建议键（`commands[].hotkey` 之外可多个）。与建议热键同规矩：
+进设置 → 快捷键重绑表、冲突建议丢弃（不抢键）、用户可改绑/解绑。
+带不同 `when` 的两个绑定可共用同一组合键，分发时取上下文匹配者。
+
+## 本地化
+
+`contributes.localizations`：`{"zh": {"title": "字数统计"},
+"en": {"title": "Word Stats"}}`。跟随设置 → 外观 → 插件界面语言
+（宿主界面暂未全量翻译，只影响插件文案）；回退顺序
+应用语言 → en → zh → 任一表 → key 本身。取用方式：
+
+- 声明式：`{{t.title}}`（另有 `{{language}}` 变量），或
+  `{"call": "i18n.t", "params": {"key": "title"}}`；
+- TSX：`await obnote.t("title")`、`await obnote.locale()`；
+- WASM/任意轨 Schema UI 文本中的 `{{t.title}}` 由宿主渲染时替换；
+- host 方法 `i18n.t` 无需权限（只读插件自己的字符串表）。
 - `networkDomains` / `allowLocalNetwork`：网络范围声明，见「网络围栏」。
 - `views[].placement`：`sidebar`（右侧边栏）或 `center`（中央标签页）。
 - `icon`：宿主图标名（search/file-search/graph/git-fork/calendar/calendar-days/calendar-clock/command/terminal/file/file-plus/folder/bookmark/settings/panel-left/panel-right/square-pen/pen-line/folder-plus/arrow-down-up/arrow-up-down/arrow-up-narrow-wide/fold/chevrons-down-up/chevrons-up-down/arrow-left/arrow-right/ellipsis/book-open/x/chevron-down/chevron-up/chevron-right/plus/link/list/tag/tags/sparkles/lightbulb/pen/eye/check/arrow-up-right/vault/columns/rows/keyboard/puzzle/plug/server/info/sliders/type/palette/sun/moon/table/lock/pin/hash/square-check/shield-check/image/paperclip/database/layout-grid/layout-dashboard/square-kanban/trash/filter/arrow-up/arrow-down/sigma/clock/upload/music/video/refresh-cw/crosshair/clipboard-list/circle-check/flame/circle-help/triangle-alert/circle-x/zap/bug/quote），未知图标渲染为圆圈。
@@ -104,7 +166,8 @@ WASM / 声明式 / TSX / Agent 四个入口共用同一 effective grants
 
 未知权限字符串会使 manifest 解析失败并拒绝加载。无权限方法：`ui.notice`、
 `ui.setStatusBar`、`ui.openNote`、`ui.openView`、`ui.setViewTitle`、
-`storage.get`、`storage.set`、`log`。
+`storage.get`、`storage.set`、`i18n.t`、`log`。贡献 `snippets`
+必须声明 `editor:write`（见「文本片段」）。
 
 **权限使用日志**：`net.fetch`、`clipboard.read/write`、`ai.complete`、
 `vault.deleteNote/renameNote` 的每次调用（成功/拒绝）记入内存日志

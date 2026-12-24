@@ -1285,6 +1285,14 @@ const obnote = {
   log: function (message) {
     try { __host("log", JSON.stringify({ message: String(message) })); } catch (e) {}
   },
+  // Plugin localizations (contributes.localizations) in the app
+  // language; resolves to the string (key itself when untranslated).
+  t: function (key) {
+    return __hostCall("i18n.t", { key: String(key) }).then(function (r) {
+      return r ? r.text : String(key); }); },
+  locale: function () {
+    return __hostCall("i18n.t", { key: "" }).then(function (r) {
+      return r ? r.language : "zh"; }); },
   commands: {
     register: function (id, handler) { __registry.commands[id] = handler; },
   },

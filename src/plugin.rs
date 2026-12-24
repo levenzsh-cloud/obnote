@@ -8,6 +8,8 @@
 //! their permission annotation so the registry doubles as the tool
 //! registry future AI/MCP surfaces will expose (command = tool).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// Capabilities a plugin may request in its manifest. Unknown values fail
@@ -72,6 +74,10 @@ pub struct CommandContrib {
     /// does not collide with a built-in/fixed binding.
     #[serde(default)]
     pub hotkey: Option<String>,
+    /// Context condition (see when.rs); false hides the command
+    /// from the palette.
+    #[serde(default)]
+    pub when: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -84,6 +90,8 @@ pub struct RibbonContrib {
     /// Optional command run on right-click of the ribbon icon.
     #[serde(default)]
     pub context_command: Option<String>,
+    #[serde(default)]
+    pub when: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -93,6 +101,8 @@ pub struct StatusBarContrib {
     /// Optional command run when the status item is clicked.
     #[serde(default)]
     pub command: Option<String>,
+    #[serde(default)]
+    pub when: Option<String>,
 }
 
 /// Context-menu contribution (editor / file-tree). `command` is a
@@ -106,6 +116,63 @@ pub struct MenuContrib {
     pub command: String,
     #[serde(default)]
     pub icon: String,
+    #[serde(default)]
+    pub when: Option<String>,
+}
+
+/// Text snippet contribution: typing `trigger` in the editor pops
+/// a completion; accepting replaces the trigger with `body`
+/// (template variables + `$0` caret supported). Contributing
+/// snippets requires the `editor:write` permission — insertion is
+/// an editor write the user approves up front.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SnippetContrib {
+    pub id: String,
+    pub name: String,
+    pub trigger: String,
+    pub body: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub when: Option<String>,
+}
+
+/// Extra keybinding for one of the plugin's commands, beyond the
+/// single `commands[].hotkey` suggestion. Same rules: enters the
+/// rebindable table, never steals an existing binding, user can
+/// rebind/unbind; `when` scopes where it fires (two bindings may
+/// share a key when their `when` clauses differ).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct KeybindingContrib {
+    pub command: String,
+    /// File form, e.g. "mod+shift+j" (see hotkeys.rs).
+    pub key: String,
+    #[serde(default)]
+    pub when: Option<String>,
+}
+
+/// Plugin string tables by language code ("zh" / "en"):
+/// `{ "zh": { "hello": "你好" }, "en": { "hello": "Hello" } }`.
+/// Read via host `i18n.t`, declarative `{{t.hello}}`, TSX
+/// `obnote.t("hello")`; follows the app language setting.
+pub type Localizations = BTreeMap<String, BTreeMap<String, String>>;
+
+/// Resolve a localized string: app language, then en, then zh,
+/// then any table that has it, else the key itself.
+pub fn localize<'a>(tables: &'a Localizations, language: &str, key: &'a str) -> &'a str {
+    for lang in [language, "en", "zh"] {
+        if let Some(value) = tables.get(lang).and_then(|t| t.get(key)) {
+            return value;
+        }
+    }
+    for table in tables.values() {
+        if let Some(value) = table.get(key) {
+            return value;
+        }
+    }
+    key
 }
 
 /// Recurring task: `spec` is `every:15m`/`every:1h`/`every:30s`
@@ -183,6 +250,12 @@ pub struct Contributes {
     pub events: Vec<String>,
     #[serde(default)]
     pub schedules: Vec<ScheduleContrib>,
+    #[serde(default)]
+    pub snippets: Vec<SnippetContrib>,
+    #[serde(default)]
+    pub keybindings: Vec<KeybindingContrib>,
+    #[serde(default)]
+    pub localizations: Localizations,
 }
 
 /// Plugin implementation kind. `wasm` = sandboxed core module
@@ -319,6 +392,99 @@ impl Manifest {
                 ));
             }
         }
+        // when clauses everywhere must at least parse; unknown keys
+        // degrade to false (check warns), syntax errors refuse load.
+        let whens = self
+            .contributes
+            .commands
+            .iter()
+            .map(|c| ("命令", c.id.as_str(), c.when.as_deref()))
+            .chain(
+                self.contributes
+                    .ribbon
+                    .iter()
+                    .map(|r| ("Ribbon", r.command.as_str(), r.when.as_deref())),
+            )
+            .chain(
+                self.contributes
+                    .status_bar
+                    .iter()
+                    .map(|r| ("状态栏", r.text.as_str(), r.when.as_deref())),
+            )
+            .chain(
+                self.contributes
+                    .editor_menu
+                    .iter()
+                    .chain(self.contributes.file_menu.iter())
+                    .map(|m| ("菜单", m.id.as_str(), m.when.as_deref())),
+            )
+            .chain(
+                self.contributes
+                    .snippets
+                    .iter()
+                    .map(|s| ("片段", s.id.as_str(), s.when.as_deref())),
+            )
+            .chain(
+                self.contributes
+                    .keybindings
+                    .iter()
+                    .map(|k| ("快捷键", k.command.as_str(), k.when.as_deref())),
+            );
+        for (kind, id, when) in whens {
+            if let Some(when) = when {
+                crate::when::parse(when).map_err(|e| format!("{kind} {id} 的 when 不合法：{e}"))?;
+            }
+        }
+        if !self.contributes.snippets.is_empty()
+            && !self.permissions.contains(&Permission::EditorWrite)
+        {
+            return Err("贡献文本片段（snippets）需要 editor:write 权限".into());
+        }
+        let mut snippet_ids = std::collections::HashSet::new();
+        let mut snippet_triggers = std::collections::HashSet::new();
+        for snippet in &self.contributes.snippets {
+            if snippet.id.trim().is_empty()
+                || snippet.name.trim().is_empty()
+                || snippet.body.is_empty()
+            {
+                return Err("文本片段缺少 id/name/body".into());
+            }
+            if snippet.trigger.trim().is_empty()
+                || snippet.trigger.chars().any(|c| c.is_whitespace())
+            {
+                return Err(format!(
+                    "文本片段 {} 的 trigger 不合法（不能为空或含空白）：{:?}",
+                    snippet.id, snippet.trigger
+                ));
+            }
+            if !snippet_ids.insert(snippet.id.clone()) {
+                return Err(format!("文本片段 id 重复：{}", snippet.id));
+            }
+            if !snippet_triggers.insert(snippet.trigger.clone()) {
+                return Err(format!("文本片段 trigger 重复：{}", snippet.trigger));
+            }
+        }
+        for binding in &self.contributes.keybindings {
+            if !self
+                .contributes
+                .commands
+                .iter()
+                .any(|c| c.id == binding.command)
+            {
+                return Err(format!("快捷键贡献引用了未声明的命令 {}", binding.command));
+            }
+            if crate::hotkeys::parse_binding(&binding.key).is_none() {
+                return Err(format!(
+                    "快捷键贡献 {} 的 key 不合法：{:?}（形如 mod+shift+j）",
+                    binding.command, binding.key
+                ));
+            }
+        }
+        for (lang, table) in &self.contributes.localizations {
+            if lang.trim().is_empty() || table.keys().any(|k| k.trim().is_empty()) {
+                return Err("localizations 语言代码或字符串键不能为空".into());
+            }
+        }
         if !self.min_app_version.is_empty()
             && version_tuple(&self.min_app_version) > version_tuple(app_version)
         {
@@ -374,6 +540,7 @@ pub struct RibbonItem {
     pub tooltip: String,
     pub action: CommandAction,
     pub context_action: Option<CommandAction>,
+    pub when: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -390,6 +557,7 @@ pub struct CommandDef {
     /// Capability annotation (command = tool); empty for core commands.
     #[allow(dead_code)]
     pub permissions: Vec<Permission>,
+    pub when: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -397,6 +565,7 @@ pub struct StatusItem {
     pub plugin_id: String,
     pub text: String,
     pub action: Option<CommandAction>,
+    pub when: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -406,6 +575,27 @@ pub struct MenuItemDef {
     pub title: String,
     pub icon: String,
     pub action: CommandAction,
+    pub when: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SnippetDef {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub id: String,
+    pub name: String,
+    pub trigger: String,
+    pub body: String,
+    pub description: String,
+    pub when: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct KeybindingDef {
+    pub plugin_id: String,
+    pub command_id: String,
+    pub key: String,
+    pub when: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -443,6 +633,10 @@ pub struct Registry {
     pub editor_menu: Vec<MenuItemDef>,
     pub file_menu: Vec<MenuItemDef>,
     pub schedules: Vec<ScheduleDef>,
+    pub snippets: Vec<SnippetDef>,
+    pub keybindings: Vec<KeybindingDef>,
+    /// Per-plugin string tables (plugin id -> localizations).
+    pub localizations: Vec<(String, Localizations)>,
 }
 
 impl Registry {
@@ -468,6 +662,7 @@ impl Registry {
                     },
                     action,
                     permissions: manifest.permissions.clone(),
+                    when: cmd.when.clone(),
                 });
             }
         }
@@ -488,6 +683,7 @@ impl Registry {
                     tooltip: item.tooltip.clone(),
                     action,
                     context_action,
+                    when: item.when.clone(),
                 });
             }
         }
@@ -496,6 +692,7 @@ impl Registry {
                 plugin_id: manifest.id.clone(),
                 text: item.text.clone(),
                 action: item.command.as_deref().and_then(|c| action_for(c)),
+                when: item.when.clone(),
             });
         }
         for (menus, target) in [
@@ -510,6 +707,7 @@ impl Registry {
                         title: menu.title.clone(),
                         icon: menu.icon.clone(),
                         action,
+                        when: menu.when.clone(),
                     };
                     if target == 0 {
                         self.editor_menu.push(def);
@@ -538,6 +736,32 @@ impl Registry {
                 icon: view.icon.clone(),
                 placement: view.placement,
             });
+        }
+        for snippet in &manifest.contributes.snippets {
+            self.snippets.push(SnippetDef {
+                plugin_id: manifest.id.clone(),
+                plugin_name: manifest.name.clone(),
+                id: snippet.id.clone(),
+                name: snippet.name.clone(),
+                trigger: snippet.trigger.clone(),
+                body: snippet.body.clone(),
+                description: snippet.description.clone(),
+                when: snippet.when.clone(),
+            });
+        }
+        for binding in &manifest.contributes.keybindings {
+            self.keybindings.push(KeybindingDef {
+                plugin_id: manifest.id.clone(),
+                command_id: binding.command.clone(),
+                key: binding.key.clone(),
+                when: binding.when.clone(),
+            });
+        }
+        if !manifest.contributes.localizations.is_empty() {
+            self.localizations.push((
+                manifest.id.clone(),
+                manifest.contributes.localizations.clone(),
+            ));
         }
         for cb in &manifest.contributes.code_block_processors {
             self.code_blocks.push(CodeBlockDef {
@@ -583,6 +807,7 @@ fn cmd(id: &str, title: &str, hint: &str) -> CommandContrib {
         title: title.into(),
         hint: hint.into(),
         hotkey: None,
+        when: None,
     }
 }
 
@@ -640,12 +865,14 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
                         tooltip: "新建数据库".into(),
                         command: "new-base".into(),
                         context_command: None,
+                        when: None,
                     },
                     RibbonContrib {
                         icon: "paperclip".into(),
                         tooltip: "附件面板".into(),
                         command: "open-assets".into(),
                         context_command: None,
+                        when: None,
                     },
                 ],
                 ..Default::default()
@@ -669,6 +896,7 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
                     tooltip: "AI 助手".into(),
                     command: "open-ai".into(),
                     context_command: None,
+                    when: None,
                 }],
                 ..Default::default()
             },
@@ -691,6 +919,7 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
                     tooltip: "审核中心".into(),
                     command: "open-review".into(),
                     context_command: None,
+                    when: None,
                 }],
                 ..Default::default()
             },
@@ -717,6 +946,7 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
                         tooltip: "打开图谱".into(),
                         command: "open-graph".into(),
                         context_command: None,
+                        when: None,
                     }],
                     ..Default::default()
                 },
@@ -740,6 +970,7 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
                         tooltip: "新建 Canvas".into(),
                         command: "new-canvas".into(),
                         context_command: None,
+                        when: None,
                     }],
                     ..Default::default()
                 },
@@ -760,6 +991,7 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
                         tooltip: "打开今日日记".into(),
                         command: "daily-note".into(),
                         context_command: None,
+                        when: None,
                     }],
                     ..Default::default()
                 },
@@ -780,6 +1012,7 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
                         tooltip: "插入模板".into(),
                         command: "insert-template".into(),
                         context_command: None,
+                        when: None,
                     }],
                     ..Default::default()
                 },
@@ -800,10 +1033,12 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
                         tooltip: "插入灵感卡片".into(),
                         command: "insert-inspiration".into(),
                         context_command: None,
+                        when: None,
                     }],
                     status_bar: vec![StatusBarContrib {
                         text: "灵感插件已启用".into(),
                         command: Some("insert-inspiration".into()),
+                        when: None,
                     }],
                     ..Default::default()
                 },
@@ -949,5 +1184,92 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("unknown variant"), "{err}");
+    }
+
+    #[test]
+    fn new_contributions_fold_and_validate() {
+        let manifest: Manifest = serde_json::from_str(
+            r#"{
+              "id": "demo", "name": "演示", "version": "0.1.0",
+              "permissions": ["editor:write"],
+              "contributes": {
+                "commands": [{"id": "go", "title": "走",
+                              "when": "view == 'markdown' && mode != 'reading'"}],
+                "ribbon": [{"icon": "quote", "tooltip": "演示", "command": "go",
+                            "when": "hasActiveNote"}],
+                "snippets": [{"id": "q", "name": "引用", "trigger": ";quote",
+                              "body": "> $0"}],
+                "keybindings": [{"command": "go", "key": "mod+shift+u",
+                                 "when": "editorHasSelection"}],
+                "localizations": {
+                  "zh": {"title": "演示"},
+                  "en": {"title": "Demo", "only-en": "EN"}
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        manifest.validate("0.1.0").unwrap();
+        let r = build_registry_with(PluginOptions::default(), &[manifest]);
+        assert_eq!(r.snippets.len(), 1);
+        assert_eq!(r.snippets[0].trigger, ";quote");
+        assert_eq!(r.keybindings.len(), 1);
+        assert_eq!(
+            r.commands
+                .iter()
+                .find(|c| c.plugin_id == "demo")
+                .unwrap()
+                .when
+                .as_deref(),
+            Some("view == 'markdown' && mode != 'reading'")
+        );
+        let tables = &r.localizations[0].1;
+        assert_eq!(localize(tables, "zh", "title"), "演示");
+        assert_eq!(localize(tables, "en", "title"), "Demo");
+        assert_eq!(localize(tables, "zh", "only-en"), "EN"); // en fallback
+        assert_eq!(localize(tables, "en", "missing"), "missing");
+    }
+
+    #[test]
+    fn contribution_validation_rejects_bad_shapes() {
+        let base = |contributes: &str, perms: &str| -> Manifest {
+            serde_json::from_str(&format!(
+                r#"{{"id":"demo","name":"演示","version":"0.1.0",
+                    "permissions":[{perms}],"contributes":{contributes}}}"#
+            ))
+            .unwrap()
+        };
+        // Snippets without editor:write.
+        let m = base(
+            r#"{"snippets":[{"id":"q","name":"引用","trigger":";q","body":"> $0"}]}"#,
+            "",
+        );
+        assert!(m.validate("0.1.0").unwrap_err().contains("editor:write"));
+        // Duplicate trigger.
+        let m = base(
+            r#"{"snippets":[
+                {"id":"a","name":"A","trigger":";q","body":"x"},
+                {"id":"b","name":"B","trigger":";q","body":"y"}]}"#,
+            r#""editor:write""#,
+        );
+        assert!(m.validate("0.1.0").unwrap_err().contains("trigger 重复"));
+        // Keybinding to undeclared command / bad key.
+        let m = base(
+            r#"{"keybindings":[{"command":"nope","key":"mod+shift+u"}]}"#,
+            "",
+        );
+        assert!(m.validate("0.1.0").unwrap_err().contains("未声明的命令"));
+        let m = base(
+            r#"{"commands":[{"id":"go","title":"走"}],
+                "keybindings":[{"command":"go","key":"u"}]}"#,
+            "",
+        );
+        assert!(m.validate("0.1.0").unwrap_err().contains("key 不合法"));
+        // when syntax error anywhere refuses load.
+        let m = base(
+            r#"{"commands":[{"id":"go","title":"走","when":"view =="}]}"#,
+            "",
+        );
+        assert!(m.validate("0.1.0").unwrap_err().contains("when 不合法"));
     }
 }

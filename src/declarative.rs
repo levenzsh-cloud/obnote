@@ -74,6 +74,7 @@ pub const HOST_METHODS: &[&str] = &[
     "clipboard.read",
     "clipboard.write",
     "ai.complete",
+    "i18n.t",
     "log",
 ];
 
@@ -842,6 +843,11 @@ impl DeclarativePlugin {
             .grants
             .clone()
             .unwrap_or_else(|| PluginGrants::of_manifest(&self.manifest));
+        let language = if ctx.language.is_empty() {
+            "zh".to_string()
+        } else {
+            ctx.language.clone()
+        };
         let mut session = HostSession::new_with_grants(
             &self.vault_root,
             &self.dir,
@@ -863,6 +869,20 @@ impl DeclarativePlugin {
         );
         let mut vars = Vars::new();
         vars.insert("today".into(), json!(today_utc()));
+        // {{t.key}} reads the plugin's localization table in the
+        // app language (fallback en -> zh -> key, see plugin.rs).
+        let tables = &self.manifest.contributes.localizations;
+        let mut strings = serde_json::Map::new();
+        for table in tables.values() {
+            for key in table.keys() {
+                strings.insert(
+                    key.clone(),
+                    json!(crate::plugin::localize(tables, &language, key)),
+                );
+            }
+        }
+        vars.insert("t".into(), Value::Object(strings));
+        vars.insert("language".into(), json!(language));
         let entry = match export {
             "obnote_on_command" => {
                 let id = payload
@@ -984,6 +1004,7 @@ mod tests {
                     title: "打招呼".into(),
                     hint: String::new(),
                     hotkey: None,
+                    when: None,
                 }],
                 views: vec![ViewContrib {
                     id: "main".into(),

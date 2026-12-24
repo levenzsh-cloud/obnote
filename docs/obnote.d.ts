@@ -363,6 +363,14 @@ declare namespace ObNote {
 
     /** 同步日志（唯一不返回 Promise 的 Host API）。 */
     log(message: string): void;
+
+    /**
+     * 插件字符串表（manifest contributes.localizations）按应用语言
+     * （设置 → 外观 → 插件界面语言）取文案；回退 en → zh → key 本身。
+     */
+    t(key: string): Promise<string>;
+    /** 当前应用语言："zh" | "en"。 */
+    locale(): Promise<string>;
   }
 }
 

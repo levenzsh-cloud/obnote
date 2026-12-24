@@ -138,6 +138,66 @@ pub fn render(template: &str, title: &str, now: &DateTimeParts) -> String {
     out
 }
 
+/// Expand a plugin snippet body: template variables first
+/// (`{{title}}`/`{{date}}`/`{{time}}`), then `$0` marks the final
+/// caret (removed from the text; `$$` is a literal `$`). Returns
+/// (text, caret byte offset within text); without `$0` the caret
+/// lands at the end.
+pub fn expand_snippet(body: &str, title: &str, now: &DateTimeParts) -> (String, usize) {
+    let rendered = render(body, title, now);
+    let mut out = String::with_capacity(rendered.len());
+    let mut caret: Option<usize> = None;
+    let mut rest = rendered.as_str();
+    while let Some(pos) = rest.find('$') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        if let Some(stripped) = after.strip_prefix('$') {
+            out.push('$');
+            rest = stripped;
+        } else if let Some(stripped) = after.strip_prefix('0') {
+            if caret.is_none() {
+                caret = Some(out.len());
+            }
+            rest = stripped;
+        } else {
+            out.push('$');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    let caret = caret.unwrap_or(out.len());
+    (out, caret)
+}
+
+/// Characters a snippet trigger may contain (and that the editor
+/// scans back over to find the typed trigger prefix).
+pub fn is_trigger_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | ':' | ';' | '.')
+}
+
+/// The trigger prefix typed immediately before `caret`, if any:
+/// a run of trigger chars bounded by whitespace/start of text.
+/// Returns (start byte offset, typed text). CJK text before the
+/// caret is a boundary, so `/date` after Chinese still triggers.
+pub fn trigger_prefix(text: &str, caret: usize) -> Option<(usize, String)> {
+    let caret = caret.min(text.len());
+    if !text.is_char_boundary(caret) {
+        return None;
+    }
+    let mut start = caret;
+    for (i, c) in text[..caret].char_indices().rev() {
+        if is_trigger_char(c) {
+            start = i;
+        } else {
+            break;
+        }
+    }
+    if start == caret {
+        return None;
+    }
+    Some((start, text[start..caret].to_string()))
+}
+
 /// Current local date/time. Pure std has no timezone database, so
 /// ask the OS `date` (macOS/Linux) and fall back to UTC civil time
 /// when it is unavailable (Windows) — a template insert is a rare,
@@ -277,5 +337,42 @@ mod tests {
         assert!(list_templates(&dir, "").is_empty());
         assert!(list_templates(&dir, "不存在").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snippet_expansion_caret_and_escape() {
+        let now = DateTimeParts {
+            year: 2026,
+            month: 12,
+            day: 24,
+            hour: 9,
+            minute: 5,
+            second: 3,
+        };
+        let (text, caret) = expand_snippet("> [!note] {{title}}\n> $0", "周报", &now);
+        assert_eq!(text, "> [!note] 周报\n> ");
+        assert_eq!(caret, text.len());
+        let (text, caret) = expand_snippet("a $0 b $$ c $x", "t", &now);
+        assert_eq!(text, "a  b $ c $x");
+        assert_eq!(caret, 2);
+        let (text, caret) = expand_snippet("{{date}}", "t", &now);
+        assert_eq!(text, "2026-12-24");
+        assert_eq!(caret, text.len());
+        // Only the first $0 counts.
+        let (text, caret) = expand_snippet("$0-$0", "t", &now);
+        assert_eq!(text, "-");
+        assert_eq!(caret, 0);
+    }
+
+    #[test]
+    fn trigger_prefix_scans_back_to_boundary() {
+        assert_eq!(trigger_prefix("hello /da", 9), Some((6, "/da".to_string())));
+        assert_eq!(
+            trigger_prefix("中文/date", 11),
+            Some((6, "/date".to_string()))
+        );
+        assert_eq!(trigger_prefix("hello ", 6), None);
+        assert_eq!(trigger_prefix("", 0), None);
+        assert_eq!(trigger_prefix(";todo", 5), Some((0, ";todo".to_string())));
     }
 }

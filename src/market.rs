@@ -1458,6 +1458,54 @@ pub fn check_plugin_dir(dir: &Path) -> CheckReport {
             ));
         }
     }
+    // when clauses: syntax errors already failed validate();
+    // unknown context keys only warn (they degrade to false, so
+    // the contribution would silently never show).
+    {
+        let c = &manifest.contributes;
+        let whens: Vec<(&str, &Option<String>)> = c
+            .commands
+            .iter()
+            .map(|x| ("commands", &x.when))
+            .chain(c.ribbon.iter().map(|x| ("ribbon", &x.when)))
+            .chain(c.status_bar.iter().map(|x| ("statusBar", &x.when)))
+            .chain(c.editor_menu.iter().map(|x| ("editorMenu", &x.when)))
+            .chain(c.file_menu.iter().map(|x| ("fileMenu", &x.when)))
+            .chain(c.snippets.iter().map(|x| ("snippets", &x.when)))
+            .chain(c.keybindings.iter().map(|x| ("keybindings", &x.when)))
+            .collect();
+        for (where_, when) in whens {
+            if let Some(when) = when {
+                if let Ok(expr) = crate::when::parse(when) {
+                    for key in crate::when::unknown_keys(&expr) {
+                        report.warnings.push(format!(
+                            "contributes.{where_} 的 when 引用了未知上下文键 {key}（求值恒为 false，贡献不会显示；可用键见 SDK 文档 when 一节）"
+                        ));
+                    }
+                }
+            }
+        }
+        for lang in manifest.contributes.localizations.keys() {
+            if lang != "zh" && lang != "en" {
+                report.warnings.push(format!(
+                    "localizations 语言 {lang:?} 不是 zh/en，应用语言设置选不到它（仅作回退表）"
+                ));
+            }
+        }
+        // Snippet triggers colliding across the plugin's own set
+        // are validate() errors; a trigger that is a prefix of
+        // another is fine (both list) but worth a note.
+        for a in &c.snippets {
+            for b in &c.snippets {
+                if a.id != b.id && b.trigger.starts_with(&a.trigger) && a.trigger != b.trigger {
+                    report.warnings.push(format!(
+                        "片段触发词 {} 是 {} 的前缀，输入时会同时弹出两个候选",
+                        a.trigger, b.trigger
+                    ));
+                }
+            }
+        }
+    }
     // Kind-specific validation — reuse the loader's own validators
     // so `check` can never drift from what install accepts.
     match manifest.kind {
