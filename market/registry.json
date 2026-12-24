@@ -119,6 +119,22 @@
       "downloads": 0,
       "packageUrl": "https://raw.githubusercontent.com/levenzsh-cloud/obnote/main/market/packages/calendar.obnote-plugin",
       "homepage": "https://github.com/levenzsh-cloud/obnote/tree/main/examples/plugins/calendar"
+    },
+    {
+      "id": "tasks",
+      "name": "任务",
+      "version": "1.0.0",
+      "author": "ObNote",
+      "description": "ObNote 一方 TSX 插件：跨 Vault 聚合 Markdown 任务行，今天/即将到期/全部/已完成/项目分组，勾选、行内编辑、行菜单设日期与优先级、拖拽排序与改状态都行级写回原笔记（冲突拒绝覆盖）。",
+      "permissions": [
+        "vault:read",
+        "vault:write",
+        "editor:read"
+      ],
+      "kind": "tsx",
+      "downloads": 0,
+      "packageUrl": "https://raw.githubusercontent.com/levenzsh-cloud/obnote/main/market/packages/tasks.obnote-plugin",
+      "homepage": "https://github.com/levenzsh-cloud/obnote/tree/main/examples/plugins/tasks"
     }
   ],
   "revoked": []

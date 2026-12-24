@@ -953,6 +953,19 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             0,
         ),
         builtin_entry(
+            "tasks",
+            "任务",
+            "1.0.0",
+            "ObNote 一方 TSX 插件：跨 Vault 聚合任务行，今天/即将到期/全部/项目分组，勾选、行内编辑、行菜单设日期与优先级、拖拽排序行级写回原笔记。",
+            vec![
+                Permission::VaultRead,
+                Permission::VaultWrite,
+                Permission::EditorRead,
+            ],
+            PluginKind::Tsx,
+            0,
+        ),
+        builtin_entry(
             "random-note",
             "随机笔记",
             "1.1.0",
@@ -1002,6 +1015,11 @@ pub fn builtin_package_files(id: &str) -> Option<Vec<(String, Vec<u8>)>> {
             include_str!("../examples/plugins/calendar/main.tsx"),
             include_str!("../examples/plugins/calendar/README.md"),
         ),
+        "tasks" => (
+            include_str!("../examples/plugins/tasks/manifest.json"),
+            include_str!("../examples/plugins/tasks/main.tsx"),
+            include_str!("../examples/plugins/tasks/README.md"),
+        ),
         "random-note" => (
             include_str!("../examples/plugins/random-note/manifest.json"),
             include_str!("../examples/plugins/random-note/main.tsx"),
@@ -1014,6 +1032,14 @@ pub fn builtin_package_files(id: &str) -> Option<Vec<(String, Vec<u8>)>> {
         ("main.tsx".to_string(), main_tsx.as_bytes().to_vec()),
         ("README.md".to_string(), readme.as_bytes().to_vec()),
     ];
+    if id == "tasks" {
+        files.push((
+            "tasks-core.ts".to_string(),
+            include_str!("../examples/plugins/tasks/tasks-core.ts")
+                .as_bytes()
+                .to_vec(),
+        ));
+    }
     if id == "calendar" {
         // First-party calendar splits pure logic into a sibling
         // module (flat *.ts is part of the signed package).

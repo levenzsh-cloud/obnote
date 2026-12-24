@@ -148,4 +148,7 @@ pub const COMPONENTS: &[(&str, &str)] = &[
     ("Divider", "divider"),
     ("Image", "image"),
     ("Calendar", "calendar"),
+    ("Menu", "menu"),
+    ("DatePicker", "date-picker"),
+    ("Editable", "editable"),
 ];

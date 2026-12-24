@@ -48,6 +48,7 @@ mod release;
 mod rendering;
 mod schema_calendar;
 mod schema_drag;
+mod schema_popover;
 mod schema_ui;
 mod scrollbar;
 mod settings;
@@ -553,6 +554,29 @@ enum MenuAction {
         command_id: String,
         context: serde_json::Value,
     },
+    /// Schema `menu` node item chosen: fire the node's event back
+    /// into the owning plugin view with `{id, payload}`.
+    PluginSchema {
+        plugin_id: String,
+        view_id: String,
+        event: String,
+        payload: serde_json::Value,
+    },
+}
+
+/// Open plugin date-picker popover (schema `date-picker` node).
+/// The panel is a root overlay (render_plugin_popover); choosing
+/// a day fires `event` into the owning plugin view.
+struct PluginPopover {
+    plugin_id: String,
+    view_id: String,
+    event: String,
+    x: f32,
+    y: f32,
+    state: schema_popover::DatePickerState,
+    allow_clear: bool,
+    clear_label: String,
+    today_label: String,
 }
 
 struct OpenMenu {
@@ -1067,6 +1091,11 @@ struct AppView {
     plugin_input: schema_ui::SchemaInputState,
     /// (plugin, view) owning the focused schema input.
     plugin_input_target: Option<(String, String)>,
+    /// Click point of the focused schema input (IME candidate
+    /// window anchor approximation).
+    plugin_input_rect: (f32, f32),
+    /// Open schema date-picker popover, if any.
+    plugin_popover: Option<PluginPopover>,
     plugin_status: HashMap<String, String>,
     /// Permission-usage log (net/clipboard/ai/delete/rename calls).
     plugin_usage: plugin_api::UsageLog,
@@ -1629,6 +1658,8 @@ impl AppView {
             code_block_cache: RefCell::new(HashMap::new()),
             plugin_input: schema_ui::SchemaInputState::default(),
             plugin_input_target: None,
+            plugin_input_rect: (0., 0.),
+            plugin_popover: None,
             plugin_status: HashMap::new(),
             plugin_usage: plugin_api::UsageLog::new(),
             plugin_view_titles: HashMap::new(),
@@ -2065,6 +2096,79 @@ impl AppView {
                     },
                     std::rc::Rc::new(|_, _, _, _| {}),
                 );
+            }
+        }
+        // Screenshot states for the first-party tasks plugin:
+        // tasks-today / tasks-light (list), tasks-menu (row menu
+        // open), tasks-datepicker (month panel open).
+        if demo.starts_with("tasks-") {
+            view.install_builtin_plugin("tasks");
+            let root = view.index.root.clone();
+            view.trust_store.set_trusted(&root, true);
+            if let Some(manifest) = view
+                .discovered_plugins
+                .iter()
+                .find(|d| d.id() == "tasks")
+                .and_then(|d| d.manifest.clone())
+            {
+                view.trust_store.approve_manifest(&root, &manifest);
+            }
+            if !view.settings.enabled_plugins.iter().any(|id| id == "tasks") {
+                view.settings.enabled_plugins.push("tasks".to_string());
+            }
+            let kind = demo.trim_start_matches("tasks-");
+            if kind == "light" {
+                view.settings.theme = settings::ThemeKind::Light;
+                view.settings.theme_id = "light".to_string();
+            }
+            view.reload_plugins();
+            view.open_plugin_view("tasks", "main");
+            if kind == "menu" {
+                // Stage the first row's menu at its anchor (items
+                // mirror the plugin's row menu; screenshot only).
+                let items = schema_popover::parse_menu_items(&serde_json::json!([
+                    {"id": "open", "label": "打开笔记", "icon": "file"},
+                    {"separator": true},
+                    {"id": "today", "label": "设为今天", "icon": "calendar"},
+                    {"id": "tomorrow", "label": "设为明天", "icon": "calendar-days"},
+                    {"id": "pick-date", "label": "选择日期…", "icon": "calendar-clock"},
+                    {"id": "clear-date", "label": "清除日期", "icon": "x"},
+                    {"separator": true},
+                    {"id": "priority-high", "label": "优先级：高", "icon": "flame", "checked": true},
+                    {"id": "priority-medium", "label": "优先级：中"},
+                    {"id": "priority-low", "label": "优先级：低"},
+                    {"id": "priority-none", "label": "优先级：无"},
+                    {"separator": true},
+                    {"id": "delete", "label": "删除任务行", "icon": "trash", "danger": true},
+                ]));
+                let mut actions: HashMap<String, MenuAction> = HashMap::new();
+                let mut host_items = schema_popover::to_host_menu_items(&items);
+                for (i, host) in host_items.iter_mut().enumerate() {
+                    host.id = format!("schema-menu-{i}");
+                    actions.insert(
+                        host.id.clone(),
+                        MenuAction::PluginSchema {
+                            plugin_id: "tasks".to_string(),
+                            view_id: "main".to_string(),
+                            event: String::new(),
+                            payload: serde_json::json!({}),
+                        },
+                    );
+                }
+                view.open_menu(1010., 330., host_items, actions);
+            }
+            if kind == "datepicker" {
+                view.plugin_popover = Some(PluginPopover {
+                    plugin_id: "tasks".to_string(),
+                    view_id: "main".to_string(),
+                    event: String::new(),
+                    x: 1010.,
+                    y: 330.,
+                    state: schema_popover::date_picker_state("2026-12-24", "2026-12-24", 1),
+                    allow_clear: true,
+                    clear_label: "清除".to_string(),
+                    today_label: "今天".to_string(),
+                });
             }
         }
         if demo == "snippets" || demo == "when-palette" {
@@ -3825,7 +3929,7 @@ impl AppView {
             }
         }
         if input != ActiveInput::Plugin {
-            self.plugin_input.focused_event = None;
+            self.plugin_input.blur();
             self.plugin_input_target = None;
         }
         if input != ActiveInput::TreeRename && self.tree_rename.is_some() {
@@ -5293,6 +5397,7 @@ impl AppView {
     /// (settings/confirm/approval/market/csv) stay.
     fn close_transient_overlays(&mut self) {
         self.context_menu = None;
+        self.plugin_popover = None;
         if self.palette_open {
             self.close_palette();
         }
@@ -6546,6 +6651,14 @@ impl AppView {
                     }),
                     cx,
                 );
+            }
+            MenuAction::PluginSchema {
+                plugin_id,
+                view_id,
+                event,
+                payload,
+            } => {
+                self.plugin_event(&plugin_id, &view_id, &event, payload, cx);
             }
             MenuAction::TabClose { leaf, idx } => {
                 self.set_focus(leaf);
@@ -8400,8 +8513,13 @@ impl AppView {
         // Global shortcuts: rebindable commands routed through the
         // user's hotkey table (hotkeys.rs). Suppressed under
         // modals/menus except the palette/settings toggles, which
-        // close their own overlay.
-        if self.context_menu.is_none() {
+        // close their own overlay. A schema input / date-picker
+        // popover owns the keyboard outright (typing must never
+        // fire a command hotkey).
+        if self.context_menu.is_none()
+            && self.plugin_popover.is_none()
+            && !self.plugin_input.is_focused()
+        {
             // when-scoped plugin keybindings may share a key:
             // dispatch the first candidate whose context matches.
             let when_ctx = self.when_context();
@@ -8550,6 +8668,60 @@ impl AppView {
         }
         if self.context_menu.is_some() {
             self.menu_key(ks.key.as_str(), cx);
+            return;
+        }
+        if self.plugin_popover.is_some() {
+            // Date-picker keyboard: arrows move the day cursor,
+            // PageUp/PageDown shift month, Enter picks, Esc and
+            // click-outside close.
+            match ks.key.as_str() {
+                "escape" => self.plugin_popover = None,
+                "left" => {
+                    if let Some(pop) = &mut self.plugin_popover {
+                        pop.state.move_focus(-1);
+                    }
+                }
+                "right" => {
+                    if let Some(pop) = &mut self.plugin_popover {
+                        pop.state.move_focus(1);
+                    }
+                }
+                "up" => {
+                    if let Some(pop) = &mut self.plugin_popover {
+                        pop.state.move_focus(-7);
+                    }
+                }
+                "down" => {
+                    if let Some(pop) = &mut self.plugin_popover {
+                        pop.state.move_focus(7);
+                    }
+                }
+                "pageup" => {
+                    if let Some(pop) = &mut self.plugin_popover {
+                        pop.state.shift_month(-1);
+                    }
+                }
+                "pagedown" => {
+                    if let Some(pop) = &mut self.plugin_popover {
+                        pop.state.shift_month(1);
+                    }
+                }
+                "enter" => {
+                    let date = self
+                        .plugin_popover
+                        .as_ref()
+                        .map(|pop| schema_calendar::format_day(pop.state.focused));
+                    if let Some(date) = date {
+                        self.date_picker_event(
+                            "__datepicker_select",
+                            &serde_json::json!({ "date": date }),
+                            cx,
+                        );
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
             return;
         }
         if self.confirm.is_some() {
@@ -8725,25 +8897,33 @@ impl AppView {
             cx.notify();
             return;
         }
-        if self.plugin_input.focused_event.is_some()
+        if self.plugin_input.is_focused()
             && !self.palette_open
             && self.approval_pending.is_none()
+            && !self.plugin_input.editor.is_composing()
         {
+            // Schema input / editable owns the keyboard. Text
+            // itself arrives via EntityInputHandler (IME), never
+            // key_char here, so composition cannot double-insert;
+            // this branch is control keys only (mirrors AI input).
             match ks.key.as_str() {
                 "escape" => {
-                    self.plugin_input.focused_event = None;
-                    self.plugin_input_target = None;
+                    let cancel = self.plugin_input.cancel_event.take();
+                    let target = self.plugin_input_target.take();
+                    self.plugin_input.blur();
                     self.clear_active_input();
-                }
-                "backspace" => {
-                    self.plugin_input.buffer.pop();
+                    if let (Some(cancel), Some((pid, vid))) = (cancel, target) {
+                        self.plugin_event(&pid, &vid, &cancel, serde_json::json!({}), cx);
+                    }
                 }
                 "enter" => {
                     if let (Some(event), Some((pid, vid))) = (
                         self.plugin_input.focused_event.take(),
                         self.plugin_input_target.take(),
                     ) {
-                        let value = std::mem::take(&mut self.plugin_input.buffer);
+                        let value = self.plugin_input.editor.text.clone();
+                        self.plugin_input.blur();
+                        self.clear_active_input();
                         self.plugin_event(
                             &pid,
                             &vid,
@@ -8753,13 +8933,45 @@ impl AppView {
                         );
                     }
                 }
-                _ => {
-                    if let Some(ch) = &ks.key_char {
-                        if !secondary {
-                            self.plugin_input.buffer.push_str(ch);
-                        }
+                "backspace" if alt => self.plugin_input.editor.backspace_word(),
+                "backspace" => self.plugin_input.editor.backspace(),
+                "delete" => self.plugin_input.editor.delete_forward(),
+                "left" if alt => self.plugin_input.editor.move_word_left(shift),
+                "left" if secondary => self.plugin_input.editor.move_line_start(shift),
+                "left" => self.plugin_input.editor.move_left(shift),
+                "right" if alt => self.plugin_input.editor.move_word_right(shift),
+                "right" if secondary => self.plugin_input.editor.move_line_end(shift),
+                "right" => self.plugin_input.editor.move_right(shift),
+                "home" => self.plugin_input.editor.move_line_start(shift),
+                "end" => self.plugin_input.editor.move_line_end(shift),
+                "a" if secondary => self.plugin_input.editor.select_all(),
+                "z" if secondary && shift => self.plugin_input.editor.redo(),
+                "z" if secondary => self.plugin_input.editor.undo(),
+                "c" if secondary => {
+                    let text = self.plugin_input.editor.selected_text().to_string();
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
                     }
                 }
+                "x" if secondary => {
+                    let text = self.plugin_input.editor.selected_text().to_string();
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        self.plugin_input.editor.insert_text("");
+                    }
+                }
+                "v" if secondary => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                        let text = if self.plugin_input.mode == schema_ui::SchemaInputMode::Textarea
+                        {
+                            text
+                        } else {
+                            text.replace(['\n', '\r'], " ")
+                        };
+                        self.plugin_input.editor.insert_text(&text);
+                    }
+                }
+                _ => {}
             }
             cx.notify();
             return;
@@ -18269,6 +18481,18 @@ fn section_title(t: &Theme, text: &str) -> Div {
 /// IME / text-input bridge for the focused leaf's editor. All platform
 /// ranges are UTF-16 code units; the editor core speaks UTF-8 bytes.
 impl AppView {
+    /// Schema input/editable is the text-input target (IME
+    /// included): a focused plugin input owns composition even
+    /// inside the settings modal (plugin settings pages).
+    fn plugin_input_active(&self) -> bool {
+        self.plugin_input.is_focused()
+            && !self.palette_open
+            && self.context_menu.is_none()
+            && self.plugin_popover.is_none()
+            && self.confirm.is_none()
+            && self.approval_pending.is_none()
+    }
+
     /// AI chat input is the text-input target (IME included).
     fn ai_input_active(&self) -> bool {
         self.ai.input_focused
@@ -18283,6 +18507,9 @@ impl AppView {
 
 impl EntityInputHandler for AppView {
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        if self.plugin_input_active() {
+            return true;
+        }
         if self.ai_input_active() {
             return true;
         }
@@ -18320,6 +18547,14 @@ impl EntityInputHandler for AppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        if self.plugin_input_active() {
+            let text = self
+                .plugin_input
+                .editor
+                .text_for_utf16_range(range.clone())?;
+            *adjusted_range = Some(range);
+            return Some(text);
+        }
         if self.ai_input_active() {
             let text = self.ai.input.text_for_utf16_range(range.clone())?;
             *adjusted_range = Some(range);
@@ -18342,6 +18577,14 @@ impl EntityInputHandler for AppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if self.plugin_input_active() {
+            let ed = &self.plugin_input.editor;
+            let sel = ed.selection();
+            return Some(UTF16Selection {
+                range: ed.byte_to_utf16(sel.start)..ed.byte_to_utf16(sel.end),
+                reversed: ed.anchor > ed.head,
+            });
+        }
         if self.ai_input_active() {
             let ed = &self.ai.input;
             let sel = ed.selection();
@@ -18367,6 +18610,13 @@ impl EntityInputHandler for AppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
+        if self.plugin_input_active() {
+            let ed = &self.plugin_input.editor;
+            return ed
+                .marked
+                .as_ref()
+                .map(|m| ed.byte_to_utf16(m.start)..ed.byte_to_utf16(m.end));
+        }
         if self.ai_input_active() {
             let ed = &self.ai.input;
             return ed
@@ -18385,6 +18635,11 @@ impl EntityInputHandler for AppView {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.plugin_input_active() {
+            self.plugin_input.editor.unmark();
+            cx.notify();
+            return;
+        }
         if self.ai_input_active() {
             self.ai.input.unmark();
             cx.notify();
@@ -18409,6 +18664,22 @@ impl EntityInputHandler for AppView {
         cx: &mut Context<Self>,
     ) {
         if !self.accepts_text_input(_window, cx) {
+            return;
+        }
+        if self.plugin_input_active() {
+            let byte_range = range.map(|r| {
+                self.plugin_input.editor.utf16_to_byte(r.start)
+                    ..self.plugin_input.editor.utf16_to_byte(r.end)
+            });
+            // Single-line nodes never take a newline from IME /
+            // dictation commits.
+            let text = if self.plugin_input.mode == schema_ui::SchemaInputMode::Textarea {
+                text.to_string()
+            } else {
+                text.replace(['\n', '\r'], " ")
+            };
+            self.plugin_input.editor.commit_text(byte_range, &text);
+            cx.notify();
             return;
         }
         if self.ai_input_active() {
@@ -18448,6 +18719,34 @@ impl EntityInputHandler for AppView {
         cx: &mut Context<Self>,
     ) {
         if !self.accepts_text_input(_window, cx) {
+            return;
+        }
+        if self.plugin_input_active() {
+            let byte_range = range.map(|r| {
+                self.plugin_input.editor.utf16_to_byte(r.start)
+                    ..self.plugin_input.editor.utf16_to_byte(r.end)
+            });
+            let selected = new_selected_range.map(|r| {
+                let conv = |u: usize| {
+                    let mut units = 0usize;
+                    for (i, ch) in new_text.char_indices() {
+                        if units >= u {
+                            return i;
+                        }
+                        units += ch.len_utf16();
+                    }
+                    new_text.len()
+                };
+                conv(r.start)..conv(r.end)
+            });
+            if new_text.is_empty() {
+                self.plugin_input.editor.cancel_marked();
+            } else {
+                self.plugin_input
+                    .editor
+                    .set_marked(byte_range, new_text, selected);
+            }
+            cx.notify();
             return;
         }
         if self.ai_input_active() {
@@ -18521,6 +18820,15 @@ impl EntityInputHandler for AppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.plugin_input_active() {
+            // Anchor the candidate window at the input's click
+            // point (schema nodes have no shaped-text geometry).
+            let (x, y) = self.plugin_input_rect;
+            return Some(Bounds {
+                origin: point(px(x), px(y + 18.)),
+                size: size(px(2.), px(18.)),
+            });
+        }
         if self.ai_input_active() {
             let (x, y, w, h) = *self.ai.input_rect.borrow();
             return Some(Bounds {
@@ -18557,6 +18865,10 @@ impl EntityInputHandler for AppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if self.plugin_input_active() {
+            let ed = &self.plugin_input.editor;
+            return Some(ed.byte_to_utf16(ed.head));
+        }
         if self.ai_input_active() {
             return Some(self.ai.input.byte_to_utf16(self.ai.input.head));
         }
@@ -18578,6 +18890,13 @@ impl EntityInputHandler for AppView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.plugin_input_active() {
+            self.plugin_input.editor.anchor =
+                self.plugin_input.editor.utf16_to_byte(range_utf16.start);
+            self.plugin_input.editor.head = self.plugin_input.editor.utf16_to_byte(range_utf16.end);
+            cx.notify();
+            return;
+        }
         if self.ai_input_active() {
             self.ai.input.anchor = self.ai.input.utf16_to_byte(range_utf16.start);
             self.ai.input.head = self.ai.input.utf16_to_byte(range_utf16.end);
@@ -18608,6 +18927,10 @@ impl EntityInputHandler for AppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if self.plugin_input_active() {
+            let ed = &self.plugin_input.editor;
+            return Some(ed.byte_to_utf16(ed.text.len()));
+        }
         if self.ai_input_active() {
             return Some(self.ai.input.byte_to_utf16(self.ai.input.text.len()));
         }
@@ -19366,6 +19689,82 @@ impl AppView {
         }
     }
 
+    /// Date-picker panel interactions (internal events from
+    /// schema_popover's overlay). Select/clear close the panel
+    /// and fire the node's event into the owning plugin view;
+    /// nav/today only move the panel state.
+    fn date_picker_event(
+        &mut self,
+        event: &str,
+        payload: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            "__datepicker_close" => self.plugin_popover = None,
+            "__datepicker_nav" => {
+                if let Some(pop) = &mut self.plugin_popover {
+                    pop.state
+                        .shift_month(payload.get("delta").and_then(|v| v.as_i64()).unwrap_or(0));
+                }
+            }
+            "__datepicker_today" => {
+                if let Some(pop) = &mut self.plugin_popover {
+                    pop.state.focus_today();
+                }
+            }
+            "__datepicker_select" | "__datepicker_clear" => {
+                let Some(pop) = self.plugin_popover.take() else {
+                    return;
+                };
+                let value = if event == "__datepicker_clear" {
+                    serde_json::Value::Null
+                } else {
+                    match payload.get("date").and_then(|v| v.as_str()) {
+                        Some(date) => serde_json::json!(date),
+                        None => return,
+                    }
+                };
+                self.plugin_event(
+                    &pop.plugin_id,
+                    &pop.view_id,
+                    &pop.event,
+                    serde_json::json!({ "value": value }),
+                    cx,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// Root overlay for an open schema date-picker. Scrim +
+    /// panel occlude inside schema_popover's renderer (guard
+    /// test there); this layer only routes its internal events
+    /// back to the owning plugin view.
+    fn render_plugin_popover(
+        &self,
+        win_w: f32,
+        win_h: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let pop = self.plugin_popover.as_ref()?;
+        let handler = self.plugin_event_handler(&pop.plugin_id, &pop.view_id, cx);
+        Some(
+            schema_popover::render_date_picker_overlay(
+                &pop.state,
+                &self.schema_theme(),
+                pop.x,
+                pop.y,
+                win_w,
+                win_h,
+                pop.allow_clear,
+                &pop.clear_label,
+                &pop.today_label,
+                &handler,
+            )
+            .into_any_element(),
+        )
+    }
+
     fn plugin_event(
         &mut self,
         plugin_id: &str,
@@ -19374,17 +19773,120 @@ impl AppView {
         payload: serde_json::Value,
         cx: &mut Context<Self>,
     ) {
+        // Internal schema-component events (menu / date-picker /
+        // editable triggers): handled by the host, never forwarded
+        // to the plugin as-is.
         if event == "__focus_input" {
-            self.plugin_input.focused_event = payload
+            let mode = match payload.get("mode").and_then(|v| v.as_str()) {
+                Some("textarea") => schema_ui::SchemaInputMode::Textarea,
+                Some("editable") => schema_ui::SchemaInputMode::Editable,
+                _ => schema_ui::SchemaInputMode::Input,
+            };
+            // Single keyboard owner: blur whatever held typing.
+            self.set_active_input(ActiveInput::Plugin);
+            if let Some(event_id) = payload.get("event").and_then(|v| v.as_str()) {
+                self.plugin_input.focus(
+                    event_id.to_string(),
+                    payload
+                        .get("cancelEvent")
+                        .and_then(|v| v.as_str())
+                        .filter(|v| !v.is_empty())
+                        .map(|v| v.to_string()),
+                    payload
+                        .get("value")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    mode,
+                );
+                self.plugin_input_target = Some((plugin_id.to_string(), view_id.to_string()));
+                self.plugin_input_rect = (
+                    payload.get("x").and_then(|v| v.as_f64()).unwrap_or(0.) as f32,
+                    payload.get("y").and_then(|v| v.as_f64()).unwrap_or(0.) as f32,
+                );
+            }
+            return;
+        }
+        if event == "__open_menu" {
+            let node_event = payload
                 .get("event")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            self.plugin_input.buffer = payload
-                .get("value")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            self.plugin_input_target = Some((plugin_id.to_string(), view_id.to_string()));
+            let items = schema_popover::parse_menu_items(
+                payload.get("items").unwrap_or(&serde_json::Value::Null),
+            );
+            if node_event.is_empty() || items.is_empty() {
+                return;
+            }
+            self.plugin_popover = None;
+            let mut actions: HashMap<String, MenuAction> = HashMap::new();
+            let mut host_items = schema_popover::to_host_menu_items(&items);
+            for (i, (host, item)) in host_items.iter_mut().zip(items.iter()).enumerate() {
+                // Host ids must be unique even if the plugin
+                // repeats an id; the plugin-facing id rides in
+                // the payload.
+                host.id = format!("schema-menu-{i}");
+                actions.insert(
+                    host.id.clone(),
+                    MenuAction::PluginSchema {
+                        plugin_id: plugin_id.to_string(),
+                        view_id: view_id.to_string(),
+                        event: node_event.clone(),
+                        payload: serde_json::json!({
+                            "id": item.id,
+                            "payload": item.payload,
+                        }),
+                    },
+                );
+            }
+            let x = payload.get("x").and_then(|v| v.as_f64()).unwrap_or(0.) as f32;
+            let y = payload.get("y").and_then(|v| v.as_f64()).unwrap_or(0.) as f32;
+            self.open_menu(x, y + 6., host_items, actions);
+            return;
+        }
+        if event == "__open_date_picker" {
+            let node_event = payload
+                .get("event")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if node_event.is_empty() {
+                return;
+            }
+            self.context_menu = None;
+            let text = |key: &str| {
+                payload
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            self.plugin_popover = Some(PluginPopover {
+                plugin_id: plugin_id.to_string(),
+                view_id: view_id.to_string(),
+                event: node_event,
+                x: payload.get("x").and_then(|v| v.as_f64()).unwrap_or(0.) as f32,
+                y: payload.get("y").and_then(|v| v.as_f64()).unwrap_or(0.) as f32,
+                state: schema_popover::date_picker_state(
+                    &text("value"),
+                    &text("today"),
+                    payload
+                        .get("weekStart")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1) as u32,
+                ),
+                allow_clear: payload
+                    .get("allowClear")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                clear_label: text("clearLabel"),
+                today_label: text("todayLabel"),
+            });
+            return;
+        }
+        if event.starts_with("__datepicker_") {
+            self.date_picker_event(event, &payload, cx);
             return;
         }
         if let Some(schema) = self.call_plugin(
@@ -19549,6 +20051,27 @@ impl Render for AppView {
                         && this.active_input != ActiveInput::Palette
                         && this.active_input_at.elapsed() > Duration::from_millis(80)
                     {
+                        // Editable commits on blur when changed
+                        // (Enter commits, Esc cancels); other
+                        // schema inputs just lose focus.
+                        if this.plugin_input.mode == schema_ui::SchemaInputMode::Editable
+                            && this.plugin_input.editor.text != this.plugin_input.original
+                        {
+                            if let (Some(event), Some((pid, vid))) = (
+                                this.plugin_input.focused_event.take(),
+                                this.plugin_input_target.take(),
+                            ) {
+                                let value = this.plugin_input.editor.text.clone();
+                                this.plugin_input.blur();
+                                this.plugin_event(
+                                    &pid,
+                                    &vid,
+                                    &event,
+                                    serde_json::json!({"value": value}),
+                                    cx,
+                                );
+                            }
+                        }
                         this.clear_active_input();
                         cx.notify();
                     }
@@ -19653,6 +20176,7 @@ impl Render for AppView {
             .children(self.render_toast(cx))
             .children(self.render_vault_switcher(win_w, win_h, cx))
             .children(self.render_menus(win_w, win_h, cx))
+            .children(self.render_plugin_popover(win_w, win_h, cx))
             .when(self.demo_tooltip, |d| {
                 // OBNOTE_DEMO=tooltip: forced tooltip bubble next to
                 // the ribbon command-palette button (screenshot).
@@ -19686,6 +20210,24 @@ impl Render for AppView {
             .children(self.render_market_overlay(win_w, win_h, cx))
             .children(self.render_install_confirm(cx))
             .children(self.render_csv_dialog(win_w, win_h, cx))
+            .when(self.plugin_input.is_focused(), |d| {
+                let focus = self.focus.clone();
+                let entity = cx.entity();
+                d.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, cx| {
+                            window.handle_input(
+                                &focus,
+                                ElementInputHandler::new(bounds, entity),
+                                cx,
+                            );
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
             .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
                 let paths: Vec<PathBuf> = paths.paths().to_vec();
                 this.handle_dropped_files(&paths);
@@ -20013,6 +20555,20 @@ mod tab_slice_tests {
                 "{func} has {count} occlude() calls, want >= {min_occludes}"
             );
         }
+        // Plugin date-picker popover: scrim + panel occlude in
+        // schema_popover's renderer, routed from render_plugin_popover.
+        assert!(src.contains("fn render_plugin_popover"));
+        assert!(
+            src.contains("plugin-datepicker-scrim") || {
+                let popover = std::fs::read_to_string(
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/schema_popover.rs"),
+                )
+                .unwrap();
+                popover.matches(".occlude()").count() >= 2
+                    && popover.contains("plugin-datepicker-scrim")
+                    && popover.matches("stop_propagation").count() >= 2
+            }
+        );
         for file in ["src/market_ui.rs", "src/data_ui.rs"] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),

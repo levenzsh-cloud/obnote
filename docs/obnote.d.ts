@@ -249,6 +249,68 @@ declare namespace ObNote {
     snapMinutes?: number;
   }
 
+  /** 菜单项：字符串即标签；{separator:true} 为分隔线。 */
+  type MenuItem =
+    | string
+    | { separator: true }
+    | {
+        id: string;
+        label: string;
+        /** 宿主图标名（见 plugin-sdk 图标表），未知图标不显示。 */
+        icon?: string;
+        shortcut?: string;
+        checked?: boolean;
+        disabled?: boolean;
+        /** 危险项（红色，如删除）。 */
+        danger?: boolean;
+        separatorBefore?: boolean;
+        /** 选择时原样回传的插件 JSON（16KB 上限）。 */
+        payload?: unknown;
+      };
+
+  /** 宿主富组件：行菜单/弹出菜单。无 label 时为图标按钮
+   *  （默认 ellipsis），有 label 为带下拉箭头的按钮。点击在
+   *  锚点打开宿主菜单（键盘导航、点外/Esc 关），选择回调
+   *  onSelect({id, payload})。 */
+  interface MenuProps extends BaseProps {
+    items: MenuItem[];
+    label?: string;
+    icon?: string;
+    disabled?: boolean;
+    onSelect?: (item: { id: string; payload: unknown }) => void;
+  }
+
+  /** 宿主富组件：日期选择。value 为 "YYYY-MM-DD" 或空；
+   *  点击打开月历小面板（今天快捷、清除、方向键选日、
+   *  Enter 确认、Esc/点外关），onChange 回调日期键或 null（清除）。 */
+  interface DatePickerProps extends BaseProps {
+    value?: string | null;
+    placeholder?: string;
+    label?: string;
+    /** 缺省宿主按本地今天注入；也可显式传 "YYYY-MM-DD"。 */
+    today?: string;
+    /** 0 = 周日起，1 = 周一起（默认）。 */
+    weekStart?: 0 | 1;
+    /** 默认 true：面板带清除按钮。 */
+    allowClear?: boolean;
+    clearLabel?: string;
+    todayLabel?: string;
+    disabled?: boolean;
+    onChange?: (value: string | null) => void;
+  }
+
+  /** 宿主富组件：行内编辑。点击变输入（IME 组合、选区、
+   *  撤销走编辑器内核），Enter 提交 onSubmit(value)，
+   *  Esc 取消 onCancel()，失焦且改动时提交。 */
+  interface EditableProps extends BaseProps {
+    value: string;
+    placeholder?: string;
+    muted?: boolean;
+    disabled?: boolean;
+    onSubmit?: (value: string) => void;
+    onCancel?: () => void;
+  }
+
   /** 任意宿主组件名（IntrinsicElements 兜底）的 props。 */
   interface IntrinsicProps extends BaseProps {
     [prop: string]: unknown;
@@ -506,6 +568,9 @@ declare const Progress: ObNote.Component<ObNote.ProgressProps>;
 declare const Divider: ObNote.Component<ObNote.DividerProps>;
 declare const Image: ObNote.Component<ObNote.ImageProps>;
 declare const Calendar: ObNote.Component<ObNote.CalendarProps>;
+declare const Menu: ObNote.Component<ObNote.MenuProps>;
+declare const DatePicker: ObNote.Component<ObNote.DatePickerProps>;
+declare const Editable: ObNote.Component<ObNote.EditableProps>;
 
 declare const useState: ObNote.Hooks["useState"];
 declare const useEffect: ObNote.Hooks["useEffect"];
@@ -553,6 +618,9 @@ declare module "obnote" {
   export const Divider: ObNote.Component<ObNote.DividerProps>;
   export const Image: ObNote.Component<ObNote.ImageProps>;
   export const Calendar: ObNote.Component<ObNote.CalendarProps>;
+  export const Menu: ObNote.Component<ObNote.MenuProps>;
+  export const DatePicker: ObNote.Component<ObNote.DatePickerProps>;
+  export const Editable: ObNote.Component<ObNote.EditableProps>;
 
   export const useState: ObNote.Hooks["useState"];
   export const useEffect: ObNote.Hooks["useEffect"];
@@ -586,6 +654,10 @@ declare module "obnote" {
   export type ImageProps = ObNote.ImageProps;
   export type CalendarEntry = ObNote.CalendarEntry;
   export type CalendarProps = ObNote.CalendarProps;
+  export type MenuItem = ObNote.MenuItem;
+  export type MenuProps = ObNote.MenuProps;
+  export type DatePickerProps = ObNote.DatePickerProps;
+  export type EditableProps = ObNote.EditableProps;
   export type SetState<T> = ObNote.SetState<T>;
   export type Ref<T> = ObNote.Ref<T>;
   export type ObNoteError = ObNote.ObNoteError;

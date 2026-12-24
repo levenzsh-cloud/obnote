@@ -910,7 +910,7 @@ function __stubComponent(name) {
   return fn;
 }
 const __obnoteModule = { Fragment: __Fragment };
-for (const n of ["View","Row","Column","Card","Text","Heading","Button","Input","Textarea","Toggle","Checkbox","Select","List","Table","Badge","Progress","Divider","Image","Calendar"]) {
+for (const n of ["View","Row","Column","Card","Text","Heading","Button","Input","Textarea","Toggle","Checkbox","Select","List","Table","Badge","Progress","Divider","Image","Calendar","Menu","DatePicker","Editable"]) {
   __obnoteModule[n] = __stubComponent(n);
 }
 for (const n of ["useState","useEffect","useMemo","useRef","useCallback"]) {
@@ -1090,6 +1090,9 @@ const Progress = __makeComponent("Progress");
 const Divider = __makeComponent("Divider");
 const Image = __makeComponent("Image");
 const Calendar = __makeComponent("Calendar");
+const Menu = __makeComponent("Menu");
+const DatePicker = __makeComponent("DatePicker");
+const Editable = __makeComponent("Editable");
 
 // ---------- hooks ----------
 function __hookSlot(kind) {
@@ -1323,6 +1326,48 @@ function __hostNode(name, props, children, viewId, path, inst) {
           props.onDoubleClickDate,
           function (payload) { return payload ? payload.date : ""; }) });
     }
+    case "Menu": {
+      const items = (props.items || []).map(function (item) {
+        if (typeof item === "string") return item;
+        if (!item || typeof item !== "object") return String(item);
+        if (item.separator) return { separator: true };
+        return { id: item.id !== undefined ? String(item.id) : undefined,
+          label: String(item.label !== undefined ? item.label : (item.id || "")),
+          icon: item.icon, shortcut: item.shortcut,
+          checked: !!item.checked, disabled: !!item.disabled,
+          danger: !!item.danger, separatorBefore: !!item.separatorBefore,
+          payload: item.payload };
+      });
+      return Object.assign(base, { type: "menu",
+        label: props.label, icon: props.icon, items: items,
+        event: __registerHandler(viewId, path, "onSelect", props.onSelect,
+          function (payload) {
+            return { id: payload ? payload.id : "",
+              payload: payload ? payload.payload : undefined };
+          }) });
+    }
+    case "DatePicker": {
+      const now = new Date();
+      const pad = function (n) { return n < 10 ? "0" + n : String(n); };
+      const localToday = now.getFullYear() + "-" + pad(now.getMonth() + 1) +
+        "-" + pad(now.getDate());
+      return Object.assign(base, { type: "date-picker",
+        value: props.value === undefined || props.value === null ? "" : String(props.value),
+        placeholder: props.placeholder, label: props.label,
+        today: props.today || localToday, weekStart: props.weekStart,
+        allowClear: props.allowClear !== false,
+        clearLabel: props.clearLabel, todayLabel: props.todayLabel,
+        event: __registerHandler(viewId, path, "onChange", props.onChange,
+          function (payload) { return payload ? payload.value : null; }) });
+    }
+    case "Editable":
+      return Object.assign(base, { type: "editable",
+        value: props.value === undefined || props.value === null
+          ? __childrenText(children) : String(props.value),
+        placeholder: props.placeholder, muted: !!props.muted,
+        event: __registerHandler(viewId, path, "onSubmit", props.onSubmit,
+          function (payload) { return payload ? payload.value : ""; }),
+        eventCancel: __registerHandler(viewId, path, "onCancel", props.onCancel) });
     default:
       return { type: "text", muted: true, text: "未知组件 <" + name + ">" };
   }
@@ -1598,7 +1643,8 @@ const __obnoteModule = {
   Heading: Heading, Button: Button, Input: Input, Textarea: Textarea,
   Toggle: Toggle, Checkbox: Checkbox, Select: Select, List: List,
   Table: Table, Badge: Badge, Progress: Progress, Divider: Divider,
-  Image: Image, Calendar: Calendar, Fragment: __Fragment,
+  Image: Image, Calendar: Calendar, Menu: Menu,
+  DatePicker: DatePicker, Editable: Editable, Fragment: __Fragment,
 };
 function __require(spec) {
   if (spec === "obnote" || spec === "react") return __obnoteModule;
@@ -2273,6 +2319,171 @@ mod tests {
         assert!(
             updates.iter().any(|c| c.contains("end: 2026-12-30")),
             "end writeback missing: {updates:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tasks_plugin_menu_editable_datepicker_end_to_end() {
+        // First-party tasks plugin: Menu / DatePicker / Editable
+        // host nodes render, menu select + editable submit write
+        // back to the original task lines.
+        let dir = std::env::temp_dir().join(format!("obnote-tsx-tasks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("项目")).unwrap();
+        std::fs::write(
+            dir.join("项目/计划.md"),
+            "# 计划\n\n- [ ] 逾期任务 📅 2020-01-01 ⏫ #插件\n- [ ] 待改名任务 📅 2020-01-02\n",
+        )
+        .unwrap();
+        let manifest: Manifest =
+            serde_json::from_str(include_str!("../examples/plugins/tasks/manifest.json")).unwrap();
+        let mut plugin = TsxPlugin::from_sources(
+            &dir,
+            &dir,
+            manifest,
+            &[
+                (
+                    "main.tsx".into(),
+                    include_str!("../examples/plugins/tasks/main.tsx").into(),
+                ),
+                (
+                    "tasks-core.ts".into(),
+                    include_str!("../examples/plugins/tasks/tasks-core.ts").into(),
+                ),
+            ],
+            false,
+            None,
+        )
+        .unwrap();
+        let ctx = HostContext {
+            notes: vec![crate::plugin_host::NoteInfo {
+                path: "项目/计划.md".into(),
+                title: "计划".into(),
+                word_count: 10,
+                tags: vec![],
+            }],
+            data_notes: vec![crate::base::NoteData {
+                rel_path: "项目/计划.md".into(),
+                title: "计划".into(),
+                folder: "项目".into(),
+                tags: vec![],
+                props: std::collections::BTreeMap::new(),
+                links: vec![],
+                mtime: None,
+                ctime: None,
+                size: 0,
+            }],
+            ..Default::default()
+        };
+        fn find_node<'a>(schema: &'a Value, kind: &str, needle: &str) -> Option<&'a Value> {
+            if schema.get("type").and_then(|v| v.as_str()) == Some(kind)
+                && schema.to_string().contains(needle)
+            {
+                return Some(schema);
+            }
+            if let Some(children) = schema.get("children").and_then(|v| v.as_array()) {
+                for child in children {
+                    if let Some(found) = find_node(child, kind, needle) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        let mut schema = plugin
+            .call_json(
+                "obnote_on_view_render",
+                &json!({"viewId": "main"}),
+                ctx.clone(),
+            )
+            .unwrap()
+            .0;
+        for _ in 0..100 {
+            if schema.to_string().contains("逾期任务") {
+                break;
+            }
+            let poll = plugin.poll();
+            if poll.dirty_views.iter().any(|v| v == "main") {
+                schema = plugin
+                    .call_json(
+                        "obnote_on_view_render",
+                        &json!({"viewId": "main"}),
+                        ctx.clone(),
+                    )
+                    .unwrap()
+                    .0;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let text = schema.to_string();
+        assert!(text.contains("逾期任务"), "{text}");
+        assert!(find_node(&schema, "menu", "delete").is_some(), "{text}");
+        assert!(find_node(&schema, "date-picker", "").is_some(), "{text}");
+        let editable = find_node(&schema, "editable", "待改名任务")
+            .unwrap_or_else(|| panic!("editable node missing: {text}"))
+            .clone();
+        let editable_event = editable["event"].as_str().unwrap().to_string();
+        let menu = find_node(&schema, "menu", "delete").unwrap().clone();
+        let menu_event = menu["event"].as_str().unwrap().to_string();
+
+        let mut updates: Vec<String> = Vec::new();
+        let collect = |effects: &[Effect], updates: &mut Vec<String>| {
+            for effect in effects {
+                if let Effect::UpdateNote { content, .. } = effect {
+                    updates.push(content.clone());
+                }
+            }
+        };
+        // Editable submit renames the second task line only.
+        let (_, effects) = plugin
+            .call_json(
+                "obnote_on_event",
+                &json!({
+                    "viewId": "main",
+                    "eventId": editable_event,
+                    "payload": {"value": "已改名任务"}
+                }),
+                ctx.clone(),
+            )
+            .unwrap();
+        collect(&effects, &mut updates);
+        // Menu select "today" reschedules the first task.
+        let (_, effects) = plugin
+            .call_json(
+                "obnote_on_event",
+                &json!({
+                    "viewId": "main",
+                    "eventId": menu_event,
+                    "payload": {"id": "today", "payload": {}}
+                }),
+                ctx.clone(),
+            )
+            .unwrap();
+        collect(&effects, &mut updates);
+        for _ in 0..100 {
+            let poll = plugin.poll();
+            collect(&poll.effects, &mut updates);
+            if updates.iter().any(|c| c.contains("已改名任务"))
+                && updates
+                    .iter()
+                    .any(|c| c.contains("逾期任务") && !c.contains("2020-01-01"))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            updates
+                .iter()
+                .any(|c| c.contains("- [ ] 已改名任务 📅 2020-01-02")),
+            "editable writeback missing: {updates:?}"
+        );
+        assert!(
+            updates
+                .iter()
+                .any(|c| c.contains("逾期任务") && c.contains("📅 ") && !c.contains("2020-01-01")),
+            "menu set-today writeback missing: {updates:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

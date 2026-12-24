@@ -5,6 +5,27 @@ ObNote 的切片式开发记录。版本号以 `Cargo.toml` 为准（当前 0.1.
 
 ## 未发布（0.1.0 开发中）
 
+### 一方任务插件 + Menu/DatePicker/Editable 宿主组件
+
+- 宿主富组件补齐：`Menu`（行菜单，复用宿主 context menu 的
+  锚点定位/键盘导航/危险项/分隔线/勾选/点外与 Esc 关闭）、
+  `DatePicker`（月历小面板、今天快捷、清除、方向键选日）、
+  `Editable`（行内编辑，Enter 提交/Esc 取消/失焦提交）。
+  三者进 contract 组件表，d.ts/SDK 同步生成。
+- 插件 `Input`/`Textarea`/`Editable` 输入走编辑器内核
+  （EditorState + EntityInputHandler）：选区、撤销、IME 组合
+  （marked text 下划线）与笔记编辑器同一通道，不再是假输入框。
+- 一方 TSX 插件「任务」（`examples/plugins/tasks`，进内置市场
+  与 registry，官方信任）：跨 Vault 聚合任务行，今天/即将
+  到期/全部/项目/已完成分组，勾选、行内编辑、行菜单设日期与
+  优先级、快速新建、拖拽排序/拖到分组改状态、逾期红标、搜索
+  过滤；行内 `📅`/`⏫`/`#标签` 与 Properties `due`/`priority`
+  双约定。写回行级替换保其余字节，外部改动冲突拒绝覆盖。
+  `task-board` 示例保留。
+- sample-vault 补任务示例（逾期/今天/未来/已完成/优先级/标签/
+  Properties 兜底）；`OBNOTE_DEMO=tasks-today|tasks-light|
+  tasks-menu|tasks-datepicker` 截图状态。
+
 ### TSX 单轨收敛（插件轨道收敛第一批）
 
 - **TSX 成为唯一公开插件轨道**，经 GitHub / 市场注册表分发源码包

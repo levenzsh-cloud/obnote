@@ -64,7 +64,7 @@ impl Render for SchemaTooltip {
 /// Obsidian-style tooltip (500ms) for plugin sidebar controls:
 /// every interactive schema node shows its `tooltip` field, or
 /// falls back to its label/hint so plugin UI is never mute.
-fn with_tooltip(el: Stateful<Div>, t: &SchemaTheme, text: &str) -> Stateful<Div> {
+pub(crate) fn with_tooltip(el: Stateful<Div>, t: &SchemaTheme, text: &str) -> Stateful<Div> {
     if text.is_empty() {
         return el;
     }
@@ -81,7 +81,7 @@ fn with_tooltip(el: Stateful<Div>, t: &SchemaTheme, text: &str) -> Stateful<Div>
     .tooltip_show_delay(std::time::Duration::from_millis(500))
 }
 
-fn tooltip_of(node: &Value, fallback: &str) -> String {
+pub(crate) fn tooltip_of(node: &Value, fallback: &str) -> String {
     let tip = s(node, "tooltip");
     if tip.is_empty() {
         fallback.to_string()
@@ -95,12 +95,73 @@ fn tooltip_of(node: &Value, fallback: &str) -> String {
 /// `{event, value}` so the app owns the editing buffer.
 pub type EventHandler = Rc<dyn Fn(String, Value, &mut Window, &mut App)>;
 
-/// App-owned text-input state for schema `input`/`textarea` nodes.
-#[derive(Debug, Clone, Default)]
+/// Which schema text node owns the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SchemaInputMode {
+    #[default]
+    Input,
+    Textarea,
+    /// Inline edit: Enter commits, Esc cancels (eventCancel).
+    Editable,
+}
+
+/// App-owned text-input state for schema `input`/`textarea`/
+/// `editable` nodes. The buffer is a real `editor::EditorState`
+/// so selection, undo and IME composition (marked text) are the
+/// editor kernel's, routed through `EntityInputHandler` in the
+/// app layer exactly like the note editor and AI input.
 pub struct SchemaInputState {
     /// Event id of the focused input node, if any.
     pub focused_event: Option<String>,
-    pub buffer: String,
+    /// Editable only: event fired on Esc cancel.
+    pub cancel_event: Option<String>,
+    pub editor: crate::editor::EditorState,
+    pub mode: SchemaInputMode,
+    /// Value at focus time (editable no-change commit check).
+    pub original: String,
+}
+
+impl Default for SchemaInputState {
+    fn default() -> Self {
+        SchemaInputState {
+            focused_event: None,
+            cancel_event: None,
+            editor: crate::editor::EditorState::new(String::new()),
+            mode: SchemaInputMode::Input,
+            original: String::new(),
+        }
+    }
+}
+
+impl SchemaInputState {
+    pub fn is_focused(&self) -> bool {
+        self.focused_event.is_some()
+    }
+
+    /// Focus a node: fresh editor seeded with its value, caret at
+    /// the end (editable selects nothing; typing appends/replaces
+    /// via selection keys, Obsidian inline-edit behaviour).
+    pub fn focus(
+        &mut self,
+        event: String,
+        cancel_event: Option<String>,
+        value: String,
+        mode: SchemaInputMode,
+    ) {
+        self.original = value.clone();
+        self.editor = crate::editor::EditorState::new(value);
+        let end = self.editor.text.len();
+        self.editor.anchor = end;
+        self.editor.head = end;
+        self.focused_event = Some(event);
+        self.cancel_event = cancel_event;
+        self.mode = mode;
+    }
+
+    pub fn blur(&mut self) {
+        self.focused_event = None;
+        self.cancel_event = None;
+    }
 }
 
 pub(crate) fn c(hex: u32) -> gpui::Hsla {
@@ -118,7 +179,7 @@ fn children(node: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-fn disabled_of(node: &Value) -> bool {
+pub(crate) fn disabled_of(node: &Value) -> bool {
     node.get("disabled")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
@@ -470,6 +531,9 @@ fn render_node(
     };
     let rendered = match kind {
         "calendar" => crate::schema_calendar::render_calendar(node, t, handler, scope, path),
+        "menu" => crate::schema_popover::render_menu_trigger(node, t, handler, path),
+        "date-picker" => crate::schema_popover::render_date_picker_trigger(node, t, handler, path),
+        "editable" => crate::schema_popover::render_editable(node, t, input, handler, path),
         "column" => render_kids(node, true),
         "row" => render_kids(node, false),
         "card" => {
@@ -746,11 +810,7 @@ fn render_node(
             let focused = !disabled
                 && input.focused_event.as_deref() == Some(event.as_str())
                 && !event.is_empty();
-            let value = if focused {
-                input.buffer.clone()
-            } else {
-                s(node, "value").to_string()
-            };
+            let value = s(node, "value").to_string();
             let placeholder = s(node, "placeholder").to_string();
             let tip = tooltip_of(
                 node,
@@ -762,6 +822,31 @@ fn render_node(
             );
             let handler = handler.clone();
             let multiline = kind == "textarea";
+            let mode = if multiline { "textarea" } else { "input" };
+            // Focused: the editor kernel buffer (selection / IME
+            // marked text / caret). Unfocused: the node's value.
+            let body = if focused {
+                crate::schema_popover::render_editor_text(
+                    &input.editor,
+                    t,
+                    &placeholder,
+                    t.ui_font_size,
+                )
+            } else {
+                div()
+                    .text_size(px(t.ui_font_size))
+                    .line_height(px(19.))
+                    .text_color(c(if value.is_empty() {
+                        t.text_faint
+                    } else {
+                        t.text
+                    }))
+                    .child(if value.is_empty() {
+                        placeholder.clone()
+                    } else {
+                        value.clone()
+                    })
+            };
             div()
                 .flex()
                 .flex_col()
@@ -786,25 +871,18 @@ fn render_node(
                         .bg(c(t.bg_primary))
                         .border_1()
                         .border_color(c(if focused { t.accent } else { t.border }))
-                        .text_size(px(t.ui_font_size))
-                        .line_height(px(19.))
-                        .text_color(c(if value.is_empty() {
-                            t.text_faint
-                        } else {
-                            t.text
-                        }))
-                        .child(if value.is_empty() {
-                            placeholder
-                        } else if focused {
-                            format!("{value}▏")
-                        } else {
-                            value.clone()
-                        })
-                        .on_click(move |_, window, cx| {
+                        .child(body)
+                        .on_click(move |click, window, cx| {
                             if !disabled && !event.is_empty() {
                                 handler(
                                     "__focus_input".to_string(),
-                                    json!({"event": event, "value": value}),
+                                    json!({
+                                        "event": event,
+                                        "value": value,
+                                        "mode": mode,
+                                        "x": f32::from(click.position().x),
+                                        "y": f32::from(click.position().y),
+                                    }),
                                     window,
                                     cx,
                                 );

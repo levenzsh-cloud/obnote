@@ -551,6 +551,9 @@ JSX 元素映射宿主 Schema UI 节点，原生渲染、跟随主题与字号�
 | `Divider` | `divider` | 分隔线 |
 | `Image` | `image` | Vault 图片 |
 | `Calendar` | `calendar` | 日历月/周/日网格（宿主富组件：条目着色、跨天条、今天高亮、导航与视图切换、拖拽改期） |
+| `Menu` | `menu` | 行菜单/弹出菜单（宿主富组件：锚点定位、键盘导航、危险项、分隔线、勾选、快捷键提示、点外/Esc 关） |
+| `DatePicker` | `date-picker` | 日期选择（宿主富组件：月历小面板、今天快捷、清除、键盘选日、点外/Esc 关） |
+| `Editable` | `editable` | 行内编辑（点击变输入、Enter 提交、Esc 取消、失焦提交、IME 组合走编辑器内核） |
 <!-- </contract:components> -->
 
 | 组件 | props | 说明 |
@@ -571,6 +574,9 @@ JSX 元素映射宿主 Schema UI 节点，原生渲染、跟随主题与字号�
 | `Divider` | — | 分隔线 |
 | `Image` | `src`（Vault 相对路径）, `alt?`, `width?` | Vault 图片；远程 URL 不联网加载，显示占位（alt + URL） |
 | `Calendar` | `view`, `anchor`, `today?`, `selected?`, `weekStart?`, `entries`, `onSelect(date)`, `onOpenEntry(id)`, `onNavigate(anchor)`, `onViewChange(view)`, `onDoubleClickDate(date)`, `onEventDrop(info)`, `snapMinutes?` | 宿主富组件：月/周/日网格、条目着色、跨天条、今天高亮、选中日、‹ ›/今天导航与月周日切换由宿主绘制；周/日含全天条与小时轴、今天红线。条目 `start`/`end` 为本地墙钟 `YYYY-MM-DD[THH:mm]`，时区后缀忽略不换算 |
+| `Menu` | `items`, `label?`, `icon?`, `onSelect({id,payload})`, `disabled?`, `tooltip?` | 宿主富组件：行菜单。无 `label` 为图标按钮（默认 `ellipsis`），有 `label` 为下拉按钮；点击在锚点打开宿主菜单（键盘导航、勾选、危险项、分隔线、快捷键提示、点外/Esc 关）。`items` 为字符串、`{separator:true}` 或 `{id,label,icon?,shortcut?,checked?,disabled?,danger?,separatorBefore?,payload?}`；`payload` 原样回传（16KB 上限） |
+| `DatePicker` | `value?`, `placeholder?`, `today?`, `weekStart?`, `allowClear?`, `clearLabel?`, `todayLabel?`, `onChange(value)`, `disabled?` | 宿主富组件：日期选择。`value` 为 `YYYY-MM-DD` 或空；月历小面板含今天快捷与清除，方向键选日、PageUp/PageDown 翻月、Enter 确认、Esc/点外关；清除回调 `null` |
+| `Editable` | `value`, `placeholder?`, `muted?`, `onSubmit(value)`, `onCancel?`, `disabled?` | 宿主富组件：行内编辑。点击变输入，IME 组合/选区/撤销走编辑器内核；Enter 提交、Esc 取消、失焦且改动时提交。`Input`/`Textarea` 同样走该内核（中文输入法可用） |
 
 通用 props：`key`（列表身份）、`tooltip`、`style`，以及拖拽表面
 （见下节）。样式是受限子集，

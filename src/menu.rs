@@ -50,6 +50,18 @@ impl MenuItem {
         self.disabled = true;
         self
     }
+    pub fn disabled_if(mut self, v: bool) -> Self {
+        self.disabled = v;
+        self
+    }
+    pub fn danger_if(mut self, v: bool) -> Self {
+        self.danger = v;
+        self
+    }
+    pub fn sep_if(mut self, v: bool) -> Self {
+        self.separator_before = v;
+        self
+    }
     pub fn danger(mut self) -> Self {
         self.danger = true;
         self
