@@ -14,7 +14,7 @@ use crate::icons::icon;
 use crate::market::{self, CatalogEntry, TrustLevel, VerifiedPackage};
 use crate::settings::ThemeKind;
 use crate::theme::{self, ThemePack};
-use crate::{c, overlay_panel, overlay_scrim, AppView, TextField};
+use crate::{c, modal_resize_handle, overlay_panel, overlay_scrim, AppView, ModalKind, TextField};
 
 pub enum MarketEvent {
     Registry(Result<market::Registry, String>),
@@ -862,7 +862,7 @@ impl AppView {
         }
     }
 
-    pub fn render_market_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    pub fn render_market_overlay(&self, win_w: f32, win_h: f32, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         if !self.market.open {
             return None;
         }
@@ -893,13 +893,21 @@ impl AppView {
             body = body.child(grid);
         }
 
+        let (modal_w, modal_h) = crate::settings::clamp_modal_size(
+            self.market_modal_w,
+            self.market_modal_h,
+            win_w,
+            win_h,
+        );
         let modal = overlay_panel(cx)
             .id("market-modal")
-            .w(px(880.))
-            .max_h(px(640.))
+            .relative()
+            .w(px(modal_w))
+            .h(px(modal_h))
             .flex()
             .flex_col()
             .rounded(px(t.radius.max(10.)))
+            .overflow_hidden()
             .bg(c(t.modal_bg))
             .border_1()
             .border_color(c(t.modal_border))
@@ -983,7 +991,14 @@ impl AppView {
                     .px(px(24.))
                     .pb(px(20.))
                     .child(body),
-            );
+            )
+            .child(modal_resize_handle(
+                ModalKind::Market,
+                modal_w,
+                modal_h,
+                &t,
+                cx,
+            ));
         Some(
             overlay_scrim("market-scrim")
                 .flex()

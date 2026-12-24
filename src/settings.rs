@@ -17,6 +17,24 @@ pub fn clamp_sidebar(w: f32) -> f32 {
     w.clamp(SIDEBAR_MIN, SIDEBAR_MAX)
 }
 
+/// Resizable modal defaults + bounds (settings / market). Stored
+/// size is the user's drag result; render clamps it to the window.
+pub const SETTINGS_MODAL_DEFAULT: (f32, f32) = (900., 640.);
+pub const MARKET_MODAL_DEFAULT: (f32, f32) = (880., 640.);
+pub const MODAL_MIN_W: f32 = 640.;
+pub const MODAL_MIN_H: f32 = 420.;
+pub const MODAL_MAX_W: f32 = 1600.;
+pub const MODAL_MAX_H: f32 = 1200.;
+
+/// Clamp a stored/dragged modal size: absolute min/max first, then
+/// fit inside the window with a margin (window wins on tiny
+/// windows so the modal never overflows the screen).
+pub fn clamp_modal_size(w: f32, h: f32, win_w: f32, win_h: f32) -> (f32, f32) {
+    let w = w.clamp(MODAL_MIN_W, MODAL_MAX_W).min((win_w - 32.).max(320.));
+    let h = h.clamp(MODAL_MIN_H, MODAL_MAX_H).min((win_h - 32.).max(320.));
+    (w, h)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeKind {
@@ -199,7 +217,22 @@ pub struct WorkspaceState {
     /// stacks are truncated to the cap on load and on save.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub histories: std::collections::BTreeMap<String, crate::workspace::NavHistory>,
+    /// Drag-resized settings modal size (double-click handle resets).
+    #[serde(default = "default_settings_modal_w")]
+    pub settings_modal_w: f32,
+    #[serde(default = "default_settings_modal_h")]
+    pub settings_modal_h: f32,
+    /// Drag-resized plugin-market modal size.
+    #[serde(default = "default_market_modal_w")]
+    pub market_modal_w: f32,
+    #[serde(default = "default_market_modal_h")]
+    pub market_modal_h: f32,
 }
+
+fn default_settings_modal_w() -> f32 { SETTINGS_MODAL_DEFAULT.0 }
+fn default_settings_modal_h() -> f32 { SETTINGS_MODAL_DEFAULT.1 }
+fn default_market_modal_w() -> f32 { MARKET_MODAL_DEFAULT.0 }
+fn default_market_modal_h() -> f32 { MARKET_MODAL_DEFAULT.1 }
 
 fn default_left_view() -> String {
     "files".to_string()
@@ -223,6 +256,10 @@ impl Default for WorkspaceState {
             collapsed_dirs: Vec::new(),
             sort_by_mtime: false,
             histories: std::collections::BTreeMap::new(),
+            settings_modal_w: SETTINGS_MODAL_DEFAULT.0,
+            settings_modal_h: SETTINGS_MODAL_DEFAULT.1,
+            market_modal_w: MARKET_MODAL_DEFAULT.0,
+            market_modal_h: MARKET_MODAL_DEFAULT.1,
         }
     }
 }
@@ -285,6 +322,10 @@ impl WorkspaceState {
         let mut w: WorkspaceState = load_json(&config_dir(vault_root).join("workspace.json"));
         w.left_width = clamp_sidebar(w.left_width);
         w.right_width = clamp_sidebar(w.right_width);
+        w.settings_modal_w = w.settings_modal_w.clamp(MODAL_MIN_W, MODAL_MAX_W);
+        w.settings_modal_h = w.settings_modal_h.clamp(MODAL_MIN_H, MODAL_MAX_H);
+        w.market_modal_w = w.market_modal_w.clamp(MODAL_MIN_W, MODAL_MAX_W);
+        w.market_modal_h = w.market_modal_h.clamp(MODAL_MIN_H, MODAL_MAX_H);
         for hist in w.histories.values_mut() {
             hist.truncate();
         }
@@ -300,6 +341,22 @@ impl WorkspaceState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modal_size_clamps_to_bounds_and_window() {
+        assert_eq!(clamp_modal_size(900., 640., 1440., 900.), (900., 640.));
+        assert_eq!(clamp_modal_size(100., 100., 1440., 900.), (MODAL_MIN_W, MODAL_MIN_H));
+        assert_eq!(clamp_modal_size(9999., 9999., 1440., 900.), (1408., 868.));
+        // Tiny window wins over the minimum.
+        assert_eq!(clamp_modal_size(900., 640., 600., 500.), (568., 468.));
+        // Legacy workspace.json without modal fields gets defaults.
+        let legacy = r#"{"left_width":300.0,"right_width":280.0,
+            "left_visible":true,"right_visible":true,"layout":null,
+            "focused_leaf":1}"#;
+        let w: WorkspaceState = serde_json::from_str(legacy).unwrap();
+        assert_eq!((w.settings_modal_w, w.settings_modal_h), SETTINGS_MODAL_DEFAULT);
+        assert_eq!((w.market_modal_w, w.market_modal_h), MARKET_MODAL_DEFAULT);
+    }
 
     #[test]
     fn sidebar_width_clamps() {

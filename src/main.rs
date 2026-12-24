@@ -306,6 +306,15 @@ enum Drag {
     RightSidebar { start_x: f32, start_w: f32 },
     Split { id: u64, dir: SplitDir, origin: f32, extent: f32 },
     Slider { kind: SliderKind, x0: f32, width: f32 },
+    /// Drag-resizing a centered modal from its bottom-right handle.
+    /// The modal stays centered, so size grows at 2x pointer delta.
+    ModalResize { kind: ModalKind, start_x: f32, start_y: f32, start_w: f32, start_h: f32 },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ModalKind {
+    Settings,
+    Market,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -688,6 +697,11 @@ struct AppView {
     palette_index: usize,
     settings_open: bool,
     settings_page: SettingsPage,
+    /// Drag-resized modal sizes, persisted in workspace.json.
+    settings_modal_w: f32,
+    settings_modal_h: f32,
+    market_modal_w: f32,
+    market_modal_h: f32,
     hotkey_query: String,
     /// Rebindable hotkeys (overrides over defaults, hotkeys.rs).
     hotkeys: hotkeys::Hotkeys,
@@ -1188,6 +1202,10 @@ impl AppView {
             next_id,
             left_width: ws.left_width,
             right_width: ws.right_width,
+            settings_modal_w: ws.settings_modal_w,
+            settings_modal_h: ws.settings_modal_h,
+            market_modal_w: ws.market_modal_w,
+            market_modal_h: ws.market_modal_h,
             collapsed_dirs: ws.collapsed_dirs.iter().cloned().collect(),
             left_visible: ws.left_visible,
             right_visible: ws.right_visible,
@@ -1850,6 +1868,24 @@ impl AppView {
                 }
             }
         }
+        if demo.starts_with("fix2-") {
+            // Screenshot states: modal corners / resize / market
+            // browse, light theme like zhao's Mac shot.
+            if !demo.contains("dark") {
+                view.settings.theme = ThemeKind::Light;
+                view.settings.theme_id = "light".into();
+            }
+            view.settings_open = true;
+            view.settings_page = SettingsPage::CommunityPlugins;
+            if demo == "fix2-resize" {
+                view.settings_modal_w = 1120.;
+                view.settings_modal_h = 760.;
+            }
+            if demo == "fix2-market" {
+                view.open_market();
+                view.market.busy = false;
+            }
+        }
         if demo == "settings-hotkeys" {
             // Screenshot state: recording the palette binding while a
             // steal-conflict prompt is open for the graph command.
@@ -2103,6 +2139,10 @@ impl AppView {
             collapsed_dirs,
             sort_by_mtime: self.sort_by_mtime,
             histories,
+            settings_modal_w: self.settings_modal_w,
+            settings_modal_h: self.settings_modal_h,
+            market_modal_w: self.market_modal_w,
+            market_modal_h: self.market_modal_h,
         }
         .save(&self.index.root);
     }
@@ -4141,6 +4181,25 @@ impl AppView {
                 if width > 0. {
                     let frac = ((x - x0) / width).clamp(0., 1.);
                     self.apply_slider(kind, frac);
+                }
+            }
+            Drag::ModalResize { kind, start_x, start_y, start_w, start_h } => {
+                // Centered modal: corner moves at half the size
+                // delta, so size follows 2x the pointer delta and
+                // the grabbed corner tracks the pointer.
+                let w = (start_w + (x - start_x) * 2.)
+                    .clamp(settings::MODAL_MIN_W, settings::MODAL_MAX_W);
+                let h = (start_h + (y - start_y) * 2.)
+                    .clamp(settings::MODAL_MIN_H, settings::MODAL_MAX_H);
+                match kind {
+                    ModalKind::Settings => {
+                        self.settings_modal_w = w;
+                        self.settings_modal_h = h;
+                    }
+                    ModalKind::Market => {
+                        self.market_modal_w = w;
+                        self.market_modal_h = h;
+                    }
                 }
             }
         }
@@ -7952,6 +8011,78 @@ fn overlay_panel(cx: &mut Context<AppView>) -> Div {
             MouseButton::Right,
             cx.listener(|_, _: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
+            }),
+        )
+}
+
+/// Bottom-right drag-resize handle for centered modals (settings /
+/// market): subtle diagonal grip, nwse cursor, double-click resets
+/// to the default size. Mouse-down starts Drag::ModalResize; the
+/// root mouse-move/up handlers drive and persist it.
+fn modal_resize_handle(
+    kind: ModalKind,
+    cur_w: f32,
+    cur_h: f32,
+    t: &Theme,
+    cx: &mut Context<AppView>,
+) -> Stateful<Div> {
+    let id = match kind {
+        ModalKind::Settings => "settings-resize-handle",
+        ModalKind::Market => "market-resize-handle",
+    };
+    div()
+        .id(id)
+        .absolute()
+        .right(px(2.))
+        .bottom(px(2.))
+        .size(px(20.))
+        .flex()
+        .items_end()
+        .justify_end()
+        .pr(px(4.))
+        .pb(px(4.))
+        .cursor(CursorStyle::ResizeUpLeftDownRight)
+        .occlude()
+        .child(
+            div()
+                .size(px(9.))
+                .border_r_2()
+                .border_b_2()
+                .border_color(c(t.text_faint))
+                .rounded_br(px(7.))
+                .opacity(0.55),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                if event.click_count >= 2 {
+                    let (w, h) = match kind {
+                        ModalKind::Settings => settings::SETTINGS_MODAL_DEFAULT,
+                        ModalKind::Market => settings::MARKET_MODAL_DEFAULT,
+                    };
+                    match kind {
+                        ModalKind::Settings => {
+                            this.settings_modal_w = w;
+                            this.settings_modal_h = h;
+                        }
+                        ModalKind::Market => {
+                            this.market_modal_w = w;
+                            this.market_modal_h = h;
+                        }
+                    }
+                    this.drag = None;
+                    this.persist_workspace();
+                } else {
+                    this.drag = Some(Drag::ModalResize {
+                        kind,
+                        start_x: f32::from(event.position.x),
+                        start_y: f32::from(event.position.y),
+                        start_w: cur_w,
+                        start_h: cur_h,
+                    });
+                }
+                cx.notify();
             }),
         )
 }
@@ -13846,6 +13977,7 @@ impl AppView {
         let t = self.theme();
         div()
             .id(SharedString::from(id))
+            .flex_none()
             .px(px(12.))
             .py(px(5.))
             .rounded(px(6.))
@@ -13963,6 +14095,7 @@ impl AppView {
                 .child(
                     div()
                         .flex_1()
+                        .min_w(px(0.))
                         .flex()
                         .flex_col()
                         .gap(px(3.))
@@ -14784,8 +14917,12 @@ impl AppView {
 
     fn render_settings(&self, win_w: f32, win_h: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = self.theme();
-        let modal_w = (win_w - 80.).min(900.).max(560.);
-        let modal_h = (win_h - 80.).min(640.).max(420.);
+        let (modal_w, modal_h) = settings::clamp_modal_size(
+            self.settings_modal_w,
+            self.settings_modal_h,
+            win_w,
+            win_h,
+        );
         let nav_item = |label: &'static str,
                         icon_name: &'static str,
                         page: SettingsPage,
@@ -14844,6 +14981,11 @@ impl AppView {
             .px(px(10.))
             .pb(px(16.))
             .bg(c(t.bg_secondary))
+            // GPUI overflow_hidden clips rectangular, not rounded:
+            // the nav column must round its own left corners or its
+            // square background pokes past the modal radius.
+            .rounded_tl(px(11.))
+            .rounded_bl(px(11.))
             .border_r_1()
             .border_color(c(t.border))
             .child(nav_header("选项"))
@@ -14870,6 +15012,9 @@ impl AppView {
             .min_w(px(0.))
             .flex()
             .flex_col()
+            .bg(c(t.modal_bg))
+            .rounded_tr(px(11.))
+            .rounded_br(px(11.))
             .child(
                 div()
                     .flex()
@@ -14930,6 +15075,7 @@ impl AppView {
             .child(
                 overlay_panel(cx)
                     .id("settings-modal")
+                    .relative()
                     .w(px(modal_w))
                     .h(px(modal_h))
                     .flex()
@@ -14943,7 +15089,14 @@ impl AppView {
                         cx.stop_propagation();
                     }))
                     .child(nav)
-                    .child(right),
+                    .child(right)
+                    .child(modal_resize_handle(
+                        ModalKind::Settings,
+                        modal_w,
+                        modal_h,
+                        &t,
+                        cx,
+                    )),
             )
     }
 
@@ -16557,7 +16710,7 @@ impl Render for AppView {
                 d.child(self.render_settings(win_w, win_h, cx))
             })
             .children(self.render_approval_modal(cx))
-            .children(self.render_market_overlay(cx))
+            .children(self.render_market_overlay(win_w, win_h, cx))
             .children(self.render_install_confirm(cx))
             .children(self.render_csv_dialog(win_w, win_h, cx))
             .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
@@ -16893,6 +17046,44 @@ mod tab_slice_tests {
         }
         assert!(src.contains("observe_window_activation"));
         assert!(src.contains("close_transient_overlays"));
+    }
+
+    #[test]
+    fn market_entry_and_modal_resize_stay_wired() {
+        // Regression guard (2026-12-24 Mac report): the market row
+        // text column lacked min_w(0), so the long description
+        // pushed the 浏览市场 button off the modal's right edge and
+        // plugins could not be installed by browsing. Pin the
+        // entry, its click dispatch, the shrinkable text column,
+        // and the modal resize handles.
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"),
+        )
+        .unwrap();
+        let start = src.find("fn community_plugins_page").unwrap();
+        let body = &src[start..(start + 9000).min(src.len())];
+        assert!(body.contains("\"open-market\""), "browse entry missing");
+        assert!(body.contains("this.open_market()"), "browse click not dispatched");
+        let market_row = body.find("插件市场").unwrap();
+        let before = &body[..market_row];
+        assert!(
+            before.rfind(".min_w(px(0.))").is_some(),
+            "market row text column must be shrinkable (min_w 0)"
+        );
+        for needle in [
+            "fn modal_resize_handle",
+            "Drag::ModalResize",
+            "settings-resize-handle",
+            "rounded_tl(px(11.))",
+            "rounded_br(px(11.))",
+        ] {
+            assert!(src.contains(needle), "missing {needle}");
+        }
+        let market_src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/market_ui.rs"),
+        )
+        .unwrap();
+        assert!(market_src.contains("market-resize-handle") || market_src.contains("ModalKind::Market"));
     }
 
     #[test]
