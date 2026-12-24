@@ -817,12 +817,18 @@ impl VaultIndex {
         if q.is_empty() {
             return Vec::new();
         }
-        let mut hits = Vec::new();
-        // `#tag` queries filter by tag (exact or sub-tag), Obsidian-style.
+        // Multi-term queries (whitespace-separated): a note hits
+        // when any term matches; ranking prefers more matched
+        // terms, then title hits, then occurrence count. Chat
+        // plugins pass natural questions as several keywords —
+        // exact-phrase-only search returned nothing for them.
+        // Single-term behavior is unchanged.
+        let terms: Vec<&str> = q.split_whitespace().collect();
         let tag_query = q
             .strip_prefix('#')
             .filter(|t| !t.is_empty() && !t.contains(char::is_whitespace))
             .map(|t| t.to_string());
+        let mut scored: Vec<(usize, SearchHit)> = Vec::new();
         for entry in self.entries.values() {
             let tag_hit = tag_query
                 .as_ref()
@@ -832,52 +838,70 @@ impl VaultIndex {
                     })
                 })
                 .unwrap_or(false);
-            let title_hit = entry.title.to_lowercase().contains(&q)
-                || entry.rel_path.to_lowercase().contains(&q)
-                || tag_hit;
-            let (count, snippet) = match &entry.content {
-                Some(content) => {
-                    if q.is_ascii() {
-                        let lower = content.to_lowercase();
-                        let count = lower.matches(&q).count();
-                        let snippet = if count > 0 {
-                            make_snippet(content, &lower, &q)
+            let title_lower = entry.title.to_lowercase();
+            let path_lower = entry.rel_path.to_lowercase();
+            let mut matched_terms = 0usize;
+            let mut title_hit = tag_hit;
+            let mut count = 0usize;
+            let mut snippet = String::new();
+            for term in &terms {
+                let in_title = title_lower.contains(term) || path_lower.contains(term);
+                let (term_count, term_snippet) = match &entry.content {
+                    Some(content) => {
+                        if term.is_ascii() {
+                            let lower = content.to_lowercase();
+                            let c = lower.matches(term).count();
+                            let s = if c > 0 {
+                                make_snippet(content, &lower, term)
+                            } else {
+                                String::new()
+                            };
+                            (c, s)
                         } else {
-                            String::new()
-                        };
-                        (count, snippet)
-                    } else {
-                        // CJK queries: case folding is identity, search
-                        // the original text without allocating a copy.
-                        let count = content.matches(&q).count();
-                        let snippet = if count > 0 {
-                            make_snippet(content, content, &q)
-                        } else {
-                            String::new()
-                        };
-                        (count, snippet)
+                            // CJK queries: case folding is identity,
+                            // search the original text directly.
+                            let c = content.matches(term).count();
+                            let s = if c > 0 {
+                                make_snippet(content, content, term)
+                            } else {
+                                String::new()
+                            };
+                            (c, s)
+                        }
+                    }
+                    None => (0, String::new()),
+                };
+                if in_title || term_count > 0 {
+                    matched_terms += 1;
+                    title_hit = title_hit || in_title;
+                    count += term_count;
+                    if snippet.is_empty() {
+                        snippet = term_snippet;
                     }
                 }
-                None => (0, String::new()),
-            };
-            if title_hit || count > 0 {
-                hits.push(SearchHit {
-                    rel_path: entry.rel_path.clone(),
-                    title: entry.title.clone(),
-                    hits: count,
-                    title_hit,
-                    snippet,
-                });
+            }
+            if matched_terms > 0 || tag_hit {
+                scored.push((
+                    matched_terms,
+                    SearchHit {
+                        rel_path: entry.rel_path.clone(),
+                        title: entry.title.clone(),
+                        hits: count,
+                        title_hit,
+                        snippet,
+                    },
+                ));
             }
         }
-        hits.sort_by(|a, b| {
-            b.title_hit
-                .cmp(&a.title_hit)
+        scored.sort_by(|(a_terms, a), (b_terms, b)| {
+            b_terms
+                .cmp(a_terms)
+                .then(b.title_hit.cmp(&a.title_hit))
                 .then(b.hits.cmp(&a.hits))
                 .then(a.rel_path.cmp(&b.rel_path))
         });
-        hits.truncate(limit);
-        hits
+        scored.truncate(limit);
+        scored.into_iter().map(|(_, hit)| hit).collect()
     }
 
     /// Approximate resident memory of indexed text + metadata, for the
@@ -1510,6 +1534,11 @@ pub(crate) mod tests {
         let hits = index.search("双链", 10);
         assert!(hits.iter().any(|h| h.title_hit));
         assert!(hits.iter().all(|h| h.title_hit || !h.snippet.is_empty()));
+        // Multi-term: any term hits, more matched terms rank first.
+        let hits = index.search("双链 不存在的词组xyz", 10);
+        assert!(!hits.is_empty());
+        let hits = index.search("不存在的词组xyz 也不存在abc", 10);
+        assert!(hits.is_empty());
     }
 
     #[test]

@@ -151,4 +151,6 @@ pub const COMPONENTS: &[(&str, &str)] = &[
     ("Menu", "menu"),
     ("DatePicker", "date-picker"),
     ("Editable", "editable"),
+    ("Markdown", "markdown"),
+    ("Composer", "composer"),
 ];

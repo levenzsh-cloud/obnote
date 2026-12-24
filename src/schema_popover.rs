@@ -833,6 +833,335 @@ pub fn render_editable(
     ))
 }
 
+// ---------------------------------------------------------------------------
+// Composer (chat input): multiline editor + chips + send/stop
+// ---------------------------------------------------------------------------
+
+/// Visible rows for the composer editor: explicit newlines grow
+/// the box up to `max_rows`, then it scrolls internally.
+pub fn composer_rows(text: &str, max_rows: usize) -> usize {
+    let lines = text.matches('\n').count() + 1;
+    lines.clamp(1, max_rows.max(1))
+}
+
+/// Send-button state machine: busy → stop; empty / over-limit /
+/// disabled → inert send; otherwise active send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerAction {
+    Send,
+    Stop,
+    Inert,
+}
+
+pub fn composer_action(
+    busy: bool,
+    disabled: bool,
+    char_count: usize,
+    max_length: Option<usize>,
+) -> ComposerAction {
+    if busy {
+        return ComposerAction::Stop;
+    }
+    if disabled || char_count == 0 || max_length.map(|m| char_count > m).unwrap_or(false) {
+        return ComposerAction::Inert;
+    }
+    ComposerAction::Send
+}
+
+/// `composer` node: chat-grade input. The editor buffer lives in
+/// [`SchemaInputState`] (mode Composer: Enter submits + clears +
+/// keeps focus, Shift+Enter newline, IME/selection/undo from the
+/// editor kernel). Chips are data (`{id,label,icon?}`) with a
+/// remove affordance; the attach button and send/stop button are
+/// host-drawn so every plugin chat feels the same. `onSubmit` may
+/// fire while `busy` (Enter during streaming): the host clears
+/// the buffer either way, the plugin decides to queue or drop.
+pub fn render_composer(
+    node: &Value,
+    t: &SchemaTheme,
+    input: &SchemaInputState,
+    handler: &EventHandler,
+    path: &str,
+) -> Div {
+    let disabled = disabled_of(node);
+    let busy = node.get("busy").and_then(|v| v.as_bool()).unwrap_or(false);
+    let event = s(node, "event").to_string();
+    let event_stop = s(node, "eventStop").to_string();
+    let event_attach = s(node, "eventAttach").to_string();
+    let event_chip = s(node, "eventChipRemove").to_string();
+    let value = s(node, "value").to_string();
+    let placeholder = s(node, "placeholder").to_string();
+    let hint = s(node, "hint").to_string();
+    let attach_label = s(node, "attachLabel").to_string();
+    let max_length = node
+        .get("maxLength")
+        .and_then(|v| v.as_u64())
+        .map(|m| (m as usize).clamp(1, 100_000));
+    let max_rows = node
+        .get("maxRows")
+        .and_then(|v| v.as_u64())
+        .map(|m| (m as usize).clamp(1, 16))
+        .unwrap_or(8);
+    let focused =
+        !disabled && !event.is_empty() && input.focused_event.as_deref() == Some(event.as_str());
+    let text_now = if focused {
+        input.editor.text.clone()
+    } else {
+        value.clone()
+    };
+    let char_count = text_now.chars().count();
+    let over = max_length.map(|m| char_count > m).unwrap_or(false);
+    let action = composer_action(busy, disabled, char_count, max_length);
+    let rows = composer_rows(&text_now, max_rows);
+    let line_h = 20.;
+    let editor_h = (rows as f32) * line_h + 4.;
+
+    let chips: Vec<(String, String, String)> = node
+        .get("chips")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .take(12)
+                .map(|chip| {
+                    (
+                        s(chip, "id").to_string(),
+                        s(chip, "label").to_string(),
+                        s(chip, "icon").to_string(),
+                    )
+                })
+                .filter(|(_, label, _)| !label.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let body = if focused {
+        render_editor_text(&input.editor, t, &placeholder, t.ui_font_size + 1.)
+    } else {
+        div()
+            .text_size(px(t.ui_font_size + 1.))
+            .line_height(px(line_h))
+            .text_color(c(if value.is_empty() {
+                t.text_faint
+            } else {
+                t.text
+            }))
+            .child(if value.is_empty() {
+                placeholder.clone()
+            } else {
+                value.clone()
+            })
+    };
+
+    let focus_handler = handler.clone();
+    let focus_event = event.clone();
+    let focus_value = value.clone();
+    let mut box_el = div()
+        .id(SharedString::from(format!("schema-composer-{path}")))
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .px(px(12.))
+        .pt(px(10.))
+        .pb(px(8.))
+        .rounded(px(14.))
+        .bg(c(t.bg_primary))
+        .border_1()
+        .border_color(c(if focused { t.accent } else { t.border }))
+        .when(disabled, |d| d.opacity(0.5))
+        .when(!disabled, |d| d.cursor_text())
+        .on_click(move |click, window, cx| {
+            if !disabled && !focus_event.is_empty() {
+                focus_handler(
+                    "__focus_input".to_string(),
+                    json!({
+                        "event": focus_event,
+                        "value": focus_value,
+                        "mode": "composer",
+                        "x": f32::from(click.position().x),
+                        "y": f32::from(click.position().y),
+                    }),
+                    window,
+                    cx,
+                );
+            }
+        });
+
+    if !chips.is_empty() {
+        let mut chip_row = div().flex().flex_wrap().gap(px(6.));
+        for (i, (id, label, icon_name)) in chips.into_iter().enumerate() {
+            let handler = handler.clone();
+            let event_chip = event_chip.clone();
+            chip_row = chip_row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded_full()
+                    .bg(rgb(t.accent_deep).opacity(0.14))
+                    .border_1()
+                    .border_color(c(t.border))
+                    .when(!icon_name.is_empty(), |d| {
+                        d.child(icon(&icon_name, 12., c(t.accent)))
+                    })
+                    .child(div().text_size(px(12.)).text_color(c(t.text)).child(label))
+                    .when(!event_chip.is_empty() && !disabled, |d| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "schema-composer-chip-{path}-{i}"
+                                )))
+                                .flex()
+                                .cursor_pointer()
+                                .hover(|st| st.opacity(0.7))
+                                .child(icon("x", 11., c(t.text_muted)))
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    handler(event_chip.clone(), json!({"id": id}), window, cx);
+                                }),
+                        )
+                    }),
+            );
+        }
+        box_el = box_el.child(chip_row);
+    }
+
+    box_el = box_el.child(
+        div()
+            .id(SharedString::from(format!("schema-composer-scroll-{path}")))
+            .h(px(editor_h))
+            .when(rows >= max_rows, |d| d.overflow_y_scroll())
+            .child(body),
+    );
+
+    // Footer: attach + hint left, char count + send/stop right.
+    let mut footer = div().flex().items_center().gap(px(8.));
+    if !event_attach.is_empty() {
+        let handler = handler.clone();
+        let tip = if attach_label.is_empty() {
+            "添加上下文".to_string()
+        } else {
+            attach_label.clone()
+        };
+        footer = footer.child(with_tooltip(
+            div()
+                .id(SharedString::from(format!("schema-composer-attach-{path}")))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(7.))
+                .when(!disabled, |d| {
+                    d.cursor_pointer().hover(|st| st.bg(c(t.bg_hover)))
+                })
+                .child(icon("paperclip", 14., c(t.text_muted)))
+                .when(!attach_label.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(c(t.text_muted))
+                            .child(attach_label.clone()),
+                    )
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    if !disabled {
+                        handler(event_attach.clone(), json!({}), window, cx);
+                    }
+                }),
+            t,
+            &tip,
+        ));
+    }
+    footer = footer.child(
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .text_size(px(11.))
+            .text_color(c(t.text_faint))
+            .child(hint),
+    );
+    if let Some(max) = max_length {
+        footer = footer.child(
+            div()
+                .text_size(px(11.))
+                .text_color(c(if over { 0xe5534b } else { t.text_faint }))
+                .child(format!("{char_count}/{max}")),
+        );
+    } else if char_count > 0 {
+        footer = footer.child(
+            div()
+                .text_size(px(11.))
+                .text_color(c(t.text_faint))
+                .child(format!("{char_count} 字")),
+        );
+    }
+    let send_handler = handler.clone();
+    let send_event = event.clone();
+    let stop_event = event_stop.clone();
+    let send_text = text_now.clone();
+    let send_tip = match action {
+        ComposerAction::Stop => "停止生成",
+        _ => "发送（Enter）",
+    };
+    footer = footer.child(with_tooltip(
+        div()
+            .id(SharedString::from(format!("schema-composer-send-{path}")))
+            .size(px(30.))
+            .flex_none()
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(action == ComposerAction::Inert, |d| {
+                d.bg(c(t.bg_active)).opacity(0.55)
+            })
+            .when(action != ComposerAction::Inert, |d| {
+                d.bg(c(t.accent_deep))
+                    .cursor_pointer()
+                    .hover(|st| st.opacity(0.85))
+            })
+            .child(match action {
+                ComposerAction::Stop => div().size(px(11.)).rounded(px(2.)).bg(c(0xffffff)),
+                _ => div().child(icon(
+                    "arrow-up",
+                    16.,
+                    c(if action == ComposerAction::Inert {
+                        t.text_faint
+                    } else {
+                        0xffffff
+                    }),
+                )),
+            })
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                match action {
+                    ComposerAction::Stop => {
+                        if !stop_event.is_empty() {
+                            send_handler(stop_event.clone(), json!({}), window, cx);
+                        }
+                    }
+                    ComposerAction::Send => {
+                        if !send_event.is_empty() {
+                            send_handler(
+                                "__composer_submit".to_string(),
+                                json!({"event": send_event, "value": send_text}),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    ComposerAction::Inert => {}
+                }
+            }),
+        t,
+        send_tip,
+    ));
+    div().flex().flex_col().child(box_el.child(footer))
+}
+
 /// Parse a date-picker value/today pair into state (app layer).
 pub fn date_picker_state(value: &str, today: &str, week_start: u32) -> DatePickerState {
     DatePickerState::new(
@@ -915,6 +1244,30 @@ mod tests {
         // No value/today still yields a grid (epoch month).
         let empty = DatePickerState::new(None, None, 1);
         assert_eq!(empty.cells().len(), 42);
+    }
+
+    #[test]
+    fn composer_rows_and_action_state_machine() {
+        assert_eq!(composer_rows("", 8), 1);
+        assert_eq!(composer_rows("a\nb\nc", 8), 3);
+        assert_eq!(composer_rows(&"x\n".repeat(20), 8), 8);
+        assert_eq!(composer_rows("a\nb", 1), 1);
+        assert_eq!(composer_action(true, false, 0, None), ComposerAction::Stop);
+        assert_eq!(composer_action(true, true, 5, None), ComposerAction::Stop);
+        assert_eq!(
+            composer_action(false, false, 0, None),
+            ComposerAction::Inert
+        );
+        assert_eq!(composer_action(false, true, 5, None), ComposerAction::Inert);
+        assert_eq!(
+            composer_action(false, false, 11, Some(10)),
+            ComposerAction::Inert
+        );
+        assert_eq!(
+            composer_action(false, false, 10, Some(10)),
+            ComposerAction::Send
+        );
+        assert_eq!(composer_action(false, false, 1, None), ComposerAction::Send);
     }
 
     #[test]

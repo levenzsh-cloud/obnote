@@ -100,6 +100,15 @@ struct AsyncJobResult {
     limiters: Limiters,
 }
 
+/// Worker → UI messages. Stream chunks (ai.complete onChunk)
+/// always precede their job's Done: the worker joins its chunk
+/// forwarder before sending Done, so the plugin never sees a
+/// delta after the Promise settles.
+enum AsyncMsg {
+    Chunk { id: u64, delta: String },
+    Done(AsyncJobResult),
+}
+
 type Limiters = (
     crate::plugin_api::RateLimiter,
     crate::plugin_api::RateLimiter,
@@ -120,7 +129,7 @@ struct Shared {
     /// installed at every entry dispatch).
     session: Option<HostSession>,
     dry_run: bool,
-    async_tx: Sender<AsyncJobResult>,
+    async_tx: Sender<AsyncMsg>,
     next_async_id: u64,
     /// Context snapshot for worker-thread sessions.
     async_ctx: HostContext,
@@ -139,6 +148,11 @@ struct Shared {
     /// Effective grants (manifest ∩ approved) for entry + async
     /// worker sessions; per-item revocation narrows this.
     grants: Option<PluginGrants>,
+    /// In-flight ai.complete cancellation reasons by async job id
+    /// (0 running / 1 plugin-cancelled / 2 timeout; see
+    /// plugin_host). The JS handle's cancel() sets reason 1 via
+    /// the internal `__ai_cancel` bridge call.
+    cancels: HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicU8>>,
 }
 
 pub struct TsxPlugin {
@@ -151,7 +165,7 @@ pub struct TsxPlugin {
     runtime: rquickjs::Runtime,
     shared: Rc<RefCell<Shared>>,
     deadline: Rc<Cell<Option<Instant>>>,
-    async_rx: Receiver<AsyncJobResult>,
+    async_rx: Receiver<AsyncMsg>,
     last_usage: Vec<crate::plugin_api::UsageEntry>,
     /// Set when an entry hit the interrupt deadline / memory cap:
     /// the runtime is no longer trustworthy, unload it.
@@ -235,7 +249,7 @@ impl TsxPlugin {
         let context = rquickjs::Context::full(&runtime)
             .map_err(|e| format!("QuickJS 上下文初始化失败：{e}"))?;
 
-        let (async_tx, async_rx) = channel::<AsyncJobResult>();
+        let (async_tx, async_rx) = channel::<AsyncMsg>();
         let shared = Rc::new(RefCell::new(Shared {
             session: None,
             dry_run,
@@ -250,6 +264,7 @@ impl TsxPlugin {
             agent_dispatch: false,
             quarantined_jobs: std::collections::HashSet::new(),
             grants: None,
+            cancels: HashMap::new(),
         }));
 
         let mut plugin = TsxPlugin {
@@ -521,13 +536,54 @@ impl TsxPlugin {
             out.fatal = Some(fatal.clone());
             return out;
         }
-        let mut completions = Vec::new();
-        while let Ok(done) = self.async_rx.try_recv() {
-            completions.push(done);
+        let mut msgs = Vec::new();
+        while let Ok(msg) = self.async_rx.try_recv() {
+            msgs.push(msg);
         }
         self.deadline.set(Some(Instant::now() + ENTRY_TIMEOUT));
+        // Stream chunks coalesce per poll tick (120ms): one JS
+        // callback per job per tick with the concatenated delta,
+        // flushed before that job's completion resolves.
+        let mut chunk_buffers: Vec<(u64, String)> = Vec::new();
+        let flush_chunks = |plugin: &mut TsxPlugin,
+                            buffers: &mut Vec<(u64, String)>,
+                            only: Option<u64>,
+                            out: &mut TsxPoll| {
+            let mut i = 0;
+            while i < buffers.len() {
+                if only.map(|id| id != buffers[i].0).unwrap_or(false) {
+                    i += 1;
+                    continue;
+                }
+                let (id, delta) = buffers.remove(i);
+                if delta.is_empty() {
+                    continue;
+                }
+                let script = format!(
+                    "__obnoteStreamChunk({}, {})",
+                    id,
+                    serde_json::to_string(&delta).unwrap()
+                );
+                if let Err(err) = plugin.eval_json(&script) {
+                    out.effects
+                        .push(Effect::Log(format!("TSX 流式回调失败：{err}")));
+                }
+            }
+        };
         let mut quarantined_this_poll = false;
-        for done in completions {
+        for msg in msgs {
+            let done = match msg {
+                AsyncMsg::Chunk { id, delta } => {
+                    match chunk_buffers.iter_mut().find(|(bid, _)| *bid == id) {
+                        Some((_, buf)) => buf.push_str(&delta),
+                        None => chunk_buffers.push((id, delta)),
+                    }
+                    continue;
+                }
+                AsyncMsg::Done(done) => done,
+            };
+            flush_chunks(self, &mut chunk_buffers, Some(done.id), &mut out);
+            self.shared.borrow_mut().cancels.remove(&done.id);
             if self.shared.borrow_mut().quarantined_jobs.remove(&done.id) {
                 quarantined_this_poll = true;
                 out.quarantined_effects.extend(done.effects);
@@ -558,6 +614,7 @@ impl TsxPlugin {
                     .push(Effect::Log(format!("TSX 异步回调失败：{err}")));
             }
         }
+        flush_chunks(self, &mut chunk_buffers, None, &mut out);
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -636,6 +693,12 @@ impl TsxPlugin {
     }
 
     pub fn unload(&mut self) {
+        // Stop in-flight model generation: the worker observes
+        // the reason between chunks and exits; its completion is
+        // dropped with the plugin.
+        for reason in self.shared.borrow().cancels.values() {
+            reason.store(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.deadline.set(Some(Instant::now() + RENDER_TIMEOUT));
         let _ = self.eval_json("__obnoteUnload()");
         self.deadline.set(None);
@@ -910,7 +973,7 @@ function __stubComponent(name) {
   return fn;
 }
 const __obnoteModule = { Fragment: __Fragment };
-for (const n of ["View","Row","Column","Card","Text","Heading","Button","Input","Textarea","Toggle","Checkbox","Select","List","Table","Badge","Progress","Divider","Image","Calendar","Menu","DatePicker","Editable"]) {
+for (const n of ["View","Row","Column","Card","Text","Heading","Button","Input","Textarea","Toggle","Checkbox","Select","List","Table","Badge","Progress","Divider","Image","Calendar","Menu","DatePicker","Editable","Markdown","Composer"]) {
   __obnoteModule[n] = __stubComponent(n);
 }
 for (const n of ["useState","useEffect","useMemo","useRef","useCallback"]) {
@@ -959,6 +1022,18 @@ function __require(spec) {
 /// `{__async:id}` for worker-thread methods.
 fn host_bridge(shared: &Rc<RefCell<Shared>>, method: &str, params_json: &str) -> String {
     let params: Value = serde_json::from_str(params_json).unwrap_or_else(|_| json!({}));
+    if method == "__ai_cancel" {
+        // Internal: ai.complete handle.cancel(). Not a contract
+        // method — plugins cannot call it directly (the prelude
+        // owns the async id), and it only ever cancels this
+        // plugin's own in-flight generation.
+        if let Some(id) = params.get("id").and_then(|v| v.as_u64()) {
+            if let Some(reason) = shared.borrow().cancels.get(&id) {
+                reason.store(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        return json!({"ok": true, "result": {}}).to_string();
+    }
     if ASYNC_METHODS.contains(&method) {
         return spawn_async(shared, method, params);
     }
@@ -974,7 +1049,13 @@ fn host_bridge(shared: &Rc<RefCell<Shared>>, method: &str, params_json: &str) ->
 }
 
 fn spawn_async(shared: &Rc<RefCell<Shared>>, method: &str, params: Value) -> String {
-    let (id, tx, vault_root, dir, manifest, ctx, dry_run, limiters, grants) = {
+    let is_ai = method == "ai.complete" || method == "ai.invoke";
+    let want_stream = is_ai
+        && params
+            .get("__stream")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+    let (id, tx, vault_root, dir, manifest, ctx, dry_run, limiters, grants, cancel_reason) = {
         let mut shared = shared.borrow_mut();
         let id = shared.next_async_id;
         shared.next_async_id += 1;
@@ -987,6 +1068,13 @@ fn spawn_async(shared: &Rc<RefCell<Shared>>, method: &str, params: Value) -> Str
         let limiters = match shared.session.as_mut() {
             Some(session) => session.take_limiters(),
             None => shared.limiters.take().unwrap_or_else(fresh_limiters),
+        };
+        let cancel_reason = if is_ai {
+            let reason = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+            shared.cancels.insert(id, reason.clone());
+            Some(reason)
+        } else {
+            None
         };
         (
             id,
@@ -1001,6 +1089,7 @@ fn spawn_async(shared: &Rc<RefCell<Shared>>, method: &str, params: Value) -> Str
                 .grants
                 .clone()
                 .unwrap_or_else(|| PluginGrants::of_manifest(&shared.manifest)),
+            cancel_reason,
         )
     };
     let method = method.to_string();
@@ -1010,17 +1099,42 @@ fn spawn_async(shared: &Rc<RefCell<Shared>>, method: &str, params: Value) -> Str
             let mut session =
                 HostSession::new_with_grants(&vault_root, &dir, &manifest, ctx, dry_run, &grants);
             session.set_limiters(limiters.0, limiters.1, limiters.2);
+            // Chunk forwarder: session sink → AsyncMsg::Chunk.
+            // Joined before Done is sent so deltas never arrive
+            // after the Promise settles.
+            let forwarder = if want_stream {
+                let (chunk_tx, chunk_rx) = channel::<String>();
+                session.set_ai_stream(Some(chunk_tx), cancel_reason.clone());
+                let tx = tx.clone();
+                std::thread::Builder::new()
+                    .name("obnote-tsx-stream".into())
+                    .spawn(move || {
+                        while let Ok(delta) = chunk_rx.recv() {
+                            if tx.send(AsyncMsg::Chunk { id, delta }).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .ok()
+            } else {
+                session.set_ai_stream(None, cancel_reason.clone());
+                None
+            };
             let envelope = session.call(&method, params);
             let effects = session.take_effects();
             let usage = session.take_usage();
             let limiters = session.take_limiters();
-            let _ = tx.send(AsyncJobResult {
+            drop(session);
+            if let Some(forwarder) = forwarder {
+                let _ = forwarder.join();
+            }
+            let _ = tx.send(AsyncMsg::Done(AsyncJobResult {
                 id,
                 envelope,
                 effects,
                 usage,
                 limiters,
-            });
+            }));
         })
         .ok();
     json!({ "__async": id }).to_string()
@@ -1093,6 +1207,8 @@ const Calendar = __makeComponent("Calendar");
 const Menu = __makeComponent("Menu");
 const DatePicker = __makeComponent("DatePicker");
 const Editable = __makeComponent("Editable");
+const Markdown = __makeComponent("Markdown");
+const Composer = __makeComponent("Composer");
 
 // ---------- hooks ----------
 function __hookSlot(kind) {
@@ -1196,6 +1312,7 @@ function __hostNode(name, props, children, viewId, path, inst) {
   if (style) base.style = style;
   if (props.tooltip) base.tooltip = String(props.tooltip);
   if (props.disabled) base.disabled = true;
+  if (typeof props.pinBottom === "number") base.pinBottom = props.pinBottom;
   // Drag surface (all host components): payload stays inside
   // this plugin; host enforces the size cap + owner check.
   if (props.draggable) {
@@ -1368,6 +1485,31 @@ function __hostNode(name, props, children, viewId, path, inst) {
         event: __registerHandler(viewId, path, "onSubmit", props.onSubmit,
           function (payload) { return payload ? payload.value : ""; }),
         eventCancel: __registerHandler(viewId, path, "onCancel", props.onCancel) });
+    case "Markdown":
+      return Object.assign(base, { type: "markdown",
+        text: props.text !== undefined && props.text !== null
+          ? String(props.text) : __childrenText(children),
+        selectable: props.selectable !== false,
+        eventLink: __registerHandler(viewId, path, "onLink", props.onLink,
+          function (payload) { return payload; }) });
+    case "Composer": {
+      const chips = (props.chips || []).map(function (chip) {
+        return { id: String(chip.id !== undefined ? chip.id : chip.label),
+          label: String(chip.label || ""), icon: chip.icon };
+      });
+      return Object.assign(base, { type: "composer",
+        value: props.value === undefined || props.value === null ? "" : String(props.value),
+        placeholder: props.placeholder, hint: props.hint,
+        busy: !!props.busy, maxLength: props.maxLength, maxRows: props.maxRows,
+        chips: chips, attachLabel: props.attachLabel,
+        event: __registerHandler(viewId, path, "onSubmit", props.onSubmit,
+          function (payload) { return payload ? payload.value : ""; }),
+        eventStop: __registerHandler(viewId, path, "onStop", props.onStop),
+        eventAttach: __registerHandler(viewId, path, "onAttach", props.onAttach),
+        eventChipRemove: __registerHandler(viewId, path, "onChipRemove",
+          props.onChipRemove,
+          function (payload) { return payload ? payload.id : ""; }) });
+    }
     default:
       return { type: "text", muted: true, text: "未知组件 <" + name + ">" };
   }
@@ -1474,7 +1616,7 @@ function __errorSchema(title, e) {
 
 // ---------- host bridge ----------
 const __ASYNC_METHODS = { "net.fetch": 1, "network.fetch": 1, "ai.complete": 1, "ai.invoke": 1 };
-function __hostCall(method, params) {
+function __hostCall(method, params, onChunk, onAsyncId) {
   const invoke = function () {
     return new Promise(function (resolve, reject) {
       let envelope;
@@ -1482,7 +1624,9 @@ function __hostCall(method, params) {
         envelope = JSON.parse(__host(method, JSON.stringify(params || {})));
       } catch (e) { reject(e); return; }
       if (envelope.__async !== undefined) {
-        __pendingAsync.set(envelope.__async, { resolve: resolve, reject: reject });
+        __pendingAsync.set(envelope.__async,
+          { resolve: resolve, reject: reject, onChunk: onChunk || null });
+        if (onAsyncId) onAsyncId(envelope.__async);
       } else if (envelope.ok) {
         resolve(envelope.result);
       } else {
@@ -1513,6 +1657,15 @@ function __obnoteAsyncResolve(id, envelopeJson) {
     err.code = envelope.error && envelope.error.code;
     pending.reject(err);
   }
+  return "{}";
+}
+
+function __obnoteStreamChunk(id, delta) {
+  // delta arrives as a plain JS string (Rust JSON-encodes it
+  // into the eval script), not as JSON text.
+  const pending = __pendingAsync.get(id);
+  if (!pending || !pending.onChunk) return "{}";
+  try { pending.onChunk(String(delta)); } catch (e) { __reportError(e); }
   return "{}";
 }
 
@@ -1571,7 +1724,38 @@ const obnote = {
     write: function (text) { return __hostCall("clipboard.write", { text: String(text) }); },
   },
   ai: {
-    complete: function (params) { return __hostCall("ai.complete", params || {}); },
+    // onChunk(delta) receives provider text as it streams
+    // (coalesced per host tick, ~120ms). The returned Promise
+    // carries cancel(): generation stops between chunks and the
+    // Promise rejects with err.code "cancelled" (or "timeout"
+    // when timeoutMs elapses); partial text already delivered
+    // via onChunk stays with the caller. Without onChunk this
+    // behaves exactly as before (stream:true returns chunks[]).
+    complete: function (params) {
+      params = params || {};
+      const onChunk = typeof params.onChunk === "function" ? params.onChunk : null;
+      const clean = {};
+      for (const k of Object.keys(params)) {
+        if (k !== "onChunk") clean[k] = params[k];
+      }
+      if (onChunk) clean.__stream = true;
+      let asyncId = null;
+      let cancelRequested = false;
+      const doCancel = function () {
+        if (asyncId !== null) {
+          try { __host("__ai_cancel", JSON.stringify({ id: asyncId })); } catch (e) {}
+        }
+      };
+      const promise = __hostCall("ai.complete", clean, onChunk, function (id) {
+        asyncId = id;
+        if (cancelRequested) doCancel();
+      });
+      promise.cancel = function () {
+        cancelRequested = true;
+        doCancel();
+      };
+      return promise;
+    },
   },
   log: function (message) {
     try { __host("log", JSON.stringify({ message: String(message) })); } catch (e) {}
@@ -1644,7 +1828,8 @@ const __obnoteModule = {
   Toggle: Toggle, Checkbox: Checkbox, Select: Select, List: List,
   Table: Table, Badge: Badge, Progress: Progress, Divider: Divider,
   Image: Image, Calendar: Calendar, Menu: Menu,
-  DatePicker: DatePicker, Editable: Editable, Fragment: __Fragment,
+  DatePicker: DatePicker, Editable: Editable,
+  Markdown: Markdown, Composer: Composer, Fragment: __Fragment,
 };
 function __require(spec) {
   if (spec === "obnote" || spec === "react") return __obnoteModule;
@@ -2098,6 +2283,267 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(noticed && opened);
+    }
+
+    #[test]
+    fn ai_streaming_chunks_arrive_in_order_before_resolve() {
+        let dir = std::env::temp_dir().join(format!("obnote-tsx-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut plugin = TsxPlugin::from_sources(
+            &dir,
+            &dir,
+            manifest(&["ai:invoke"]),
+            &[(
+                "main.tsx".into(),
+                r#"
+                obnote.commands.register("open", async () => {
+                  const parts = [];
+                  const r = await obnote.ai.complete({
+                    prompt: "hi",
+                    onChunk: (d) => { parts.push(d); },
+                  });
+                  await obnote.ui.notice(
+                    "chunks=" + parts.length + " joined=" + parts.join("") +
+                    " text=" + r.text);
+                });
+                obnote.views.register("main", () => <View><Text>x</Text></View>);
+                "#
+                .into(),
+            )],
+            true, // dry run: two mock chunks through the stream sink
+            None,
+        )
+        .unwrap();
+        plugin
+            .call_json(
+                "obnote_on_command",
+                &json!({"commandId": "open"}),
+                HostContext::default(),
+            )
+            .unwrap();
+        let mut notice = String::new();
+        for _ in 0..200 {
+            let poll = plugin.poll();
+            for e in &poll.effects {
+                if let Effect::Notice(m) = e {
+                    notice = m.clone();
+                }
+            }
+            if !notice.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            notice.contains("joined=（试运行 Mock AI 回复）"),
+            "{notice}"
+        );
+        assert!(notice.contains("text=（试运行 Mock AI 回复）"), "{notice}");
+    }
+
+    #[test]
+    fn ai_streaming_cancel_rejects_with_cancelled_code() {
+        // Real Mock provider (not dry run): generation takes
+        // ~100ms of chunked emits; cancel() right after starting
+        // must stop it and reject with code "cancelled", keeping
+        // whatever partial text already streamed.
+        let dir = std::env::temp_dir().join(format!("obnote-tsx-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut plugin = TsxPlugin::from_sources(
+            &dir,
+            &dir,
+            manifest(&["ai:invoke"]),
+            &[(
+                "main.tsx".into(),
+                r#"
+                obnote.commands.register("open", async () => {
+                  let partial = "";
+                  const handle = obnote.ai.complete({
+                    prompt: "请详细介绍一下插件系统",
+                    onChunk: (d) => { partial += d; },
+                  });
+                  handle.cancel();
+                  try {
+                    await handle;
+                    await obnote.ui.notice("not-cancelled partial=" + partial);
+                  } catch (e) {
+                    await obnote.ui.notice(
+                      "code=" + e.code + " partial=" + partial.length);
+                  }
+                });
+                obnote.views.register("main", () => <View><Text>x</Text></View>);
+                "#
+                .into(),
+            )],
+            false,
+            None,
+        )
+        .unwrap();
+        let ctx = HostContext {
+            ai_config: Some(crate::ai::AiConfig::default()),
+            ..Default::default()
+        };
+        plugin
+            .call_json("obnote_on_command", &json!({"commandId": "open"}), ctx)
+            .unwrap();
+        let mut notice = String::new();
+        for _ in 0..300 {
+            let poll = plugin.poll();
+            for e in &poll.effects {
+                if let Effect::Notice(m) = e {
+                    notice = m.clone();
+                }
+            }
+            if !notice.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(notice.starts_with("code=cancelled"), "{notice}");
+    }
+
+    #[test]
+    fn ai_chat_example_end_to_end() {
+        // First-party chat plugin: seeded conversation renders
+        // Markdown + Composer nodes; submitting streams a Mock
+        // reply (with vault citation) into the view.
+        let dir = std::env::temp_dir().join(format!("obnote-tsx-aichat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("data.json"),
+            json!({"chat": {
+                "messages": [
+                    {"id": "u1", "role": "user", "text": "插件系统怎么设计？", "status": "done"},
+                    {"id": "a1", "role": "assistant",
+                     "text": "## 要点\n\n- 能力审批\n- 沙箱隔离\n\n```rust\nfn main() {}\n```",
+                     "status": "done",
+                     "citations": [{"path": "项目/插件系统设计.md", "title": "插件系统设计"}]},
+                ],
+                "settings": {"citeVault": true, "systemPrompt": "你是助手。"},
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let manifest: Manifest =
+            serde_json::from_str(include_str!("../examples/plugins/ai-chat/manifest.json"))
+                .unwrap();
+        let mut plugin = TsxPlugin::from_sources(
+            &dir,
+            &dir,
+            manifest,
+            &[
+                (
+                    "main.tsx".into(),
+                    include_str!("../examples/plugins/ai-chat/main.tsx").into(),
+                ),
+                (
+                    "chat-core.ts".into(),
+                    include_str!("../examples/plugins/ai-chat/chat-core.ts").into(),
+                ),
+            ],
+            false,
+            None,
+        )
+        .unwrap();
+        let ctx = HostContext {
+            notes: vec![crate::plugin_host::NoteInfo {
+                path: "项目/插件系统设计.md".into(),
+                title: "插件系统设计".into(),
+                word_count: 100,
+                tags: vec![],
+            }],
+            ai_config: Some(crate::ai::AiConfig::default()),
+            ..Default::default()
+        };
+        fn find_node_event(schema: &Value, kind: &str) -> String {
+            if schema.get("type").and_then(|v| v.as_str()) == Some(kind) {
+                if let Some(event) = schema.get("event").and_then(|v| v.as_str()) {
+                    return event.to_string();
+                }
+            }
+            if let Some(children) = schema.get("children").and_then(|v| v.as_array()) {
+                for child in children {
+                    let found = find_node_event(child, kind);
+                    if !found.is_empty() {
+                        return found;
+                    }
+                }
+            }
+            String::new()
+        }
+        let mut schema = plugin
+            .call_json(
+                "obnote_on_view_render",
+                &json!({"viewId": "main"}),
+                ctx.clone(),
+            )
+            .unwrap()
+            .0;
+        // Load effect restores the seeded conversation.
+        for _ in 0..100 {
+            if schema.to_string().contains("能力审批") {
+                break;
+            }
+            let poll = plugin.poll();
+            if poll.dirty_views.iter().any(|v| v == "main") {
+                schema = plugin
+                    .call_json(
+                        "obnote_on_view_render",
+                        &json!({"viewId": "main"}),
+                        ctx.clone(),
+                    )
+                    .unwrap()
+                    .0;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let text = schema.to_string();
+        assert!(text.contains("\"markdown\""), "{text}");
+        assert!(text.contains("\"composer\""), "{text}");
+        assert!(text.contains("能力审批"), "{text}");
+        assert!(text.contains("插件系统设计"), "{text}");
+        // Submit a new question through the Composer event; the
+        // Mock reply streams in and lands as a done message.
+        let submit_event = find_node_event(&schema, "composer");
+        assert!(!submit_event.is_empty(), "{text}");
+        plugin
+            .call_json(
+                "obnote_on_event",
+                &json!({
+                    "viewId": "main",
+                    "eventId": submit_event,
+                    "payload": {"value": "插件系统设计要点是什么"},
+                }),
+                ctx.clone(),
+            )
+            .unwrap();
+        let mut final_text = String::new();
+        for _ in 0..300 {
+            let poll = plugin.poll();
+            if poll.dirty_views.iter().any(|v| v == "main") {
+                schema = plugin
+                    .call_json(
+                        "obnote_on_view_render",
+                        &json!({"viewId": "main"}),
+                        ctx.clone(),
+                    )
+                    .unwrap()
+                    .0;
+                final_text = schema.to_string();
+                if final_text.contains("Mock") && final_text.contains("[1]") {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            final_text.contains("插件系统设计要点是什么"),
+            "{final_text}"
+        );
+        assert!(final_text.contains("Mock"), "{final_text}");
+        assert!(final_text.contains("[1]"), "citation card: {final_text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

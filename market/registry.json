@@ -135,6 +135,22 @@
       "downloads": 0,
       "packageUrl": "https://raw.githubusercontent.com/levenzsh-cloud/obnote/main/market/packages/tasks.obnote-plugin",
       "homepage": "https://github.com/levenzsh-cloud/obnote/tree/main/examples/plugins/tasks"
+    },
+    {
+      "id": "ai-chat",
+      "name": "AI 对话",
+      "version": "1.0.0",
+      "author": "ObNote",
+      "description": "ObNote 一方 TSX 插件：聊天呈现层走插件边界——Markdown 气泡、真流式逐字与停止、Composer 输入、Vault 引用卡片；Key/Provider/ChangeSet/Agent 编排留宿主核心。",
+      "permissions": [
+        "ai:invoke",
+        "vault:read",
+        "editor:read"
+      ],
+      "kind": "tsx",
+      "downloads": 0,
+      "packageUrl": "https://raw.githubusercontent.com/levenzsh-cloud/obnote/main/market/packages/ai-chat.obnote-plugin",
+      "homepage": "https://github.com/levenzsh-cloud/obnote/tree/main/examples/plugins/ai-chat"
     }
   ],
   "revoked": []

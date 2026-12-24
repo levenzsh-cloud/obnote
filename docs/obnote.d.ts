@@ -65,6 +65,9 @@ declare namespace ObNote {
     alignSelf?: "start" | "center" | "end" | "stretch";
     justify?: "start" | "center" | "end" | "between";
     textAlign?: "left" | "center" | "right";
+    /** "scroll" 给节点自己的纵向滚动区（配合父级固定高度 +
+     *  flex:1，如聊天消息列表）；滚动位置跨重渲染保留。 */
+    overflow?: "scroll" | "auto" | "visible";
   }
 
   /** 拖拽结束信息。dropped = 落在同插件 dropTarget 上；
@@ -103,6 +106,9 @@ declare namespace ObNote {
     /** 进入目标时触发一次（不是每像素）。 */
     onDragOver?: (info: DropInfo) => void;
     onDrop?: (info: DropInfo) => void;
+    /** overflow:"scroll" 节点专用：值变化时滚到底部
+     *  （聊天发送/流式时递增；策略由插件控制）。 */
+    pinBottom?: number;
   }
 
   type Component<P> = (props: P) => Node;
@@ -311,6 +317,62 @@ declare namespace ObNote {
     onCancel?: () => void;
   }
 
+  /** Markdown 链接点击载荷：href 为 wikilink 目标 / URL /
+   *  #标签，external 区分外链与 Vault 内链接。宿主不自动
+   *  导航，插件决定打开笔记/提示/忽略。 */
+  interface MarkdownLink {
+    href: string;
+    external: boolean;
+    text: string;
+  }
+
+  /** 宿主富组件：Markdown 渲染（标题/列表含任务项/代码块
+   *  高亮+复制按钮/表格/引用/callout/规则线/Vault 图片；
+   *  frontmatter 不渲染，远程图片不加载）。文本可拖选，
+   *  Cmd/Ctrl+C 复制（代码块/表格单元格不起选，代码块有
+   *  复制按钮）。text 上限 64000 字符，超限截断并提示。 */
+  interface MarkdownProps extends BaseProps {
+    /** Markdown 源码；省略时取 children 文本。 */
+    text?: string;
+    /** 默认 true：允许拖选复制。 */
+    selectable?: boolean;
+    onLink?: (link: MarkdownLink) => void;
+  }
+
+  /** Composer 上下文 chip（附件/引用笔记等）：宿主绘制，
+   *  × 点击回调 onChipRemove(id)。 */
+  interface ComposerChip {
+    id: string;
+    label: string;
+    /** 宿主图标名，未知图标不显示。 */
+    icon?: string;
+  }
+
+  /** 宿主富组件：聊天输入。真多行编辑（IME 组合/选区/撤销
+   *  走编辑器内核），Enter 发送（onSubmit 后宿主清空并保持
+   *  焦点）、Shift+Enter 换行，高度随行数自适应（maxRows
+   *  后内部滚动）。busy 时发送钮变停止钮（onStop）；busy
+   *  期间 Enter 仍触发 onSubmit，插件决定排队或丢弃（宿主
+   *  照常清空）。maxLength 超限发送钮禁用并红字计数。 */
+  interface ComposerProps extends BaseProps {
+    value?: string;
+    placeholder?: string;
+    /** 底栏左侧提示文案（如「Enter 发送，Shift+Enter 换行」）。 */
+    hint?: string;
+    busy?: boolean;
+    disabled?: boolean;
+    maxLength?: number;
+    /** 自适应高度上限行数，默认 8（1–16）。 */
+    maxRows?: number;
+    chips?: ComposerChip[];
+    onChipRemove?: (id: string) => void;
+    /** 给了才显示附件按钮；点击回调（插件决定加什么上下文）。 */
+    onAttach?: () => void;
+    attachLabel?: string;
+    onSubmit?: (value: string) => void;
+    onStop?: () => void;
+  }
+
   /** 任意宿主组件名（IntrinsicElements 兜底）的 props。 */
   interface IntrinsicProps extends BaseProps {
     [prop: string]: unknown;
@@ -380,6 +442,38 @@ declare namespace ObNote {
     /** 当前选区文本，无选区为 null。 */
     selection: string | null;
   }
+
+  interface AiMessage {
+    role: "system" | "user" | "assistant";
+    content: string;
+  }
+
+  interface AiCompleteOptions {
+    /** 单轮提问；与 messages 至少给一个（prompt 追加为最后一条 user）。 */
+    prompt?: string;
+    system?: string;
+    /** 多轮历史（≤64 条、总 ≤60000 字符），聊天插件用。 */
+    messages?: AiMessage[];
+    maxTokens?: number;
+    /** 兼容形态：结果带 chunks 分片数组。 */
+    stream?: boolean;
+    /** 真流式：provider 文本逐段回调（宿主 tick 合并，约 120ms 一批）。 */
+    onChunk?: (delta: string) => void;
+    /** 生成超时（毫秒，1000–300000，默认 120000），超时 reject code "timeout"。 */
+    timeoutMs?: number;
+  }
+
+  interface AiCompleteResult {
+    text: string;
+    chunks?: string[];
+    model?: string;
+    provider?: string;
+  }
+
+  /** ai.complete 返回的 Promise 带 cancel()：停止生成，
+   *  Promise 以 code "cancelled" reject；已 onChunk 送达的
+   *  部分文本保留在调用方。 */
+  type AiCompleteHandle = Promise<AiCompleteResult> & { cancel: () => void };
 
   interface FetchOptions {
     method?: string;
@@ -529,8 +623,8 @@ declare namespace ObNote {
     };
 
     ai: {
-      /** 调用宿主配置的 AI 模型做一次补全（插件拿不到 Key）。 */
-      complete(options: { prompt: string; system?: string; maxTokens?: number; stream?: boolean }): Promise<{ text: string; chunks?: string[]; model?: string; provider?: string }>;
+      /** 调用宿主配置的 AI 模型做一次补全，支持 onChunk 真流式与 cancel（插件拿不到 Key）。 */
+      complete(options: AiCompleteOptions): AiCompleteHandle;
     };
 
     /** 插件字符串表（manifest contributes.localizations）按应用语言取文案；obnote.locale() 取当前应用语言（"zh" | "en"）。 */
@@ -571,6 +665,8 @@ declare const Calendar: ObNote.Component<ObNote.CalendarProps>;
 declare const Menu: ObNote.Component<ObNote.MenuProps>;
 declare const DatePicker: ObNote.Component<ObNote.DatePickerProps>;
 declare const Editable: ObNote.Component<ObNote.EditableProps>;
+declare const Markdown: ObNote.Component<ObNote.MarkdownProps>;
+declare const Composer: ObNote.Component<ObNote.ComposerProps>;
 
 declare const useState: ObNote.Hooks["useState"];
 declare const useEffect: ObNote.Hooks["useEffect"];
@@ -621,6 +717,8 @@ declare module "obnote" {
   export const Menu: ObNote.Component<ObNote.MenuProps>;
   export const DatePicker: ObNote.Component<ObNote.DatePickerProps>;
   export const Editable: ObNote.Component<ObNote.EditableProps>;
+  export const Markdown: ObNote.Component<ObNote.MarkdownProps>;
+  export const Composer: ObNote.Component<ObNote.ComposerProps>;
 
   export const useState: ObNote.Hooks["useState"];
   export const useEffect: ObNote.Hooks["useEffect"];
@@ -658,6 +756,10 @@ declare module "obnote" {
   export type MenuProps = ObNote.MenuProps;
   export type DatePickerProps = ObNote.DatePickerProps;
   export type EditableProps = ObNote.EditableProps;
+  export type MarkdownProps = ObNote.MarkdownProps;
+  export type ComposerProps = ObNote.ComposerProps;
+  export type AiCompleteOptions = ObNote.AiCompleteOptions;
+  export type AiCompleteHandle = ObNote.AiCompleteHandle;
   export type SetState<T> = ObNote.SetState<T>;
   export type Ref<T> = ObNote.Ref<T>;
   export type ObNoteError = ObNote.ObNoteError;

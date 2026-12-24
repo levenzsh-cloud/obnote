@@ -966,6 +966,19 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             0,
         ),
         builtin_entry(
+            "ai-chat",
+            "AI 对话",
+            "1.0.0",
+            "ObNote 一方 TSX 插件：聊天呈现层走插件边界——Markdown 气泡、真流式逐字与停止、Composer 输入、Vault 引用卡片；Key/Provider/ChangeSet/Agent 编排留宿主核心。",
+            vec![
+                Permission::AiInvoke,
+                Permission::VaultRead,
+                Permission::EditorRead,
+            ],
+            PluginKind::Tsx,
+            0,
+        ),
+        builtin_entry(
             "random-note",
             "随机笔记",
             "1.1.0",
@@ -1020,6 +1033,11 @@ pub fn builtin_package_files(id: &str) -> Option<Vec<(String, Vec<u8>)>> {
             include_str!("../examples/plugins/tasks/main.tsx"),
             include_str!("../examples/plugins/tasks/README.md"),
         ),
+        "ai-chat" => (
+            include_str!("../examples/plugins/ai-chat/manifest.json"),
+            include_str!("../examples/plugins/ai-chat/main.tsx"),
+            include_str!("../examples/plugins/ai-chat/README.md"),
+        ),
         "random-note" => (
             include_str!("../examples/plugins/random-note/manifest.json"),
             include_str!("../examples/plugins/random-note/main.tsx"),
@@ -1036,6 +1054,14 @@ pub fn builtin_package_files(id: &str) -> Option<Vec<(String, Vec<u8>)>> {
         files.push((
             "tasks-core.ts".to_string(),
             include_str!("../examples/plugins/tasks/tasks-core.ts")
+                .as_bytes()
+                .to_vec(),
+        ));
+    }
+    if id == "ai-chat" {
+        files.push((
+            "chat-core.ts".to_string(),
+            include_str!("../examples/plugins/ai-chat/chat-core.ts")
                 .as_bytes()
                 .to_vec(),
         ));

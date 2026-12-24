@@ -10,8 +10,8 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
-    div, img, prelude::*, px, rgb, App, Context, Div, FontWeight, Render, SharedString, Stateful,
-    Window,
+    div, img, point, prelude::*, px, rgb, App, Context, Div, FontWeight, Render, ScrollHandle,
+    SharedString, Stateful, Window,
 };
 use serde_json::{json, Value};
 
@@ -28,6 +28,11 @@ pub struct SchemaTheme {
     pub text_faint: u32,
     pub accent: u32,
     pub accent_deep: u32,
+    /// Code block / inline code colors (Markdown node).
+    pub code_bg: u32,
+    pub code_fg: u32,
+    pub inline_code_bg: u32,
+    pub inline_code_fg: u32,
     /// Tooltip pill colors (mirror the app modal tokens).
     pub modal_bg: u32,
     pub modal_border: u32,
@@ -103,6 +108,9 @@ pub enum SchemaInputMode {
     Textarea,
     /// Inline edit: Enter commits, Esc cancels (eventCancel).
     Editable,
+    /// Chat composer: Enter submits and keeps focus with a
+    /// cleared buffer, Shift+Enter inserts a newline.
+    Composer,
 }
 
 /// App-owned text-input state for schema `input`/`textarea`/
@@ -219,6 +227,9 @@ struct NodeStyle {
     align_self: Option<Align>,
     justify: Option<Justify>,
     text_align: Option<TextAlign>,
+    /// `style.overflow: "scroll"` — own vertical scroll area
+    /// (chat message list inside a fixed-height column).
+    overflow_scroll: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -332,7 +343,66 @@ fn style_of(node: &Value, t: &SchemaTheme) -> NodeStyle {
                 "right" => Some(TextAlign::Right),
                 _ => None,
             }),
+        overflow_scroll: matches!(
+            style
+                .get("overflow")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim()),
+            Some("scroll") | Some("auto")
+        ),
     }
+}
+
+thread_local! {
+    /// Scroll handles for `style.overflow: "scroll"` nodes, keyed
+    /// by plugin/view/path (renderer is stateless; same pattern
+    /// as the drag session). Handles survive re-renders so the
+    /// scroll position is stable while streaming updates land.
+    static SCROLL_HANDLES: std::cell::RefCell<
+        std::collections::HashMap<String, (ScrollHandle, u64)>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Wrap a node in its own vertical scroll area. `pinBottom`
+/// (number prop): when it changes, scroll to the bottom — chat
+/// plugins bump it on send / stream chunks. The plugin controls
+/// the policy; the host only owns the handle.
+fn apply_overflow_scroll(
+    rendered: Div,
+    style: &NodeStyle,
+    node: &Value,
+    scope: SchemaScope,
+    path: &str,
+) -> Div {
+    let key = format!("{}/{}/{}", scope.plugin, scope.view, path);
+    let pin = node.get("pinBottom").and_then(|v| v.as_u64());
+    let handle = SCROLL_HANDLES.with(|handles| {
+        let mut handles = handles.borrow_mut();
+        let entry = handles
+            .entry(key)
+            .or_insert_with(|| (ScrollHandle::new(), 0));
+        if let Some(pin) = pin {
+            if pin != entry.1 {
+                entry.1 = pin;
+                // GPUI clamps to the real max offset in layout.
+                entry.0.set_offset(point(px(0.), px(-1_000_000.)));
+            }
+        }
+        entry.0.clone()
+    });
+    div()
+        .flex()
+        .flex_col()
+        .min_h(px(0.))
+        .when(style.flex.map(|f| f > 0.).unwrap_or(false), |d| d.flex_1())
+        .child(
+            rendered
+                .id(SharedString::from(format!("schema-scroll-{path}")))
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .track_scroll(&handle),
+        )
 }
 
 /// Box/layout part of the style subset, applied to every node's
@@ -401,7 +471,7 @@ fn apply_text_style(el: Div, style: &NodeStyle) -> Div {
         .when_some(style.weight, |d, weight| d.font_weight(weight))
 }
 
-fn is_remote_src(src: &str) -> bool {
+pub(crate) fn is_remote_src(src: &str) -> bool {
     src.starts_with("http://") || src.starts_with("https://")
 }
 
@@ -409,7 +479,7 @@ fn is_remote_src(src: &str) -> bool {
 /// Absolute paths, `..` escapes and symlink components are
 /// rejected (plugin-supplied srcs are untrusted); the file must
 /// exist. Returns `None` to degrade to a placeholder.
-fn resolve_vault_image(root: Option<&Path>, src: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_vault_image(root: Option<&Path>, src: &str) -> Option<PathBuf> {
     let root = root?;
     let rel = Path::new(src.trim().trim_start_matches("./"));
     let mut path = root.to_path_buf();
@@ -534,6 +604,8 @@ fn render_node(
         "menu" => crate::schema_popover::render_menu_trigger(node, t, handler, path),
         "date-picker" => crate::schema_popover::render_date_picker_trigger(node, t, handler, path),
         "editable" => crate::schema_popover::render_editable(node, t, input, handler, path),
+        "markdown" => crate::schema_markdown::render_markdown(node, t, handler, scope, path),
+        "composer" => crate::schema_popover::render_composer(node, t, input, handler, path),
         "column" => render_kids(node, true),
         "row" => render_kids(node, false),
         "card" => {
@@ -1112,7 +1184,13 @@ fn render_node(
         "" => placeholder(t, "空节点"),
         other => placeholder(t, &format!("未知节点类型 {other}")),
     };
-    let rendered = apply_box_style(rendered, &style_of(node, t), t);
+    let style = style_of(node, t);
+    let rendered = apply_box_style(rendered, &style, t);
+    let rendered = if style.overflow_scroll {
+        apply_overflow_scroll(rendered, &style, node, scope, path)
+    } else {
+        rendered
+    };
     apply_drag(node, rendered, t, handler, scope, path)
 }
 
@@ -1233,6 +1311,10 @@ mod tests {
             text_faint: 0x777777,
             accent: 0x7c5cff,
             accent_deep: 0x5a3fd4,
+            code_bg: 0x181818,
+            code_fg: 0xdddddd,
+            inline_code_bg: 0x2a2a2a,
+            inline_code_fg: 0xffaa88,
             modal_bg: 0x1a1a1a,
             modal_border: 0x666666,
             ui_font_size: 13.,

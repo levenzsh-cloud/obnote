@@ -345,7 +345,36 @@ export function createMockHost(seed: MockSeed = {}) {
       write: (text: string) => call("clipboard.write", { text: String(text) }),
     },
     ai: {
-      complete: (options: any) => call("ai.complete", options || {}),
+      // Mirrors the host: onChunk receives deltas in order,
+      // the returned Promise carries cancel() (rejects with
+      // code "cancelled", partial chunks stay delivered).
+      complete: (options: any) => {
+        const opts = options || {};
+        const onChunk = typeof opts.onChunk === "function" ? opts.onChunk : null;
+        const clean = { ...opts };
+        delete clean.onChunk;
+        let cancelled = false;
+        const promise: any = (async () => {
+          const result = await call("ai.complete", clean);
+          if (onChunk) {
+            const chunks =
+              result.chunks && result.chunks.length
+                ? result.chunks
+                : [String(result.text || "")];
+            for (const chunk of chunks) {
+              await Promise.resolve();
+              if (cancelled) throw fail("cancelled", "已取消生成");
+              onChunk(chunk);
+            }
+          }
+          if (cancelled) throw fail("cancelled", "已取消生成");
+          return result;
+        })();
+        promise.cancel = () => {
+          cancelled = true;
+        };
+        return promise;
+      },
     },
     log: (message: string) => {
       calls.push({ method: "log", params: { message: String(message) } });

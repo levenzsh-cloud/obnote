@@ -254,7 +254,7 @@ contract 再重跑生成器。
 | `net.fetch`（别名 `network.fetch`） | `network` | `{"url", "method"?, "headers"?, "body"? \| "json"?}` | `{"status","headers","body","json","finalUrl","redirects"}`；围栏见 SDK「网络围栏」 |
 | `clipboard.read` | `clipboard` | `{}` | `{"text"}`；仅命令/事件/定时入口可用，渲染期间拒绝（`unavailable`）；≤256KB |
 | `clipboard.write` | `clipboard` | `{"text"}` | 写系统剪贴板（≤256KB） |
-| `ai.complete`（别名 `ai.invoke`） | `ai:invoke` | `{"prompt", "system"?, "maxTokens"?, "stream"?: false}` | `{"text", "chunks": [...], "model", "provider"}`；`stream:true` 时 chunks 为 Provider 流式分片数组（分片随结果返回）；prompt ≤20000 字符、20 次/分钟 |
+| `ai.complete`（别名 `ai.invoke`） | `ai:invoke` | `{"prompt"?, "system"?, "messages"?: [{"role","content"}], "maxTokens"?, "stream"?, "onChunk"?, "timeoutMs"?}` | `{"text", "chunks": [...], "model", "provider"}`；`onChunk(delta)` 逐段真流式回调（宿主 tick 合并），返回的 Promise 带 `cancel()`，取消/超时以 `code: cancelled/timeout` 拒绝；`stream:true` 时 chunks 为分片数组（兼容）；prompt ≤20000 字符、messages ≤64 条/总 60000 字符、20 次/分钟 |
 | `i18n.t` | 无 | `{"key": "..."}` | `{"text", "language"}`；回退应用语言 → en → zh → key 本身 |
 | `log` | 无 | `{"message": "..."}` | 写宿主日志（插件日志面板） |
 <!-- </contract:host-api> -->
@@ -554,6 +554,8 @@ JSX 元素映射宿主 Schema UI 节点，原生渲染、跟随主题与字号�
 | `Menu` | `menu` | 行菜单/弹出菜单（宿主富组件：锚点定位、键盘导航、危险项、分隔线、勾选、快捷键提示、点外/Esc 关） |
 | `DatePicker` | `date-picker` | 日期选择（宿主富组件：月历小面板、今天快捷、清除、键盘选日、点外/Esc 关） |
 | `Editable` | `editable` | 行内编辑（点击变输入、Enter 提交、Esc 取消、失焦提交、IME 组合走编辑器内核） |
+| `Markdown` | `markdown` | Markdown 渲染（宿主富组件：标题/列表/代码块高亮+复制/表格/引用/callout，链接点击回调，拖选复制） |
+| `Composer` | `composer` | 聊天输入（宿主富组件：多行真输入 IME/选区/撤销、Enter 发送 Shift+Enter 换行、自适应高度、上下文 chips、附件按钮、发送/停止态、字数） |
 <!-- </contract:components> -->
 
 | 组件 | props | 说明 |
@@ -577,6 +579,8 @@ JSX 元素映射宿主 Schema UI 节点，原生渲染、跟随主题与字号�
 | `Menu` | `items`, `label?`, `icon?`, `onSelect({id,payload})`, `disabled?`, `tooltip?` | 宿主富组件：行菜单。无 `label` 为图标按钮（默认 `ellipsis`），有 `label` 为下拉按钮；点击在锚点打开宿主菜单（键盘导航、勾选、危险项、分隔线、快捷键提示、点外/Esc 关）。`items` 为字符串、`{separator:true}` 或 `{id,label,icon?,shortcut?,checked?,disabled?,danger?,separatorBefore?,payload?}`；`payload` 原样回传（16KB 上限） |
 | `DatePicker` | `value?`, `placeholder?`, `today?`, `weekStart?`, `allowClear?`, `clearLabel?`, `todayLabel?`, `onChange(value)`, `disabled?` | 宿主富组件：日期选择。`value` 为 `YYYY-MM-DD` 或空；月历小面板含今天快捷与清除，方向键选日、PageUp/PageDown 翻月、Enter 确认、Esc/点外关；清除回调 `null` |
 | `Editable` | `value`, `placeholder?`, `muted?`, `onSubmit(value)`, `onCancel?`, `disabled?` | 宿主富组件：行内编辑。点击变输入，IME 组合/选区/撤销走编辑器内核；Enter 提交、Esc 取消、失焦且改动时提交。`Input`/`Textarea` 同样走该内核（中文输入法可用） |
+| `Markdown` | `text`（或 children 文本）, `onLink({href,external,text})?`, `selectable?`（默认 true） | 宿主富组件：Markdown 渲染（标题/列表/任务勾选/代码块高亮+复制按钮/表格/引用/callout/图片占位），与阅读模式同一解析器；链接点击只回调、宿主不导航（外部链接由插件决定是否提示）；拖选文本 Cmd/Ctrl+C 复制（代码块与表格单元格不参与选区）；frontmatter 不渲染；文本上限 64000 字符截断。远程图片不联网加载 |
+| `Composer` | `value?`, `placeholder?`, `hint?`, `busy?`, `disabled?`, `maxLength?`, `maxRows?`（默认 8）, `chips?: {id,label,icon?}[]`, `attachLabel?`, `onSubmit(value)`, `onStop?`, `onAttach?`, `onChipRemove(id)?` | 宿主富组件：聊天输入。多行真输入（IME/选区/撤销走编辑器内核），Enter 发送、Shift+Enter 换行、自适应高度（达 maxRows 内滚）、字数计数（超限发送钮失效）、上下文 chips 可移除、附件按钮。`busy` 时发送钮变停止钮但**不禁用输入**：生成中回车仍触发 `onSubmit` 并清空输入，插件自行排队或丢弃 |
 
 通用 props：`key`（列表身份）、`tooltip`、`style`，以及拖拽表面
 （见下节）。样式是受限子集，
@@ -590,6 +594,13 @@ textAlign }}`，`gap`/`padding` 钳制 0..64，`fontSize` 钳制 10..32，
 `"primary" | "secondary" | "hover" | "active" | "accent"` 或 `#rrggbb`，
 `justify` 为 `"start" | "center" | "end" | "between"`，`textAlign` 为
 `"left" | "center" | "right"`。非法值被忽略。
+`style.overflow: "scroll"` 让容器成为独立纵向滚动区（位置跨
+重渲染保留）；配合通用 prop `pinBottom={n}`（数值变化时滚到
+底部）可做聊天流式跟随——插件控制策略，如发送与每个流式
+分片时递增；流式中用户上翻也会被拉回底部，需要更细策略时
+只在发送时递增。长列表暂无 VirtualList 节点：Schema 子节点
+上限 200，聊天/任务类插件请自行窗口化渲染（如最近 60 条 +
+「显示更早」），VirtualList 在路线图上。
 
 ### 拖拽（draggable / dropTarget）
 
@@ -664,8 +675,21 @@ reject，`error.message` 为宿主错误文案，`error.code` 如
   浏览器习惯别名（返回 `{ok,status,headers,json(),text()}`），同样
   走 network 权限与域名围栏
 - `obnote.clipboard.read()` → `{text}`（渲染期间拒绝）；`write(text)`
-- `obnote.ai.complete({prompt,system?,maxTokens?})` → `{text,model,provider}`
-  （用户配置的模型，插件拿不到 Key；20 次/分钟）
+- `obnote.ai.complete({prompt?,system?,messages?,maxTokens?,onChunk?,timeoutMs?})`
+  → `{text,chunks,model,provider}`（用户配置的模型，插件拿不到
+  Key；20 次/分钟；prompt ≤20000 字符）。`messages` 为多轮
+  `[{role:"system"|"user"|"assistant",content}]`（≤64 条、总
+  ≤60000 字符），与 `prompt` 可同用（prompt 作为最后一条
+  user）。传 `onChunk(delta)` 即真流式：宿主按 tick（约
+  120ms）合并分片回调，顺序与最终 `text` 一致；返回的
+  Promise 带 `cancel()`，取消/超时（`timeoutMs` 默认 120s）
+  以 `error.code` 为 `cancelled`/`timeout` 拒绝，已推送的
+  部分文本保留在插件侧。`stream:true` 的 `chunks` 数组为
+  兼容形态，新代码用 `onChunk`。未配置 Provider 时宿主
+  Mock 离线流式演示，结果 `provider` 会如实标注。聊天呈现
+  层参考一方插件 `examples/plugins/ai-chat`（Markdown 气泡
+  + Composer + 引用卡片）；Key/Provider/ChangeSet/Agent
+  编排留宿主核心。
 - `obnote.log(msg)` 同步写插件日志；`console.log/warn/error` 同路
 
 **异步模型**：除 `net.fetch`/`ai.complete` 外的 Host 调用在入口内

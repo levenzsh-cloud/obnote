@@ -48,6 +48,7 @@ mod release;
 mod rendering;
 mod schema_calendar;
 mod schema_drag;
+mod schema_markdown;
 mod schema_popover;
 mod schema_ui;
 mod scrollbar;
@@ -1099,6 +1100,12 @@ struct AppView {
     plugin_status: HashMap<String, String>,
     /// Permission-usage log (net/clipboard/ai/delete/rename calls).
     plugin_usage: plugin_api::UsageLog,
+    /// Cached index-search closure for plugin host contexts,
+    /// keyed by index generation (snapshot clone is not free).
+    plugin_search_cache: Option<(
+        u64,
+        std::sync::Arc<dyn Fn(&str, usize) -> Vec<plugin_host::SearchHitLite> + Send + Sync>,
+    )>,
     /// Dynamic view title/icon overrides via ui.setViewTitle.
     plugin_view_titles: HashMap<(String, String), (String, Option<String>)>,
     /// Queued plugin events (name, payload), drained on the poll
@@ -1662,6 +1669,7 @@ impl AppView {
             plugin_popover: None,
             plugin_status: HashMap::new(),
             plugin_usage: plugin_api::UsageLog::new(),
+            plugin_search_cache: None,
             plugin_view_titles: HashMap::new(),
             pending_plugin_events: Vec::new(),
             event_throttle: plugin_api::EventThrottle::new(),
@@ -2170,6 +2178,64 @@ impl AppView {
                     today_label: "今天".to_string(),
                 });
             }
+        }
+        // Screenshot states for the first-party ai-chat plugin:
+        // ai-chat (dark) / ai-chat-light. Seeds a conversation
+        // (Markdown bubbles + citations) plus one queued question,
+        // which the plugin sends on load — the Mock provider then
+        // streams a real reply into the shot.
+        if demo == "ai-chat" || demo == "ai-chat-light" {
+            view.install_builtin_plugin("ai-chat");
+            let root = view.index.root.clone();
+            view.trust_store.set_trusted(&root, true);
+            if let Some(manifest) = view
+                .discovered_plugins
+                .iter()
+                .find(|d| d.id() == "ai-chat")
+                .and_then(|d| d.manifest.clone())
+            {
+                view.trust_store.approve_manifest(&root, &manifest);
+            }
+            if !view
+                .settings
+                .enabled_plugins
+                .iter()
+                .any(|id| id == "ai-chat")
+            {
+                view.settings.enabled_plugins.push("ai-chat".to_string());
+            }
+            if demo == "ai-chat-light" {
+                view.settings.theme = settings::ThemeKind::Light;
+                view.settings.theme_id = "light".to_string();
+            }
+            let seed = serde_json::json!({"chat": {
+                "messages": [
+                    {"id": "u1", "role": "user", "status": "done",
+                     "text": "ObNote 的插件系统是怎么保证安全的？"},
+                    {"id": "a1", "role": "assistant", "status": "done",
+                     "model": "mock · mock-1",
+                     "citations": [
+                         {"path": "项目/插件系统设计.md", "title": "插件系统设计"},
+                         {"path": "项目/ObNote 路线图.md", "title": "ObNote 路线图"},
+                     ],
+                     "text": "## 三层防线 [1]\n\n- **受限模式**：新 Vault 默认不运行第三方代码，信任记录存在 Vault 之外\n- **逐项审批**：`ai:invoke`、`vault:write` 等权限逐项批准，可逐项撤销\n- **签名与吊销**：市场包 Ed25519 签名，吊销名单离线也能拦截\n\n> 插件永远拿不到 API Key，调用经宿主转发。\n\n```ts\nconst handle = obnote.ai.complete({ messages, onChunk });\nhandle.cancel(); // 停止生成\n```\n\n| 轨道 | 状态 |\n| --- | --- |\n| TSX | 唯一公开轨道 |\n| WASM | 已移除 |"},
+                    {"id": "u2", "role": "user", "status": "done",
+                     "text": "那日历和任务也是插件吗？"},
+                    {"id": "a2", "role": "assistant", "status": "done",
+                     "model": "mock · mock-1",
+                     "text": "是的，都是**一方 TSX 插件**，和第三方走同一条边界：日历用宿主 `Calendar` 组件，任务用 `Menu` / `DatePicker` / `Editable`，本对话用 `Markdown` + `Composer`。详见 [[插件系统设计]]。"},
+                ],
+                "settings": {"citeVault": true,
+                    "systemPrompt": "你是 ObNote 里的 AI 助手。回答简洁准确，用 Markdown 排版；引用资料时标注 [n]。"},
+                "queue": ["插件系统设计 权限审批"],
+            }});
+            let _ = vaultfs::atomic_write(
+                &root,
+                ".obnote/plugins/ai-chat/data.json",
+                seed.to_string().as_bytes(),
+            );
+            view.reload_plugins();
+            view.open_plugin_view("ai-chat", "main");
         }
         if demo == "snippets" || demo == "when-palette" {
             // Screenshot: snippet completion popup over the editor
@@ -3932,6 +3998,9 @@ impl AppView {
             self.plugin_input.blur();
             self.plugin_input_target = None;
         }
+        // A Markdown-node drag selection must not hijack Cmd/Ctrl+C
+        // after keyboard focus moved elsewhere.
+        schema_markdown::clear_selection();
         if input != ActiveInput::TreeRename && self.tree_rename.is_some() {
             self.commit_tree_rename();
         }
@@ -8916,6 +8985,30 @@ impl AppView {
                         self.plugin_event(&pid, &vid, &cancel, serde_json::json!({}), cx);
                     }
                 }
+                "enter" if self.plugin_input.mode == schema_ui::SchemaInputMode::Composer => {
+                    if shift {
+                        self.plugin_input.editor.insert_text("\n");
+                    } else if let (Some(event), Some((pid, vid))) = (
+                        self.plugin_input.focused_event.clone(),
+                        self.plugin_input_target.clone(),
+                    ) {
+                        // Composer submit: clear the buffer but keep
+                        // focus so the next message can be typed
+                        // immediately (chat behaviour). Empty submit
+                        // is a no-op.
+                        let value = self.plugin_input.editor.text.clone();
+                        if !value.trim().is_empty() {
+                            self.plugin_input.editor = editor::EditorState::new(String::new());
+                            self.plugin_event(
+                                &pid,
+                                &vid,
+                                &event,
+                                serde_json::json!({"value": value}),
+                                cx,
+                            );
+                        }
+                    }
+                }
                 "enter" => {
                     if let (Some(event), Some((pid, vid))) = (
                         self.plugin_input.focused_event.take(),
@@ -8962,8 +9055,11 @@ impl AppView {
                 }
                 "v" if secondary => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                        let text = if self.plugin_input.mode == schema_ui::SchemaInputMode::Textarea
-                        {
+                        let text = if matches!(
+                            self.plugin_input.mode,
+                            schema_ui::SchemaInputMode::Textarea
+                                | schema_ui::SchemaInputMode::Composer
+                        ) {
                             text
                         } else {
                             text.replace(['\n', '\r'], " ")
@@ -9211,6 +9307,27 @@ impl AppView {
                     }
                 }
             }
+            cx.notify();
+            return;
+        }
+        // Plugin Markdown node drag-selection copy (chat replies
+        // etc.): wins over editor copy only while a selection
+        // exists and no input owns the keyboard; focus moves
+        // clear it (set_active_input).
+        if ks.key.as_str() == "c"
+            && secondary
+            && self.active_input == ActiveInput::None
+            && !self.plugin_input.is_focused()
+        {
+            if let Some(text) = schema_markdown::selection_text() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.status_msg = "已复制".into();
+                cx.notify();
+                return;
+            }
+        }
+        if ks.key.as_str() == "escape" && schema_markdown::selection_text().is_some() {
+            schema_markdown::clear_selection();
             cx.notify();
             return;
         }
@@ -18673,7 +18790,10 @@ impl EntityInputHandler for AppView {
             });
             // Single-line nodes never take a newline from IME /
             // dictation commits.
-            let text = if self.plugin_input.mode == schema_ui::SchemaInputMode::Textarea {
+            let text = if matches!(
+                self.plugin_input.mode,
+                schema_ui::SchemaInputMode::Textarea | schema_ui::SchemaInputMode::Composer
+            ) {
                 text.to_string()
             } else {
                 text.replace(['\n', '\r'], " ")
@@ -18956,6 +19076,10 @@ impl AppView {
             text_faint: t.text_faint,
             accent: t.accent,
             accent_deep: t.accent_deep,
+            code_bg: t.code_bg,
+            code_fg: t.code_fg,
+            inline_code_bg: t.inline_code_bg,
+            inline_code_fg: t.inline_code_fg,
             modal_bg: t.modal_bg,
             modal_border: t.modal_border,
             ui_font_size: self.ui_fs(),
@@ -19180,14 +19304,14 @@ impl AppView {
         self.snapshot_plugin_mtimes();
     }
 
-    fn host_context(&self) -> HostContext {
-        self.host_context_full(None, false)
+    fn host_context(&mut self) -> HostContext {
+        self.host_context_full(None, true)
     }
 
     /// Full context for command/event entry points: clipboard
     /// snapshot (readable only here, never during render) and an
     /// index-backed vault.search closure.
-    fn host_context_full(&self, clipboard: Option<String>, with_search: bool) -> HostContext {
+    fn host_context_full(&mut self, clipboard: Option<String>, with_search: bool) -> HostContext {
         let notes = self
             .index
             .entries
@@ -19220,23 +19344,39 @@ impl AppView {
         });
         let search = if with_search {
             // Snapshot entries so the closure can run the resident
-            // index search without borrowing the app.
-            let snapshot = self.index.snapshot_for_search();
-            Some(std::sync::Arc::new(move |query: &str, limit: usize| {
-                snapshot
-                    .search(query, limit)
-                    .into_iter()
-                    .map(|h| plugin_host::SearchHitLite {
-                        path: h.rel_path,
-                        title: h.title,
-                        hits: h.hits,
-                        snippet: h.snippet,
-                    })
-                    .collect::<Vec<_>>()
-            })
-                as std::sync::Arc<
-                    dyn Fn(&str, usize) -> Vec<plugin_host::SearchHitLite> + Send + Sync,
-                >)
+            // index search without borrowing the app; cached per
+            // index generation so render-triggered async jobs
+            // (e.g. a chat plugin sending on load) also search
+            // the real index instead of the title-substring
+            // fallback.
+            let generation = self.index.generation;
+            let stale = self
+                .plugin_search_cache
+                .as_ref()
+                .map(|(gen, _)| *gen != generation)
+                .unwrap_or(true);
+            if stale {
+                let snapshot = self.index.snapshot_for_search();
+                let closure = std::sync::Arc::new(move |query: &str, limit: usize| {
+                    snapshot
+                        .search(query, limit)
+                        .into_iter()
+                        .map(|h| plugin_host::SearchHitLite {
+                            path: h.rel_path,
+                            title: h.title,
+                            hits: h.hits,
+                            snippet: h.snippet,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                    as std::sync::Arc<
+                        dyn Fn(&str, usize) -> Vec<plugin_host::SearchHitLite> + Send + Sync,
+                    >;
+                self.plugin_search_cache = Some((generation, closure));
+            }
+            self.plugin_search_cache
+                .as_ref()
+                .map(|(_, closure)| closure.clone())
         } else {
             None
         };
@@ -19776,10 +19916,47 @@ impl AppView {
         // Internal schema-component events (menu / date-picker /
         // editable triggers): handled by the host, never forwarded
         // to the plugin as-is.
+        if event == "__copy_text" {
+            // Host Markdown code-block copy button.
+            if let Some(text) = payload.get("text").and_then(|v| v.as_str()) {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                self.status_msg = "代码已复制".into();
+            }
+            return;
+        }
+        if event == "__composer_submit" {
+            // Send-button submit: clear the focused composer buffer
+            // (focus stays), then forward to the plugin's event.
+            let node_event = payload
+                .get("event")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let value = payload
+                .get("value")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if node_event.is_empty() || value.trim().is_empty() {
+                return;
+            }
+            if self.plugin_input.focused_event.as_deref() == Some(node_event.as_str()) {
+                self.plugin_input.editor = editor::EditorState::new(String::new());
+            }
+            self.plugin_event(
+                plugin_id,
+                view_id,
+                &node_event,
+                serde_json::json!({"value": value}),
+                cx,
+            );
+            return;
+        }
         if event == "__focus_input" {
             let mode = match payload.get("mode").and_then(|v| v.as_str()) {
                 Some("textarea") => schema_ui::SchemaInputMode::Textarea,
                 Some("editable") => schema_ui::SchemaInputMode::Editable,
+                Some("composer") => schema_ui::SchemaInputMode::Composer,
                 _ => schema_ui::SchemaInputMode::Input,
             };
             // Single keyboard owner: blur whatever held typing.

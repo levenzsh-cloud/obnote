@@ -648,6 +648,15 @@ struct HostState {
     effects: Vec<Effect>,
     /// ai.complete rate limit: (window start, calls in window).
     ai_calls: (std::time::Instant, u32),
+    /// Streaming sink for ai.complete `onChunk` (TSX worker jobs):
+    /// each provider text delta is forwarded as it arrives. None
+    /// for synchronous/declarative calls (chunks array only).
+    ai_stream: Option<std::sync::mpsc::Sender<String>>,
+    /// Cancellation reason for an in-flight ai.complete:
+    /// 0 = running, 1 = plugin cancelled (handle.cancel()),
+    /// 2 = timeout. Shared with the TSX runtime so cancel works
+    /// while the worker thread is inside the provider call.
+    ai_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
     /// Trial/preview mode: writes are captured as effects only,
     /// storage.set does not persist, ai.complete returns mock text.
     dry_run: bool,
@@ -703,6 +712,8 @@ impl HostSession {
                 ctx,
                 effects: Vec::new(),
                 ai_calls: (std::time::Instant::now(), 0),
+                ai_stream: None,
+                ai_cancel: None,
                 dry_run,
             },
         }
@@ -714,6 +725,19 @@ impl HostSession {
             &mut self.state,
             &json!({"method": method, "params": params}),
         )
+    }
+
+    /// Wire streaming + cancellation for one ai.complete worker
+    /// job (see HostState fields). Called by the TSX runtime
+    /// before `call`; the sink closes when the session drops,
+    /// which is how the forwarder knows the stream ended.
+    pub fn set_ai_stream(
+        &mut self,
+        sink: Option<std::sync::mpsc::Sender<String>>,
+        cancel: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
+    ) {
+        self.state.ai_stream = sink;
+        self.state.ai_cancel = cancel;
     }
 
     pub fn take_effects(&mut self) -> Vec<Effect> {
@@ -1203,17 +1227,48 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
             }))
         }
         "ai.complete" | "ai.invoke" => {
-            // params: {prompt: string, system?: string, maxTokens?: n}
-            // Permission ai:invoke already rechecked above. Length caps +
-            // per-plugin rate limit (20/min) bound cost; the API key
-            // never leaves host memory.
+            // params: {prompt, system?, messages?, maxTokens?,
+            // stream?, timeoutMs?}. Permission ai:invoke already
+            // rechecked above. Length caps + per-plugin rate limit
+            // (20/min) bound cost; the API key never leaves host
+            // memory. Streaming: TSX onChunk receives each delta
+            // live via state.ai_stream; `stream:true` additionally
+            // returns the chunks array (compatibility). Cancel via
+            // the returned handle (state.ai_cancel reason 1) or
+            // timeoutMs (reason 2) rejects with code
+            // cancelled/timeout; partial text already streamed
+            // stays with the plugin.
             let prompt = params
                 .get("prompt")
                 .and_then(|p| p.as_str())
                 .unwrap_or("")
                 .to_string();
-            if prompt.trim().is_empty() {
-                return err_response("invalid_params", "prompt 不能为空");
+            // Multi-turn history (chat plugins): validated roles,
+            // bounded count/total size. `system` still prepends.
+            let mut history: Vec<crate::ai::ChatMessage> = Vec::new();
+            if let Some(list) = params.get("messages").and_then(|m| m.as_array()) {
+                if list.len() > 64 {
+                    return err_response("too_large", "messages 超过 64 条上限");
+                }
+                let mut total = 0usize;
+                for item in list {
+                    let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("");
+                    let content = item.get("content").and_then(|c| c.as_str()).unwrap_or("");
+                    if !matches!(role, "system" | "user" | "assistant") {
+                        return err_response(
+                            "invalid_params",
+                            "messages.role 只允许 system/user/assistant",
+                        );
+                    }
+                    total += content.chars().count();
+                    if content.chars().count() > 20000 || total > 60000 {
+                        return err_response("too_large", "messages 内容超过长度上限");
+                    }
+                    history.push(crate::ai::ChatMessage::new(role, content.to_string()));
+                }
+            }
+            if prompt.trim().is_empty() && history.is_empty() {
+                return err_response("invalid_params", "prompt 与 messages 不能同时为空");
             }
             if prompt.chars().count() > 20000 {
                 return err_response("too_large", "prompt 超过 20000 字符上限");
@@ -1228,8 +1283,13 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
                 return err_response("rate_limited", "ai.complete 超过 20 次/分钟上限");
             }
             if state.dry_run {
+                if let Some(sink) = &state.ai_stream {
+                    let _ = sink.send("（试运行 ".to_string());
+                    let _ = sink.send("Mock AI 回复）".to_string());
+                }
                 return ok(json!({
                     "text": "（试运行 Mock AI 回复）",
+                    "chunks": ["（试运行 ", "Mock AI 回复）"],
                     "model": "mock-trial",
                     "provider": "Mock",
                 }));
@@ -1249,22 +1309,47 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
                     ));
                 }
             }
-            messages.push(crate::ai::ChatMessage::new("user", prompt));
-            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            // stream:true collects provider chunks; the synchronous
-            // host_call ABI cannot push callbacks mid-call, so chunks
-            // return as an array the plugin can replay/animate.
+            messages.extend(history);
+            if !prompt.trim().is_empty() {
+                messages.push(crate::ai::ChatMessage::new("user", prompt));
+            }
+            let reason = state
+                .ai_cancel
+                .clone()
+                .unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)));
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                reason.load(std::sync::atomic::Ordering::Relaxed) != 0,
+            ));
+            let timeout = std::time::Duration::from_millis(
+                params
+                    .get("timeoutMs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(120_000)
+                    .clamp(1_000, 300_000),
+            );
+            let deadline = std::time::Instant::now() + timeout;
             let want_stream = params
                 .get("stream")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let sink = state.ai_stream.clone();
             let mut chunks: Vec<String> = Vec::new();
             let result = crate::ai::stream_chat(&config, &messages, None, &cancel, &mut |event| {
-                if want_stream {
-                    if let crate::ai::StreamEvent::Text(delta) = event {
-                        if chunks.len() < 512 {
-                            chunks.push(delta);
-                        }
+                // Cancellation/timeout are observed between chunks
+                // (the provider read itself is bounded by ureq's
+                // recv timeout; Mock checks per chunk too).
+                if reason.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                } else if std::time::Instant::now() > deadline {
+                    reason.store(2, std::sync::atomic::Ordering::Relaxed);
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let crate::ai::StreamEvent::Text(delta) = event {
+                    if let Some(sink) = &sink {
+                        let _ = sink.send(delta.clone());
+                    }
+                    if want_stream && chunks.len() < 512 {
+                        chunks.push(delta);
                     }
                 }
             });
@@ -1275,6 +1360,13 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
                     "model": config.model,
                     "provider": config.provider.label(),
                 })),
+                Err(crate::ai::AiError::Cancelled) => {
+                    if reason.load(std::sync::atomic::Ordering::Relaxed) == 2 {
+                        err_response("timeout", "AI 生成超时，已停止")
+                    } else {
+                        err_response("cancelled", "已取消生成")
+                    }
+                }
                 Err(err) => err_response("ai_error", err.describe()),
             }
         }
@@ -2009,6 +2101,8 @@ mod tests {
                 },
                 effects: Vec::new(),
                 ai_calls: (std::time::Instant::now(), 0),
+                ai_stream: None,
+                ai_cancel: None,
                 dry_run: false,
             }
         };
@@ -2061,6 +2155,55 @@ mod tests {
         assert_eq!(resp["ok"], json!(true), "{resp}");
         assert!(resp["result"]["text"].as_str().unwrap().contains("Mock"));
         assert!(resp["result"].get("api_key").is_none());
+        // Streaming sink receives deltas in order; joined == text.
+        let mut state = make_state(vec![Permission::AiInvoke]);
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        state.ai_stream = Some(tx);
+        let resp = dispatch(
+            &mut state,
+            &json!({"method": "ai.complete", "params": {"prompt": "你好", "stream": true}}),
+        );
+        assert_eq!(resp["ok"], json!(true), "{resp}");
+        drop(state.ai_stream.take());
+        let deltas: Vec<String> = rx.iter().collect();
+        assert!(deltas.len() > 1, "mock streams in chunks: {deltas:?}");
+        assert_eq!(deltas.concat(), resp["result"]["text"].as_str().unwrap());
+        assert_eq!(
+            resp["result"]["chunks"].as_array().unwrap().len(),
+            deltas.len()
+        );
+        // Multi-turn messages validate roles and bounds.
+        let mut state = make_state(vec![Permission::AiInvoke]);
+        let resp = dispatch(
+            &mut state,
+            &json!({"method": "ai.complete", "params": {"messages": [
+                {"role": "user", "content": "第一问"},
+                {"role": "assistant", "content": "第一答"},
+                {"role": "user", "content": "第二问"}
+            ]}}),
+        );
+        assert_eq!(resp["ok"], json!(true), "{resp}");
+        let resp = dispatch(
+            &mut state,
+            &json!({"method": "ai.complete", "params": {"messages": [
+                {"role": "tool", "content": "x"}
+            ]}}),
+        );
+        assert_eq!(resp["error"]["code"], json!("invalid_params"));
+        let resp = dispatch(&mut state, &json!({"method": "ai.complete", "params": {}}));
+        assert_eq!(resp["error"]["code"], json!("invalid_params"));
+        // Pre-set cancel reasons map to cancelled / timeout codes.
+        for (reason, code) in [(1u8, "cancelled"), (2u8, "timeout")] {
+            let mut state = make_state(vec![Permission::AiInvoke]);
+            state.ai_cancel = Some(std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+                reason,
+            )));
+            let resp = dispatch(
+                &mut state,
+                &json!({"method": "ai.complete", "params": {"prompt": "你好"}}),
+            );
+            assert_eq!(resp["error"]["code"], json!(code), "{resp}");
+        }
         let _ = std::fs::remove_dir_all(&vault);
     }
 

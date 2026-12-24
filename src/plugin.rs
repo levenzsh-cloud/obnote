@@ -1474,6 +1474,6 @@ mod tests {
             );
             manifest.validate("9999.0.0").unwrap();
         }
-        assert_eq!(count, 9, "TSX 示例数量变化时同步更新本断言");
+        assert_eq!(count, 10, "TSX 示例数量变化时同步更新本断言");
     }
 }
