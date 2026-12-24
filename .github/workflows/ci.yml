@@ -1,5 +1,5 @@
-# 操作：GitHub 打开 levenzsh-cloud/obnote → Add file → Create new file
-# 路径填 .github/workflows/ci.yml → 把下面 --- 以下内容整段粘贴 → Commit changes
+# 操作：GitHub 打开 levenzsh-cloud/obnote → 打开 .github/workflows/ci.yml → 编辑（铅笔）
+# 全选删除 → 把下面 --- 以下内容整段粘贴 → Commit changes。
 # ---
 name: CI
 
@@ -56,6 +56,16 @@ jobs:
         run: cargo build
       - name: Test
         run: cargo test
+      # Performance budgets (docs/benchmarks.md), ubuntu only:
+      # debug budgets mirror scripts/gate.sh; release budgets are
+      # the tighter set. Over-budget fails the job with the item
+      # and overage printed.
+      - name: Bench budgets (debug)
+        if: runner.os == 'Linux'
+        run: cargo test bench_budgets -- --ignored --nocapture
+      - name: Bench budgets (release)
+        if: runner.os == 'Linux'
+        run: cargo test --release bench_budgets -- --ignored --nocapture
 
   deny:
     name: cargo-deny (licenses/advisories/sources)
