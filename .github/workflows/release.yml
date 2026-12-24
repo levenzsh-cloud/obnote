@@ -1,12 +1,10 @@
-# 操作：GitHub 打开 levenzsh-cloud/obnote → Add file → Create new file
-# 路径填 .github/workflows/release.yml → 把下面 --- 以下内容整段粘贴 → Commit changes
-# 添加后出包：Actions 页 → 左侧 Release → Run workflow → 选 main → Run workflow
-# 产物下载：该次运行页面底部 Artifacts 区（obnote-linux / obnote-macos / obnote-windows）
+# 操作：GitHub 打开 levenzsh-cloud/obnote → 打开 .github/workflows/release.yml → 编辑（铅笔）
+# 全选删除 → 把下面 --- 以下内容整段粘贴 → Commit changes。提交本身就是一次 push，会自动触发打包。
 # ---
 name: Release
 
-# Three-platform packaging. Trigger manually (Actions -> Release ->
-# Run workflow) or by pushing a v* tag. Artifacts are uploaded to
+# Three-platform packaging. Runs on every push to main, on v* tags,
+# or manually (Actions -> Release -> Run workflow). Artifacts are uploaded to
 # the workflow run for download; publishing them to a GitHub Release
 # is a manual review step (signing/notarization happen outside CI
 # for now — see docs/release.md). Added manually via the GitHub web
@@ -19,8 +17,13 @@ name: Release
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
