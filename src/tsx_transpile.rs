@@ -26,9 +26,9 @@
 //! Unsupported (readable error with line/col): enum, namespace,
 //! decorators, `accessor`, angle-bracket type assertions, bare/URL
 //! imports. Known limits: JSX/types inside template-literal
-//! `${...}` are transpiled recursively; call generics with a single
-//! lowercase type name (`foo<bar>(x)`) are left alone to avoid
-//! mangling comparison chains (`a < b > (c)`); class fields and
+//! `${...}` are transpiled recursively; a fully adjacent
+//! `a<b>(c)` is parsed as a generic call (same as TS), so write
+//! comparisons with spaces (`a < b > (c)`); class fields and
 //! variable declarations rely on semicolons or simple ASI heuristics.
 //!
 //! Line numbers are preserved: deleted spans keep their newlines and
@@ -314,29 +314,55 @@ fn scan_balanced(source: &str, open: usize) -> Option<usize> {
     let mut lexer = Lexer { source, pos: open };
     let mut depth = 0i32;
     let mut prev_expr_end = false;
+    let mut prev_punct = "";
     loop {
         let tok = lexer.next_token(!prev_expr_end);
         match tok.kind {
             TokKind::Eof => return None,
-            TokKind::Punct => match tok.text(source) {
-                "{" | "(" | "[" => {
-                    depth += 1;
-                    prev_expr_end = false;
-                }
-                "}" | ")" | "]" => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(tok.end);
+            TokKind::Punct => {
+                let text = tok.text(source);
+                match text {
+                    "{" | "(" | "[" => {
+                        depth += 1;
+                        prev_expr_end = false;
                     }
-                    prev_expr_end = true;
+                    "}" | ")" | "]" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(tok.end);
+                        }
+                        prev_expr_end = true;
+                    }
+                    // JSX element as a unit: lexing through it would
+                    // read `</Tag>`'s slash as a regex start and
+                    // swallow everything up to the next `/`.
+                    "<" if !prev_expr_end || matches!(prev_punct, ";" | "{" | "}") => {
+                        let next = source[tok.end..].chars().next();
+                        if next
+                            .map(|c| c.is_alphabetic() || c == '_' || c == '$' || c == '>')
+                            .unwrap_or(false)
+                        {
+                            if let Ok((_, end)) = parse_jsx(source, tok.start) {
+                                lexer.pos = end;
+                                prev_expr_end = true;
+                                prev_punct = "";
+                                continue;
+                            }
+                        }
+                        prev_expr_end = false;
+                    }
+                    _ => prev_expr_end = false,
                 }
-                _ => prev_expr_end = false,
-            },
-            TokKind::Ident
-            | TokKind::Number
-            | TokKind::Str
-            | TokKind::Template
-            | TokKind::Regex => prev_expr_end = true,
+                prev_punct = text;
+            }
+            TokKind::Ident => {
+                prev_expr_end = !NON_EXPR_END_IDENTS.contains(&tok.text(source));
+                prev_punct = "";
+            }
+            TokKind::Number | TokKind::Str | TokKind::Template | TokKind::Regex => {
+                prev_expr_end = true;
+                prev_punct = "";
+            }
         }
     }
 }
@@ -385,13 +411,23 @@ fn apply_edits(source: &str, mut edits: Vec<Edit>) -> String {
     let mut out = String::with_capacity(source.len());
     let mut cursor = 0usize;
     for edit in edits {
-        if edit.start < cursor {
-            // Overlapping edit (should not happen): skip the inner.
+        // A deletion may contain earlier smaller edits (e.g.
+        // deleting an abstract method signature whose modifiers
+        // were already deleted): extend it from the cursor.
+        let start = if edit.start < cursor && edit.text.is_empty() {
+            cursor
+        } else {
+            edit.start
+        };
+        if start < cursor || start > edit.end {
             continue;
         }
-        out.push_str(&source[cursor..edit.start]);
+        if start == edit.end && edit.text.is_empty() {
+            continue;
+        }
+        out.push_str(&source[cursor..start]);
         // Preserve line count of the replaced span.
-        let original_newlines = source[edit.start..edit.end].matches('\n').count();
+        let original_newlines = source[start..edit.end].matches('\n').count();
         let replacement_newlines = edit.text.matches('\n').count();
         out.push_str(&edit.text);
         for _ in replacement_newlines..original_newlines {
@@ -1173,6 +1209,54 @@ impl<'a> Walker<'a> {
         });
     }
 
+    /// Jump the lexer to `end` without lexing the skipped span.
+    /// Lexing through a JSX element (or a deleted type span) reads
+    /// `</Tag>`'s slash as a regex start and swallows following
+    /// code up to the next `/` — the root cause of "second JSX
+    /// element / nested-ternary branch not transpiled".
+    fn skip_to(&mut self, end: usize) {
+        self.peeked = None;
+        if end > self.lexer.pos {
+            self.lexer.pos = end;
+        }
+        // Reconstruct `prev` as the last significant token of the
+        // skipped span: statement-position and expression-end
+        // checks read it (e.g. `import type ...;` followed by an
+        // interface needs prev == `;`).
+        let bytes = self.source.as_bytes();
+        let mut i = end.min(bytes.len());
+        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        if i == 0 {
+            return;
+        }
+        let last = self.source[..i].chars().next_back().unwrap();
+        if last.is_alphanumeric() || last == '_' || last == '$' {
+            let mut start = i - last.len_utf8();
+            while start > 0 {
+                let ch = self.source[..start].chars().next_back().unwrap();
+                if ch.is_alphanumeric() || ch == '_' || ch == '$' {
+                    start -= ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            self.prev = Some(Tok {
+                kind: TokKind::Ident,
+                start,
+                end: i,
+            });
+        } else {
+            self.prev = Some(Tok {
+                kind: TokKind::Punct,
+                start: i - last.len_utf8(),
+                end: i,
+            });
+        }
+        self.prev_jsx_value = false;
+    }
+
     fn error(&self, offset: usize, message: impl Into<String>) -> TranspileError {
         err_at(self.source, offset, message)
     }
@@ -1487,15 +1571,34 @@ impl<'a> Walker<'a> {
                 if self.prev_expr_end() && second_text != ":" {
                     if let Some(end) = type_end_at(self.source, second.start) {
                         self.delete(tok.start, end);
-                        // Consume tokens through the type end.
-                        while self.peek().kind != TokKind::Eof && self.peek().start < end {
-                            self.bump();
-                        }
+                        self.skip_to(end);
                         // The cast result is still an expression end.
                         self.prev_jsx_value = true;
                         return Ok(());
                     }
                 }
+            }
+            "catch" if second_text == "(" => {
+                // catch (e: any) / catch ({message}: any): strip
+                // the binding annotation (only `any`/`unknown` are
+                // legal TS here, but strip any type).
+                self.bump(); // catch
+                self.bump(); // (
+                let binding = self.peek();
+                if binding.kind == TokKind::Ident {
+                    self.bump();
+                } else if self.at_punct("{") || self.at_punct("[") {
+                    self.walk_pattern()?;
+                }
+                if self.at_punct(":") {
+                    let colon = self.peek();
+                    let after = self.peek_second();
+                    if let Some(end) = type_end_at(self.source, after.start) {
+                        self.delete(colon.start, end);
+                        self.skip_to(end);
+                    }
+                }
+                return Ok(());
             }
             "require" if second_text == "(" => {
                 let prev_is_dot = self.prev.map(|p| self.text(p) == ".").unwrap_or(false);
@@ -1521,12 +1624,14 @@ impl<'a> Walker<'a> {
                 self.call_generic_end(second)
             };
             if let Some(end) = generic_end {
-                self.bump(); // ident
+                let ident = self.bump();
                 let lt = self.bump(); // <
                 self.delete(lt.start, end);
-                while self.peek().kind != TokKind::Eof && self.peek().start < end {
-                    self.bump();
-                }
+                self.skip_to(end);
+                // The call paren follows the ident, not the `<`:
+                // keeps is_param_list from reading a ternary colon
+                // after the call as a return-type annotation.
+                self.prev = Some(ident);
                 return Ok(());
             }
         }
@@ -1576,6 +1681,22 @@ impl<'a> Walker<'a> {
             "readonly",
             "infer",
         ];
+        // Single lowercase type name (`foo<bar>(x)`,
+        // `obj.method<bar>(x)`, `new Foo<bar>()`): TS parses this
+        // as a generic call, not a comparison chain, when `>` is
+        // immediately followed by `(`. Require that adjacency so
+        // spaced comparisons (`a < b > (c)`) stay untouched.
+        if segment.len() == 1 && segment[0].kind == TokKind::Ident {
+            let gt = &toks[end_idx - 1];
+            let paren = &toks[end_idx];
+            if paren.text(self.source) == "(" && paren.start == gt.end {
+                return Some(gt.end);
+            }
+            // Heritage clause: `class A extends Base<bar> {}`.
+            if followers.contains(&"{") {
+                return Some(gt.end);
+            }
+        }
         let typeish = segment.iter().any(|t| {
             let text = t.text(self.source);
             (t.kind == TokKind::Ident
@@ -1608,7 +1729,7 @@ impl<'a> Walker<'a> {
             }
             "(" => {
                 if self.is_param_list(tok) {
-                    self.walk_params()?;
+                    let _ = self.walk_params()?;
                     self.walk_return_type()?;
                 } else {
                     self.bump();
@@ -1695,13 +1816,9 @@ impl<'a> Walker<'a> {
                         if is_arrow {
                             let generics_end = toks[angle_end - 1].end;
                             self.delete(tok.start, generics_end);
-                            while self.peek().kind != TokKind::Eof
-                                && self.peek().start < generics_end
-                            {
-                                self.bump();
-                            }
+                            self.skip_to(generics_end);
                             // Now at '(' params.
-                            self.walk_params()?;
+                            let _ = self.walk_params()?;
                             self.walk_return_type()?;
                             return Ok(());
                         }
@@ -1727,10 +1844,7 @@ impl<'a> Walker<'a> {
                 }
             })?;
             self.replace(tok.start, end, code);
-            // Consume tokens through the element end.
-            while self.peek().kind != TokKind::Eof && self.peek().start < end {
-                self.bump();
-            }
+            self.skip_to(end);
             self.prev_jsx_value = true;
             return Ok(());
         }
@@ -1762,27 +1876,108 @@ impl<'a> Walker<'a> {
         if tok_is(self.source, &after, 0, ":") && after.len() > 1 {
             if let Some(end) = type_end_at(self.source, after[1].start) {
                 let rest = self.source[end..].trim_start();
-                return rest.starts_with('{') || rest.starts_with("=>") || rest.starts_with(';');
+                if rest.starts_with('{') {
+                    // Method/function body after a return type.
+                    // A ternary else-branch cannot be `Type {}`.
+                    return true;
+                }
+                if rest.starts_with("=>") || rest.starts_with(';') {
+                    // Arrow return type / overload signature — but
+                    // `cond ? foo(x) : null;` and
+                    // `cond ? foo(x) : y => y` have the same shape
+                    // with the colon belonging to the ternary.
+                    // Only treat as params when the parens carry
+                    // annotations (impossible in a call) or the
+                    // previous token cannot end a callable
+                    // expression (arrow params follow `=`/`(`/`,`/
+                    // `return`/`:`/`?`, calls follow an ident/`)`/`]`).
+                    if self.params_have_annotation(open, close) {
+                        return true;
+                    }
+                    let prev_callable_end = self.prev_jsx_value
+                        || match self.prev {
+                            Some(prev) => match prev.kind {
+                                // `async (): Promise<void> =>` params follow `async`.
+                                TokKind::Ident => {
+                                    self.text(prev) != "async"
+                                        && !NON_EXPR_END_IDENTS.contains(&self.text(prev))
+                                }
+                                TokKind::Punct => {
+                                    matches!(self.text(prev), ")" | "]" | "++" | "--")
+                                }
+                                TokKind::Number
+                                | TokKind::Str
+                                | TokKind::Template
+                                | TokKind::Regex => true,
+                                TokKind::Eof => false,
+                            },
+                            None => false,
+                        };
+                    return !prev_callable_end;
+                }
+            }
+        }
+        false
+    }
+
+    /// Do the parens contain a top-level parameter annotation
+    /// (`name: Type`, `name?: Type`, modifier)? A call argument
+    /// list never does (ternary colons are preceded by `?`).
+    fn params_have_annotation(&self, open: Tok, close: Tok) -> bool {
+        let toks = collect_tokens(self.source, open.end, 400);
+        let mut depth = 0i32;
+        let mut question = 0i32;
+        for (i, tok) in toks.iter().enumerate() {
+            if tok.start >= close.start {
+                break;
+            }
+            match tok.text(self.source) {
+                "{" | "(" | "[" | "<" => depth += 1,
+                "}" | ")" | "]" | ">" => depth -= 1,
+                "?" if depth == 0 => {
+                    // `name?:` optional marker vs ternary `a ? b : c`.
+                    if tok_is(self.source, &toks, i + 1, ":") {
+                        return true;
+                    }
+                    question += 1;
+                }
+                ":" if depth == 0 => {
+                    if question > 0 {
+                        question -= 1;
+                    } else {
+                        return true;
+                    }
+                }
+                "public" | "private" | "protected" | "readonly" | "override"
+                    if depth == 0 && tok.kind == TokKind::Ident =>
+                {
+                    return true;
+                }
+                _ => {}
             }
         }
         false
     }
 
     /// Consume `(...)` stripping param annotations/modifiers.
-    /// Caller guarantees peek is `(`.
-    fn walk_params(&mut self) -> Result<(), TranspileError> {
+    /// Caller guarantees peek is `(`. Returns parameter-property
+    /// names (`constructor(private x: T)`) for the caller to assign.
+    fn walk_params(&mut self) -> Result<Vec<String>, TranspileError> {
         self.bump(); // (
+        let mut param_props: Vec<String> = Vec::new();
+        let mut pending_prop = false;
         loop {
             let tok = self.peek();
             if tok.kind == TokKind::Eof {
-                return Ok(());
+                return Ok(param_props);
             }
             if self.at_punct(")") {
                 self.bump();
-                return Ok(());
+                return Ok(param_props);
             }
             if self.at_punct(",") {
                 self.bump();
+                pending_prop = false;
                 continue;
             }
             // Parameter-property / override modifiers.
@@ -1794,6 +1989,9 @@ impl<'a> Walker<'a> {
             {
                 let second = self.peek_second();
                 if second.kind == TokKind::Ident || matches!(self.text(second), "{" | "[" | "...") {
+                    if self.text(tok) != "override" {
+                        pending_prop = true;
+                    }
                     self.bump();
                     self.delete(tok.start, tok.end);
                     continue;
@@ -1803,8 +2001,13 @@ impl<'a> Walker<'a> {
             // Name or destructuring pattern.
             let name_tok = self.peek();
             if name_tok.kind == TokKind::Ident {
+                if pending_prop {
+                    param_props.push(self.text(name_tok).to_string());
+                    pending_prop = false;
+                }
                 self.bump();
             } else if self.at_punct("{") || self.at_punct("[") {
+                pending_prop = false;
                 self.walk_pattern()?;
             } else {
                 // Unexpected segment (call-arg expression that
@@ -1826,9 +2029,7 @@ impl<'a> Walker<'a> {
                 let after = self.peek_second();
                 if let Some(end) = type_end_at(self.source, after.start) {
                     self.delete(colon.start, end);
-                    while self.peek().kind != TokKind::Eof && self.peek().start < end {
-                        self.bump();
-                    }
+                    self.skip_to(end);
                 }
             }
             // Default value.
@@ -1856,9 +2057,7 @@ impl<'a> Walker<'a> {
         let rest = self.source[end..].trim_start();
         if rest.starts_with('{') || rest.starts_with("=>") || rest.starts_with(';') {
             self.delete(colon.start, end);
-            while self.peek().kind != TokKind::Eof && self.peek().start < end {
-                self.bump();
-            }
+            self.skip_to(end);
         }
         Ok(())
     }
@@ -1904,9 +2103,7 @@ impl<'a> Walker<'a> {
         }
         let end = toks[end_idx - 1].end;
         self.delete(lt.start, end);
-        while self.peek().kind != TokKind::Eof && self.peek().start < end {
-            self.bump();
-        }
+        self.skip_to(end);
         true
     }
 
@@ -1932,6 +2129,7 @@ impl<'a> Walker<'a> {
     /// function [*] [name] [<generics>] (params) [: type] { body }
     /// Returns the declared name if any.
     fn walk_function(&mut self) -> Result<Option<String>, TranspileError> {
+        let start = self.peek().start;
         self.bump(); // function
         self.eat_punct("*");
         let mut name = None;
@@ -1941,15 +2139,23 @@ impl<'a> Walker<'a> {
         }
         self.eat_generics(&["("]);
         if self.at_punct("(") {
-            self.walk_params()?;
+            let _ = self.walk_params()?;
             self.walk_return_type()?;
         }
         if self.at_punct("{") {
             self.walk_block()?;
+            Ok(name)
         } else {
-            self.eat_punct(";");
+            // Overload signature: no body, delete the whole
+            // declaration (leaving `function f(x);` is a JS
+            // syntax error).
+            let end = match self.eat_punct(";") {
+                Some(semi) => semi.end,
+                None => self.prev.map(|t| t.end).unwrap_or(start),
+            };
+            self.delete(start, end);
+            Ok(None)
         }
-        Ok(name)
     }
 
     /// class [name] [<generics>] [extends expr] [implements ...] { body }
@@ -2002,10 +2208,32 @@ impl<'a> Walker<'a> {
             }
         };
         self.delete(start, end);
-        while self.peek().kind != TokKind::Eof && self.peek().start < end {
-            self.bump();
-        }
+        self.skip_to(end);
         Ok(())
+    }
+
+    /// Peek is at a constructor body `{`. Insert
+    /// `this.x = x;` assignments for parameter properties, after
+    /// a leading `super(...);` when present.
+    fn inject_param_props(&mut self, props: &[String]) {
+        let brace = self.peek();
+        let mut insert_at = brace.end;
+        let toks = collect_tokens(self.source, brace.end, 8);
+        if tok_is(self.source, &toks, 0, "super") && tok_is(self.source, &toks, 1, "(") {
+            if let Some((_, end)) = self.scan_matching(toks[1]) {
+                insert_at = end;
+                let after = collect_tokens(self.source, end, 2);
+                if tok_is(self.source, &after, 0, ";") {
+                    insert_at = after[0].end;
+                }
+            }
+        }
+        let assignments = props
+            .iter()
+            .map(|name| format!("this.{name} = {name};"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.insert_at(insert_at, format!(" {assignments}"));
     }
 
     fn walk_class_body(&mut self) -> Result<(), TranspileError> {
@@ -2024,6 +2252,7 @@ impl<'a> Walker<'a> {
                 self.bump();
                 continue;
             }
+            let member_start = tok.start;
             // Member modifiers.
             let mut consumed_modifier = true;
             while consumed_modifier {
@@ -2089,10 +2318,12 @@ impl<'a> Walker<'a> {
             }
             // Member name.
             let name_tok = self.peek();
+            let mut member_name: Option<String> = None;
             if name_tok.kind == TokKind::Ident
                 || name_tok.kind == TokKind::Str
                 || name_tok.kind == TokKind::Number
             {
+                member_name = Some(self.text(name_tok).to_string());
                 self.bump();
             } else if self.at_punct("[") {
                 // Computed name.
@@ -2116,12 +2347,21 @@ impl<'a> Walker<'a> {
             }
             self.eat_generics(&["("]);
             if self.at_punct("(") {
-                self.walk_params()?;
+                let param_props = self.walk_params()?;
                 self.walk_return_type()?;
                 if self.at_punct("{") {
+                    if member_name.as_deref() == Some("constructor") && !param_props.is_empty() {
+                        self.inject_param_props(&param_props);
+                    }
                     self.walk_block()?;
                 } else {
-                    self.eat_punct(";");
+                    // Abstract/overload method signature: delete
+                    // the whole member (`m(x);` is invalid JS).
+                    let end = match self.eat_punct(";") {
+                        Some(semi) => semi.end,
+                        None => self.prev.map(|t| t.end).unwrap_or(member_start),
+                    };
+                    self.delete(member_start, end);
                 }
                 continue;
             }
@@ -2138,9 +2378,7 @@ impl<'a> Walker<'a> {
                 let after = self.peek_second();
                 if let Some(end) = type_end_at(self.source, after.start) {
                     self.delete(colon.start, end);
-                    while self.peek().kind != TokKind::Eof && self.peek().start < end {
-                        self.bump();
-                    }
+                    self.skip_to(end);
                 }
             }
             if self.at_punct("=") {
@@ -2189,9 +2427,7 @@ impl<'a> Walker<'a> {
                 let after = self.peek_second();
                 if let Some(end) = type_end_at(self.source, after.start) {
                     self.delete(colon.start, end);
-                    while self.peek().kind != TokKind::Eof && self.peek().start < end {
-                        self.bump();
-                    }
+                    self.skip_to(end);
                 }
             }
             // for-of / for-in: leave the rest to the normal scan.
@@ -2352,9 +2588,7 @@ impl<'a> Walker<'a> {
 
     fn delete_span_to(&mut self, start: usize, end: usize) {
         self.delete(start, end);
-        while self.peek().kind != TokKind::Eof && self.peek().start < end {
-            self.bump();
-        }
+        self.skip_to(end);
     }
 
     fn delete_interface(&mut self) -> Result<(), TranspileError> {
@@ -3003,6 +3237,97 @@ obnote.views.register("main", () => {
         let out = t("const o = { run(x: string): void {}, get val(): number { return 1; } };");
         assert!(out.contains("run(x)"), "{out}");
         assert!(out.contains("get val()"), "{out}");
+    }
+
+    #[test]
+    fn lowercase_call_generics_stripped() {
+        let out = t("const a = foo<bar>(1);\nconst b = obj.method<bar>(2);\nconst c = new Foo<bar>();\nconst d = a ? foo<bar>(1) : null;\nclass E extends Base<bar> {}");
+        assert!(out.contains("foo(1)"), "{out}");
+        assert!(out.contains("obj.method(2)"), "{out}");
+        assert!(out.contains("new Foo()"), "{out}");
+        assert!(out.contains("a ? foo(1) : null"), "{out}");
+        assert!(out.contains("extends Base"), "{out}");
+        assert!(!out.contains("<bar>"), "{out}");
+        // Spaced comparison chain stays untouched.
+        let out = t("const x = a < b > (c);");
+        assert!(out.contains("a < b > (c)"), "{out}");
+    }
+
+    #[test]
+    fn ternary_colon_not_return_type() {
+        let out = t("const a = cond ? foo(1) : null;\nconst b = cond ? foo(1) : y => y;\nconst c = cond ? <Text>x</Text> : other ? <Text>y</Text> : null;");
+        assert!(out.contains("cond ? foo(1) : null"), "{out}");
+        assert!(out.contains("cond ? foo(1) : y => y"), "{out}");
+        assert!(
+            out.contains("cond ? __h(Text, null, \"x\") : other ? __h(Text, null, \"y\") : null"),
+            "{out}"
+        );
+        // Real return types / overloads still stripped.
+        let out =
+            t("const f = (x): string => x;\nfunction g(x: string): void;\nfunction g(x: any) {}");
+        assert!(out.contains("const f = (x) => x;"), "{out}");
+        assert!(!out.contains("function g(x);"), "{out}");
+        assert!(out.contains("function g(x) {}"), "{out}");
+        let out = t("const reload = async (): Promise<void> => {};");
+        assert!(out.contains("async () =>"), "{out}");
+    }
+
+    #[test]
+    fn jsx_after_jsx_and_in_containers() {
+        // Regression: lexing through a JSX element read `</Tag>`'s
+        // slash as a regex start, swallowing the next element.
+        let out = t("const a = [<Text>x</Text>, <Text>y</Text>];\nconst el = <View>{ok && <Text>deep</Text>}{a ? <Text>1</Text> : <Text>2</Text>}</View>;");
+        assert_eq!(out.matches("__h(Text").count(), 5, "{out}");
+        assert!(!out.contains("</Text>"), "{out}");
+    }
+
+    #[test]
+    fn catch_annotation_stripped() {
+        let out = t(
+            "try {} catch (e: any) { log(e); }\ntry {} catch ({ message }: any) { log(message); }",
+        );
+        assert!(out.contains("catch (e)"), "{out}");
+        assert!(out.contains("catch ({ message })"), "{out}");
+    }
+
+    #[test]
+    fn param_props_and_signature_deletion() {
+        let out = t("class Box { constructor(private v: number, readonly label: string) {} }\nclass Sub extends Base { constructor(private x: number) { super(); log(); } }\nabstract class Shape { abstract area(): number; }\nfunction fmt(x: string): string;\nfunction fmt(x: any) { return String(x); }");
+        assert!(out.contains("this.v = v;"), "{out}");
+        assert!(out.contains("this.label = label;"), "{out}");
+        assert!(out.contains("super(); this.x = x;"), "{out}");
+        assert!(!out.contains("area()"), "{out}");
+        assert!(!out.contains("function fmt(x);"), "{out}");
+        assert!(out.contains("function fmt(x)"), "{out}");
+    }
+
+    #[test]
+    fn fixture_samples_transpile() {
+        // 50-sample corpus shared with the oxc dual-run bench
+        // (scripts/oxc-bench). 47 must transpile; enum/namespace/
+        // decorator samples must fail with the readable errors.
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tsx-samples");
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().map(|x| x == "tsx").unwrap_or(false))
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), 50, "样本数应为 50");
+        let mut ok = 0;
+        for path in &names {
+            let src = std::fs::read_to_string(path).unwrap();
+            let name = path.file_stem().unwrap().to_string_lossy().to_string();
+            match transpile(&src, "main.tsx") {
+                Ok(_) => ok += 1,
+                Err(e) => assert!(
+                    name.contains("unsupported"),
+                    "{name} 应转译成功，却报错：{e}"
+                ),
+            }
+        }
+        assert_eq!(ok, 47);
     }
 
     #[test]

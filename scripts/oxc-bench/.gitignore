@@ -1,0 +1,3 @@
+# The main repo .gitignore only anchors /target at the repo root, so
+# this standalone project's build output needs its own ignore rule.
+/target

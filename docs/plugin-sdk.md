@@ -613,9 +613,10 @@ Agent 调用 TSX 插件命令同规则：同步写效果转 ChangeSet
 可选参数等）、import/export → 宿主模块系统。其余 ES2020 语法
 （async/await、class、私有字段、`?.`/`??`、展开、模板字符串、
 解构）原样交给 QuickJS。`enum`/`namespace`/装饰器不支持，报错带
-行列。已知转译限制：嵌套三元或 `: null` 分支的三元表达式可能被
-误剥，复杂条件请写 `if`；`catch (e: any)` 注解不支持，用
-`catch (e)` 后 `(e as any)`。复杂拖拽/Canvas 类交互不在 Schema UI 表面内，仍属核心功能；
+行列。嵌套三元、`: null` 分支、小写单名 call 泛型
+（`foo<bar>(x)`）、`catch (e: any)` 均支持；完全相邻的
+`a<b>(c)` 按 TS 语义解析为泛型调用，比较请写空格
+（`a < b > (c)`）。复杂拖拽/Canvas 类交互不在 Schema UI 表面内，仍属核心功能；
 面板型插件是 TSX 的主场。
 
 市场包格式与签名：`.obnote-plugin` 内允许扁平 `*.tsx`/`*.ts`
