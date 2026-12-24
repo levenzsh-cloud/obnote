@@ -1268,13 +1268,490 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
+// ---------------------------------------------------------------------------
+// Author CLI: scaffold / check (Winc 借鉴 P1: 作者工具链)
+// ---------------------------------------------------------------------------
+
+/// Result of `obnote plugin check`: hard errors block packing,
+/// warnings are advisory (over-declared permissions, stray files…).
+#[derive(Debug, Default)]
+pub struct CheckReport {
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub manifest: Option<Manifest>,
+}
+
+impl CheckReport {
+    pub fn ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+    fn render(&self, dir: &Path) -> String {
+        let mut out = String::new();
+        if let Some(m) = &self.manifest {
+            out.push_str(&format!(
+                "{} v{}（{}，权限：{}）\n",
+                m.id,
+                m.version,
+                m.kind.label(),
+                if m.permissions.is_empty() {
+                    "无".to_string()
+                } else {
+                    m.permissions
+                        .iter()
+                        .map(|p| p.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            ));
+        }
+        for e in &self.errors {
+            out.push_str(&format!("✗ {e}\n"));
+        }
+        for w in &self.warnings {
+            out.push_str(&format!("⚠ {w}\n"));
+        }
+        out.push_str(&format!(
+            "{}：{} 个错误，{} 个警告",
+            dir.display(),
+            self.errors.len(),
+            self.warnings.len()
+        ));
+        out
+    }
+}
+
+const MANIFEST_FIELDS: &[&str] = &[
+    "id",
+    "name",
+    "version",
+    "author",
+    "description",
+    "minAppVersion",
+    "kind",
+    "permissions",
+    "networkDomains",
+    "allowLocalNetwork",
+    "contributes",
+];
+
+/// Static validation of a plugin directory, the same checks the
+/// loader/market apply, surfaced for authors before packing:
+/// manifest schema (docs/schemas/manifest.schema.json), permission
+/// minimization, contributes alignment, TSX transpilation,
+/// declarative DSL validation. Errors carry file/line locations
+/// where the underlying parser provides them.
+pub fn check_plugin_dir(dir: &Path) -> CheckReport {
+    let mut report = CheckReport::default();
+    let manifest_path = dir.join("manifest.json");
+    let text = match std::fs::read_to_string(&manifest_path) {
+        Ok(t) => t,
+        Err(e) => {
+            report.errors.push(format!("manifest.json 读取失败：{e}"));
+            return report;
+        }
+    };
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            report.errors.push(format!(
+                "manifest.json:{}:{} JSON 解析失败：{e}",
+                e.line(),
+                e.column()
+            ));
+            return report;
+        }
+    };
+    // Schema-level checks with locations serde would lose.
+    if let Some(obj) = value.as_object() {
+        for key in obj.keys() {
+            if !MANIFEST_FIELDS.contains(&key.as_str()) {
+                report.warnings.push(format!(
+                    "manifest.json 未知字段 {key}（会被宿主忽略，拼写对吗？）"
+                ));
+            }
+        }
+        for field in ["id", "name", "version"] {
+            match obj.get(field) {
+                Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {}
+                _ => report
+                    .errors
+                    .push(format!("manifest.json 缺少必填字符串字段 {field}")),
+            }
+        }
+        if let Some(v) = obj.get("version").and_then(|v| v.as_str()) {
+            let ok = v.split('.').count() >= 2
+                && v.split('.')
+                    .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+            if !ok {
+                report.warnings.push(format!(
+                    "manifest.json version {v:?} 不是 x.y.z 形式，更新比较可能不准"
+                ));
+            }
+        }
+    } else {
+        report
+            .errors
+            .push("manifest.json 顶层必须是 JSON 对象".into());
+        return report;
+    }
+    let manifest: Manifest = match serde_json::from_value(value) {
+        Ok(m) => m,
+        Err(e) => {
+            report
+                .errors
+                .push(format!("manifest.json 字段类型/枚举不合法：{e}"));
+            return report;
+        }
+    };
+    // Validate everything except the app-version floor (authors may
+    // legitimately target a newer ObNote; that is a warning here).
+    if let Err(e) = manifest.validate("9999.0.0") {
+        report.errors.push(format!("manifest.json {e}"));
+    }
+    if !manifest.min_app_version.is_empty()
+        && manifest.validate(plugin_host::APP_VERSION).is_err()
+        && manifest.validate("9999.0.0").is_ok()
+    {
+        report.warnings.push(format!(
+            "minAppVersion {} 高于当前 ObNote {}，本机装不上",
+            manifest.min_app_version,
+            plugin_host::APP_VERSION
+        ));
+    }
+    // Duplicate contribution ids / dangling references the loader
+    // would only surface as confusing UI behaviour.
+    let mut seen = std::collections::HashSet::new();
+    for cmd in &manifest.contributes.commands {
+        if !seen.insert(format!("command:{}", cmd.id)) {
+            report
+                .errors
+                .push(format!("contributes.commands id 重复：{}", cmd.id));
+        }
+        if cmd.title.trim().is_empty() {
+            report.errors.push(format!("命令 {} 缺少 title", cmd.id));
+        }
+    }
+    for view in &manifest.contributes.views {
+        if !seen.insert(format!("view:{}", view.id)) {
+            report
+                .errors
+                .push(format!("contributes.views id 重复：{}", view.id));
+        }
+    }
+    let command_ids: Vec<&str> = manifest
+        .contributes
+        .commands
+        .iter()
+        .map(|c| c.id.as_str())
+        .collect();
+    for ribbon in &manifest.contributes.ribbon {
+        let target = ribbon.command.strip_prefix("view:");
+        let known = match target {
+            Some(view_id) => manifest.contributes.views.iter().any(|v| v.id == view_id),
+            None => command_ids.contains(&ribbon.command.as_str()),
+        };
+        if !known {
+            report.errors.push(format!(
+                "ribbon 引用了未声明的{} {}",
+                if target.is_some() { "视图" } else { "命令" },
+                ribbon.command
+            ));
+        }
+    }
+    // Kind-specific validation — reuse the loader's own validators
+    // so `check` can never drift from what install accepts.
+    match manifest.kind {
+        PluginKind::Declarative => match std::fs::read_to_string(dir.join("plugin.json")) {
+            Ok(plugin_json) => {
+                if let Err(e) = crate::declarative::validate_package(&manifest, &plugin_json) {
+                    report.errors.push(format!("plugin.json {e}"));
+                }
+            }
+            Err(e) => report.errors.push(format!("plugin.json 读取失败：{e}")),
+        },
+        PluginKind::Tsx => {
+            if let Err(e) = crate::tsx::discover_validate(&manifest, dir) {
+                report.errors.push(e);
+            } else {
+                // Over-declared permissions: statically visible host
+                // calls + event-implied permissions vs the manifest.
+                let mut used: Vec<Permission> = Vec::new();
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if (name.ends_with(".tsx") || name.ends_with(".ts"))
+                            && entry.path().is_file()
+                        {
+                            if let Ok(source) = std::fs::read_to_string(entry.path()) {
+                                for p in crate::tsx::static_permissions(&source) {
+                                    if !used.contains(&p) {
+                                        used.push(p);
+                                    }
+                                }
+                                for cmd in &manifest.contributes.commands {
+                                    if !source
+                                        .contains(&format!("commands.register(\"{}\"", cmd.id))
+                                        && !source
+                                            .contains(&format!("commands.register('{}'", cmd.id))
+                                    {
+                                        report.warnings.push(format!(
+                                            "未在源码中看到命令 {} 的 register（动态注册除外，加载时会校验对齐）",
+                                            cmd.id
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for event in &manifest.contributes.events {
+                    if let Some(p) = crate::plugin::event_permission(event) {
+                        if !used.contains(&p) {
+                            used.push(p);
+                        }
+                    }
+                }
+                for p in &manifest.permissions {
+                    if !used.contains(p) {
+                        report.warnings.push(format!(
+                            "权限 {} 已声明但源码未静态使用（动态调用除外）——权限最小化建议移除",
+                            p.as_str()
+                        ));
+                    }
+                }
+            }
+        }
+        PluginKind::Wasm => {
+            let wasm_path = dir.join("main.wasm");
+            match std::fs::read(&wasm_path) {
+                Ok(bytes) => {
+                    if bytes.len() < 8 || &bytes[..4] != b"\0asm" {
+                        report
+                            .errors
+                            .push("main.wasm 不是合法的 WebAssembly 模块（魔数不符）".into());
+                    }
+                    if bytes.len() > MAX_FILE_BYTES {
+                        report.errors.push("main.wasm 超过单文件大小上限".into());
+                    }
+                }
+                Err(e) => report.errors.push(format!("main.wasm 读取失败：{e}")),
+            }
+            report
+                .warnings
+                .push("WASM 插件无法静态核对权限最小化，请人工确认 manifest 只申请必需权限".into());
+        }
+    }
+    // Stray files that pack would silently drop.
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.path().is_file() && !allowed_package_file(&name) {
+                report
+                    .warnings
+                    .push(format!("{name} 不在插件包白名单内，打包时会被忽略"));
+            }
+        }
+    }
+    if !dir.join("README.md").is_file() {
+        report
+            .warnings
+            .push("缺少 README.md（市场详情页会展示它）".into());
+    }
+    report.manifest = Some(manifest);
+    report
+}
+
+fn scaffold_files(id: &str, kind: PluginKind) -> Vec<(&'static str, String)> {
+    let name = id.rsplit(['.', '-']).next().unwrap_or(id);
+    let manifest = match kind {
+        PluginKind::Tsx => serde_json::json!({
+            "id": id, "name": name, "version": "0.1.0", "author": "",
+            "description": "一句话说明这个插件做什么。",
+            "minAppVersion": "0.1.0", "kind": "tsx",
+            "permissions": ["vault:read"],
+            "contributes": {
+                "commands": [{"id": "open", "title": format!("打开 {name}")}],
+                "ribbon": [{"icon": "puzzle", "tooltip": name, "command": "open"}],
+                "views": [{"id": "main", "title": name, "icon": "puzzle", "placement": "sidebar"}]
+            }
+        }),
+        PluginKind::Declarative => serde_json::json!({
+            "id": id, "name": name, "version": "0.1.0", "author": "",
+            "description": "一句话说明这个插件做什么。",
+            "minAppVersion": "0.1.0", "kind": "declarative",
+            "permissions": ["vault:read"],
+            "contributes": {
+                "commands": [{"id": "open", "title": format!("打开 {name}")}],
+                "ribbon": [{"icon": "puzzle", "tooltip": name, "command": "open"}],
+                "views": [{"id": "main", "title": name, "icon": "puzzle", "placement": "sidebar"}]
+            }
+        }),
+        PluginKind::Wasm => serde_json::json!({
+            "id": id, "name": name, "version": "0.1.0", "author": "",
+            "description": "一句话说明这个插件做什么。",
+            "minAppVersion": "0.1.0", "kind": "wasm",
+            "permissions": ["vault:read"],
+            "contributes": {
+                "commands": [{"id": "open", "title": format!("打开 {name}")}],
+                "views": [{"id": "main", "title": name, "icon": "puzzle", "placement": "sidebar"}]
+            }
+        }),
+    };
+    let readme = format!(
+        "# {name}\n\n一句话说明这个插件做什么。\n\n## 开发\n\n```bash\nobnote plugin check .     # 静态校验\nobnote plugin pack .      # 打包（自动先 check，输出 registry 摘要）\n```\n\n把本目录复制到 `<vault>/.obnote/plugins/{id}/` 即可在 ObNote 里启用\n（设置 → 第三方插件 → 信任此 Vault → 启用并批准权限）。\n\nSDK 文档：ObNote 仓库 `docs/plugin-sdk.md`；manifest 字段定义：\n`docs/schemas/manifest.schema.json`。\n"
+    );
+    let mut files = vec![
+        (
+            "manifest.json",
+            serde_json::to_string_pretty(&manifest).unwrap() + "\n",
+        ),
+        ("README.md", readme),
+    ];
+    match kind {
+        PluginKind::Tsx => files.push((
+            "main.tsx",
+            format!(
+                r#"/**
+ * {name} —— ObNote TSX 插件
+ * 类型提示：把 ObNote 仓库 docs/obnote.d.ts 放到本目录即可。
+ */
+import {{ useState, useEffect, View, Heading, Text, Button }} from "obnote";
+
+obnote.commands.register("open", async () => {{
+  await obnote.ui.openView("main");
+}});
+
+obnote.views.register("main", () => {{
+  const [count, setCount] = useState(0);
+  useEffect(() => {{
+    obnote.vault.listNotes().then((r) => setCount(r.notes.length));
+  }}, []);
+  return (
+    <View style={{{{ gap: 8 }}}}>
+      <Heading level={{2}}>{name}</Heading>
+      <Text>当前 Vault 共 {{count}} 篇笔记。</Text>
+      <Button onClick={{{{() => obnote.ui.notice("你好，ObNote！")}}}}>打个招呼</Button>
+    </View>
+  );
+}});
+"#
+            ),
+        )),
+        PluginKind::Declarative => files.push((
+            "plugin.json",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "commands": {"open": {"actions": [{"openView": "main"}]}},
+                "views": {"main": {
+                    "actions": [{"call": "vault.listNotes", "as": "notes"}],
+                    "schema": {"type": "column", "children": [
+                        {"type": "heading", "level": 2, "text": name},
+                        {"type": "text", "text": "当前 Vault 共 {{notes.notes.length}} 篇笔记。"}
+                    ]}
+                }}
+            }))
+            .unwrap()
+                + "\n",
+        )),
+        PluginKind::Wasm => files.push((
+            "BUILD.md",
+            "# 构建 WASM 插件\n\n入口模块需导出 `memory`、`obnote_alloc`、`obnote_free`，\n并实现 `obnote_on_load` / `obnote_on_command` /\n`obnote_on_view_render`（JSON 信封，见 SDK 文档 ABI 一节）。\n\n参考实现：ObNote 仓库 `examples/plugins/word-stats/`\n（零依赖 Rust，`build.sh` 产出 main.wasm）。\n\n构建产物命名为 `main.wasm` 放到本目录后：\n\n```bash\nobnote plugin check .\nobnote plugin pack .\n```\n"
+                .to_string(),
+        )),
+    }
+    files
+}
+
+/// `obnote plugin scaffold <id> [--kind tsx|declarative|wasm]
+/// [--out 目录]`. Refuses to write into a non-empty directory.
+pub fn scaffold_plugin(id: &str, kind: PluginKind, out: &Path) -> Result<String, String> {
+    let probe = Manifest {
+        id: id.to_string(),
+        name: "probe".into(),
+        version: "0.1.0".into(),
+        ..Default::default()
+    };
+    probe.validate("9999.0.0")?;
+    if out.exists() {
+        let non_empty = std::fs::read_dir(out)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(true);
+        if non_empty {
+            return Err(format!(
+                "{} 已存在且非空，拒绝覆盖（换个 --out 目录）",
+                out.display()
+            ));
+        }
+    }
+    std::fs::create_dir_all(out).map_err(|e| format!("创建目录失败：{e}"))?;
+    let files = scaffold_files(id, kind);
+    for (name, content) in &files {
+        std::fs::write(out.join(name), content).map_err(|e| format!("写入 {name} 失败：{e}"))?;
+    }
+    let mut message = format!("已生成 {} 插件骨架 → {}\n", kind.label(), out.display());
+    for (name, _) in &files {
+        message.push_str(&format!("  {name}\n"));
+    }
+    if kind == PluginKind::Wasm {
+        message.push_str("WASM 需先按 BUILD.md 构建出 main.wasm 才能 check/pack。\n");
+    }
+    message.push_str(&format!(
+        "下一步：obnote plugin check {} && obnote plugin pack {}",
+        out.display(),
+        out.display()
+    ));
+    Ok(message)
+}
+
+const CLI_HELP: &str = "\
+usage: obnote plugin <子命令> …
+
+作者工具链：
+  scaffold <id> [--kind tsx|declarative|wasm] [--out 目录]
+      生成可直接装的示例插件（默认 tsx，目录默认 ./<id>）
+  check <插件目录>
+      静态校验 manifest/权限最小化/contributes 对齐/转译/DSL，
+      有错误退出码非零
+  pack <插件目录> [--key 密钥文件] [--out 输出包]
+      打包前自动 check，输出可填 registry 的摘要
+  keygen [--out 密钥文件]     生成 Ed25519 签名密钥
+  sign <插件包> --key 密钥文件 [--out 输出包]
+  verify <插件包>             校验包完整性与信任等级";
+
 pub fn run_cli(args: &[String]) -> i32 {
     let Some(command) = args.get(2).map(|s| s.as_str()) else {
-        eprintln!("usage: obnote plugin <keygen|pack|sign|verify> …");
+        eprintln!("{CLI_HELP}");
         return 2;
     };
+    if matches!(command, "help" | "--help" | "-h") {
+        println!("{CLI_HELP}");
+        return 0;
+    }
     let result: Result<String, String> = (|| {
         match command {
+            "scaffold" => {
+                let id = args.get(3).filter(|a| !a.starts_with("--")).ok_or(
+                    "usage: obnote plugin scaffold <id> [--kind tsx|declarative|wasm] [--out 目录]",
+                )?;
+                let kind = match arg_value(args, "--kind").as_deref() {
+                    None | Some("tsx") => PluginKind::Tsx,
+                    Some("declarative") => PluginKind::Declarative,
+                    Some("wasm") => PluginKind::Wasm,
+                    Some(other) => {
+                        return Err(format!("未知 --kind {other}（tsx|declarative|wasm）"))
+                    }
+                };
+                let out = arg_value(args, "--out").unwrap_or_else(|| id.clone());
+                scaffold_plugin(id, kind, Path::new(&out))
+            }
+            "check" => {
+                let dir = args.get(3).ok_or("usage: obnote plugin check <插件目录>")?;
+                let report = check_plugin_dir(Path::new(dir));
+                if report.ok() {
+                    Ok(format!("✓ 校验通过\n{}", report.render(Path::new(dir))))
+                } else {
+                    Err(format!("校验未通过\n{}", report.render(Path::new(dir))))
+                }
+            }
             "keygen" => {
                 let out =
                     arg_value(args, "--out").unwrap_or_else(|| "obnote-signing-key.json".into());
@@ -1302,8 +1779,15 @@ pub fn run_cli(args: &[String]) -> i32 {
                 let dir = args.get(3).ok_or(
                     "usage: obnote plugin pack <插件目录> [--key 密钥文件] [--out 输出包]",
                 )?;
+                // Author check first: broken packages never ship.
+                let report = check_plugin_dir(Path::new(dir));
+                if !report.ok() {
+                    return Err(format!(
+                        "pack 前校验未通过，先修 check 的错误\n{}",
+                        report.render(Path::new(dir))
+                    ));
+                }
                 let mut files = collect_package_files(Path::new(dir))?;
-                // Validate before packing so broken packages never ship.
                 let probe = tar_write(&files);
                 let verified = verify_package(&probe)?;
                 if let Some(key_path) = arg_value(args, "--key") {
@@ -1320,17 +1804,25 @@ pub fn run_cli(args: &[String]) -> i32 {
                         verified.manifest.id, verified.manifest.version, PACKAGE_EXT
                     )
                 });
-                std::fs::write(&out, tar_write(&files))
-                    .map_err(|e| format!("写入插件包失败：{e}"))?;
+                let package_bytes = tar_write(&files);
+                std::fs::write(&out, &package_bytes).map_err(|e| format!("写入插件包失败：{e}"))?;
+                // Registry-ready digests (market commit/digest pinning).
+                let files_sha: BTreeMap<String, String> = files
+                    .iter()
+                    .filter(|(n, _)| n != "signature.json")
+                    .map(|(n, b)| (n.clone(), sha256_hex(b)))
+                    .collect();
                 Ok(format!(
-                    "已打包 {} v{} → {out}{}",
+                    "已打包 {} v{} → {out}{}\npackageSha256: {}\nfilesSha256: {}",
                     verified.manifest.id,
                     verified.manifest.version,
                     if arg_value(args, "--key").is_some() {
                         "（已签名）"
                     } else {
                         "（未签名）"
-                    }
+                    },
+                    sha256_hex(&package_bytes),
+                    serde_json::to_string(&files_sha).unwrap()
                 ))
             }
             "sign" => {
@@ -1379,7 +1871,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                         .unwrap_or_default()
                 ))
             }
-            other => Err(format!("未知子命令 {other}（keygen|pack|sign|verify）")),
+            other => Err(format!("未知子命令 {other}\n{CLI_HELP}")),
         }
     })();
     match result {
@@ -1678,5 +2170,87 @@ mod tests {
         store.revoke("AABB");
         assert!(store.keys().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scaffold_output_passes_check() {
+        for (kind, tag) in [
+            (PluginKind::Tsx, "scaffold-tsx"),
+            (PluginKind::Declarative, "scaffold-decl"),
+        ] {
+            let dir = temp_vault(tag).join("acme.demo");
+            scaffold_plugin("acme.demo", kind, &dir).unwrap();
+            let report = check_plugin_dir(&dir);
+            assert!(report.ok(), "{kind:?}: {:?}", report.errors);
+            assert!(
+                report.warnings.is_empty(),
+                "{kind:?}: {:?}",
+                report.warnings
+            );
+            // Refuses to overwrite a non-empty directory.
+            assert!(scaffold_plugin("acme.demo", kind, &dir).is_err());
+            let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        }
+        // Bad id refused before touching disk.
+        assert!(scaffold_plugin("Bad Id!", PluginKind::Tsx, Path::new("/tmp/nope")).is_err());
+    }
+
+    #[test]
+    fn check_catches_bad_manifest_overpermission_and_transpile() {
+        // Broken JSON carries a location.
+        let dir = temp_vault("check-bad-json");
+        std::fs::write(dir.join("manifest.json"), "{oops").unwrap();
+        let report = check_plugin_dir(&dir);
+        assert!(!report.ok());
+        assert!(
+            report.errors[0].contains("manifest.json:1:"),
+            "{:?}",
+            report.errors
+        );
+
+        // Unknown permission + missing required field.
+        std::fs::write(
+            dir.join("manifest.json"),
+            r#"{"id":"acme.x","version":"1.0.0","kind":"tsx","permissions":["root"]}"#,
+        )
+        .unwrap();
+        let report = check_plugin_dir(&dir);
+        assert!(!report.ok());
+        assert!(
+            report.errors.iter().any(|e| e.contains("name")),
+            "{:?}",
+            report.errors
+        );
+
+        // Declarative over-permission fails minimization.
+        let dir2 = temp_vault("check-overperm").join("acme.decl");
+        scaffold_plugin("acme.decl", PluginKind::Declarative, &dir2).unwrap();
+        let manifest_path = dir2.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        manifest["permissions"] = serde_json::json!(["vault:read", "network", "clipboard"]);
+        std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+        let report = check_plugin_dir(&dir2);
+        assert!(!report.ok());
+        assert!(
+            report.errors.iter().any(|e| e.contains("权限最小化")),
+            "{:?}",
+            report.errors
+        );
+
+        // TSX syntax error surfaces with file:line:col.
+        let dir3 = temp_vault("check-tsx-err").join("acme.demo");
+        scaffold_plugin("acme.demo", PluginKind::Tsx, &dir3).unwrap();
+        std::fs::write(dir3.join("main.tsx"), "enum Color { Red }\n").unwrap();
+        let report = check_plugin_dir(&dir3);
+        assert!(!report.ok());
+        assert!(
+            report.errors.iter().any(|e| e.contains("main.tsx:")),
+            "{:?}",
+            report.errors
+        );
+        for d in [dir, dir2, dir3] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 }

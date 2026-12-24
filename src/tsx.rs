@@ -716,7 +716,7 @@ pub fn validate_tsx_package(manifest: &Manifest, files: &[(String, String)]) -> 
 
 /// Permissions implied by statically visible `obnote.<ns>.<fn>` /
 /// host-method string usage. Best effort by design.
-fn static_permissions(source: &str) -> Vec<Permission> {
+pub(crate) fn static_permissions(source: &str) -> Vec<Permission> {
     const MAP: &[(&str, Permission)] = &[
         ("vault.listNotes", Permission::VaultRead),
         ("vault.readNote", Permission::VaultRead),

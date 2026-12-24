@@ -347,14 +347,25 @@ Schema 深度 ≤16、forEach ≤500 项。
 可选 `signature.json`。解包严格围栏：普通文件 only、
 无路径穿越/嵌套/重复、单文件 ≤16MB、整包 ≤32MB。
 
-开发者 CLI：
+开发者 CLI（作者工具链）：
 
 ```sh
+obnote plugin scaffold <id> [--kind tsx|declarative|wasm] [--out 目录]
+# 生成可直接装的示例插件（默认 tsx；拒绝覆盖非空目录）
+obnote plugin check <插件目录>
+# 静态校验：manifest schema、权限最小化、contributes 对齐、
+# TSX 转译、声明式 DSL；错误带定位，有错误退出码非零
 obnote plugin keygen [--out 密钥文件]          # Ed25519 密钥（私钥勿入库）
 obnote plugin pack <插件目录> [--key 密钥] [--out 包]
+# 打包前自动 check；输出 packageSha256/filesSha256 可直接填注册表
 obnote plugin sign <插件包> --key 密钥 [--out 包]
 obnote plugin verify <插件包>                  # 验签 + 信任等级
 ```
+
+manifest 字段的正式定义：`docs/schemas/manifest.schema.json`
+（JSON Schema，编辑器可挂 `$schema` 获得补全；`check` 另做
+Schema 表达不了的权限最小化与 contributes 对齐校验，复用
+加载器同一套校验器，不会与安装时行为漂移）。
 
 签名覆盖规范化文件哈希清单（`path␣sha256` 行）；包内任何文件被
 篡改/增删即验签失败并拒绝安装。

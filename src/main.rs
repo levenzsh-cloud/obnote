@@ -12,6 +12,8 @@ mod ai_ui;
 mod anim;
 mod assets;
 mod base;
+#[allow(dead_code)] // bench budgets run via the ignored gate test
+mod bench;
 #[allow(dead_code)] // format API surface (tests + future plugin API)
 mod canvas;
 mod canvas_ui;

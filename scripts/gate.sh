@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # ObNote local regression gate — run before every push.
 #
-#   scripts/gate.sh            fmt + build (-D warnings) + test
+#   scripts/gate.sh            fmt + build (-D warnings) + test + bench budgets
+#   scripts/gate.sh --skip-bench
+#                              skip the performance-budget step
 #   scripts/gate.sh --clippy   also run clippy (report-only for now:
 #                              87 pre-existing warnings, see audit P0;
 #                              becomes gating once the backlog is 0)
@@ -29,7 +31,25 @@ RUSTFLAGS="-D warnings" cargo build
 step "cargo test (RUSTFLAGS=-D warnings)"
 RUSTFLAGS="-D warnings" cargo test
 
-if [[ "${1:-}" == "--clippy" ]]; then
+# Performance budgets (docs/benchmarks.md): ignored bench test,
+# debug budgets here; CI also runs the release budgets on ubuntu.
+# Over-budget prints which item and by how much, then gate is red.
+SKIP_BENCH=0
+for arg in "$@"; do
+    [[ "$arg" == "--skip-bench" ]] && SKIP_BENCH=1
+done
+if [[ "$SKIP_BENCH" == "0" ]]; then
+    step "bench budgets (cargo test bench_budgets -- --ignored)"
+    if ! cargo test bench_budgets -- --ignored --nocapture; then
+        echo "GATE FAIL: performance budget exceeded (see above)." >&2
+        exit 1
+    fi
+else
+    echo
+    echo "==> bench budgets skipped (--skip-bench)"
+fi
+
+if [[ " $* " == *" --clippy "* ]]; then
     step "cargo clippy --all-targets (report-only)"
     cargo clippy --all-targets || true
 fi
