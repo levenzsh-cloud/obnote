@@ -478,4 +478,452 @@ impl AppView {
                     .child(actions),
             )
     }
+
+    // ---------------------------------------------------------------
+    // Vault switcher (bottom-left vault name, Obsidian-style) +
+    // bottom-right toast notices.
+    // ---------------------------------------------------------------
+
+    /// Switch this window to another vault in place: flush dirty
+    /// notes, persist workspace/settings, then rebuild AppView state
+    /// for the new root (index, watcher, plugin trust, layout are
+    /// all per-vault and reload from the new folder). Poll/blink
+    /// loops are entity-level and keep running (see AppView::new).
+    pub fn switch_vault(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if !path.is_dir() {
+            self.vault_switch_error = Some(format!("文件夹不存在：{}", path.display()));
+            cx.notify();
+            return;
+        }
+        let canonical =
+            std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let current = std::fs::canonicalize(&self.index.root)
+            .unwrap_or_else(|_| self.index.root.clone());
+        if canonical == current {
+            self.vault_switcher_open = false;
+            cx.notify();
+            return;
+        }
+        self.save_all_dirty();
+        self.persist_workspace();
+        self.persist_settings();
+        release::remember_vault(&canonical);
+        std::env::remove_var("OBNOTE_WELCOME");
+        let index = crate::index::VaultIndex::scan_paths(&canonical);
+        let focus = self.focus.clone();
+        let mut next = AppView::new(index, cx);
+        next.focus = focus;
+        next.welcome = false;
+        next.status_msg = format!("已切换到 Vault「{}」", next.index.name);
+        *self = next;
+        cx.notify();
+    }
+
+    pub fn vault_switcher_browse(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择 Vault 文件夹".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.first().cloned() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.switch_vault(path, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn vault_switcher_open_path(&mut self, cx: &mut Context<Self>) {
+        let path = PathBuf::from(self.vault_open_path.trim());
+        if path.as_os_str().is_empty() {
+            self.vault_switch_error = Some("先填写已有文件夹路径".into());
+            cx.notify();
+            return;
+        }
+        self.switch_vault(path, cx);
+    }
+
+    pub fn vault_switcher_create(&mut self, cx: &mut Context<Self>) {
+        let name = self.vault_new_name.trim().to_string();
+        if name.is_empty() || name.contains('/') || name.contains('\\') {
+            self.vault_switch_error = Some("先填写新 Vault 名称（不能含路径分隔符）".into());
+            cx.notify();
+            return;
+        }
+        let parent = PathBuf::from(self.vault_new_parent.trim());
+        if parent.as_os_str().is_empty() {
+            self.vault_switch_error = Some("先填写存放位置".into());
+            cx.notify();
+            return;
+        }
+        match release::create_vault(&parent.join(&name)) {
+            Ok(created) => self.switch_vault(created, cx),
+            Err(e) => {
+                self.vault_switch_error = Some(e);
+                cx.notify();
+            }
+        }
+    }
+
+    fn switcher_row(
+        &self,
+        id: String,
+        icon_name: &str,
+        title: String,
+        desc: String,
+        trailing: Option<gpui::AnyElement>,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<Div> {
+        let t = self.theme();
+        div()
+            .id(SharedString::from(id))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(12.))
+            .py(px(9.))
+            .rounded(px(8.))
+            .cursor_pointer()
+            .hover(|s| s.bg(c(t.bg_hover)))
+            .child(icon(icon_name, 16., c(t.text_muted)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .text_size(px(self.ui_fs()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c(t.text))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .text_size(px(11.))
+                            .text_color(c(t.text_faint))
+                            .child(desc),
+                    ),
+            )
+            .children(trailing)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                on_click(this, cx);
+                cx.notify();
+            }))
+    }
+
+    /// Popover anchored above the bottom-left vault footer: recent
+    /// vaults (current checked, others removable), open folder,
+    /// create new. Scrim click / Esc closes.
+    pub fn render_vault_switcher(
+        &self,
+        _win_w: f32,
+        _win_h: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !self.vault_switcher_open {
+            return None;
+        }
+        let t = self.theme();
+        let current = std::fs::canonicalize(&self.index.root)
+            .unwrap_or_else(|_| self.index.root.clone());
+        let mut panel = crate::overlay_panel(cx)
+            .absolute()
+            .left(px(52.))
+            .bottom(px(76.))
+            .w(px(360.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .p(px(8.))
+            .rounded(px(12.))
+            .bg(c(t.modal_bg))
+            .border_1()
+            .border_color(c(t.modal_border))
+            .shadow_lg()
+            .child(
+                div()
+                    .px(px(12.))
+                    .pt(px(6.))
+                    .pb(px(4.))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(t.text_faint))
+                    .child("切换 Vault"),
+            );
+        match self.vault_switcher_mode {
+            "new" => {
+                panel = panel
+                    .child(
+                        div()
+                            .px(px(12.))
+                            .text_size(px(12.))
+                            .text_color(c(t.text_muted))
+                            .child("名称"),
+                    )
+                    .child(
+                        div().px(px(12.)).child(self.welcome_input(
+                            TextField::VaultNewName,
+                            &self.vault_new_name.clone(),
+                            "我的 Vault",
+                            cx,
+                        )),
+                    )
+                    .child(
+                        div()
+                            .px(px(12.))
+                            .pt(px(6.))
+                            .text_size(px(12.))
+                            .text_color(c(t.text_muted))
+                            .child("存放位置"),
+                    )
+                    .child(
+                        div().px(px(12.)).child(self.welcome_input(
+                            TextField::VaultNewParent,
+                            &self.vault_new_parent.clone(),
+                            "/path/to/parent",
+                            cx,
+                        )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .px(px(12.))
+                            .pt(px(10.))
+                            .pb(px(6.))
+                            .child(self.small_button(
+                                "vault-new-create".into(),
+                                "创建并打开",
+                                true,
+                                cx,
+                                |this, cx| this.vault_switcher_create(cx),
+                            ))
+                            .child(self.small_button(
+                                "vault-new-back".into(),
+                                "返回",
+                                false,
+                                cx,
+                                |this, _| {
+                                    this.vault_switcher_mode = "list";
+                                    this.vault_switch_error = None;
+                                },
+                            )),
+                    );
+            }
+            "open" => {
+                panel = panel
+                    .child(
+                        div()
+                            .px(px(12.))
+                            .text_size(px(12.))
+                            .text_color(c(t.text_muted))
+                            .child("已有文件夹路径"),
+                    )
+                    .child(
+                        div().px(px(12.)).child(self.welcome_input(
+                            TextField::VaultOpenPath,
+                            &self.vault_open_path.clone(),
+                            "/path/to/vault",
+                            cx,
+                        )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .px(px(12.))
+                            .pt(px(10.))
+                            .pb(px(6.))
+                            .child(self.small_button(
+                                "vault-open-go".into(),
+                                "打开",
+                                true,
+                                cx,
+                                |this, cx| this.vault_switcher_open_path(cx),
+                            ))
+                            .child(self.small_button(
+                                "vault-open-browse".into(),
+                                "浏览…",
+                                false,
+                                cx,
+                                |this, cx| this.vault_switcher_browse(cx),
+                            ))
+                            .child(self.small_button(
+                                "vault-open-back".into(),
+                                "返回",
+                                false,
+                                cx,
+                                |this, _| {
+                                    this.vault_switcher_mode = "list";
+                                    this.vault_switch_error = None;
+                                },
+                            )),
+                    );
+            }
+            _ => {
+                let mut recents = release::recent_vaults();
+                if !recents.iter().any(|p| {
+                    std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == current
+                }) {
+                    recents.insert(0, current.clone());
+                }
+                for (i, path) in recents.iter().enumerate() {
+                    let canon =
+                        std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+                    let is_current = canon == current;
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    let target = path.clone();
+                    let remove_target = path.clone();
+                    let trailing: Option<gpui::AnyElement> = if is_current {
+                        Some(
+                            icon("check", 15., c(t.accent)).into_any_element(),
+                        )
+                    } else {
+                        Some(
+                            div()
+                                .id(SharedString::from(format!("vault-remove-{i}")))
+                                .flex_none()
+                                .p(px(4.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c(t.bg_hover)))
+                                .child(icon("x", 13., c(t.text_faint)))
+                                .on_click(cx.listener(move |_this, _, _, cx| {
+                                    // Remove from list only; never
+                                    // delete the folder. stop so the
+                                    // row click doesn't also switch.
+                                    cx.stop_propagation();
+                                    release::forget_vault(&remove_target);
+                                    cx.notify();
+                                }))
+                                .into_any_element(),
+                        )
+                    };
+                    panel = panel.child(self.switcher_row(
+                        format!("vault-recent-{i}"),
+                        "vault",
+                        name,
+                        path.display().to_string(),
+                        trailing,
+                        cx,
+                        move |this, cx| this.switch_vault(target.clone(), cx),
+                    ));
+                }
+                panel = panel
+                    .child(
+                        div()
+                            .h(px(1.))
+                            .mx(px(12.))
+                            .my(px(6.))
+                            .bg(c(t.border)),
+                    )
+                    .child(self.switcher_row(
+                        "vault-open-folder".into(),
+                        "folder",
+                        "打开其他文件夹…".into(),
+                        "选择已有文件夹作为 Vault".into(),
+                        None,
+                        cx,
+                        |this, cx| this.vault_switcher_browse(cx),
+                    ))
+                    .child(self.switcher_row(
+                        "vault-open-path".into(),
+                        "folder",
+                        "输入路径打开…".into(),
+                        "手动填写文件夹路径".into(),
+                        None,
+                        cx,
+                        |this, _| {
+                            this.vault_switcher_mode = "open";
+                            this.vault_switch_error = None;
+                            this.editing_field = Some(TextField::VaultOpenPath);
+                        },
+                    ))
+                    .child(self.switcher_row(
+                        "vault-create-new".into(),
+                        "folder-plus",
+                        "新建 Vault…".into(),
+                        "在空位置创建并打开".into(),
+                        None,
+                        cx,
+                        |this, _| {
+                            this.vault_switcher_mode = "new";
+                            this.vault_switch_error = None;
+                            this.editing_field = Some(TextField::VaultNewName);
+                        },
+                    ));
+            }
+        }
+        if let Some(error) = &self.vault_switch_error {
+            panel = panel.child(
+                div()
+                    .mx(px(12.))
+                    .mb(px(6.))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(8.))
+                    .bg(c(t.bg_hover))
+                    .text_size(px(12.))
+                    .text_color(c(t.text))
+                    .child(error.clone()),
+            );
+        }
+        Some(
+            crate::overlay_scrim("vault-switcher-scrim")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.vault_switcher_open = false;
+                    cx.notify();
+                }))
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+
+    /// Bottom-right toast (Obsidian notice position): bounded width,
+    /// wraps instead of overflowing the status bar, click dismisses,
+    /// auto-expires in poll_external.
+    pub fn render_toast(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let (msg, _) = self.toast.as_ref()?;
+        let t = self.theme();
+        Some(
+            div()
+                .id("toast")
+                .absolute()
+                .right(px(16.))
+                .bottom(px(42.))
+                .w(px(340.))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(10.))
+                .bg(c(t.modal_bg))
+                .border_1()
+                .border_color(c(t.modal_border))
+                .shadow_lg()
+                .occlude()
+                .cursor_pointer()
+                .text_size(px(self.ui_fs()))
+                .line_height(px(19.))
+                .text_color(c(t.text))
+                .child(msg.clone())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toast = None;
+                    cx.notify();
+                }))
+                .into_any_element(),
+        )
+    }
 }

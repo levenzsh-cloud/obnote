@@ -1023,9 +1023,7 @@ impl AppView {
             .flex_none()
             .flex()
             .flex_col()
-            .bg(c(t.bg_secondary))
-            .border_l_1()
-            .border_color(c(t.border));
+            .bg(c(t.bg_secondary));
 
         // Header: title + session actions.
         root = root.child(

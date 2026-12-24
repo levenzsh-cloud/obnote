@@ -8,13 +8,31 @@ use serde::{Deserialize, Serialize};
 
 use crate::workspace::Node;
 
-pub const SIDEBAR_MIN: f32 = 180.;
+/// Narrowest width a sidebar can be *stored* at. Obsidian has no
+/// 180px floor: you can drag a sidebar all the way shut. Dragging
+/// below `SIDEBAR_COLLAPSE_AT` collapses it (hidden, width kept for
+/// restore); releasing between the threshold and the old floor
+/// keeps that narrow width.
+pub const SIDEBAR_MIN: f32 = 80.;
+pub const SIDEBAR_COLLAPSE_AT: f32 = 80.;
 pub const SIDEBAR_MAX: f32 = 480.;
 pub const LEFT_DEFAULT: f32 = 260.;
 pub const RIGHT_DEFAULT: f32 = 280.;
 
 pub fn clamp_sidebar(w: f32) -> f32 {
     w.clamp(SIDEBAR_MIN, SIDEBAR_MAX)
+}
+
+/// Live width while dragging a sidebar divider: follows the pointer
+/// with no lower floor (0 = fully shut), capped at the max.
+pub fn sidebar_drag_width(start_w: f32, delta: f32) -> f32 {
+    (start_w + delta).clamp(0., SIDEBAR_MAX)
+}
+
+/// Whether releasing the divider at this live width collapses the
+/// sidebar instead of keeping the width.
+pub fn sidebar_collapses_at(width: f32) -> bool {
+    width < SIDEBAR_COLLAPSE_AT
 }
 
 /// Resizable modal defaults + bounds (settings / market). Stored
@@ -360,9 +378,24 @@ mod tests {
 
     #[test]
     fn sidebar_width_clamps() {
-        assert_eq!(clamp_sidebar(100.), SIDEBAR_MIN);
+        assert_eq!(clamp_sidebar(10.), SIDEBAR_MIN);
         assert_eq!(clamp_sidebar(999.), SIDEBAR_MAX);
         assert_eq!(clamp_sidebar(300.), 300.);
+        // Narrow-but-kept widths survive a reload (no 180 floor).
+        assert_eq!(clamp_sidebar(120.), 120.);
+    }
+
+    #[test]
+    fn sidebar_drag_collapses_below_threshold() {
+        // Drag follows the pointer all the way to 0, capped at max.
+        assert_eq!(sidebar_drag_width(260., -100.), 160.);
+        assert_eq!(sidebar_drag_width(260., -400.), 0.);
+        assert_eq!(sidebar_drag_width(260., 400.), SIDEBAR_MAX);
+        // Release below the threshold collapses; at/above keeps.
+        assert!(sidebar_collapses_at(0.));
+        assert!(sidebar_collapses_at(79.));
+        assert!(!sidebar_collapses_at(SIDEBAR_COLLAPSE_AT));
+        assert!(!sidebar_collapses_at(120.));
     }
 
     #[test]

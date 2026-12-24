@@ -295,6 +295,9 @@ enum TextField {
     ThemeImportPath,
     WelcomeNewPath,
     WelcomeOpenPath,
+    VaultNewName,
+    VaultNewParent,
+    VaultOpenPath,
 }
 
 /// An in-progress mouse drag: sidebar resize, split divider, or a
@@ -828,6 +831,18 @@ struct AppView {
     update_status: Option<String>,
     update_checking: bool,
     update_rx: Option<Receiver<Result<release::UpdateStatus, String>>>,
+    /// Vault switcher popover (bottom-left vault name, Obsidian).
+    vault_switcher_open: bool,
+    /// Switcher sub-form: "list" | "new" | "open".
+    vault_switcher_mode: &'static str,
+    vault_new_name: String,
+    vault_new_parent: String,
+    vault_open_path: String,
+    vault_switch_error: Option<String>,
+    /// Bottom-right toast (Obsidian notice): mirrors status_msg
+    /// changes, auto-expires; status bar no longer carries it inline.
+    toast: Option<(String, Instant)>,
+    toast_seen: String,
     focus: FocusHandle,
 }
 
@@ -1351,6 +1366,17 @@ impl AppView {
             update_status: None,
             update_checking: false,
             update_rx: None,
+            vault_switcher_open: false,
+            vault_switcher_mode: "list",
+            vault_new_name: String::new(),
+            vault_new_parent: release::default_new_vault_path()
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            vault_open_path: String::new(),
+            vault_switch_error: None,
+            toast: None,
+            toast_seen: String::new(),
             focus: cx.focus_handle(),
         };
         view.load_prop_types();
@@ -1886,6 +1912,26 @@ impl AppView {
                 view.market.busy = false;
             }
         }
+        if demo.starts_with("fix3-") {
+            view.settings.theme = ThemeKind::Light;
+            view.settings.theme_id = "light".into();
+            if demo == "fix3-vault-switcher" {
+                view.vault_switcher_open = true;
+            }
+            if demo == "fix3-drag-collapse" {
+                // Mid-drag below the collapse threshold: left sidebar
+                // dragged shut, right kept narrow (120px, no floor).
+                view.drag = Some(Drag::LeftSidebar {
+                    start_x: 304.,
+                    start_w: 260.,
+                });
+                view.left_width = 40.;
+                view.left_shown_w = 0.;
+                view.right_width = 120.;
+                view.right_shown_w = 120.;
+                view.status_msg = "插件已更新 欢迎使用 obnote.md".into();
+            }
+        }
         if demo == "settings-hotkeys" {
             // Screenshot state: recording the palette binding while a
             // steal-conflict prompt is open for the graph command.
@@ -1909,7 +1955,18 @@ impl AppView {
             view.right_anim = None;
         }
         view.snapshot_plugin_mtimes();
-        view.start_index_and_watcher(cx);
+        // Poll + blink loops are entity-level, not vault-level: on an
+        // in-place vault switch AppView::new runs again for the new
+        // vault, but the loops from the first construction keep
+        // ticking against the swapped state — never spawn duplicates
+        // (plugin schedules would double-fire).
+        static LOOPS_STARTED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        let first = !LOOPS_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst);
+        view.start_index_and_watcher(cx, first);
+        if !first {
+            return view;
+        }
         // Caret blink loop (only repaints; rendering checks focus/mode).
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -2015,11 +2072,24 @@ impl AppView {
             }
             *shown
         }
-        let left_target = if self.left_visible { self.left_width } else { 0. };
-        let right_target = if self.right_visible {
-            self.right_width
-        } else {
+        // While dragging, the live width may go below the collapse
+        // threshold: shown width snaps to 0 (dragged shut) and comes
+        // back if the pointer returns before release (Obsidian).
+        let left_target = if !self.left_visible
+            || (matches!(self.drag, Some(Drag::LeftSidebar { .. }))
+                && settings::sidebar_collapses_at(self.left_width))
+        {
             0.
+        } else {
+            self.left_width
+        };
+        let right_target = if !self.right_visible
+            || (matches!(self.drag, Some(Drag::RightSidebar { .. }))
+                && settings::sidebar_collapses_at(self.right_width))
+        {
+            0.
+        } else {
+            self.right_width
         };
         let left = step(
             &mut self.left_shown_w,
@@ -2150,7 +2220,7 @@ impl AppView {
     /// Kick off the background index build + filesystem watcher, and a
     /// poll loop that drains both on the UI thread. The window renders
     /// immediately from the path-only stub index.
-    fn start_index_and_watcher(&mut self, cx: &mut Context<Self>) {
+    fn start_index_and_watcher(&mut self, cx: &mut Context<Self>, spawn_poll: bool) {
         let root = self.index.root.clone();
         let (tx, rx) = std::sync::mpsc::channel::<VaultIndex>();
         self.index_rx = Some(rx);
@@ -2166,6 +2236,9 @@ impl AppView {
         let watcher = watcher::start(&root);
         eprintln!("obnote: file watcher mode = {:?}", watcher.mode);
         self.watcher = Some(watcher);
+        if !spawn_poll {
+            return;
+        }
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(120))
@@ -2499,6 +2572,19 @@ impl AppView {
             });
             self.collapsed_dirs
                 .retain(|d| self.index.dirs.contains(d));
+        }
+        // Toast mirrors status_msg changes (Obsidian bottom-right
+        // notice); expiry needs a repaint even when nothing else did.
+        if !self.status_msg.is_empty() && self.status_msg != self.toast_seen {
+            self.toast_seen = self.status_msg.clone();
+            self.toast = Some((self.status_msg.clone(), Instant::now()));
+            changed = true;
+        }
+        if let Some((_, at)) = &self.toast {
+            if at.elapsed() > std::time::Duration::from_millis(4500) {
+                self.toast = None;
+                changed = true;
+            }
         }
         // Keep repainting while the index builds so the status-bar
         // spinner animates (120ms poll cadence).
@@ -4079,6 +4165,9 @@ impl AppView {
             }
             Some(TextField::WelcomeNewPath) => self.welcome_new_path.push_str(ch),
             Some(TextField::WelcomeOpenPath) => self.welcome_open_path.push_str(ch),
+            Some(TextField::VaultNewName) => self.vault_new_name.push_str(ch),
+            Some(TextField::VaultNewParent) => self.vault_new_parent.push_str(ch),
+            Some(TextField::VaultOpenPath) => self.vault_open_path.push_str(ch),
             None => {
                 if self.settings_page == SettingsPage::Hotkeys {
                     self.hotkey_query.push_str(ch);
@@ -4143,6 +4232,15 @@ impl AppView {
             Some(TextField::WelcomeOpenPath) => {
                 self.welcome_open_path.pop();
             }
+            Some(TextField::VaultNewName) => {
+                self.vault_new_name.pop();
+            }
+            Some(TextField::VaultNewParent) => {
+                self.vault_new_parent.pop();
+            }
+            Some(TextField::VaultOpenPath) => {
+                self.vault_open_path.pop();
+            }
             None => {
                 if self.settings_page == SettingsPage::Hotkeys {
                     self.hotkey_query.pop();
@@ -4157,10 +4255,10 @@ impl AppView {
         let y = f32::from(event.position.y);
         match drag {
             Drag::LeftSidebar { start_x, start_w } => {
-                self.left_width = settings::clamp_sidebar(start_w + (x - start_x));
+                self.left_width = settings::sidebar_drag_width(start_w, x - start_x);
             }
             Drag::RightSidebar { start_x, start_w } => {
-                self.right_width = settings::clamp_sidebar(start_w - (x - start_x));
+                self.right_width = settings::sidebar_drag_width(start_w, start_x - x);
             }
             Drag::Split {
                 id,
@@ -4224,6 +4322,24 @@ impl AppView {
         if let Some(drag) = self.drag.take() {
             match drag {
                 Drag::Slider { .. } => self.persist_settings(),
+                Drag::LeftSidebar { start_w, .. } => {
+                    if settings::sidebar_collapses_at(self.left_width) {
+                        // Dragged shut: hide, keep pre-drag width so
+                        // the toggle/drag-back restores it (Obsidian).
+                        self.left_visible = false;
+                        self.left_width = settings::clamp_sidebar(start_w);
+                        self.left_shown_w = 0.;
+                    }
+                    self.persist_workspace();
+                }
+                Drag::RightSidebar { start_w, .. } => {
+                    if settings::sidebar_collapses_at(self.right_width) {
+                        self.right_visible = false;
+                        self.right_width = settings::clamp_sidebar(start_w);
+                        self.right_shown_w = 0.;
+                    }
+                    self.persist_workspace();
+                }
                 _ => self.persist_workspace(),
             }
             cx.notify();
@@ -7242,6 +7358,11 @@ impl AppView {
                 cx.notify();
                 return;
             }
+            if self.vault_switcher_open {
+                self.vault_switcher_open = false;
+                cx.notify();
+                return;
+            }
         }
         // AI chat input owns the keyboard while focused (text itself
         // arrives via EntityInputHandler for IME; control keys here).
@@ -7426,6 +7547,10 @@ impl AppView {
                 "enter" => match self.editing_field {
                     Some(TextField::WelcomeNewPath) => self.welcome_create(cx),
                     Some(TextField::WelcomeOpenPath) => self.welcome_open_existing(cx),
+                    Some(TextField::VaultNewName) | Some(TextField::VaultNewParent) => {
+                        self.vault_switcher_create(cx)
+                    }
+                    Some(TextField::VaultOpenPath) => self.vault_switcher_open_path(cx),
                     _ => {}
                 },
                 _ => {
@@ -9294,8 +9419,9 @@ impl AppView {
             .flex()
             .flex_col()
             .bg(c(self.theme().bg_secondary))
-            .border_r_1()
-            .border_color(c(self.theme().border))
+            // No border_r here: the full-height resize overlay draws
+            // the single 1px divider; a root border next to it read
+            // as a double/thick line (Mac feedback 2026-12-24).
             .when(self.left_view == LeftView::Files, |d| d.child(tool_row))
             .when(self.left_view != LeftView::Files, |d| {
                 d.child(div().h(px(8.)).flex_none())
@@ -9303,6 +9429,7 @@ impl AppView {
             .child(body)
             .child(
                 div()
+                    .id("vault-switcher-entry")
                     .flex_none()
                     .flex()
                     .items_center()
@@ -9311,15 +9438,30 @@ impl AppView {
                     .h(px(40.))
                     .border_t_1()
                     .border_color(c(self.theme().border))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(c(self.theme().bg_hover)))
                     .child(icon("vault", 16., c(self.theme().text_muted)))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
                             .text_size(px(self.ui_fs()))
                             .text_color(c(self.theme().text))
                             .font_weight(FontWeight::MEDIUM)
                             .child(self.index.name.clone()),
                     )
-                    .child(div().flex_1()),
+                    .child(icon(
+                        "chevrons-up-down",
+                        14.,
+                        c(self.theme().text_faint),
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.vault_switcher_open = !this.vault_switcher_open;
+                        this.vault_switcher_mode = "list";
+                        this.vault_switch_error = None;
+                        cx.notify();
+                    })),
             )
     }
 
@@ -11902,7 +12044,7 @@ impl AppView {
             .cursor(CursorStyle::ResizeLeftRight)
             .child(
                 div()
-                    .w(px(if dragging { 2. } else { 1. }))
+                    .w(px(1.))
                     .h_full()
                     .bg(c(if dragging { t.accent } else { t.border }))
                     .group_hover(
@@ -11961,8 +12103,6 @@ impl AppView {
                 .flex()
                 .flex_col()
                 .bg(c(t.bg_secondary))
-                .border_l_1()
-                .border_color(c(t.border))
                 .child(
                     div()
                         .flex()
@@ -12287,8 +12427,6 @@ impl AppView {
             .flex()
             .flex_col()
             .bg(c(self.theme().bg_secondary))
-            .border_l_1()
-            .border_color(c(self.theme().border))
             .child({
                 let handle = self.right_scroll.clone();
                 self.scroll_wrap(
@@ -12905,9 +13043,6 @@ impl AppView {
             } else {
                 format!("{} 篇笔记 · 索引构建中…", self.index.len())
             }));
-        if !self.status_msg.is_empty() {
-            bar = bar.child(div().text_color(c(self.theme().accent)).child(self.status_msg.clone()));
-        }
         bar = bar.child(div().flex_1());
         for item in self.registry.status.clone() {
             let text = self
@@ -16680,6 +16815,8 @@ impl Render for AppView {
             .when(right_w > 0.5, |d| {
                 d.child(self.render_resize_handle(false, win_w - right_w, cx))
             })
+            .children(self.render_toast(cx))
+            .children(self.render_vault_switcher(win_w, win_h, cx))
             .children(self.render_menus(win_w, win_h, cx))
             .when(self.demo_tooltip, |d| {
                 // OBNOTE_DEMO=tooltip: forced tooltip bubble next to

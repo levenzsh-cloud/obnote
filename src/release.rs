@@ -286,6 +286,14 @@ pub fn recent_vaults() -> Vec<PathBuf> {
         .collect()
 }
 
+fn write_recent(vaults: Vec<String>) {
+    let dir = user_config_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(text) = serde_json::to_string_pretty(&RecentFile { vaults }) {
+        let _ = std::fs::write(recent_path(), text);
+    }
+}
+
 pub fn remember_vault(path: &Path) {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut vaults: Vec<String> = recent_vaults()
@@ -295,11 +303,21 @@ pub fn remember_vault(path: &Path) {
         .collect();
     vaults.insert(0, canonical.to_string_lossy().into_owned());
     vaults.truncate(8);
-    let dir = user_config_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(text) = serde_json::to_string_pretty(&RecentFile { vaults }) {
-        let _ = std::fs::write(recent_path(), text);
-    }
+    write_recent(vaults);
+}
+
+/// Drop `path` from the recent list (vault switcher "remove").
+/// Only the list entry goes; the folder and its notes are untouched.
+pub fn forget_vault(path: &Path) {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let vaults: Vec<String> = recent_vaults()
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| {
+            p != &canonical.to_string_lossy() && p != &path.to_string_lossy()
+        })
+        .collect();
+    write_recent(vaults);
 }
 
 /// The bundled sample vault, when running from a source checkout or
