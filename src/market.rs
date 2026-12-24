@@ -1747,7 +1747,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                     .map(|(n, b)| (n.clone(), sha256_hex(b)))
                     .collect();
                 Ok(format!(
-                    "已打包 {} v{} → {out}{}\npackageSha256: {}\nfilesSha256: {}",
+                    "已打包 {} v{} → {out}{}\npackageSha256: {}\nfilesSha256: {}\n\nGitHub Release 发布（二选一上传资产）：\n  A. 整包：{out}\n  B. 散文件：manifest.json + main.tsx{}（+ README.md）\ntag 用 v{}，与 manifest version 一致。",
                     verified.manifest.id,
                     verified.manifest.version,
                     if arg_value(args, "--key").is_some() {
@@ -1756,7 +1756,13 @@ pub fn run_cli(args: &[String]) -> i32 {
                         "（未签名）"
                     },
                     sha256_hex(&package_bytes),
-                    serde_json::to_string(&files_sha).unwrap()
+                    serde_json::to_string(&files_sha).unwrap(),
+                    if arg_value(args, "--key").is_some() {
+                        " + signature.json"
+                    } else {
+                        ""
+                    },
+                    verified.manifest.version
                 ))
             }
             "sign" => {

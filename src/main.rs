@@ -26,6 +26,7 @@ mod editor;
 mod find_replace;
 mod fold;
 #[allow(dead_code)] // graph API surface (tests + future plugin API)
+mod github_install;
 mod graph;
 mod graph_ui;
 mod hotkeys;
@@ -308,6 +309,8 @@ enum TextField {
     McpClientToken,
     MarketSearch,
     RegistryUrl,
+    GithubRepo,
+    GithubTag,
     ThemeImportPath,
     WelcomeNewPath,
     WelcomeOpenPath,
@@ -2040,6 +2043,30 @@ impl AppView {
                         let _ = this.update(cx, |_, cx| cx.notify());
                     })
                     .detach();
+                }
+            }
+        }
+        if demo == "github-install" || demo == "github-confirm" {
+            view.settings_open = true;
+            view.settings_page = SettingsPage::CommunityPlugins;
+            view.market.github_repo = "acme/task-board".into();
+            if demo == "github-confirm" {
+                if let Some(files) = market::builtin_package_files("task-board") {
+                    if let Ok(package) = market::verify_package(&market::tar_write(&files)) {
+                        view.market.pending = Some(market_ui::PendingInstall {
+                            package,
+                            trust: market::TrustLevel::Unsigned,
+                            source: Some(github_install::PluginSource {
+                                repo: "acme/task-board".into(),
+                                tag: "v1.0.0".into(),
+                                version: "1.0.0".into(),
+                                asset_sha256: "0123456789abcdef0123456789abcdef".into(),
+                                release_url: String::new(),
+                            }),
+                            show_source: true,
+                            warning: None,
+                        });
+                    }
                 }
             }
         }
@@ -4874,6 +4901,8 @@ impl AppView {
                 self.settings.market_registry_url.push_str(ch);
                 self.persist_settings();
             }
+            Some(TextField::GithubRepo) => self.market.github_repo.push_str(ch),
+            Some(TextField::GithubTag) => self.market.github_tag.push_str(ch),
             Some(TextField::ThemeImportPath) => self.market.theme_import_path.push_str(ch),
             Some(TextField::WelcomeNewPath) => self.welcome_new_path.push_str(ch),
             Some(TextField::WelcomeOpenPath) => self.welcome_open_path.push_str(ch),
@@ -4958,6 +4987,12 @@ impl AppView {
             Some(TextField::RegistryUrl) => {
                 self.settings.market_registry_url.pop();
                 self.persist_settings();
+            }
+            Some(TextField::GithubRepo) => {
+                self.market.github_repo.pop();
+            }
+            Some(TextField::GithubTag) => {
+                self.market.github_tag.pop();
             }
             Some(TextField::ThemeImportPath) => {
                 self.market.theme_import_path.pop();
@@ -16358,6 +16393,107 @@ impl AppView {
                 )
                 .into_any_element(),
             ),
+        );
+        // GitHub Release 直接安装（Obsidian 式，安全管线与市场一致）。
+        page = page.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .py(px(14.))
+                .border_b_1()
+                .border_color(c(t.border))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .text_color(c(t.text))
+                        .child("从 GitHub 安装"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(c(t.text_muted))
+                        .child(
+                            "输入 owner/repo 或 GitHub 仓库 URL，从 Release 安装 TSX 插件（资产 manifest.json + main.tsx，或 .obnote-plugin 包）。下载后验签/吊销/apiVersion 校验与市场一致，确认页可审计源码，安装默认不启用。",
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(self.text_field_control(
+                            TextField::GithubRepo,
+                            &self.market.github_repo.clone(),
+                            "owner/repo",
+                            cx,
+                        ))
+                        .child(self.text_field_control(
+                            TextField::GithubTag,
+                            &self.market.github_tag.clone(),
+                            "tag（留空=latest）",
+                            cx,
+                        ))
+                        .child(self.small_button(
+                            "github-install".into(),
+                            if self.market.busy { "拉取中…" } else { "安装" },
+                            true,
+                            cx,
+                            |this, _cx| {
+                                if !this.market.busy {
+                                    this.github_install_start();
+                                }
+                            },
+                        ))
+                        .child(self.small_button(
+                            "github-check-updates".into(),
+                            "检查更新",
+                            false,
+                            cx,
+                            |this, _cx| {
+                                if !this.market.busy {
+                                    this.github_check_updates();
+                                }
+                            },
+                        )),
+                )
+                .when_some(self.market.github_message.clone(), |d, message| {
+                    d.child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .text_color(c(t.text_muted))
+                            .child(message),
+                    )
+                })
+                .children(self.market.github_updates.clone().into_iter().map(
+                    |(plugin_id, tag)| {
+                        let pid = plugin_id.clone();
+                        let tag_label = tag.clone();
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_size(px(12.))
+                                    .text_color(c(t.text))
+                                    .child(format!("{plugin_id} 有新版本 {tag_label}")),
+                            )
+                            .child(self.small_button(
+                                format!("github-update-{plugin_id}"),
+                                "更新",
+                                true,
+                                cx,
+                                move |this, _cx| {
+                                    this.github_update_plugin(&pid, &tag);
+                                },
+                            ))
+                    },
+                )),
         );
         page = page.child(
             self.setting_row(

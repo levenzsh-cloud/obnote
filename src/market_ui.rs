@@ -23,11 +23,19 @@ use crate::{
 pub enum MarketEvent {
     Registry(Result<market::Registry, String>),
     Package(Result<VerifiedPackage, String>),
+    /// GitHub Release 安装：校验后包 + 来源记录。
+    Github(Result<(VerifiedPackage, crate::github_install::PluginSource), String>),
+    /// GitHub 更新检查结果（插件 id, 最新 tag 或错误）。
+    GithubUpdate(String, Result<String, String>),
 }
 
 pub struct PendingInstall {
     pub package: VerifiedPackage,
     pub trust: TrustLevel,
+    /// GitHub 来源（仓库/tag/资产哈希），市场安装为 None。
+    pub source: Option<crate::github_install::PluginSource>,
+    /// 确认页是否展开 main.tsx 源码审计。
+    pub show_source: bool,
     /// Degradation warning shown in the confirm dialog (e.g.
     /// revocation status could not be checked this session).
     pub warning: Option<String>,
@@ -56,6 +64,12 @@ pub struct MarketState {
     /// cached list is still enforced and installed plugins are
     /// warned about, never auto-disabled.
     pub revocation_known: bool,
+    /// 「从 GitHub 安装」输入：owner/repo 或 URL + 可选 tag。
+    pub github_repo: String,
+    pub github_tag: String,
+    pub github_message: Option<String>,
+    /// 已查到的 GitHub 更新：插件 id -> 最新 tag。
+    pub github_updates: std::collections::HashMap<String, String>,
 }
 
 impl Default for MarketState {
@@ -77,6 +91,10 @@ impl Default for MarketState {
             theme_preview: None,
             revoked,
             revocation_known: false,
+            github_repo: String::new(),
+            github_tag: String::new(),
+            github_message: None,
+            github_updates: std::collections::HashMap::new(),
         }
     }
 }
@@ -164,11 +182,53 @@ impl AppView {
                     self.market.pending = Some(PendingInstall {
                         package,
                         trust,
+                        source: None,
+                        show_source: false,
                         warning: self.revocation_warning(),
                     });
                 }
                 MarketEvent::Package(Err(err)) => {
                     self.market.message = Some(format!("下载/校验失败：{err}"));
+                }
+                MarketEvent::Github(Ok((package, source))) => {
+                    // 吊销先拦（确认时还会复检）。
+                    if let Some(revoked) = self
+                        .revocation(&package.manifest.id, &package.manifest.version)
+                        .cloned()
+                    {
+                        self.market.github_message = Some(format!(
+                            "⛔「{}」v{} 已被吊销，拒绝安装{}",
+                            package.manifest.name,
+                            package.manifest.version,
+                            if revoked.reason.is_empty() {
+                                String::new()
+                            } else {
+                                format!("：{}", revoked.reason)
+                            }
+                        ));
+                    } else {
+                        let trust = market::trust_level(
+                            package.signer.as_deref(),
+                            market::OFFICIAL_PUBLIC_KEYS,
+                            &self.author_trust.keys(),
+                        );
+                        self.market.pending = Some(PendingInstall {
+                            package,
+                            trust,
+                            source: Some(source),
+                            show_source: false,
+                            warning: self.revocation_warning(),
+                        });
+                    }
+                }
+                MarketEvent::Github(Err(err)) => {
+                    self.market.github_message = Some(format!("GitHub 安装失败：{err}"));
+                }
+                MarketEvent::GithubUpdate(plugin_id, Ok(tag)) => {
+                    self.market.github_updates.insert(plugin_id, tag);
+                }
+                MarketEvent::GithubUpdate(plugin_id, Err(err)) => {
+                    self.market.github_message = Some(format!("检查 {plugin_id} 更新失败：{err}"));
                 }
             }
         }
@@ -237,6 +297,8 @@ impl AppView {
                         self.market.pending = Some(PendingInstall {
                             package,
                             trust: TrustLevel::Official,
+                            source: None,
+                            show_source: false,
                             warning: self.revocation_warning(),
                         });
                     }
@@ -264,6 +326,98 @@ impl AppView {
             });
             let _ = tx.send(MarketEvent::Package(result));
         });
+    }
+
+    /// 从 GitHub Release 安装：解析输入 → 后台拉取校验 → 确认页。
+    pub fn github_install_start(&mut self) {
+        self.market.github_message = None;
+        let repo = match crate::github_install::parse_repo_input(&self.market.github_repo) {
+            Ok(repo) => repo,
+            Err(err) => {
+                self.market.github_message = Some(err);
+                return;
+            }
+        };
+        let tag = {
+            let t = self.market.github_tag.trim().to_string();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        };
+        self.market.busy = true;
+        self.market.github_message = Some(format!(
+            "正在从 GitHub 拉取 {}/{} {}…",
+            repo.owner,
+            repo.repo,
+            tag.as_deref().unwrap_or("latest release")
+        ));
+        let (tx, rx) = channel();
+        self.market.rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = crate::github_install::fetch_package(&repo, tag.as_deref());
+            let _ = tx.send(MarketEvent::Github(result));
+        });
+    }
+
+    /// 检查所有 GitHub 来源插件的更新（latest release tag 对比）。
+    pub fn github_check_updates(&mut self) {
+        let sources = crate::github_install::load_sources(&self.index.root);
+        if sources.is_empty() {
+            self.market.github_message =
+                Some("尚无从 GitHub 安装的插件（安装后这里可检查更新）".into());
+            return;
+        }
+        self.market.busy = true;
+        self.market.github_message = Some("正在检查 GitHub 更新…".into());
+        let (tx, rx) = channel();
+        self.market.rx = Some(rx);
+        let installed: std::collections::HashMap<String, String> = self
+            .discovered_plugins
+            .iter()
+            .filter_map(|d| {
+                d.manifest
+                    .as_ref()
+                    .map(|m| (d.id().to_string(), m.version.clone()))
+            })
+            .collect();
+        let revoked = self.market.revoked.clone();
+        std::thread::spawn(move || {
+            for (plugin_id, source) in sources {
+                let result = (|| -> Result<String, String> {
+                    let repo = crate::github_install::parse_repo_input(&source.repo)?;
+                    let release = crate::github_install::fetch_release(&repo, None)?;
+                    let version = installed.get(&plugin_id).cloned().unwrap_or_default();
+                    if !crate::github_install::tag_is_newer(&release.tag_name, &version) {
+                        return Ok(String::new());
+                    }
+                    let new_version = release.tag_name.trim_start_matches('v');
+                    if market::revocation_for(&revoked, &plugin_id, new_version).is_some() {
+                        return Ok(String::new());
+                    }
+                    Ok(release.tag_name)
+                })();
+                // 空 tag = 无更新，不打扰。
+                match result {
+                    Ok(tag) if tag.is_empty() => {}
+                    other => {
+                        let _ = tx.send(MarketEvent::GithubUpdate(plugin_id, other));
+                    }
+                }
+            }
+        });
+    }
+
+    /// 更新某个 GitHub 来源插件到指定 tag（走同一确认管线）。
+    pub fn github_update_plugin(&mut self, plugin_id: &str, tag: &str) {
+        let sources = crate::github_install::load_sources(&self.index.root);
+        let Some(source) = sources.get(plugin_id) else {
+            return;
+        };
+        self.market.github_repo = source.repo.clone();
+        self.market.github_tag = tag.to_string();
+        self.github_install_start();
     }
 
     /// Confirm a pending install. `trust_author` records the signer
@@ -328,7 +482,16 @@ impl AppView {
                 if outcome.backup.is_some() {
                     message.push_str("；旧版已备份，可回滚");
                 }
-                self.market.message = Some(message);
+                if let Some(source) = pending.source.clone() {
+                    crate::github_install::record_source(
+                        &self.index.root,
+                        &outcome.manifest.id,
+                        source,
+                    );
+                    self.market.github_updates.remove(&outcome.manifest.id);
+                }
+                self.market.message = Some(message.clone());
+                self.market.github_message = Some(message);
                 self.status_msg = format!("插件 {} 已安装（未启用）", outcome.manifest.id);
                 self.reload_plugins();
                 self.snapshot_plugin_mtimes();
@@ -1625,6 +1788,73 @@ impl AppView {
                         .line_height(px(17.))
                         .text_color(c(0xe8a13a))
                         .child(warning),
+                )
+            })
+            .when_some(pending.source.clone(), |d, source| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .px(px(12.))
+                        .py(px(9.))
+                        .rounded(px(8.))
+                        .bg(c(t.bg_primary))
+                        .border_1()
+                        .border_color(c(t.border))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(c(t.text))
+                                .child(format!("来源：GitHub {} · {}", source.repo, source.tag)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(c(t.text_faint))
+                                .child(format!(
+                                    "资产 sha256：{}…",
+                                    &source.asset_sha256[..source.asset_sha256.len().min(16)]
+                                )),
+                        )
+                        .child(self.small_button(
+                            "install-show-source".into(),
+                            if pending.show_source {
+                                "收起 main.tsx 源码"
+                            } else {
+                                "查看 main.tsx 源码（安装前审计）"
+                            },
+                            false,
+                            cx,
+                            |this, _cx| {
+                                if let Some(p) = this.market.pending.as_mut() {
+                                    p.show_source = !p.show_source;
+                                }
+                            },
+                        ))
+                        .when(pending.show_source, |d| {
+                            let code = pending
+                                .package
+                                .files
+                                .iter()
+                                .find(|(n, _)| n == "main.tsx")
+                                .map(|(_, b)| {
+                                    String::from_utf8_lossy(b)
+                                        .chars()
+                                        .take(4000)
+                                        .collect::<String>()
+                                })
+                                .unwrap_or_else(|| "（包内无 main.tsx）".into());
+                            d.child(
+                                div()
+                                    .max_h(px(220.))
+                                    .overflow_hidden()
+                                    .text_size(px(11.))
+                                    .line_height(px(15.))
+                                    .text_color(c(t.text_muted))
+                                    .child(code),
+                            )
+                        }),
                 )
             })
             .child(permissions)

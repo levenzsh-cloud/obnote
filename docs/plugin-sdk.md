@@ -7,7 +7,7 @@
 
 分发走 GitHub / 市场注册表（类似 Obsidian）：作者把源码包
 （manifest + `.tsx`，`.obnote-plugin` 格式）发到 GitHub，用户在
-应用内市场浏览安装；注册表钉 commit + Ed25519 签名 + 逐文件摘要 +
+应用内市场浏览安装，或在 设置 → 第三方插件 →「从 GitHub 安装」输入 owner/repo 从 Release 直接安装（资产约定见 docs/market-publishing.md「GitHub Release 直接发布」）；注册表钉 commit + Ed25519 签名 + 逐文件摘要 +
 吊销列表，安装不自动启用，启用时逐项审批权限。源码包可审计是
 刻意的设计：安装前能读代码、版本间能 diff，恶意插件藏不住。
 外部 AI 工具（Claude Code 等）可按本文 + `docs/obnote.d.ts` 直接

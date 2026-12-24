@@ -186,3 +186,28 @@ obnote plugin verify my-plugin.obnote-plugin
 - [ ] README：功能、权限及用途、安装/构建说明
 - [ ] 打包不含 `data.json`、密钥、构建中间产物
 - [ ] `obnote plugin verify` 通过（CLI 落地后）；注册表条目与 manifest 一致
+
+## GitHub Release 直接发布（不经市场）
+
+用户可在 设置 → 第三方插件 →「从 GitHub 安装」输入
+`owner/repo` 或仓库 URL，直接从你的 GitHub Release 安装，
+无需先上架市场。作者侧约定：
+
+- **tag**：`v<version>`（如 `v1.2.0`），与 `manifest.json` 的
+  `version` 一致；用户留空 tag 时装 latest release，更新检查
+  按 tag 与已装版本比较。
+- **资产二选一**（同时放两种会被客户端拒绝，避免多义）：
+  1. 散文件：`manifest.json` + `main.tsx`（可带同目录
+     `*.ts`/`*.tsx` 模块、`README.md`、`signature.json`）；
+  2. 整包：单个 `<id>-<version>.obnote-plugin`
+     （`obnote plugin pack` 产物，签名在包内）。
+- **签名可选但强烈建议**：散文件形态把 `signature.json`
+  作为资产一并上传（`plugin pack --key` 后从包内取出，或对
+  文件集签名）；无签名安装时确认页红警告。签名验不过直接
+  拒装。
+- 客户端管线与市场一致：验签、吊销名单核对、apiVersion
+  检查、manifest/权限静态校验、确认页展示仓库/tag/资产
+  sha256/权限并可展开 `main.tsx` 审计，安装默认不启用，
+  启用逐权限审批。更新时权限扩张需重新审批，旧版自动
+  备份可回滚。
+- 私有仓库暂不支持（公共 API 无 token，每小时 60 次限速）。
