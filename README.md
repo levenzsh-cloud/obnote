@@ -12,8 +12,9 @@
   重命名更新双链）、全文搜索/反链/标签/图谱
 - **数据层**：typed Properties（保守 YAML）、Bases 式 `.base` 数据库视图
   （表格/看板/公式）、附件管理、CSV 导入
-- **插件系统**：WASM 沙箱插件（wasmtime、能力权限审批、受限模式）+
-  声明式插件（动作 DSL）+ 声明式 Schema UI；插件市场与 Ed25519 签名信任模型；
+- **插件系统**：三轨并存——TSX 插件（React 式组件+hooks，QuickJS 沙箱，
+  主力形态）+ WASM 沙箱插件（wasmtime）+ 声明式插件（动作 DSL），同一
+  注册表/能力权限审批/受限模式/逐调用复检；插件市场与 Ed25519 签名信任模型；
   Host API 含宿主代理网络（域名白名单审批绑定）、剪贴板、事件订阅、定时任务、
   右键菜单/状态栏点击/Ribbon 右键/命令热键建议等贡献点
 - **AI 原生**：AI 侧边栏 Ask/Edit/Agent（带引用 RAG、ChangeSet diff 审核）、
@@ -59,6 +60,24 @@ cargo test             # 单元测试（Vault 扫描 / Markdown 解析 / 插件�
 ```
 
 更新后重新运行：`git pull && cargo run`（依赖变化时 Cargo 会自动重编）。
+
+### 5 分钟试 TSX 插件（任务看板）
+
+1. 打开任意 Vault（启动器选「示例」即 `sample-vault/`，里面已有任务行）。
+2. 设置 → 第三方插件 → 打开「信任此 Vault 的第三方插件」→「浏览市场」→
+   「任务看板（TSX 示例）」→ 安装（安装不自动启用）。
+3. 回第三方插件页启用「任务看板」，逐项批准 `vault:read` / `vault:write`。
+4. `Cmd/Ctrl+Shift+T` 或 Ribbon 对勾图标打开看板：勾选任务即写回原笔记。
+5. 改代码热更新：先在设置 → 第三方插件打开「开发者热重载」（默认关），
+   再编辑 `<Vault>/.obnote/plugins/task-board/main.tsx` 保存即自动重载
+   （改坏保留旧版并报错）；不开热重载则改完重新启用插件。
+6. AI 生成：Ribbon sparkles 打开 AI 侧边栏 →「✦ TSX 插件」→ 描述需求
+   （如「标签云，按频次显示」）→ 校验与沙箱试运行预览 → 审核权限后安装，
+   启用仍走信任 + 逐项审批。无 API Key 时 Mock Provider 也能走通全流程
+   （确定性模板，界面明确标注 Mock）。
+
+手动安装等价路径：`cp -r examples/plugins/task-board <Vault>/.obnote/plugins/`，
+其余步骤同上。每日一句（`daily-quote`，网络权限演示）同样在内置市场目录里。
 
 快捷键（macOS 用 Cmd，Windows/Linux 用 Ctrl）：`Ctrl/Cmd+P` 命令面板（toggle），
 `Ctrl/Cmd+O` 快速切换（toggle），`Ctrl/Cmd+N` 新建笔记，`Ctrl/Cmd+T` 新建标签页，
@@ -119,7 +138,7 @@ Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重
   `#标签`、列表与任务勾选、引用、Callout、代码块、表格、frontmatter 属性区
 - 大纲、反向链接、标签计数均从 Vault 真实解析；字数真实统计
 - 命令面板浮层：键盘上下/回车/Esc、打字过滤、点击执行；快速切换笔记同理
-- 左右侧栏折叠/展开；图谱视图占位渲染（节点按链接数定大小，点击打开）
+- 左右侧栏折叠/展开；图谱视图（后已升级为完整力导向图谱，见功能总览）
 - **真编辑器**（`src/editor.rs` 内核 + GPUI 渲染）：光标闪烁/选区高亮/当前行
   弱高亮、软换行、点击/拖拽/双击选词/三击选行、撤销合并、剪贴板、列表续行、
   自动保存防抖（组字期间不落盘）；每 Leaf 独立光标/滚动，同笔记多 Leaf 文本同步
@@ -192,8 +211,8 @@ Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重
   左切换钮在红绿灯之后、顶栏拖拽/双击缩放、按钮点击不被拖拽区吞。
 - **插件生态**：市场/签名/主题/热重载已在 P5 落地（见下）；JS 社区插件
   兼容仅完成评估（`docs/js-compat-evaluation.md`），未实现；
-  `network`/`clipboard` 权限已声明但 host 方法 v1 未开放，
-  `ai:invoke` 已在 P3 落地（`ai.complete`）。Live Preview 代码块 widget 高度为估算（8 行），
+  `network`（`net.fetch` 域名围栏）/`clipboard`/`ai:invoke`
+  （`ai.complete`）均已落地（见 P2 插件 Host API 扩展）。Live Preview 代码块 widget 高度为估算（8 行），
   复杂 Schema 可能裁剪或留白；阅读视图无此限制。
 - Tab 拖拽/右键菜单、快捷键改键、侧栏动画、模板：已落地（见上）。
   简化语义：Tab 关闭无退出动画（布局树同步移除并持久化，幽灵折叠
@@ -204,7 +223,8 @@ Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重
 - 字体为系统栈：macOS `.SystemUIFont` + PingFang SC、Windows
   Segoe UI + 微软雅黑、Linux Noto Sans CJK SC（等宽同理 SF Mono/
   Consolas/Noto Sans Mono CJK），均带 CJK 回退链；mac/Win 实机观感待验。
-- 三端打包（安装包、签名、自动更新）：未做，仅 `cargo run`。
+- 三端打包脚本已备（见「下载与构建」），但签名公证与自动更新未做，
+  正式发布前仍以 `cargo run` 为主。
 - GPUI 仍是 0.x，升级可能有 breaking API 变化，版本已钉死 `=0.3.0`。
 
 ## 结构
@@ -220,6 +240,8 @@ src/vault.rs     frontmatter/标题/标签解析、字数
 src/markdown.rs  Markdown 块/行内解析 → 渲染模型
 src/plugin.rs    插件注册表与核心插件 manifest
 src/plugin_host.rs WASM 插件宿主（沙箱/审批/host_call）
+src/tsx.rs       TSX 插件运行时（QuickJS 沙箱/hooks/Host 桥/异步长调用）
+src/tsx_transpile.rs TSX 转译器（JSX→宿主组件、剥 TS 类型、import/export）
 src/schema_ui.rs 声明式 Schema UI 渲染
 src/properties.rs typed Properties（保守 YAML 解析/就地编辑）
 src/base.rs      .base 数据库定义解析 + 查询/公式求值
@@ -423,6 +445,26 @@ AI 侧边栏「生成插件」：自然语言描述 → 声明式插件包（真
 Schema 真实预览）→ 用户审核权限后安装，默认不启用，启用走既有
 信任+逐权限审批。「生成数据库视图」同理：描述 → `.base` YAML
 预览 → 确认写入并打开。
+
+### TSX 插件（`src/tsx.rs` + `src/tsx_transpile.rs`）
+
+主力插件形态：`kind: "tsx"` + `main.tsx`（可带同目录相对模块），
+React 式函数组件 + hooks（useState/useEffect/useMemo/useRef/
+useCallback），JSX 映射宿主组件（View/Row/Column/Card/Text/
+Heading/Button/Input/Textarea/Toggle/Checkbox/Select/List/Table/
+Badge/Progress/Divider/Image）原生渲染跟随主题；`obnote.*` Host
+API 全部 Promise 化（async/await），net.fetch/ai.complete 工作
+线程执行不阻塞 UI。贡献点在 manifest 声明、代码注册 handler，
+不对齐即加载错误。引擎 QuickJS（rquickjs =0.15.0，每插件独立
+Runtime/Context，32MiB 内存/512KiB 栈/入口超时中断），转译自研
+轻量实现（JSX→宿主组件、剥 TS 类型、import/export→宿主模块，
+错误带行列）。安全模型与另外两轨完全一致：受限模式、逐权限
+审批、HostSession 逐调用复检、市场签名、热重载（改 .tsx 保存
+重载，hooks 状态尽力保留）。AI 侧边栏「✦ TSX 插件」按描述生成
+TSX 插件（组件/API 规格进 prompt，生成→转译与注册对齐校验→
+沙箱试运行预览→审核安装）。示例 `examples/plugins/task-board/`
+（任务看板：聚合全 Vault 任务，勾选写回原笔记），类型声明
+`docs/obnote.d.ts`，规格见 `docs/plugin-sdk.md` TSX 节。
 
 ### Agent 深化
 

@@ -53,3 +53,8 @@ allow-git = []
 # P5 plugin signing: ed25519-dalek (BSD-3-Clause) + curve25519-dalek
 # (BSD-3-Clause) + sha2 (MIT/Apache-2.0) + getrandom (MIT/Apache-2.0)
 # — all within the allowlist above; exact pins in Cargo.toml.
+
+# TSX plugin track: rquickjs (MIT) + rquickjs-core/-sys (MIT, bundles
+# QuickJS C source) + relative-path (MIT/Apache-2.0) — within the
+# allowlist above; exact pin in Cargo.toml (rquickjs =0.15.0, sync
+# runtime only, no async feature).

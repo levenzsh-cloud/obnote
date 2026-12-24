@@ -45,6 +45,20 @@ const MAX_PACKAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 const ALLOWED_FILES: &[&str] = &["manifest.json", "main.wasm", "plugin.json", "README.md", "signature.json"];
 
+/// TSX packages add flat source modules (`main.tsx`, `util.ts`):
+/// same flat-name fence, conservative charset, no dotfiles.
+fn allowed_package_file(name: &str) -> bool {
+    if ALLOWED_FILES.contains(&name) {
+        return true;
+    }
+    (name.ends_with(".tsx") || name.ends_with(".ts"))
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !name.starts_with('.')
+}
+
 /// Built-in official signing keys (hex). Packages signed by these are
 /// "已验证". The corresponding private key lives outside the repo
 /// (maintainer keyring); rotate by shipping a new app build.
@@ -165,7 +179,7 @@ pub fn tar_read(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         if name.contains('/')
             || name.contains('\\')
             || name.starts_with('.')
-            || !ALLOWED_FILES.contains(&name.as_str())
+            || !allowed_package_file(&name)
         {
             return Err(format!("插件包含不允许的文件：{name}"));
         }
@@ -437,6 +451,18 @@ pub fn verify_package(bytes: &[u8]) -> Result<VerifiedPackage, String> {
                 .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
                 .ok_or("声明式插件包缺少 plugin.json")?;
             crate::declarative::validate_package(&manifest, &text)?;
+        }
+        PluginKind::Tsx => {
+            let sources: Vec<(String, String)> = files
+                .iter()
+                .filter(|(n, _)| n.ends_with(".tsx") || n.ends_with(".ts"))
+                .map(|(n, b)| {
+                    String::from_utf8(b.clone())
+                        .map(|text| (n.clone(), text))
+                        .map_err(|_| format!("{n} 不是 UTF-8 源码"))
+                })
+                .collect::<Result<_, _>>()?;
+            crate::tsx::validate_tsx_package(&manifest, &sources)?;
         }
     }
     Ok(VerifiedPackage {
@@ -761,6 +787,15 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             96,
         ),
         builtin_entry(
+            "task-board",
+            "任务看板（TSX 示例）",
+            "1.0.0",
+            "TSX 插件示例：聚合全 Vault 任务，侧边栏勾选写回原笔记，过滤与完成率。",
+            vec![Permission::VaultRead, Permission::VaultWrite],
+            PluginKind::Tsx,
+            0,
+        ),
+        builtin_entry(
             "random-note",
             "随机笔记",
             "1.0.0",
@@ -876,6 +911,26 @@ pub fn builtin_package_files(id: &str) -> Option<Vec<(String, Vec<u8>)>> {
                     .to_vec(),
             ),
         ],
+        "task-board" => vec![
+            (
+                "manifest.json",
+                include_str!("../examples/plugins/task-board/manifest.json")
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                "main.tsx",
+                include_str!("../examples/plugins/task-board/main.tsx")
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                "README.md",
+                include_str!("../examples/plugins/task-board/README.md")
+                    .as_bytes()
+                    .to_vec(),
+            ),
+        ],
         "random-note" => vec![
             (
                 "manifest.json",
@@ -986,6 +1041,27 @@ fn collect_package_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
             files.push((
                 name.to_string(),
                 std::fs::read(&path).map_err(|e| format!("读取 {name} 失败：{e}"))?,
+            ));
+        }
+    }
+    // TSX source modules (flat, same fence as tar_read).
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut sources: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                (e.path().is_file()
+                    && (name.ends_with(".tsx") || name.ends_with(".ts"))
+                    && allowed_package_file(&name))
+                .then_some(name)
+            })
+            .collect();
+        sources.sort();
+        for name in sources {
+            files.push((
+                name.clone(),
+                std::fs::read(dir.join(&name))
+                    .map_err(|e| format!("读取 {name} 失败：{e}"))?,
             ));
         }
     }

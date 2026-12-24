@@ -5,6 +5,30 @@ ObNote 的切片式开发记录。版本号以 `Cargo.toml` 为准（当前 0.1.
 
 ## 未发布（0.1.0 开发中）
 
+### TSX 运行时插件轨
+
+- 插件三轨并存：声明式/WASM/**TSX（主力）**。`kind: "tsx"` +
+  `main.tsx`（同目录相对模块），React 式函数组件 + hooks
+  （useState/useEffect/useMemo/useRef/useCallback），JSX 映射宿主
+  组件原生渲染（新增 Image/Checkbox 节点、受限 style 子集、
+  disabled、Text size）；贡献点 manifest 声明、代码注册 handler，
+  不对齐加载错误
+- 引擎 rquickjs =0.15.0（QuickJS，每插件独立 Runtime/Context，
+  32MiB 内存/512KiB 栈/入口超时中断/崩溃隔离）；转译自研轻量
+  实现（JSX→`__h()`、剥 TS 类型、import/export→宿主模块系统，
+  只允许相对与 "obnote" import，错误带文件:行:列），不引入
+  oxc/swc 依赖面
+- Host 桥 `obnote.*` 全 Promise 化，与另外两轨同一 HostSession
+  能力面/逐调用复检/网络围栏/限速/权限使用日志；net.fetch 与
+  ai.complete 工作线程执行、tick resolve 不阻塞 UI（长调用串行，
+  限速窗口随任务传递记账）；setTimeout/setInterval 宿主泵送；
+  Agent 调用 TSX 命令的异步写效果隔离进审核中心
+- 市场包/签名/审批/热更新全复用（包内允许扁平 *.tsx/*.ts，
+  热重载保留 JSON 可序列化 hooks 状态）；AI 生成新增 TSX 目标
+  （组件清单+API 类型+示例进 prompt，生成→转译/注册对齐校验→
+  沙箱试运行预览→审核安装，Mock TSX 模板）；示例插件 task-board
+  任务看板进内置市场；SDK 文档 TSX 章节 + `docs/obnote.d.ts`
+
 ### 插件 API 补全
 
 - network 权限落地：`net.fetch` 宿主代理（仅 HTTPS、manifest

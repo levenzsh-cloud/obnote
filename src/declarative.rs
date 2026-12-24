@@ -738,6 +738,7 @@ pub struct DeclarativePlugin {
     /// entry call would otherwise reset the window every time).
     net_limiter: crate::plugin_api::RateLimiter,
     clipboard_limiter: crate::plugin_api::RateLimiter,
+    ai_calls: (std::time::Instant, u32),
 }
 
 impl DeclarativePlugin {
@@ -763,6 +764,7 @@ impl DeclarativePlugin {
             last_usage: Vec::new(),
             net_limiter: crate::plugin_api::RateLimiter::new(60),
             clipboard_limiter: crate::plugin_api::RateLimiter::new(30),
+            ai_calls: (std::time::Instant::now(), 0),
         })
     }
 
@@ -785,6 +787,7 @@ impl DeclarativePlugin {
             last_usage: Vec::new(),
             net_limiter: crate::plugin_api::RateLimiter::new(60),
             clipboard_limiter: crate::plugin_api::RateLimiter::new(30),
+            ai_calls: (std::time::Instant::now(), 0),
         }
     }
 
@@ -819,6 +822,10 @@ impl DeclarativePlugin {
             std::mem::replace(
                 &mut self.clipboard_limiter,
                 crate::plugin_api::RateLimiter::new(30),
+            ),
+            std::mem::replace(
+                &mut self.ai_calls,
+                (std::time::Instant::now(), 0),
             ),
         );
         let mut vars = Vars::new();
@@ -886,9 +893,10 @@ impl DeclarativePlugin {
         };
         let result = run_entry(&mut session, &entry, vars);
         self.last_usage = session.take_usage();
-        let (net, clip) = session.take_limiters();
+        let (net, clip, ai_calls) = session.take_limiters();
         self.net_limiter = net;
         self.clipboard_limiter = clip;
+        self.ai_calls = ai_calls;
         let value = result?;
         Ok((value, session.take_effects()))
     }

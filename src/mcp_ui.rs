@@ -20,6 +20,7 @@ use crate::{c, icon_button, AppView, RightView, TextField};
 #[derive(Clone, Copy, PartialEq)]
 pub enum GenerateKind {
     Plugin,
+    TsxPlugin,
     Base,
 }
 
@@ -433,8 +434,13 @@ impl AppView {
             .name("obnote-ai-generate".into())
             .spawn(move || {
                 let event = match kind {
-                    GenerateKind::Plugin => {
-                        match ai_generate::generate_package(&config, &description) {
+                    GenerateKind::Plugin | GenerateKind::TsxPlugin => {
+                        let generated = if kind == GenerateKind::TsxPlugin {
+                            ai_generate::generate_tsx_package(&config, &description)
+                        } else {
+                            ai_generate::generate_package(&config, &description)
+                        };
+                        match generated {
                             Ok(package) => {
                                 let trial =
                                     ai_generate::trial_run(&vault_root, &package, ctx);
@@ -1174,6 +1180,7 @@ impl AppView {
                         .text_color(c(t.text))
                         .child(match gen.kind {
                             GenerateKind::Plugin => "AI 生成插件（声明式，无代码）",
+                            GenerateKind::TsxPlugin => "AI 生成 TSX 插件（React 式）",
                             GenerateKind::Base => "AI 生成数据库视图（.base）",
                         }),
                 )
@@ -1206,6 +1213,19 @@ impl AppView {
                 .child(
                     small_button(
                         &t,
+                        "gen-kind-tsx".into(),
+                        "生成 TSX 插件",
+                        gen.kind == GenerateKind::TsxPlugin,
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mcp.generate.kind = GenerateKind::TsxPlugin;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    small_button(
+                        &t,
                         "gen-kind-base".into(),
                         "生成数据库视图",
                         gen.kind == GenerateKind::Base,
@@ -1225,6 +1245,9 @@ impl AppView {
                 .child(match gen.kind {
                     GenerateKind::Plugin => {
                         "在下方输入框描述需求并回车。生成包先过静态校验（权限最小化/动作白名单）与沙箱试运行，你审核权限后安装（默认不启用）。"
+                    }
+                    GenerateKind::TsxPlugin => {
+                        "在下方输入框描述需求并回车。生成的 TSX 先过转译校验与沙箱试运行（写操作只捕获不落盘），你审核权限后安装（默认不启用）。"
                     }
                     GenerateKind::Base => {
                         "在下方输入框描述需求并回车。生成的 .base 先预览，确认后才写入 Vault。"

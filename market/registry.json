@@ -88,6 +88,21 @@
       "downloads": 0,
       "packageUrl": "https://raw.githubusercontent.com/levenzsh-cloud/obnote/main/market/packages/daily-quote.obnote-plugin",
       "homepage": "https://github.com/levenzsh-cloud/obnote/tree/main/examples/plugins/daily-quote"
+    },
+    {
+      "id": "task-board",
+      "name": "任务看板（TSX 示例）",
+      "version": "1.0.0",
+      "author": "ObNote 示例",
+      "description": "TSX 插件示例：聚合全 Vault 任务，侧边栏勾选写回原笔记，过滤与完成率。",
+      "permissions": [
+        "vault:read",
+        "vault:write"
+      ],
+      "kind": "tsx",
+      "downloads": 0,
+      "packageUrl": "https://raw.githubusercontent.com/levenzsh-cloud/obnote/main/market/packages/task-board.obnote-plugin",
+      "homepage": "https://github.com/levenzsh-cloud/obnote/tree/main/examples/plugins/task-board"
     }
   ]
 }

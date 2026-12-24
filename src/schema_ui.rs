@@ -6,16 +6,17 @@
 //! plugin via `on_event` (see docs/plugin-sdk.md for the node table).
 //! Unknown nodes degrade to a placeholder instead of crashing.
 
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, px, rgb, App, Context, Div, FontWeight, Render, SharedString,
-    Stateful, Window,
+    div, img, prelude::*, px, rgb, App, Context, Div, FontWeight, Render, SharedString, Stateful,
+    Window,
 };
 use serde_json::{json, Value};
 
 /// Theme tokens the renderer needs (mirrors the app Theme).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct SchemaTheme {
     pub bg_primary: u32,
     pub bg_secondary: u32,
@@ -32,6 +33,9 @@ pub struct SchemaTheme {
     pub modal_border: u32,
     /// Interface font size (外观 slider) for 13px-at-default text.
     pub ui_font_size: f32,
+    /// Vault root for resolving `image` node srcs (vault-relative
+    /// paths). `None` renders image nodes as placeholders.
+    pub vault_root: Option<PathBuf>,
 }
 
 struct SchemaTooltip {
@@ -114,6 +118,196 @@ fn children(node: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+fn disabled_of(node: &Value) -> bool {
+    node.get("disabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// Cross-axis alignment from `style.align`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Align {
+    Start,
+    Center,
+    End,
+    Stretch,
+}
+
+/// Restricted `style` subset a node may carry (TSX plugins map JSX
+/// props onto these). Every field optional; invalid values are
+/// dropped during parsing, numbers clamped, so a hostile or buggy
+/// plugin can never break layout or crash the renderer.
+#[derive(Clone, Default)]
+struct NodeStyle {
+    gap: Option<f32>,
+    padding: Option<f32>,
+    font_size: Option<f32>,
+    color: Option<u32>,
+    weight: Option<FontWeight>,
+    align: Option<Align>,
+}
+
+/// Numeric style value (JSON number, or numeric string like "12"
+/// / "12px" from JSX props), clamped to `lo..=hi`. Non-finite or
+/// unparsable values are ignored.
+fn clamp_num(value: Option<&Value>, lo: f32, hi: f32) -> Option<f32> {
+    let raw = match value? {
+        Value::Number(n) => n.as_f64()? as f32,
+        Value::String(text) => text.trim().trim_end_matches("px").trim().parse().ok()?,
+        _ => return None,
+    };
+    raw.is_finite().then(|| raw.clamp(lo, hi))
+}
+
+/// `style.color`: theme token name or `#rrggbb`.
+fn parse_color(value: &Value, t: &SchemaTheme) -> Option<u32> {
+    let text = value.as_str()?.trim();
+    match text {
+        "accent" => Some(t.accent),
+        "muted" => Some(t.text_muted),
+        "faint" => Some(t.text_faint),
+        "text" => Some(t.text),
+        _ => {
+            let hex = text.strip_prefix('#')?;
+            (hex.len() == 6)
+                .then(|| u32::from_str_radix(hex, 16).ok())
+                .flatten()
+        }
+    }
+}
+
+fn parse_weight(value: &Value) -> Option<FontWeight> {
+    match value.as_str()?.trim() {
+        "bold" => Some(FontWeight::BOLD),
+        "semibold" => Some(FontWeight::SEMIBOLD),
+        "normal" => Some(FontWeight::NORMAL),
+        _ => None,
+    }
+}
+
+fn parse_align(value: &Value) -> Option<Align> {
+    match value.as_str()?.trim() {
+        "start" => Some(Align::Start),
+        "center" => Some(Align::Center),
+        "end" => Some(Align::End),
+        "stretch" => Some(Align::Stretch),
+        _ => None,
+    }
+}
+
+fn style_of(node: &Value, t: &SchemaTheme) -> NodeStyle {
+    let Some(style) = node.get("style").filter(|v| v.is_object()) else {
+        return NodeStyle::default();
+    };
+    NodeStyle {
+        gap: clamp_num(style.get("gap"), 0., 64.),
+        padding: clamp_num(style.get("padding"), 0., 64.),
+        font_size: clamp_num(style.get("fontSize"), 10., 32.),
+        color: style.get("color").and_then(|v| parse_color(v, t)),
+        weight: style.get("weight").and_then(parse_weight),
+        align: style.get("align").and_then(parse_align),
+    }
+}
+
+/// Container style (column/row/card): gap/padding override the node
+/// defaults, align sets the cross axis. Without `style.align` a row
+/// keeps its historical `items_center`; a column keeps the flex
+/// default (stretch).
+fn apply_container_style(el: Div, style: &NodeStyle, column: bool) -> Div {
+    let el = el
+        .when_some(style.gap, |d, gap| d.gap(px(gap)))
+        .when_some(style.padding, |d, padding| d.p(px(padding)));
+    match style.align {
+        Some(Align::Start) => el.items_start(),
+        Some(Align::Center) => el.items_center(),
+        Some(Align::End) => el.items_end(),
+        Some(Align::Stretch) => el.items_stretch(),
+        None if column => el,
+        None => el.items_center(),
+    }
+}
+
+/// Text style (text/heading): fontSize/color/weight override the
+/// node defaults when present.
+fn apply_text_style(el: Div, style: &NodeStyle) -> Div {
+    el.when_some(style.font_size, |d, size| d.text_size(px(size)))
+        .when_some(style.color, |d, color| d.text_color(c(color)))
+        .when_some(style.weight, |d, weight| d.font_weight(weight))
+}
+
+fn is_remote_src(src: &str) -> bool {
+    src.starts_with("http://") || src.starts_with("https://")
+}
+
+/// Resolve a vault-relative image src inside the vault root.
+/// Absolute paths, `..` escapes and symlink components are
+/// rejected (plugin-supplied srcs are untrusted); the file must
+/// exist. Returns `None` to degrade to a placeholder.
+fn resolve_vault_image(root: Option<&Path>, src: &str) -> Option<PathBuf> {
+    let root = root?;
+    let rel = Path::new(src.trim().trim_start_matches("./"));
+    let mut path = root.to_path_buf();
+    let mut parts = 0;
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => {
+                path.push(part);
+                parts += 1;
+                if std::fs::symlink_metadata(&path)
+                    .map(|meta| meta.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return None;
+                }
+            }
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (parts > 0 && path.is_file()).then_some(path)
+}
+
+/// Optional `image.width`, clamped so a plugin cannot blow up the
+/// sidebar; absent/invalid means natural size (capped by max_w_full).
+fn image_width(node: &Value) -> Option<f32> {
+    clamp_num(node.get("width"), 16., 1200.)
+}
+
+/// Placeholder for remote/missing/unresolvable images: alt text (or
+/// a generic label) plus the src, so the node is never mute. No
+/// network loading happens here by design.
+fn image_placeholder(t: &SchemaTheme, alt: &str, detail: &str, width: Option<f32>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .px(px(12.))
+        .py(px(10.))
+        .rounded(px(8.))
+        .bg(c(t.bg_secondary))
+        .border_1()
+        .border_color(c(t.border))
+        .when_some(width, |d, w| d.w(px(w)).max_w_full())
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(c(t.text_muted))
+                .child(if alt.is_empty() {
+                    "图片".to_string()
+                } else {
+                    alt.to_string()
+                }),
+        )
+        .when(!detail.is_empty(), |d| {
+            d.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(c(t.text_faint))
+                    .child(detail.to_string()),
+            )
+        })
+}
+
 const MAX_DEPTH: usize = 32;
 const MAX_CHILDREN: usize = 200;
 
@@ -143,8 +337,9 @@ fn render_node(
         if column {
             container = container.flex_col();
         } else {
-            container = container.items_center().flex_wrap();
+            container = container.flex_wrap();
         }
+        container = apply_container_style(container, &style_of(node, t), column);
         for (i, child) in children(node).into_iter().take(MAX_CHILDREN).enumerate() {
             container = container.child(render_node(
                 &child,
@@ -170,6 +365,7 @@ fn render_node(
                 .bg(c(t.bg_secondary))
                 .border_1()
                 .border_color(c(t.border));
+            card = apply_container_style(card, &style_of(node, t), true);
             if !s(node, "title").is_empty() {
                 card = card.child(
                     div()
@@ -198,19 +394,32 @@ fn render_node(
                 2 => 16.,
                 _ => 14.,
             };
-            div()
-                .text_size(px(size))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(c(t.text))
-                .child(text_of(node))
+            apply_text_style(
+                div()
+                    .text_size(px(size))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(t.text)),
+                &style_of(node, t),
+            )
+            .child(text_of(node))
         }
         "text" => {
             let muted = node.get("muted").and_then(|v| v.as_bool()).unwrap_or(false);
-            div()
-                .text_size(px(t.ui_font_size))
-                .line_height(px(19.))
-                .text_color(c(if muted { t.text_muted } else { t.text }))
-                .child(text_of(node))
+            // `size` sets the base size; style.fontSize wins over it.
+            // Line height only grows for an explicitly sized node, so
+            // default text keeps its historical 19px leading.
+            let style = style_of(node, t);
+            let explicit = style.font_size.or_else(|| clamp_num(node.get("size"), 10., 32.));
+            let size = explicit.unwrap_or(t.ui_font_size);
+            let line_height = explicit.map_or(19., |size| (size * 1.45).max(19.));
+            apply_text_style(
+                div()
+                    .text_size(px(size))
+                    .line_height(px(line_height))
+                    .text_color(c(if muted { t.text_muted } else { t.text })),
+                &style,
+            )
+            .child(text_of(node))
         }
         "badge" => div().flex().child(
             div()
@@ -255,6 +464,7 @@ fn render_node(
         }
         "button" => {
             let primary = s(node, "variant") == "primary";
+            let disabled = disabled_of(node);
             let event = s(node, "event").to_string();
             let payload = node.get("payload").cloned().unwrap_or_else(|| json!({}));
             let handler = handler.clone();
@@ -275,14 +485,15 @@ fn render_node(
                             .border_color(c(t.border))
                             .text_color(c(t.text))
                     })
-                    .hover(|st| st.opacity(0.85))
+                    .when(disabled, |d| d.opacity(0.45))
+                    .when(!disabled, |d| d.hover(|st| st.opacity(0.85)))
                     .child(if s(node, "label").is_empty() {
                         text_of(node)
                     } else {
                         s(node, "label").to_string()
                     })
                     .on_click(move |_, window, cx| {
-                        if !event.is_empty() {
+                        if !disabled && !event.is_empty() {
                             handler(event.clone(), payload.clone(), window, cx);
                         }
                     }),
@@ -295,6 +506,7 @@ fn render_node(
                 .get("checked")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let disabled = disabled_of(node);
             let event = s(node, "event").to_string();
             let handler = handler.clone();
             let tip = tooltip_of(node, s(node, "label"));
@@ -302,6 +514,7 @@ fn render_node(
                 .flex()
                 .items_center()
                 .gap(px(8.))
+                .when(disabled, |d| d.opacity(0.45))
                 .child(with_tooltip(
                     div()
                         .id(SharedString::from(format!("schema-{path}")))
@@ -315,8 +528,93 @@ fn render_node(
                         .when(checked, |d| d.justify_end())
                         .child(div().size(px(16.)).rounded_full().bg(c(0xffffff)))
                         .on_click(move |_, window, cx| {
-                            if !event.is_empty() {
+                            if !disabled && !event.is_empty() {
                                 handler(event.clone(), json!({"value": !checked}), window, cx);
+                            }
+                        }),
+                    t,
+                    &tip,
+                ))
+                .when(!s(node, "label").is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(t.ui_font_size))
+                            .text_color(c(t.text))
+                            .child(s(node, "label").to_string()),
+                    )
+                })
+        }
+        "image" => {
+            let src = s(node, "src").trim().to_string();
+            let alt = s(node, "alt").to_string();
+            let width = image_width(node);
+            if src.is_empty() {
+                image_placeholder(t, &alt, "无图片地址", width)
+            } else if is_remote_src(&src) {
+                // No remote-image precedent in the app; never fetch
+                // plugin-supplied URLs from the renderer.
+                image_placeholder(t, &alt, &src, width)
+            } else {
+                match resolve_vault_image(t.vault_root.as_deref(), &src) {
+                    Some(path) => div().flex().child(
+                        img(path)
+                            .when_some(width, |el, w| el.w(px(w)))
+                            .max_w_full()
+                            .rounded(px(8.)),
+                    ),
+                    None => image_placeholder(t, &alt, &src, width),
+                }
+            }
+        }
+        "checkbox" => {
+            let checked = node
+                .get("checked")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let disabled = disabled_of(node);
+            let event = s(node, "event").to_string();
+            // Payload passes through with `value` set to the new
+            // checked state (same contract as toggle, plus payload).
+            let mut payload = node.get("payload").cloned().unwrap_or_else(|| json!({}));
+            match &mut payload {
+                Value::Object(map) => {
+                    map.insert("value".to_string(), json!(!checked));
+                }
+                _ => payload = json!({"value": !checked}),
+            }
+            let handler = handler.clone();
+            let tip = tooltip_of(node, s(node, "label"));
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .when(disabled, |d| d.opacity(0.45))
+                .child(with_tooltip(
+                    div()
+                        .id(SharedString::from(format!("schema-{path}")))
+                        .size(px(16.))
+                        .rounded(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(checked, |d| d.bg(c(t.accent_deep)))
+                        .when(!checked, |d| {
+                            d.bg(c(t.bg_primary))
+                                .border_1()
+                                .border_color(c(t.border))
+                        })
+                        .when(!disabled, |d| d.hover(|st| st.opacity(0.85)))
+                        .when(checked, |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(c(0xffffff))
+                                    .child("✓"),
+                            )
+                        })
+                        .on_click(move |_, window, cx| {
+                            if !disabled && !event.is_empty() {
+                                handler(event.clone(), payload.clone(), window, cx);
                             }
                         }),
                     t,
@@ -333,7 +631,9 @@ fn render_node(
         }
         "input" | "textarea" => {
             let event = s(node, "event").to_string();
-            let focused = input.focused_event.as_deref() == Some(event.as_str())
+            let disabled = disabled_of(node);
+            let focused = !disabled
+                && input.focused_event.as_deref() == Some(event.as_str())
                 && !event.is_empty();
             let value = if focused {
                 input.buffer.clone()
@@ -355,6 +655,7 @@ fn render_node(
                 .flex()
                 .flex_col()
                 .gap(px(4.))
+                .when(disabled, |d| d.opacity(0.45))
                 .when(!s(node, "label").is_empty(), |d| {
                     d.child(
                         div()
@@ -370,7 +671,7 @@ fn render_node(
                         .py(px(6.))
                         .when(multiline, |d| d.min_h(px(64.)))
                         .rounded(px(6.))
-                        .cursor_text()
+                        .when(!disabled, |d| d.cursor_text())
                         .bg(c(t.bg_primary))
                         .border_1()
                         .border_color(c(if focused { t.accent } else { t.border }))
@@ -389,7 +690,7 @@ fn render_node(
                             value.clone()
                         })
                         .on_click(move |_, window, cx| {
-                            if !event.is_empty() {
+                            if !disabled && !event.is_empty() {
                                 handler(
                                     "__focus_input".to_string(),
                                     json!({"event": event, "value": value}),
@@ -404,13 +705,19 @@ fn render_node(
         }
         "select" => {
             let event = s(node, "event").to_string();
+            let disabled = disabled_of(node);
             let current = s(node, "value").to_string();
             let options = node
                 .get("options")
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
-            let mut row = div().flex().flex_wrap().gap(px(6.)).items_center();
+            let mut row = div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.))
+                .items_center()
+                .when(disabled, |d| d.opacity(0.45));
             if !s(node, "label").is_empty() {
                 row = row.child(
                     div()
@@ -450,7 +757,7 @@ fn render_node(
                         })
                         .child(label)
                         .on_click(move |_, window, cx| {
-                            if !event.is_empty() {
+                            if !disabled && !event.is_empty() {
                                 handler(event.clone(), json!({"value": value}), window, cx);
                             }
                         }),
@@ -644,4 +951,139 @@ fn placeholder(t: &SchemaTheme, message: &str) -> Div {
         .text_size(px(12.))
         .text_color(c(t.text_faint))
         .child(format!("插件 UI：{message}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn theme() -> SchemaTheme {
+        SchemaTheme {
+            bg_primary: 0x111111,
+            bg_secondary: 0x222222,
+            bg_hover: 0x333333,
+            bg_active: 0x444444,
+            border: 0x555555,
+            text: 0xeeeeee,
+            text_muted: 0xaaaaaa,
+            text_faint: 0x777777,
+            accent: 0x7c5cff,
+            accent_deep: 0x5a3fd4,
+            modal_bg: 0x1a1a1a,
+            modal_border: 0x666666,
+            ui_font_size: 13.,
+            vault_root: None,
+        }
+    }
+
+    #[test]
+    fn style_numbers_clamp_and_tolerate_strings() {
+        let t = theme();
+        let style = style_of(
+            &json!({"style": {"gap": 999, "padding": -4, "fontSize": "18px"}}),
+            &t,
+        );
+        assert_eq!(style.gap, Some(64.));
+        assert_eq!(style.padding, Some(0.));
+        assert_eq!(style.font_size, Some(18.));
+        let style = style_of(&json!({"style": {"fontSize": 4}}), &t);
+        assert_eq!(style.font_size, Some(10.));
+    }
+
+    #[test]
+    fn style_invalid_values_are_ignored() {
+        let t = theme();
+        let style = style_of(
+            &json!({"style": {
+                "gap": "wide", "color": "red", "weight": "heavy", "align": "middle"
+            }}),
+            &t,
+        );
+        assert_eq!(style.gap, None);
+        assert_eq!(style.color, None);
+        assert!(style.weight.is_none());
+        assert_eq!(style.align, None);
+        // No style object at all: everything unset.
+        let style = style_of(&json!({"type": "text"}), &t);
+        assert_eq!(style.gap, None);
+        assert_eq!(style.font_size, None);
+    }
+
+    #[test]
+    fn style_color_tokens_and_hex() {
+        let t = theme();
+        assert_eq!(parse_color(&json!("accent"), &t), Some(t.accent));
+        assert_eq!(parse_color(&json!("muted"), &t), Some(t.text_muted));
+        assert_eq!(parse_color(&json!("faint"), &t), Some(t.text_faint));
+        assert_eq!(parse_color(&json!("text"), &t), Some(t.text));
+        assert_eq!(parse_color(&json!("#ff8800"), &t), Some(0xff8800));
+        assert_eq!(parse_color(&json!("#fff"), &t), None);
+        assert_eq!(parse_color(&json!("#zzzzzz"), &t), None);
+        assert_eq!(parse_color(&json!(42), &t), None);
+    }
+
+    #[test]
+    fn style_weight_and_align_tokens() {
+        assert_eq!(
+            parse_weight(&json!("bold")).map(|w| w.0),
+            Some(FontWeight::BOLD.0)
+        );
+        assert_eq!(
+            parse_weight(&json!("semibold")).map(|w| w.0),
+            Some(FontWeight::SEMIBOLD.0)
+        );
+        assert_eq!(
+            parse_weight(&json!("normal")).map(|w| w.0),
+            Some(FontWeight::NORMAL.0)
+        );
+        assert_eq!(parse_align(&json!("start")), Some(Align::Start));
+        assert_eq!(parse_align(&json!("stretch")), Some(Align::Stretch));
+        assert_eq!(parse_align(&json!("baseline")), None);
+    }
+
+    #[test]
+    fn image_src_classification_and_width_clamp() {
+        assert!(is_remote_src("https://example.com/a.png"));
+        assert!(is_remote_src("http://example.com/a.png"));
+        assert!(!is_remote_src("attachments/a.png"));
+        assert_eq!(image_width(&json!({"width": 320})), Some(320.));
+        assert_eq!(image_width(&json!({"width": 99999})), Some(1200.));
+        assert_eq!(image_width(&json!({"width": "wide"})), None);
+        assert_eq!(image_width(&json!({})), None);
+    }
+
+    #[test]
+    fn vault_image_resolution_is_confined() {
+        // No root: placeholder path.
+        assert_eq!(resolve_vault_image(None, "a.png"), None);
+        let root = std::env::temp_dir().join(format!(
+            "obnote-schema-ui-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("attachments")).unwrap();
+        std::fs::write(root.join("attachments/a.png"), b"png").unwrap();
+        assert_eq!(
+            resolve_vault_image(Some(&root), "attachments/a.png"),
+            Some(root.join("attachments/a.png"))
+        );
+        assert_eq!(
+            resolve_vault_image(Some(&root), "./attachments/a.png"),
+            Some(root.join("attachments/a.png"))
+        );
+        // Escapes, absolute paths and missing files degrade.
+        assert_eq!(resolve_vault_image(Some(&root), "../a.png"), None);
+        assert_eq!(resolve_vault_image(Some(&root), "/etc/passwd"), None);
+        assert_eq!(resolve_vault_image(Some(&root), "attachments/nope.png"), None);
+        assert_eq!(resolve_vault_image(Some(&root), ""), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disabled_flag_parsing() {
+        assert!(disabled_of(&json!({"disabled": true})));
+        assert!(!disabled_of(&json!({"disabled": false})));
+        assert!(!disabled_of(&json!({})));
+        assert!(!disabled_of(&json!({"disabled": "yes"})));
+    }
 }

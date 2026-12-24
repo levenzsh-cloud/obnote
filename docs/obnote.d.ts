@@ -1,0 +1,486 @@
+/**
+ * ObNote TSX 插件类型声明（kind: "tsx" + main.tsx，QuickJS 运行时）
+ *
+ * 用法：把本文件复制到插件目录，或在插件的 tsconfig.json 里 include 它，
+ * 编辑器即可获得组件、hooks 与 obnote Host API 的补全与类型检查。
+ * 建议 tsconfig：{ "compilerOptions": { "jsx": "preserve", "module": "esnext",
+ * "moduleResolution": "bundler", "strict": true, "lib": ["es2022"] } }
+ * 注意 lib 不要带 DOM：插件运行时不是浏览器，且全局组件 Text / Image
+ * 会与 DOM lib 的同名声明冲突。
+ * 本文件只供编辑器提示，运行时由宿主注入实现，不需要打包进插件。
+ *
+ * 两种写法都成立：
+ *   import { useState, View, Button } from "obnote";   // 显式 import
+ *   const [n, setN] = useState(0);                      // 全局变量，不 import 也能用
+ * obnote 全局对象始终可用。Host API 全部返回 Promise（await 使用），
+ * 失败时 reject，Error.message 为宿主错误信息，error.code 可能存在
+ * （如 "permission_denied"）。唯一同步的是 obnote.log。
+ */
+
+declare namespace ObNote {
+  // -------------------------------------------------------------------------
+  // 节点与样式
+  // -------------------------------------------------------------------------
+
+  /** JSX 表达式求值后的节点：宿主元素是不透明对象，文本/数字直接渲染，
+   *  null / undefined / false 不渲染（可写 {cond ? <Text/> : null}）。 */
+  type Node =
+    | string
+    | number
+    | boolean
+    | null
+    | undefined
+    | Element
+    | Node[];
+
+  /** 宿主元素（JSX 编译产物），插件代码一般不直接构造。 */
+  interface Element {
+    type: unknown;
+    props: Record<string, unknown>;
+    key?: string | number;
+  }
+
+  /** 颜色：语义色名或 #rrggbb。 */
+  type Color = "accent" | "muted" | "faint" | "text" | `#${string}`;
+
+  /** 所有组件通用的 style。数值单位为逻辑像素。 */
+  interface Style {
+    gap?: number;
+    padding?: number;
+    fontSize?: number;
+    color?: Color;
+    /** 字重：数字（如 600）或语义名。 */
+    weight?: number | "normal" | "medium" | "semibold" | "bold";
+    /** 子元素对齐（交叉轴）。 */
+    align?: "start" | "center" | "end" | "stretch" | "baseline" | (string & {});
+  }
+
+  /** 所有组件都可带的通用 props。 */
+  interface BaseProps {
+    key?: string | number;
+    tooltip?: string;
+    style?: Style;
+    children?: Node;
+  }
+
+  type Component<P> = (props: P) => Node;
+
+  // -------------------------------------------------------------------------
+  // 组件 props
+  // -------------------------------------------------------------------------
+
+  /** 容器：View（纵向块）/ Column（纵向）/ Row（横向）。children + style{gap,padding,align}。 */
+  type ContainerProps = BaseProps;
+
+  interface CardProps extends BaseProps {
+    title?: string;
+  }
+
+  interface TextProps extends BaseProps {
+    muted?: boolean;
+    /** 字号（逻辑像素）。 */
+    size?: number;
+  }
+
+  interface HeadingProps extends BaseProps {
+    level?: 1 | 2 | 3 | 4 | 5 | 6;
+  }
+
+  interface ButtonProps extends BaseProps {
+    /** "primary" 为主按钮样式；省略为普通按钮。children 为标签。 */
+    variant?: "primary" | (string & {});
+    onClick?: () => void;
+    disabled?: boolean;
+  }
+
+  interface InputProps extends BaseProps {
+    value: string;
+    placeholder?: string;
+    label?: string;
+    /** 输入变化时回调，参数为新值。 */
+    onChange?: (value: string) => void;
+    /** 回车提交时回调，参数为当前值。 */
+    onSubmit?: (value: string) => void;
+  }
+
+  /** 多行输入，props 同 Input。 */
+  type TextareaProps = InputProps;
+
+  interface ToggleProps extends BaseProps {
+    checked: boolean;
+    label?: string;
+    onChange?: (checked: boolean) => void;
+  }
+
+  type CheckboxProps = ToggleProps;
+
+  interface SelectOption {
+    value: string;
+    label: string;
+  }
+
+  interface SelectProps extends BaseProps {
+    value: string;
+    options: (string | SelectOption)[];
+    label?: string;
+    onChange?: (value: string) => void;
+  }
+
+  interface ListItem {
+    label: string;
+    hint?: string;
+    onClick?: () => void;
+  }
+
+  interface ListProps extends BaseProps {
+    /** 数据式列表；也可不用 items，直接放 children。 */
+    items?: (string | ListItem)[];
+  }
+
+  interface TableProps extends BaseProps {
+    columns: string[];
+    rows: string[][];
+  }
+
+  type BadgeProps = BaseProps;
+
+  interface ProgressProps extends BaseProps {
+    /** 进度：0..1 或 0..100 均可。 */
+    value: number;
+    label?: string;
+  }
+
+  type DividerProps = BaseProps;
+
+  interface ImageProps extends BaseProps {
+    src: string;
+    alt?: string;
+    width?: number;
+  }
+
+  /** 任意宿主组件名（IntrinsicElements 兜底）的 props。 */
+  interface IntrinsicProps extends BaseProps {
+    [prop: string]: unknown;
+  }
+
+  // -------------------------------------------------------------------------
+  // Hooks
+  // 视图组件在打开与状态变化时重渲染；useEffect 在渲染后运行，可返回清理函数。
+  // -------------------------------------------------------------------------
+
+  type SetState<T> = (next: T | ((prev: T) => T)) => void;
+
+  interface Ref<T> {
+    current: T;
+  }
+
+  interface Hooks {
+    useState<T>(initial: T | (() => T)): [T, SetState<T>];
+    /** deps 省略 = 每次渲染后都运行；返回函数为清理函数（重跑前 / 卸载时调用）。 */
+    useEffect(effect: () => void | (() => void), deps?: unknown[]): void;
+    useMemo<T>(factory: () => T, deps: unknown[]): T;
+    useRef<T>(initial: T): Ref<T>;
+    useRef<T>(initial: T | null): Ref<T | null>;
+    useCallback<T extends (...args: never[]) => unknown>(fn: T, deps: unknown[]): T;
+  }
+
+  // -------------------------------------------------------------------------
+  // Host API 数据类型
+  // -------------------------------------------------------------------------
+
+  /** Host API 失败时 reject 的错误；code 可能存在，如 "permission_denied"。 */
+  interface ObNoteError extends Error {
+    code?: string;
+  }
+
+  interface NoteInfo {
+    path: string;
+    title: string;
+    wordCount: number;
+    tags: string[];
+  }
+
+  interface SearchHit {
+    path: string;
+    title: string;
+    /** 命中次数。 */
+    hits: number;
+    snippet: string;
+  }
+
+  /** data.query 的结果行。properties 为 frontmatter 属性表。 */
+  interface DataNote {
+    path: string;
+    title: string;
+    tags: string[];
+    properties: Record<string, unknown>;
+  }
+
+  /** data.query 参数（过滤 / 排序 / 分页字段以宿主版本为准，此处放行任意键）。 */
+  interface DataQueryParams {
+    [key: string]: unknown;
+  }
+
+  interface ActiveNote {
+    path: string;
+    title: string;
+    /** 当前选区文本，无选区为 null。 */
+    selection: string | null;
+  }
+
+  interface FetchOptions {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+  }
+
+  interface FetchResult {
+    status: number;
+    headers: Record<string, string>;
+    body: string;
+    /** body 能解析为 JSON 时的解析结果，否则为 null。 */
+    json: unknown;
+    /** 跟随重定向后的最终 URL。 */
+    finalUrl: string;
+  }
+
+  /** noteChanged 事件载荷：保存、插件更新 / 重命名时触发。 */
+  interface NoteChangedEvent {
+    path: string;
+    /** 多次变化被合并为一次通知时为 true。 */
+    coalesced?: boolean;
+    /** 重命名时为原路径。 */
+    renamedFrom?: string;
+  }
+
+  interface ActiveNoteChangedEvent {
+    path: string;
+  }
+
+  /** 宿主事件名（须先在 manifest contributes.events 里声明并获批对应权限）。 */
+  type EventName = "noteChanged" | "activeNoteChanged" | (string & {});
+
+  /** 视图组件收到的 props（宿主注入，具体字段以宿主版本为准）。 */
+  interface ViewProps {
+    viewId?: string;
+    [key: string]: unknown;
+  }
+
+  /** 代码块组件收到的 props：source 为代码块原文。 */
+  interface CodeBlockProps {
+    source: string;
+    [key: string]: unknown;
+  }
+
+  // -------------------------------------------------------------------------
+  // obnote 全局对象
+  // 注册类方法（commands/views/settings/codeBlocks/events）同步调用；
+  // 其余 Host API 全部返回 Promise。权限在 manifest 里声明、启用时逐项审批，
+  // 每次调用宿主还会复检，缺权限 reject（error.code === "permission_denied"）。
+  // -------------------------------------------------------------------------
+
+  interface Host {
+    commands: {
+      /** 注册 manifest contributes.commands 里声明的命令 handler。 */
+      register(id: string, handler: (args: Record<string, unknown>) => void | Promise<void>): void;
+    };
+    views: {
+      /** 注册 manifest contributes.views 里声明的视图组件。 */
+      register(id: string, component: Component<ViewProps>): void;
+    };
+    settings: {
+      /** 注册设置页组件（manifest 需声明 settingsPage）。 */
+      register(component: Component<Record<string, unknown>>): void;
+    };
+    events: {
+      /** 订阅 manifest contributes.events 里声明的宿主事件。 */
+      on(event: "noteChanged", handler: (e: NoteChangedEvent) => void | Promise<void>): void;
+      on(event: "activeNoteChanged", handler: (e: ActiveNoteChangedEvent) => void | Promise<void>): void;
+      on(event: EventName, handler: (e: Record<string, unknown>) => void | Promise<void>): void;
+    };
+    codeBlocks: {
+      /** 注册代码块渲染组件，language 为围栏语言名（如 "taskboard"）。 */
+      register(language: string, component: Component<CodeBlockProps>): void;
+    };
+
+    vault: {
+      listNotes(): Promise<{ notes: NoteInfo[] }>;
+      readNote(path: string): Promise<{ path: string; content: string }>;
+      createNote(path: string, content: string): Promise<void>;
+      updateNote(path: string, content: string): Promise<void>;
+      deleteNote(path: string): Promise<void>;
+      renameNote(from: string, to: string): Promise<void>;
+      search(query: string, limit?: number): Promise<{ hits: SearchHit[] }>;
+    };
+
+    data: {
+      /** 按标签 / 属性等条件查询笔记（Bases 式数据查询）。 */
+      query(params: DataQueryParams): Promise<{ notes: DataNote[]; total: number }>;
+      getProperties(path: string): Promise<{ properties: Record<string, unknown> }>;
+      setProperty(path: string, key: string, value: unknown): Promise<void>;
+    };
+
+    editor: {
+      /** 当前活动笔记，无则为 null。 */
+      getActiveNote(): Promise<ActiveNote | null>;
+      getSelection(): Promise<{ text: string }>;
+      insertText(text: string): Promise<void>;
+      replaceSelection(text: string): Promise<void>;
+      /** 按字符偏移或行列定位光标。 */
+      setCursor(pos: { offset: number } | { line: number; column: number }): Promise<void>;
+    };
+
+    ui: {
+      notice(message: string): Promise<void>;
+      /** 设置本插件状态栏项文本（manifest 需声明 contributes.statusBar）。 */
+      setStatusBar(text: string): Promise<void>;
+      openNote(path: string, options?: { newTab?: boolean }): Promise<void>;
+      /** 打开 manifest contributes.views 里声明的视图。 */
+      openView(viewId: string): Promise<void>;
+      setViewTitle(viewId: string, title: string, icon?: string): Promise<void>;
+    };
+
+    storage: {
+      /** 插件私有键值存储；键不存在返回 null。 */
+      get<T = unknown>(key: string): Promise<T | null>;
+      set(key: string, value: unknown): Promise<void>;
+    };
+
+    net: {
+      /** 经宿主发 HTTP 请求（域名受 manifest networkDomains 白名单约束）。 */
+      fetch(url: string, options?: FetchOptions): Promise<FetchResult>;
+    };
+
+    clipboard: {
+      read(): Promise<{ text: string }>;
+      write(text: string): Promise<void>;
+    };
+
+    ai: {
+      /** 调用宿主配置的 AI 模型做一次补全。 */
+      complete(options: { prompt: string; system?: string }): Promise<{ text: string }>;
+    };
+
+    /** 同步日志（唯一不返回 Promise 的 Host API）。 */
+    log(message: string): void;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 全局变量：obnote 对象、组件、hooks 不 import 也能直接用。
+// ---------------------------------------------------------------------------
+
+declare const obnote: ObNote.Host;
+
+declare const View: ObNote.Component<ObNote.ContainerProps>;
+declare const Row: ObNote.Component<ObNote.ContainerProps>;
+declare const Column: ObNote.Component<ObNote.ContainerProps>;
+declare const Card: ObNote.Component<ObNote.CardProps>;
+declare const Text: ObNote.Component<ObNote.TextProps>;
+declare const Heading: ObNote.Component<ObNote.HeadingProps>;
+declare const Button: ObNote.Component<ObNote.ButtonProps>;
+declare const Input: ObNote.Component<ObNote.InputProps>;
+declare const Textarea: ObNote.Component<ObNote.TextareaProps>;
+declare const Toggle: ObNote.Component<ObNote.ToggleProps>;
+declare const Checkbox: ObNote.Component<ObNote.CheckboxProps>;
+declare const Select: ObNote.Component<ObNote.SelectProps>;
+declare const List: ObNote.Component<ObNote.ListProps>;
+declare const Table: ObNote.Component<ObNote.TableProps>;
+declare const Badge: ObNote.Component<ObNote.BadgeProps>;
+declare const Progress: ObNote.Component<ObNote.ProgressProps>;
+declare const Divider: ObNote.Component<ObNote.DividerProps>;
+declare const Image: ObNote.Component<ObNote.ImageProps>;
+
+declare const useState: ObNote.Hooks["useState"];
+declare const useEffect: ObNote.Hooks["useEffect"];
+declare const useMemo: ObNote.Hooks["useMemo"];
+declare const useRef: ObNote.Hooks["useRef"];
+declare const useCallback: ObNote.Hooks["useCallback"];
+
+// ---------------------------------------------------------------------------
+// JSX 命名空间（最小可用版）：元素类型为 ObNote.Node，
+// IntrinsicElements 放行任意宿主组件名，children 走通用 props。
+// ---------------------------------------------------------------------------
+
+declare namespace JSX {
+  type Element = ObNote.Node;
+  interface IntrinsicElements {
+    [elemName: string]: ObNote.IntrinsicProps;
+  }
+  interface ElementChildrenAttribute {
+    children: Record<string, never>;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 模块 "obnote"：显式 import 组件 / hooks / 类型时走这里。
+// 注意 obnote 对象本身不在模块导出里，它是全局变量。
+// ---------------------------------------------------------------------------
+
+declare module "obnote" {
+  export const View: ObNote.Component<ObNote.ContainerProps>;
+  export const Row: ObNote.Component<ObNote.ContainerProps>;
+  export const Column: ObNote.Component<ObNote.ContainerProps>;
+  export const Card: ObNote.Component<ObNote.CardProps>;
+  export const Text: ObNote.Component<ObNote.TextProps>;
+  export const Heading: ObNote.Component<ObNote.HeadingProps>;
+  export const Button: ObNote.Component<ObNote.ButtonProps>;
+  export const Input: ObNote.Component<ObNote.InputProps>;
+  export const Textarea: ObNote.Component<ObNote.TextareaProps>;
+  export const Toggle: ObNote.Component<ObNote.ToggleProps>;
+  export const Checkbox: ObNote.Component<ObNote.CheckboxProps>;
+  export const Select: ObNote.Component<ObNote.SelectProps>;
+  export const List: ObNote.Component<ObNote.ListProps>;
+  export const Table: ObNote.Component<ObNote.TableProps>;
+  export const Badge: ObNote.Component<ObNote.BadgeProps>;
+  export const Progress: ObNote.Component<ObNote.ProgressProps>;
+  export const Divider: ObNote.Component<ObNote.DividerProps>;
+  export const Image: ObNote.Component<ObNote.ImageProps>;
+
+  export const useState: ObNote.Hooks["useState"];
+  export const useEffect: ObNote.Hooks["useEffect"];
+  export const useMemo: ObNote.Hooks["useMemo"];
+  export const useRef: ObNote.Hooks["useRef"];
+  export const useCallback: ObNote.Hooks["useCallback"];
+
+  export type Node = ObNote.Node;
+  export type Element = ObNote.Element;
+  export type Color = ObNote.Color;
+  export type Style = ObNote.Style;
+  export type BaseProps = ObNote.BaseProps;
+  export type Component<P> = ObNote.Component<P>;
+  export type ContainerProps = ObNote.ContainerProps;
+  export type CardProps = ObNote.CardProps;
+  export type TextProps = ObNote.TextProps;
+  export type HeadingProps = ObNote.HeadingProps;
+  export type ButtonProps = ObNote.ButtonProps;
+  export type InputProps = ObNote.InputProps;
+  export type TextareaProps = ObNote.TextareaProps;
+  export type ToggleProps = ObNote.ToggleProps;
+  export type CheckboxProps = ObNote.CheckboxProps;
+  export type SelectOption = ObNote.SelectOption;
+  export type SelectProps = ObNote.SelectProps;
+  export type ListItem = ObNote.ListItem;
+  export type ListProps = ObNote.ListProps;
+  export type TableProps = ObNote.TableProps;
+  export type BadgeProps = ObNote.BadgeProps;
+  export type ProgressProps = ObNote.ProgressProps;
+  export type DividerProps = ObNote.DividerProps;
+  export type ImageProps = ObNote.ImageProps;
+  export type SetState<T> = ObNote.SetState<T>;
+  export type Ref<T> = ObNote.Ref<T>;
+  export type ObNoteError = ObNote.ObNoteError;
+  export type NoteInfo = ObNote.NoteInfo;
+  export type SearchHit = ObNote.SearchHit;
+  export type DataNote = ObNote.DataNote;
+  export type DataQueryParams = ObNote.DataQueryParams;
+  export type ActiveNote = ObNote.ActiveNote;
+  export type FetchOptions = ObNote.FetchOptions;
+  export type FetchResult = ObNote.FetchResult;
+  export type NoteChangedEvent = ObNote.NoteChangedEvent;
+  export type ActiveNoteChangedEvent = ObNote.ActiveNoteChangedEvent;
+  export type EventName = ObNote.EventName;
+  export type ViewProps = ObNote.ViewProps;
+  export type CodeBlockProps = ObNote.CodeBlockProps;
+  export type Host = ObNote.Host;
+}

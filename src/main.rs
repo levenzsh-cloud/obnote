@@ -45,6 +45,8 @@ mod schema_ui;
 mod scrollbar;
 mod settings;
 mod templates;
+mod tsx;
+mod tsx_transpile;
 mod theme;
 mod tree_select;
 mod vault;
@@ -1555,6 +1557,51 @@ impl AppView {
                 view.open_plugin_view("word-stats", "stats");
             }
         }
+        // Screenshot states for the TSX plugin track: task-board
+        // sidebar view, and the same view after a hot-reload edit.
+        if demo.starts_with("tsx-") {
+            view.install_builtin_plugin("task-board");
+            let root = view.index.root.clone();
+            view.trust_store.set_trusted(&root, true);
+            if let Some(manifest) = view
+                .discovered_plugins
+                .iter()
+                .find(|d| d.id() == "task-board")
+                .and_then(|d| d.manifest.clone())
+            {
+                view.trust_store.approve_manifest(&root, &manifest);
+            }
+            if !view
+                .settings
+                .enabled_plugins
+                .iter()
+                .any(|id| id == "task-board")
+            {
+                view.settings
+                    .enabled_plugins
+                    .push("task-board".to_string());
+            }
+            view.reload_plugins();
+            view.right_width = 360.;
+            view.open_plugin_view("task-board", "main");
+            if demo == "tsx-hotreload" {
+                // Simulate the dev loop: edit main.tsx on disk, let
+                // hot reload pick it up, view re-renders in place.
+                view.settings.plugin_dev_hot_reload = true;
+                view.snapshot_plugin_mtimes();
+                let path = root.join(".obnote/plugins/task-board/main.tsx");
+                if let Ok(source) = std::fs::read_to_string(&path) {
+                    let edited = source.replace(
+                        "<Heading level={2}>任务看板</Heading>",
+                        "<Heading level={2}>任务看板 · 热更新</Heading>",
+                    );
+                    let _ = std::fs::write(&path, edited);
+                }
+                view.last_hot_reload_check =
+                    Instant::now() - std::time::Duration::from_secs(2);
+                view.hot_reload_check();
+            }
+        }
         // Screenshot states for the editor slice.
         if demo.starts_with("editor-") {
             let mode = if demo == "editor-source" {
@@ -1664,7 +1711,7 @@ impl AppView {
                 });
             }
         }
-        if !demo.starts_with("plugin-") {
+        if !demo.starts_with("plugin-") && !demo.starts_with("tsx-") {
             view.reload_plugins();
         }
         if demo.starts_with("p3-") {
@@ -2113,6 +2160,88 @@ impl AppView {
     /// only; missed runs while closed never catch up).
     fn plugin_tick(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
+        // TSX plugins: resolve async host calls, run timers, and
+        // re-render views whose hook state changed. Other tracks
+        // are synchronous and poll to None.
+        let tsx_ids: Vec<String> = self.loaded_plugins.keys().cloned().collect();
+        for pid in tsx_ids {
+            let Some(mut plugin) = self.loaded_plugins.remove(&pid) else {
+                continue;
+            };
+            let Some(poll) = plugin.poll_tsx() else {
+                self.loaded_plugins.insert(pid, plugin);
+                continue;
+            };
+            self.merge_plugin_usage(&mut plugin);
+            if let Some(fatal) = poll.fatal {
+                self.plugin_errors.insert(pid.clone(), fatal.clone());
+                self.status_msg = format!("插件 {pid} 出错已停用：{fatal}");
+                self.code_block_cache.borrow_mut().clear();
+                self.rebuild_registry();
+                changed = true;
+                continue;
+            }
+            self.loaded_plugins.insert(pid.clone(), plugin);
+            if !poll.effects.is_empty() {
+                self.apply_plugin_effects(&pid, poll.effects, cx);
+                changed = true;
+            }
+            // Agent-started async work: writes become review
+            // proposals, destructive/editor/clipboard effects drop.
+            for effect in poll.quarantined_effects {
+                changed = true;
+                match effect {
+                    Effect::CreateNote { path, content }
+                    | Effect::UpdateNote { path, content } => {
+                        let before = self
+                            .index
+                            .note(&path)
+                            .and_then(|n| n.content.clone())
+                            .unwrap_or_default();
+                        let _ = changeset_store::submit(
+                            &self.index.root,
+                            &format!("plugin:{pid}"),
+                            &format!("Agent 经插件 {pid} 修改 {path}"),
+                            ai::ChangeSet::single(&path, "插件修改", &before, &content),
+                        );
+                        self.status_msg =
+                            format!("插件 {pid} 的修改已进入审核中心：{path}");
+                    }
+                    Effect::Notice(message) => self.status_msg = message,
+                    Effect::Log(message) => self.push_plugin_log(&pid, &message),
+                    Effect::SetStatus(text) => {
+                        self.plugin_status.insert(pid.clone(), text);
+                    }
+                    _ => self.push_plugin_log(
+                        &pid,
+                        "Agent 调用产生的删除/重命名/编辑器/剪贴板请求已忽略",
+                    ),
+                }
+            }
+            for result in poll.command_results {
+                if let Some(view_id) =
+                    result.get("openView").and_then(|v| v.as_str())
+                {
+                    let view_id = view_id.to_string();
+                    self.open_plugin_view(&pid, &view_id);
+                    changed = true;
+                }
+            }
+            for view_id in poll.dirty_views {
+                if view_id == "__settings" {
+                    if self.plugin_settings_cache.contains_key(&pid) {
+                        self.refresh_plugin_settings(&pid);
+                        changed = true;
+                    }
+                } else if self
+                    .plugin_view_cache
+                    .contains_key(&(pid.clone(), view_id.clone()))
+                {
+                    self.refresh_plugin_view(&pid, &view_id);
+                    changed = true;
+                }
+            }
+        }
         if let Some(text) = self.pending_clipboard_write.take() {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         }
@@ -15439,6 +15568,7 @@ impl AppView {
             modal_bg: t.modal_bg,
             modal_border: t.modal_border,
             ui_font_size: self.ui_fs(),
+            vault_root: Some(self.index.root.clone()),
         }
     }
 
@@ -15509,6 +15639,14 @@ impl AppView {
     /// (Re)discover plugins and load those that pass trust + enablement +
     /// approval. Everything else stays unloaded with a visible reason.
     fn reload_plugins(&mut self) {
+        // Hot reload keeps TSX hooks state (best effort snapshot).
+        let mut tsx_states: std::collections::HashMap<String, serde_json::Value> =
+            std::collections::HashMap::new();
+        for (pid, plugin) in self.loaded_plugins.iter_mut() {
+            if let Some(state) = plugin.snapshot_state() {
+                tsx_states.insert(pid.clone(), state);
+            }
+        }
         for (_, mut plugin) in self.loaded_plugins.drain() {
             plugin.unload();
         }
@@ -15535,10 +15673,11 @@ impl AppView {
                 }
                 continue;
             }
-            match plugin_host::load_plugin(
+            match plugin_host::load_plugin_with_state(
                 self.plugin_host.as_ref(),
                 &self.index.root,
                 entry,
+                tsx_states.get(&manifest.id),
             ) {
                 Ok(plugin) => {
                     self.loaded_plugins.insert(manifest.id.clone(), plugin);

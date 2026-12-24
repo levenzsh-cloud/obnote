@@ -25,10 +25,20 @@ use crate::plugin_host::{Effect, HostContext};
 #[derive(Debug, Clone)]
 pub struct GeneratedPackage {
     pub manifest: Manifest,
-    pub plugin_json: String,
-    pub def: PluginDef,
+    pub body: GeneratedBody,
     /// True when produced by Mock templates (offline demo).
     pub mock: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum GeneratedBody {
+    Declarative {
+        plugin_json: String,
+        def: PluginDef,
+    },
+    Tsx {
+        main_tsx: String,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -281,8 +291,7 @@ fn package_from_value(value: &Value, mock: bool) -> Result<GeneratedPackage, Str
     let def = declarative::validate_package(&manifest, &plugin_json)?;
     Ok(GeneratedPackage {
         manifest,
-        plugin_json,
-        def,
+        body: GeneratedBody::Declarative { plugin_json, def },
         mock,
     })
 }
@@ -343,18 +352,56 @@ pub fn trial_run(
         .join(".obnote")
         .join("plugins")
         .join(&package.manifest.id);
-    let mut plugin = DeclarativePlugin::from_package(
-        vault_root,
-        &dir,
-        package.manifest.clone(),
-        package.def.clone(),
-    );
+    // Both tracks expose call_json_dry; box the entry caller.
+    enum TrialPlugin {
+        Declarative(DeclarativePlugin),
+        Tsx(Box<crate::tsx::TsxPlugin>),
+    }
+    impl TrialPlugin {
+        fn call(
+            &mut self,
+            export: &str,
+            payload: &Value,
+            ctx: HostContext,
+        ) -> Result<(Value, Vec<Effect>), String> {
+            match self {
+                TrialPlugin::Declarative(p) => p.call_json_dry(export, payload, ctx, true),
+                TrialPlugin::Tsx(p) => p.call_json_dry(export, payload, ctx, true),
+            }
+        }
+    }
+    let mut plugin = match &package.body {
+        GeneratedBody::Declarative { def, .. } => {
+            TrialPlugin::Declarative(DeclarativePlugin::from_package(
+                vault_root,
+                &dir,
+                package.manifest.clone(),
+                def.clone(),
+            ))
+        }
+        GeneratedBody::Tsx { main_tsx } => {
+            match crate::tsx::TsxPlugin::from_sources(
+                vault_root,
+                &dir,
+                package.manifest.clone(),
+                &[("main.tsx".into(), main_tsx.clone())],
+                true,
+                None,
+            ) {
+                Ok(p) => TrialPlugin::Tsx(Box::new(p)),
+                Err(err) => {
+                    report.lines.push(format!("✗ TSX 插件加载失败：{err}"));
+                    return report;
+                }
+            }
+        }
+    };
     let mut run = |report: &mut TrialReport,
                    label: &str,
                    export: &str,
                    payload: Value|
      -> Option<Value> {
-        match plugin.call_json_dry(export, &payload, ctx.clone(), true) {
+        match plugin.call(export, &payload, ctx.clone()) {
             Ok((value, effects)) => {
                 report.lines.push(format!("✓ {label} 试运行通过"));
                 for effect in &effects {
@@ -428,6 +475,35 @@ pub fn trial_run(
             json!({"viewId": "__settings"}),
         );
     }
+    if let TrialPlugin::Tsx(plugin) = &mut plugin {
+        // Async host calls (net/ai) resolve on worker threads;
+        // give the trial a bounded window to observe them.
+        for _ in 0..40 {
+            let poll = plugin.poll();
+            let mut any = false;
+            for effect in poll.effects.iter().chain(poll.quarantined_effects.iter()) {
+                any = true;
+                report.lines.push(match effect {
+                    Effect::Notice(m) => format!("  异步通知：{m}"),
+                    Effect::CreateNote { path, .. } => {
+                        format!("  将新建笔记 {path}（试运行未落盘）")
+                    }
+                    Effect::UpdateNote { path, .. } => {
+                        format!("  将修改笔记 {path}（试运行未落盘）")
+                    }
+                    Effect::Log(m) => format!("  日志：{m}"),
+                    _ => "  异步副作用（试运行未执行）".into(),
+                });
+            }
+            if let Some(fatal) = poll.fatal {
+                report.lines.push(format!("✗ TSX 插件致命错误：{fatal}"));
+                break;
+            }
+            if !any {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+    }
     report.ok = !report.lines.iter().any(|l| l.starts_with('✗'));
     report
 }
@@ -447,12 +523,210 @@ pub fn install_package(vault_root: &Path, package: &GeneratedPackage) -> Result<
         &format!(".obnote/plugins/{id}/manifest.json"),
         manifest_json.as_bytes(),
     )?;
-    crate::vaultfs::atomic_write(
-        vault_root,
-        &format!(".obnote/plugins/{id}/plugin.json"),
-        package.plugin_json.as_bytes(),
-    )?;
+    match &package.body {
+        GeneratedBody::Declarative { plugin_json, .. } => {
+            crate::vaultfs::atomic_write(
+                vault_root,
+                &format!(".obnote/plugins/{id}/plugin.json"),
+                plugin_json.as_bytes(),
+            )?;
+        }
+        GeneratedBody::Tsx { main_tsx } => {
+            crate::vaultfs::atomic_write(
+                vault_root,
+                &format!(".obnote/plugins/{id}/main.tsx"),
+                main_tsx.as_bytes(),
+            )?;
+        }
+    }
     Ok(())
+}
+
+
+// ---------------------------------------------------------------------------
+// AI-generated TSX plugins (main track: models write React-style TSX
+// far more reliably than the declarative DSL)
+// ---------------------------------------------------------------------------
+
+const TSX_GENERATE_SYSTEM: &str = "你是 ObNote TSX 插件生成器。只输出一个 JSON 对象，不要解释：\
+{\"manifest\": {...}, \"mainTsx\": \"完整 main.tsx 源码\"}。\
+manifest 字段：id（小写字母/数字/连字符）、name、version \"0.1.0\"、author \"AI 生成\"、description、\
+kind 固定 \"tsx\"、permissions 数组（只能是 vault:read/vault:write/editor:read/editor:write/network/clipboard/ai:invoke，按需最小化）、\
+contributes {commands:[{id,title,hotkey?}], ribbon:[{icon,tooltip,command}], views:[{id,title,icon,placement:\"sidebar\"}], events?:[\"noteChanged\"]}。\
+main.tsx 规则：从 \"obnote\" import hooks 与组件（useState/useEffect/useMemo/useRef、View/Row/Column/Card/Text/Heading/Button/Input/Textarea/Toggle/Checkbox/Select/List/Table/Badge/Progress/Divider/Image）；\
+全局 obnote 对象提供 Host API（全部返回 Promise，await 使用）：obnote.vault.listNotes()->{notes:[{path,title,wordCount,tags}]}、readNote(path)->{path,content}、\
+createNote/updateNote(path,content)、deleteNote(path)、renameNote(from,to)、search(query,limit)->{hits}；obnote.data.query({filter,folder,tag,limit})->{notes:[{path,title,tags,properties}],total}、\
+getProperties(path)、setProperty(path,key,value)；obnote.editor.getActiveNote()/getSelection()/insertText(text)/replaceSelection(text)/setCursor({line,column})；\
+obnote.ui.notice(msg)/setStatusBar(text)/openNote(path,{newTab})/openView(viewId)/setViewTitle(viewId,title)；obnote.storage.get(key)/set(key,value)；\
+obnote.net.fetch(url,{method,headers,body})->({status,headers,body,json})（需 network 权限与 manifest networkDomains）；obnote.clipboard.read()/write(text)；\
+obnote.ai.complete({prompt,system})->({text})（需 ai:invoke）；obnote.log(msg) 同步。\
+注册必须与 manifest contributes 一一对应：obnote.commands.register(id, async () => {...})、obnote.views.register(id, () => JSX)、\
+obnote.events.on(\"noteChanged\", handler)（manifest 需声明 events 且 vault:read）。\
+视图是函数组件，用 hooks 管理状态，数据在 useEffect 里加载后 setState；JSX 只能用上面列出的宿主组件，不要 div/span，不要任意 CSS，\
+style 只允许 {gap,padding,fontSize,color:\"accent\"|\"muted\"|\"faint\"|\"text\",weight,align}。Button onClick、Input value+onChange(value)、\
+Toggle/Checkbox checked+onChange(checked)、Select value+options+onChange(value)。禁止 import 其它模块、禁止 fetch 以外的网络、禁止 eval。\
+示例：import { useState, useEffect, View, Text, Button } from \"obnote\"; \
+obnote.commands.register(\"open\", async () => { await obnote.ui.openView(\"main\"); }); \
+obnote.views.register(\"main\", () => { const [notes, setNotes] = useState([]); \
+useEffect(() => { obnote.vault.listNotes().then(r => setNotes(r.notes)); }, []); \
+return <View><Text>共 {notes.length} 篇</Text>{notes.map(n => <Text key={n.path}>{n.title}</Text>)}</View>; });";
+
+fn mock_tsx_package(description: &str) -> (Value, String) {
+    let id = slug_id(description);
+    let name = display_name(description);
+    let manifest = json!({
+        "id": id, "name": name, "version": "0.1.0",
+        "author": "AI 生成（Mock）", "description": description,
+        "kind": "tsx", "permissions": ["vault:read"],
+        "contributes": {
+            "commands": [{"id": "open", "title": format!("打开{name}")}],
+            "ribbon": [{"icon": "sparkles", "tooltip": name, "command": "view:main"}],
+            "views": [{"id": "main", "title": name, "icon": "sparkles",
+                       "placement": "sidebar"}],
+            "events": ["noteChanged"]
+        }
+    });
+    let main_tsx = r#"import { useState, useEffect, View, Row, Heading, Text, Input, Badge, List } from "obnote";
+
+interface NoteInfo { path: string; title: string; wordCount: number; tags: string[] }
+
+obnote.commands.register("open", async () => {
+  await obnote.ui.openView("main");
+});
+
+obnote.views.register("main", () => {
+  const [notes, setNotes] = useState<NoteInfo[]>([]);
+  const [query, setQuery] = useState("");
+  const [tick, setTick] = useState(0);
+
+  useEffect(() => {
+    obnote.events.on("noteChanged", () => setTick((t) => t + 1));
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    obnote.vault.listNotes().then((r) => {
+      if (!cancelled) setNotes(r.notes);
+    });
+    return () => { cancelled = true; };
+  }, [tick]);
+
+  const filtered = notes.filter(
+    (n) => !query || n.title.includes(query) || n.path.includes(query)
+  );
+  const totalWords = notes.reduce((sum, n) => sum + n.wordCount, 0);
+
+  return (
+    <View style={{ gap: 10, padding: 4 }}>
+      <Row style={{ gap: 8 }}>
+        <Heading level={3}>笔记概览</Heading>
+        <Badge>{notes.length} 篇</Badge>
+        <Badge>{totalWords} 字</Badge>
+      </Row>
+      <Input value={query} placeholder="过滤笔记…" onChange={setQuery} />
+      {filtered.length === 0 ? (
+        <Text muted>没有匹配的笔记</Text>
+      ) : (
+        <List
+          items={filtered.slice(0, 50).map((n) => ({
+            label: n.title,
+            hint: `${n.wordCount} 字`,
+            onClick: () => obnote.ui.openNote(n.path),
+          }))}
+        />
+      )}
+    </View>
+  );
+});
+"#
+    .to_string();
+    (manifest, main_tsx)
+}
+
+fn tsx_package_from_value(value: &Value, mock: bool) -> Result<GeneratedPackage, String> {
+    let manifest_value = value
+        .get("manifest")
+        .ok_or("生成结果缺少 manifest")?
+        .clone();
+    let main_tsx = value
+        .get("mainTsx")
+        .and_then(|v| v.as_str())
+        .ok_or("生成结果缺少 mainTsx 源码")?
+        .to_string();
+    let manifest: Manifest = serde_json::from_value(manifest_value)
+        .map_err(|e| format!("manifest 解析失败：{e}"))?;
+    if manifest.kind != crate::plugin::PluginKind::Tsx {
+        return Err("manifest.kind 必须是 \"tsx\"".into());
+    }
+    manifest.validate(crate::plugin_host::APP_VERSION)?;
+    crate::tsx::validate_tsx_package(
+        &manifest,
+        &[("main.tsx".into(), main_tsx.clone())],
+    )?;
+    // Registration/manifest alignment is a load-time check; run it
+    // now (dry-run) so the repair loop can fix mismatches.
+    let dir = std::env::temp_dir();
+    crate::tsx::TsxPlugin::from_sources(
+        &dir,
+        &dir,
+        manifest.clone(),
+        &[("main.tsx".into(), main_tsx.clone())],
+        true,
+        None,
+    )
+    .map_err(|e| format!("TSX 插件加载校验失败：{e}"))?;
+    Ok(GeneratedPackage {
+        manifest,
+        body: GeneratedBody::Tsx { main_tsx },
+        mock,
+    })
+}
+
+/// Generate a TSX package: Mock template offline; real provider gets
+/// component/API spec + example, one repair round on failure.
+pub fn generate_tsx_package(
+    config: &AiConfig,
+    description: &str,
+) -> Result<GeneratedPackage, String> {
+    let description = description.trim();
+    if description.is_empty() {
+        return Err("请先描述想要的插件".into());
+    }
+    if config.provider == ProviderKind::Mock {
+        let (manifest, main_tsx) = mock_tsx_package(description);
+        return tsx_package_from_value(
+            &json!({"manifest": manifest, "mainTsx": main_tsx}),
+            true,
+        );
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut messages = vec![
+        ChatMessage::new("system", TSX_GENERATE_SYSTEM),
+        ChatMessage::new("user", format!("插件需求：{description}")),
+    ];
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        let outcome = ai::complete(config, &messages, &cancel)
+            .map_err(|e| e.describe())?;
+        match extract_json(&outcome.text)
+            .and_then(|v| tsx_package_from_value(&v, false))
+        {
+            Ok(package) => return Ok(package),
+            Err(err) => {
+                last_err = err.clone();
+                if attempt == 0 {
+                    messages.push(ChatMessage::new("assistant", outcome.text));
+                    messages.push(ChatMessage::new(
+                        "user",
+                        format!("校验失败：{err}。请修正后重新只输出完整 JSON。"),
+                    ));
+                }
+            }
+        }
+    }
+    Err(format!(
+        "AI 生成的 TSX 插件未通过校验（已尝试修复一轮）：{last_err}"
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -605,6 +879,37 @@ mod tests {
         let (manifest, mut plugin) = mock_package("统计字数");
         plugin["views"]["main"]["schema"]["children"][0]["type"] = json!("iframe");
         assert!(package_from_value(&json!({"manifest": manifest, "plugin": plugin}), true).is_err());
+    }
+
+    #[test]
+    fn mock_tsx_generation_trial_and_install() {
+        let dir = temp_vault("mock-tsx");
+        std::fs::write(dir.join("a.md"), "# A\n").unwrap();
+        let config = AiConfig::default(); // Mock
+        let package = generate_tsx_package(&config, "笔记概览面板").unwrap();
+        assert!(package.mock);
+        assert_eq!(package.manifest.kind, crate::plugin::PluginKind::Tsx);
+        let ctx = HostContext {
+            notes: vec![NoteInfo {
+                path: "a.md".into(),
+                title: "A".into(),
+                word_count: 5,
+                tags: vec![],
+            }],
+            ..Default::default()
+        };
+        let trial = trial_run(&dir, &package, ctx);
+        assert!(trial.ok, "{:?}", trial.lines);
+        assert!(trial.preview_schema.is_some());
+        install_package(&dir, &package).unwrap();
+        assert!(install_package(&dir, &package).is_err(), "no overwrite");
+        let discovered = crate::plugin_host::discover(&dir);
+        let entry = discovered
+            .iter()
+            .find(|d| d.id() == package.manifest.id)
+            .expect("discovered");
+        assert!(entry.error.is_none(), "{:?}", entry.error);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

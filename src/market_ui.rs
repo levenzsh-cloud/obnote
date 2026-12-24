@@ -302,6 +302,15 @@ impl AppView {
         self.reload_plugins();
         for id in &relevant {
             self.push_plugin_log(id, "已热重载");
+            // Re-render open views against the new code right away.
+            if let Some((pid, view_id)) = self.plugin_sidebar.clone() {
+                if &pid == id {
+                    self.refresh_plugin_view(&pid, &view_id);
+                }
+            }
+            if self.plugin_settings_cache.contains_key(id) {
+                self.refresh_plugin_settings(id);
+            }
         }
         self.status_msg = format!("插件已热重载：{}", relevant.join(", "));
         true
@@ -1419,7 +1428,20 @@ fn plugin_file_mtimes(vault_root: &std::path::Path) -> HashMap<String, u64> {
             }
             let id = entry.file_name().to_string_lossy().into_owned();
             let mut latest = 0u64;
-            for name in ["manifest.json", "main.wasm", "plugin.json"] {
+            // Fixed entry files plus TSX source modules.
+            let mut names: Vec<String> = ["manifest.json", "main.wasm", "plugin.json"]
+                .iter()
+                .map(|n| n.to_string())
+                .collect();
+            if let Ok(files) = std::fs::read_dir(&path) {
+                for file in files.flatten() {
+                    let name = file.file_name().to_string_lossy().into_owned();
+                    if name.ends_with(".tsx") || name.ends_with(".ts") {
+                        names.push(name);
+                    }
+                }
+            }
+            for name in &names {
                 if let Ok(meta) = std::fs::metadata(path.join(name)) {
                     if let Ok(modified) = meta.modified() {
                         if let Ok(dur) = modified.duration_since(SystemTime::UNIX_EPOCH) {

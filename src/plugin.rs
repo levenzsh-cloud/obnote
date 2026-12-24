@@ -182,16 +182,19 @@ pub struct Contributes {
     pub schedules: Vec<ScheduleContrib>,
 }
 
-/// Plugin implementation kind (P4). `wasm` = sandboxed core module
+/// Plugin implementation kind. `wasm` = sandboxed core module
 /// (`main.wasm`); `declarative` = no code at all, behavior is an action
-/// DSL in `plugin.json` interpreted by the host (see declarative.rs) —
-/// the format AI-generated plugins use.
+/// DSL in `plugin.json` interpreted by the host (see declarative.rs);
+/// `tsx` = React-style TSX (`main.tsx`) in a QuickJS sandbox, the
+/// main authoring track (see tsx.rs). All three share the registry,
+/// approval flow, and per-call permission recheck.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PluginKind {
     #[default]
     Wasm,
     Declarative,
+    Tsx,
 }
 
 impl PluginKind {
@@ -199,6 +202,7 @@ impl PluginKind {
         match self {
             PluginKind::Wasm => "WASM",
             PluginKind::Declarative => "声明式",
+            PluginKind::Tsx => "TSX",
         }
     }
 }

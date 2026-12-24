@@ -823,11 +823,13 @@ impl AppView {
                             }
                         };
                         let ctx = self.host_context();
+                        plugin.set_agent_dispatch(true);
                         let outcome = plugin.call_json(
                             "obnote_on_command",
                             &serde_json::json!({"commandId": command_id}),
                             ctx,
                         );
+                        plugin.set_agent_dispatch(false);
                         match outcome {
                             Ok((_value, effects)) => {
                                 self.loaded_plugins.insert(plugin_id.clone(), plugin);
@@ -1122,6 +1124,25 @@ impl AppView {
                         .child("✦ 生成插件")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.open_generate(crate::mcp_ui::GenerateKind::Plugin);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .id("ai-gen-tsx")
+                        .flex_1()
+                        .py(px(5.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(c(t.border))
+                        .hover(|s| s.bg(c(t.bg_hover)))
+                        .flex()
+                        .justify_center()
+                        .text_size(px(12.))
+                        .text_color(c(t.text_muted))
+                        .child("✦ TSX 插件")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_generate(crate::mcp_ui::GenerateKind::TsxPlugin);
                             cx.notify();
                         })),
                 )
@@ -1497,6 +1518,9 @@ impl AppView {
             match self.mcp.generate.kind {
                 crate::mcp_ui::GenerateKind::Plugin => {
                     "描述想要的插件，如「统计字数并列出每篇」…（Enter 生成）"
+                }
+                crate::mcp_ui::GenerateKind::TsxPlugin => {
+                    "描述想要的 TSX 插件，如「任务看板，勾选写回」…（Enter 生成）"
                 }
                 crate::mcp_ui::GenerateKind::Base => {
                     "描述数据库视图，如「项目看板按状态分组」…（Enter 生成）"

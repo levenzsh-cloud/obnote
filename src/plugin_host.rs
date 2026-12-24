@@ -171,6 +171,14 @@ pub fn discover(vault_root: &Path) -> Vec<DiscoveredPlugin> {
                                 }
                             }
                         }
+                    } else if manifest.kind == PluginKind::Tsx {
+                        // TSX packages ship main.tsx (+ flat sibling
+                        // modules); transpile-validate at discovery
+                        // so syntax errors grey out with file:line:col.
+                        match crate::tsx::discover_validate(&manifest, &folder_path) {
+                            Ok(()) => {}
+                            Err(err) => discovered.error = Some(err),
+                        }
                     } else if !folder_path.join("main.wasm").is_file() {
                         discovered.error = Some("缺少 main.wasm".into());
                     }
@@ -578,9 +586,11 @@ impl HostSession {
         &mut self,
         net: crate::plugin_api::RateLimiter,
         clipboard: crate::plugin_api::RateLimiter,
+        ai_calls: (std::time::Instant, u32),
     ) {
         self.state.net_limiter = net;
         self.state.clipboard_limiter = clipboard;
+        self.state.ai_calls = ai_calls;
     }
 
     pub fn take_limiters(
@@ -588,6 +598,7 @@ impl HostSession {
     ) -> (
         crate::plugin_api::RateLimiter,
         crate::plugin_api::RateLimiter,
+        (std::time::Instant, u32),
     ) {
         (
             std::mem::replace(
@@ -597,6 +608,10 @@ impl HostSession {
             std::mem::replace(
                 &mut self.state.clipboard_limiter,
                 crate::plugin_api::RateLimiter::new(30),
+            ),
+            std::mem::replace(
+                &mut self.state.ai_calls,
+                (std::time::Instant::now(), 0),
             ),
         )
     }
@@ -1824,6 +1839,7 @@ impl LoadedPlugin {
 pub enum PluginRuntime {
     Wasm(LoadedPlugin),
     Declarative(Box<crate::declarative::DeclarativePlugin>),
+    Tsx(Box<crate::tsx::TsxPlugin>),
 }
 
 impl PluginRuntime {
@@ -1831,6 +1847,7 @@ impl PluginRuntime {
         match self {
             PluginRuntime::Wasm(p) => &p.manifest,
             PluginRuntime::Declarative(p) => &p.manifest,
+            PluginRuntime::Tsx(p) => &p.manifest,
         }
     }
     pub fn call_json(
@@ -1842,28 +1859,55 @@ impl PluginRuntime {
         match self {
             PluginRuntime::Wasm(p) => p.call_json(export, payload, ctx),
             PluginRuntime::Declarative(p) => p.call_json(export, payload, ctx),
+            PluginRuntime::Tsx(p) => p.call_json(export, payload, ctx),
         }
     }
     pub fn unload(&mut self) {
-        if let PluginRuntime::Wasm(p) = self {
-            p.unload();
+        match self {
+            PluginRuntime::Wasm(p) => p.unload(),
+            PluginRuntime::Tsx(p) => p.unload(),
+            PluginRuntime::Declarative(_) => {}
         }
     }
     pub fn take_usage(&mut self) -> Vec<crate::plugin_api::UsageEntry> {
         match self {
             PluginRuntime::Wasm(p) => p.take_usage(),
             PluginRuntime::Declarative(p) => p.take_usage(),
+            PluginRuntime::Tsx(p) => p.take_usage(),
+        }
+    }
+    /// TSX-only tick: async host completions, timers, dirty views.
+    /// Other tracks are fully synchronous and return None.
+    pub fn poll_tsx(&mut self) -> Option<crate::tsx::TsxPoll> {
+        match self {
+            PluginRuntime::Tsx(p) => Some(p.poll()),
+            _ => None,
+        }
+    }
+    /// Best-effort hooks-state snapshot so hot reload keeps TSX
+    /// view state (JSON-serializable useState values only).
+    pub fn set_agent_dispatch(&mut self, on: bool) {
+        if let PluginRuntime::Tsx(p) = self {
+            p.set_agent_dispatch(on);
+        }
+    }
+    pub fn snapshot_state(&mut self) -> Option<Value> {
+        match self {
+            PluginRuntime::Tsx(p) => p.snapshot_state(),
+            _ => None,
         }
     }
 }
 
 /// Load either kind. Caller must have passed [`can_load`] first.
-/// Declarative plugins need no WASM engine, so they still load when
-/// wasmtime initialization failed.
-pub fn load_plugin(
+/// Declarative/TSX plugins need no WASM engine, so they still load
+/// when wasmtime initialization failed.
+/// `restored_state` carries a TSX hooks snapshot across hot reload.
+pub fn load_plugin_with_state(
     host: Option<&PluginHost>,
     vault_root: &Path,
     discovered: &DiscoveredPlugin,
+    restored_state: Option<&Value>,
 ) -> Result<PluginRuntime, String> {
     let manifest = discovered
         .manifest
@@ -1872,6 +1916,9 @@ pub fn load_plugin(
     match manifest.kind {
         PluginKind::Declarative => Ok(PluginRuntime::Declarative(Box::new(
             crate::declarative::DeclarativePlugin::load(vault_root, discovered)?,
+        ))),
+        PluginKind::Tsx => Ok(PluginRuntime::Tsx(Box::new(
+            crate::tsx::TsxPlugin::load_with_state(vault_root, discovered, restored_state)?,
         ))),
         PluginKind::Wasm => {
             let host = host.ok_or_else(|| "WASM 运行时初始化失败".to_string())?;
