@@ -102,14 +102,7 @@ pub fn item_offset_y(items: &[MenuItem], idx: usize) -> f32 {
 /// Place a menu of `w`×`h` anchored at (ax, ay) inside a `win_w`×`win_h`
 /// window: prefer below-right of the anchor, flip left/up when it would
 /// overflow, then clamp inside an 8px margin.
-pub fn place_menu(
-    ax: f32,
-    ay: f32,
-    w: f32,
-    h: f32,
-    win_w: f32,
-    win_h: f32,
-) -> (f32, f32) {
+pub fn place_menu(ax: f32, ay: f32, w: f32, h: f32, win_w: f32, win_h: f32) -> (f32, f32) {
     let mut x = ax;
     if x + w > win_w - 8. {
         x = ax - w;
@@ -181,11 +174,20 @@ mod tests {
     #[test]
     fn placement_flips_at_window_edges() {
         // Fits below-right.
-        assert_eq!(place_menu(100., 100., 240., 300., 1440., 900.), (100., 100.));
+        assert_eq!(
+            place_menu(100., 100., 240., 300., 1440., 900.),
+            (100., 100.)
+        );
         // Right edge: flips left of the anchor.
-        assert_eq!(place_menu(1400., 100., 240., 300., 1440., 900.), (1160., 100.));
+        assert_eq!(
+            place_menu(1400., 100., 240., 300., 1440., 900.),
+            (1160., 100.)
+        );
         // Bottom edge: flips above the anchor.
-        assert_eq!(place_menu(100., 850., 240., 300., 1440., 900.), (100., 550.));
+        assert_eq!(
+            place_menu(100., 850., 240., 300., 1440., 900.),
+            (100., 550.)
+        );
         // Corner: both flips, still inside.
         let (x, y) = place_menu(1430., 890., 240., 300., 1440., 900.);
         assert!(x + 240. <= 1440. && y + 300. <= 900.);
@@ -195,8 +197,14 @@ mod tests {
 
     #[test]
     fn submenu_flips_left_when_needed() {
-        assert_eq!(place_submenu(100., 240., 200., 200., 150., 1440., 900.).0, 336.);
-        assert_eq!(place_submenu(1150., 240., 200., 200., 150., 1440., 900.).0, 954.);
+        assert_eq!(
+            place_submenu(100., 240., 200., 200., 150., 1440., 900.).0,
+            336.
+        );
+        assert_eq!(
+            place_submenu(1150., 240., 200., 200., 150., 1440., 900.).0,
+            954.
+        );
     }
 
     #[test]

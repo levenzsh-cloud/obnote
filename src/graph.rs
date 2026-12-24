@@ -207,8 +207,11 @@ fn build_view(
     kept: Vec<usize>,
     center: Option<usize>,
 ) -> GraphView {
-    let remap: HashMap<usize, usize> =
-        kept.iter().enumerate().map(|(new, &old)| (old, new)).collect();
+    let remap: HashMap<usize, usize> = kept
+        .iter()
+        .enumerate()
+        .map(|(new, &old)| (old, new))
+        .collect();
     let mut seen: HashSet<(usize, usize)> = HashSet::new();
     let mut view_edges = Vec::new();
     for e in edges {
@@ -224,7 +227,12 @@ fn build_view(
     }
     let mut view_nodes: Vec<GraphNode> = kept.iter().map(|&i| nodes[i].clone()).collect();
     recompute_degrees(&mut view_nodes, &view_edges);
-    GraphView { nodes: view_nodes, edges: view_edges, kept, center }
+    GraphView {
+        nodes: view_nodes,
+        edges: view_edges,
+        kept,
+        center,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -276,7 +284,9 @@ fn normalize_tag(tag: &str) -> String {
 fn tag_matches(node_tags: &[String], wanted: &str) -> bool {
     node_tags.iter().any(|t| {
         let t = normalize_tag(t);
-        t == wanted || t.strip_prefix(wanted).is_some_and(|rest| rest.starts_with('/'))
+        t == wanted
+            || t.strip_prefix(wanted)
+                .is_some_and(|rest| rest.starts_with('/'))
     })
 }
 
@@ -284,7 +294,11 @@ fn tag_matches(node_tags: &[String], wanted: &str) -> bool {
 pub fn kept_indices(nodes: &[GraphNode], edges: &[GraphEdge], filter: &GraphFilter) -> Vec<usize> {
     let degrees = compute_degrees(nodes.len(), edges);
     let query = filter.query.trim().to_lowercase();
-    let wanted_tag = filter.tag.as_deref().map(normalize_tag).filter(|t| !t.is_empty());
+    let wanted_tag = filter
+        .tag
+        .as_deref()
+        .map(normalize_tag)
+        .filter(|t| !t.is_empty());
 
     let mut pass: Vec<bool> = nodes
         .iter()
@@ -327,7 +341,11 @@ pub fn kept_indices(nodes: &[GraphNode], edges: &[GraphEdge], filter: &GraphFilt
         }
     }
 
-    pass.iter().enumerate().filter(|(_, &p)| p).map(|(i, _)| i).collect()
+    pass.iter()
+        .enumerate()
+        .filter(|(_, &p)| p)
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// 应用过滤，返回自洽的 [`GraphView`]（见 [`kept_indices`] 的语义）。
@@ -534,8 +552,7 @@ fn apply_repulsion(
     let dy = nodes[i].y - nodes[j].y;
     let d2 = dx * dx + dy * dy;
     let (ux, uy, d2) = if d2 < 1e-6 {
-        let angle = (splitmix64((i as u64) << 32 | j as u64) >> 40) as f32
-            / (1u64 << 24) as f32
+        let angle = (splitmix64((i as u64) << 32 | j as u64) >> 40) as f32 / (1u64 << 24) as f32
             * std::f32::consts::TAU;
         (angle.cos(), angle.sin(), 0.0)
     } else {
@@ -564,7 +581,11 @@ pub fn step(
     dt: f32,
 ) -> StepStats {
     let params = sanitized(params);
-    let dt = if dt.is_finite() { dt.clamp(0.0, 2.5) } else { 0.0 };
+    let dt = if dt.is_finite() {
+        dt.clamp(0.0, 2.5)
+    } else {
+        0.0
+    };
     let n = nodes.len();
 
     // 消毒：坏坐标重新播种，坏速度清零。
@@ -600,7 +621,10 @@ pub fn step(
             let cutoff2 = cell * cell;
             let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
             for (i, node) in nodes.iter().enumerate() {
-                let key = ((node.x / cell).floor() as i32, (node.y / cell).floor() as i32);
+                let key = (
+                    (node.x / cell).floor() as i32,
+                    (node.y / cell).floor() as i32,
+                );
                 grid.entry(key).or_default().push(i);
             }
             for i in 0..n {
@@ -689,7 +713,11 @@ pub fn step(
         energy_sum += 0.5 * speed * speed;
     }
     let denom = n.max(1) as f32;
-    StepStats { energy: energy_sum / denom, max_speed, mean_speed: speed_sum / denom }
+    StepStats {
+        energy: energy_sum / denom,
+        max_speed,
+        mean_speed: speed_sum / denom,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -772,7 +800,11 @@ mod tests {
     use super::*;
 
     fn node(rel: &str, tags: &[&str]) -> GraphNode {
-        let title = rel.rsplit('/').next().unwrap_or(rel).trim_end_matches(".md");
+        let title = rel
+            .rsplit('/')
+            .next()
+            .unwrap_or(rel)
+            .trim_end_matches(".md");
         let mut n = GraphNode::new(rel, title);
         n.tags = tags.iter().map(|t| t.to_string()).collect();
         n
@@ -814,7 +846,15 @@ mod tests {
     fn filter_default_hides_attachments_keeps_orphans() {
         let (nodes, edges) = sample();
         let view = apply_filter(&nodes, &edges, &GraphFilter::default());
-        assert_eq!(rels(&view), ["项目/Alpha.md", "项目/beta.md", "知识库/Gamma.md", "孤儿.md"]);
+        assert_eq!(
+            rels(&view),
+            [
+                "项目/Alpha.md",
+                "项目/beta.md",
+                "知识库/Gamma.md",
+                "孤儿.md"
+            ]
+        );
         assert_eq!(view.kept, [0, 1, 2, 3]);
         assert_eq!(view.edges.len(), 2);
         // 视图内度数重算：Alpha 连 beta（附件被过滤，不计）。
@@ -826,13 +866,22 @@ mod tests {
     #[test]
     fn filter_query_case_insensitive_title_and_rel() {
         let (nodes, edges) = sample();
-        let f = GraphFilter { query: "ALPHA".into(), ..Default::default() };
+        let f = GraphFilter {
+            query: "ALPHA".into(),
+            ..Default::default()
+        };
         assert_eq!(rels(&apply_filter(&nodes, &edges, &f)), ["项目/Alpha.md"]);
         // rel 子串（文件夹名）也命中。
-        let f = GraphFilter { query: "知识库".into(), ..Default::default() };
+        let f = GraphFilter {
+            query: "知识库".into(),
+            ..Default::default()
+        };
         assert_eq!(rels(&apply_filter(&nodes, &edges, &f)), ["知识库/Gamma.md"]);
         // 空白 query 不过滤。
-        let f = GraphFilter { query: "  ".into(), ..Default::default() };
+        let f = GraphFilter {
+            query: "  ".into(),
+            ..Default::default()
+        };
         assert_eq!(apply_filter(&nodes, &edges, &f).nodes.len(), 4);
     }
 
@@ -840,21 +889,39 @@ mod tests {
     fn filter_tag_matches_subtags_not_prefix_words() {
         let (nodes, edges) = sample();
         // "项目" 命中 "项目/外贸" 与 "项目"；带 # 与大小写不敏感。
-        let f = GraphFilter { tag: Some("#项目".into()), ..Default::default() };
-        assert_eq!(rels(&apply_filter(&nodes, &edges, &f)), ["项目/Alpha.md", "项目/beta.md"]);
-        let f = GraphFilter { tag: Some("项目/外贸".into()), ..Default::default() };
+        let f = GraphFilter {
+            tag: Some("#项目".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            rels(&apply_filter(&nodes, &edges, &f)),
+            ["项目/Alpha.md", "项目/beta.md"]
+        );
+        let f = GraphFilter {
+            tag: Some("项目/外贸".into()),
+            ..Default::default()
+        };
         assert_eq!(rels(&apply_filter(&nodes, &edges, &f)), ["项目/Alpha.md"]);
         // "项" 不是标签段前缀，不命中。
-        let f = GraphFilter { tag: Some("项".into()), ..Default::default() };
+        let f = GraphFilter {
+            tag: Some("项".into()),
+            ..Default::default()
+        };
         assert!(apply_filter(&nodes, &edges, &f).nodes.is_empty());
     }
 
     #[test]
     fn filter_orphans_and_attachments_toggles() {
         let (nodes, edges) = sample();
-        let f = GraphFilter { show_orphans: false, ..Default::default() };
+        let f = GraphFilter {
+            show_orphans: false,
+            ..Default::default()
+        };
         assert_eq!(rels(&apply_filter(&nodes, &edges, &f)).len(), 3);
-        let f = GraphFilter { show_attachments: true, ..Default::default() };
+        let f = GraphFilter {
+            show_attachments: true,
+            ..Default::default()
+        };
         assert_eq!(apply_filter(&nodes, &edges, &f).nodes.len(), 5);
     }
 
@@ -862,13 +929,24 @@ mod tests {
     fn filter_only_linked_requires_visible_neighbor() {
         let (nodes, edges) = sample();
         // 全图 only_linked：孤儿去掉，附件默认隐藏后 Alpha 仍连 beta。
-        let f = GraphFilter { only_linked: true, ..Default::default() };
+        let f = GraphFilter {
+            only_linked: true,
+            ..Default::default()
+        };
         assert_eq!(rels(&apply_filter(&nodes, &edges, &f)).len(), 3);
         // query 只命中 Alpha：它在全图有度数（show_orphans 不拦），
         // 但可见邻居为空，only_linked 把它也去掉——与孤儿过滤的区别。
-        let f = GraphFilter { query: "alpha".into(), only_linked: true, ..Default::default() };
+        let f = GraphFilter {
+            query: "alpha".into(),
+            only_linked: true,
+            ..Default::default()
+        };
         assert!(apply_filter(&nodes, &edges, &f).nodes.is_empty());
-        let f = GraphFilter { query: "alpha".into(), show_orphans: false, ..Default::default() };
+        let f = GraphFilter {
+            query: "alpha".into(),
+            show_orphans: false,
+            ..Default::default()
+        };
         assert_eq!(apply_filter(&nodes, &edges, &f).nodes.len(), 1);
     }
 
@@ -906,8 +984,20 @@ mod tests {
         }
 
         // depth 0 只有中心；depth > 5 钳制；中心不存在返回 None。
-        assert_eq!(local_subgraph(&nodes, &edges, "n2.md", 0).unwrap().nodes.len(), 1);
-        assert_eq!(local_subgraph(&nodes, &edges, "n0.md", 99).unwrap().nodes.len(), 5);
+        assert_eq!(
+            local_subgraph(&nodes, &edges, "n2.md", 0)
+                .unwrap()
+                .nodes
+                .len(),
+            1
+        );
+        assert_eq!(
+            local_subgraph(&nodes, &edges, "n0.md", 99)
+                .unwrap()
+                .nodes
+                .len(),
+            5
+        );
         assert!(local_subgraph(&nodes, &edges, "不存在.md", 2).is_none());
     }
 
@@ -973,7 +1063,11 @@ mod tests {
             }
         }
         // 收敛：末速度远低于早期与峰值，坐标有限且不塌缩成一点。
-        assert!(stats.mean_speed < early_speed * 0.5, "early={early_speed} late={}", stats.mean_speed);
+        assert!(
+            stats.mean_speed < early_speed * 0.5,
+            "early={early_speed} late={}",
+            stats.mean_speed
+        );
         assert!(stats.mean_speed < peak_speed * 0.34);
         assert!(stats.max_speed < 2.0, "max_speed={}", stats.max_speed);
         assert!(nodes.iter().all(|n| n.x.is_finite() && n.y.is_finite()));
@@ -984,7 +1078,12 @@ mod tests {
             min_y = min_y.min(n.y);
             max_y = max_y.max(n.y);
         }
-        assert!(max_x - min_x > 150.0 && max_y - min_y > 150.0, "bbox {}x{}", max_x - min_x, max_y - min_y);
+        assert!(
+            max_x - min_x > 150.0 && max_y - min_y > 150.0,
+            "bbox {}x{}",
+            max_x - min_x,
+            max_y - min_y
+        );
         // 不重叠爆炸：平均最近邻距离保持可读间距。
         let mut nn_sum = 0.0;
         for (i, a) in nodes.iter().enumerate() {
@@ -996,7 +1095,11 @@ mod tests {
             }
             nn_sum += best;
         }
-        assert!(nn_sum / nodes.len() as f32 > 10.0, "avg nearest = {}", nn_sum / nodes.len() as f32);
+        assert!(
+            nn_sum / nodes.len() as f32 > 10.0,
+            "avg nearest = {}",
+            nn_sum / nodes.len() as f32
+        );
     }
 
     #[test]
@@ -1024,7 +1127,10 @@ mod tests {
             step(&mut nodes, &[], &params, 1.0);
         }
         assert!(nodes.iter().all(|n| n.x.is_finite() && n.y.is_finite()));
-        let spread = nodes.iter().map(|n| (n.x - 5.0).hypot(n.y - 5.0)).fold(0.0f32, f32::max);
+        let spread = nodes
+            .iter()
+            .map(|n| (n.x - 5.0).hypot(n.y - 5.0))
+            .fold(0.0f32, f32::max);
         assert!(spread > 20.0, "spread = {spread}");
     }
 
@@ -1040,7 +1146,11 @@ mod tests {
         assert_eq!(nodes[1].x, 50.0); // dt=0 不移动
         assert!(stats.max_speed.is_finite());
         // 坏参数不爆炸。
-        let bad = ForceParams { repulsion: f32::NAN, damping: 99.0, ..params };
+        let bad = ForceParams {
+            repulsion: f32::NAN,
+            damping: 99.0,
+            ..params
+        };
         for _ in 0..10 {
             step(&mut nodes, &[], &bad, f32::NAN);
         }
@@ -1053,8 +1163,14 @@ mod tests {
         let b = node("项目/子/beta.md", &["阅读"]);
         let root = node("根.md", &[]);
         // 同文件夹同色、重复调用恒定、大小写不敏感。
-        assert_eq!(color_group(&a, ColorMode::Folder).as_deref(), Some("项目/子"));
-        assert_eq!(node_color(&a, ColorMode::Folder), node_color(&b, ColorMode::Folder));
+        assert_eq!(
+            color_group(&a, ColorMode::Folder).as_deref(),
+            Some("项目/子")
+        );
+        assert_eq!(
+            node_color(&a, ColorMode::Folder),
+            node_color(&b, ColorMode::Folder)
+        );
         assert_eq!(color_for_key("Docs"), color_for_key("docs"));
         assert!(PALETTE.contains(&node_color(&a, ColorMode::Folder).unwrap()));
         // 根目录/无标签/None 模式无分组色。
@@ -1066,7 +1182,10 @@ mod tests {
         // folder 字段为空时从 rel 推导。
         let mut c = node("知识库/x.md", &[]);
         c.folder.clear();
-        assert_eq!(color_group(&c, ColorMode::Folder).as_deref(), Some("知识库"));
+        assert_eq!(
+            color_group(&c, ColorMode::Folder).as_deref(),
+            Some("知识库")
+        );
         // 半径随度数单调、封顶。
         assert!(radius_for_degree(0) < radius_for_degree(9));
         assert_eq!(radius_for_degree(10_000), 13.0);
@@ -1096,6 +1215,9 @@ mod tests {
         );
         assert!(nodes.iter().all(|n| n.x.is_finite() && n.y.is_finite()));
         let limit_ms = if cfg!(debug_assertions) { 250.0 } else { 50.0 };
-        assert!(avg_ms < limit_ms, "avg {avg_ms:.3} ms/frame >= {limit_ms} ms");
+        assert!(
+            avg_ms < limit_ms,
+            "avg {avg_ms:.3} ms/frame >= {limit_ms} ms"
+        );
     }
 }

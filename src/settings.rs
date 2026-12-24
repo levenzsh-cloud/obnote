@@ -80,8 +80,12 @@ pub const MODAL_MAX_H: f32 = 1200.;
 /// fit inside the window with a margin (window wins on tiny
 /// windows so the modal never overflows the screen).
 pub fn clamp_modal_size(w: f32, h: f32, win_w: f32, win_h: f32) -> (f32, f32) {
-    let w = w.clamp(MODAL_MIN_W, MODAL_MAX_W).min((win_w - 32.).max(320.));
-    let h = h.clamp(MODAL_MIN_H, MODAL_MAX_H).min((win_h - 32.).max(320.));
+    let w = w
+        .clamp(MODAL_MIN_W, MODAL_MAX_W)
+        .min((win_w - 32.).max(320.));
+    let h = h
+        .clamp(MODAL_MIN_H, MODAL_MAX_H)
+        .min((win_h - 32.).max(320.));
     (w, h)
 }
 
@@ -316,10 +320,18 @@ pub struct WorkspaceState {
     pub market_modal_pos: Option<(f32, f32)>,
 }
 
-fn default_settings_modal_w() -> f32 { SETTINGS_MODAL_DEFAULT.0 }
-fn default_settings_modal_h() -> f32 { SETTINGS_MODAL_DEFAULT.1 }
-fn default_market_modal_w() -> f32 { MARKET_MODAL_DEFAULT.0 }
-fn default_market_modal_h() -> f32 { MARKET_MODAL_DEFAULT.1 }
+fn default_settings_modal_w() -> f32 {
+    SETTINGS_MODAL_DEFAULT.0
+}
+fn default_settings_modal_h() -> f32 {
+    SETTINGS_MODAL_DEFAULT.1
+}
+fn default_market_modal_w() -> f32 {
+    MARKET_MODAL_DEFAULT.0
+}
+fn default_market_modal_h() -> f32 {
+    MARKET_MODAL_DEFAULT.1
+}
 
 fn default_left_view() -> String {
     "files".to_string()
@@ -434,7 +446,10 @@ mod tests {
     #[test]
     fn modal_size_clamps_to_bounds_and_window() {
         assert_eq!(clamp_modal_size(900., 640., 1440., 900.), (900., 640.));
-        assert_eq!(clamp_modal_size(100., 100., 1440., 900.), (MODAL_MIN_W, MODAL_MIN_H));
+        assert_eq!(
+            clamp_modal_size(100., 100., 1440., 900.),
+            (MODAL_MIN_W, MODAL_MIN_H)
+        );
         assert_eq!(clamp_modal_size(9999., 9999., 1440., 900.), (1408., 868.));
         // Tiny window wins over the minimum.
         assert_eq!(clamp_modal_size(900., 640., 600., 500.), (568., 468.));
@@ -443,7 +458,10 @@ mod tests {
             "left_visible":true,"right_visible":true,"layout":null,
             "focused_leaf":1}"#;
         let w: WorkspaceState = serde_json::from_str(legacy).unwrap();
-        assert_eq!((w.settings_modal_w, w.settings_modal_h), SETTINGS_MODAL_DEFAULT);
+        assert_eq!(
+            (w.settings_modal_w, w.settings_modal_h),
+            SETTINGS_MODAL_DEFAULT
+        );
         assert_eq!((w.market_modal_w, w.market_modal_h), MARKET_MODAL_DEFAULT);
     }
 
@@ -524,8 +542,7 @@ mod tests {
     fn default_mode_is_live_preview_and_migrates_once() {
         assert_eq!(Settings::default().default_mode, DefaultMode::LivePreview);
         // Legacy persisted "reading" without marker flips once.
-        let mut s: Settings =
-            serde_json::from_str(r#"{"default_mode":"reading"}"#).unwrap();
+        let mut s: Settings = serde_json::from_str(r#"{"default_mode":"reading"}"#).unwrap();
         assert!(s.migrate_default_mode());
         assert_eq!(s.default_mode, DefaultMode::LivePreview);
         // User explicitly picks Reading after migration: respected.
@@ -533,14 +550,12 @@ mod tests {
         assert!(!s.migrate_default_mode());
         assert_eq!(s.default_mode, DefaultMode::Reading);
         // Legacy "editing" alias parses as Live Preview, untouched.
-        let mut s: Settings =
-            serde_json::from_str(r#"{"default_mode":"editing"}"#).unwrap();
+        let mut s: Settings = serde_json::from_str(r#"{"default_mode":"editing"}"#).unwrap();
         assert_eq!(s.default_mode, DefaultMode::LivePreview);
         assert!(s.migrate_default_mode());
         assert_eq!(s.default_mode, DefaultMode::LivePreview);
         // Source survives migration.
-        let mut s: Settings =
-            serde_json::from_str(r#"{"default_mode":"source"}"#).unwrap();
+        let mut s: Settings = serde_json::from_str(r#"{"default_mode":"source"}"#).unwrap();
         assert!(s.migrate_default_mode());
         assert_eq!(s.default_mode, DefaultMode::Source);
     }

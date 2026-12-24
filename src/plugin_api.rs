@@ -190,7 +190,9 @@ pub fn validate_fetch_url(url: &str, policy: &NetPolicy) -> Result<ParsedUrl, St
         .ok_or("URL 必须形如 https://host/path")?;
     let scheme = scheme_raw.to_ascii_lowercase();
     if scheme != "https" && scheme != "http" {
-        return Err(format!("只允许 https（本地开发可 http），不允许 {scheme}://"));
+        return Err(format!(
+            "只允许 https（本地开发可 http），不允许 {scheme}://"
+        ));
     }
 
     let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
@@ -492,7 +494,10 @@ fn normalize_domain(raw: &str) -> Result<String, String> {
         if label.starts_with('-') || label.ends_with('-') {
             return Err(format!("域名 {raw:?} 的段不能以连字符开头/结尾"));
         }
-        if !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
             return Err(format!(
                 "域名 {raw:?} 含非法字符（只允许字母/数字/连字符/点）"
             ));
@@ -601,9 +606,7 @@ pub fn validate_domain_pattern(pattern: &str) -> Result<String, String> {
 /// 任一非法即整体拒绝并指出是哪一条。
 pub fn validate_network_domains(patterns: &[String]) -> Result<Vec<String>, String> {
     if patterns.len() > MAX_NETWORK_DOMAINS {
-        return Err(format!(
-            "networkDomains 超过 {MAX_NETWORK_DOMAINS} 条上限"
-        ));
+        return Err(format!("networkDomains 超过 {MAX_NETWORK_DOMAINS} 条上限"));
     }
     let mut out: Vec<String> = Vec::new();
     for p in patterns {
@@ -773,9 +776,7 @@ const FORBIDDEN_HEADERS: &[&str] = &[
 
 /// 校验并规范化请求头：名字小写化、值去首尾空白；数量 ≤16，
 /// 值 ≤2048 字节且无 CRLF/控制字符，重复头（大小写不敏感）拒绝。
-pub fn validate_headers(
-    headers: &[(String, String)],
-) -> Result<Vec<(String, String)>, String> {
+pub fn validate_headers(headers: &[(String, String)]) -> Result<Vec<(String, String)>, String> {
     if headers.len() > MAX_HEADERS {
         return Err(format!("请求头超过 {MAX_HEADERS} 个上限"));
     }
@@ -1217,7 +1218,11 @@ fn parse_every(rest: &str) -> Result<ScheduleSpec, String> {
         Some('m') => (&rest[..rest.len() - 1], 60),
         Some('h') => (&rest[..rest.len() - 1], 3600),
         Some('d') => (&rest[..rest.len() - 1], 86400),
-        _ => return Err(format!("every: 需带单位 s/m/h/d，如 every:15m（收到 {rest:?}）")),
+        _ => {
+            return Err(format!(
+                "every: 需带单位 s/m/h/d，如 every:15m（收到 {rest:?}）"
+            ))
+        }
     };
     if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("every: 数值 {num:?} 非法（只允许正整数）"));
@@ -1226,9 +1231,7 @@ fn parse_every(rest: &str) -> Result<ScheduleSpec, String> {
     if n == 0 {
         return Err("every: 间隔不能为 0".into());
     }
-    let requested = n
-        .checked_mul(unit_secs)
-        .ok_or("every: 间隔过大")?;
+    let requested = n.checked_mul(unit_secs).ok_or("every: 间隔过大")?;
     if requested > 366 * 86400 {
         return Err("every: 间隔上限 366 天".into());
     }
@@ -1240,12 +1243,7 @@ fn parse_every(rest: &str) -> Result<ScheduleSpec, String> {
     })
 }
 
-fn parse_cron_field(
-    field: &str,
-    min: u32,
-    max: u32,
-    label: &str,
-) -> Result<BTreeSet<u32>, String> {
+fn parse_cron_field(field: &str, min: u32, max: u32, label: &str) -> Result<BTreeSet<u32>, String> {
     let mut set = BTreeSet::new();
     for item in field.split(',') {
         if item.is_empty() {
@@ -1267,12 +1265,13 @@ fn parse_cron_field(
         let (lo, hi) = if range == "*" {
             (min, max)
         } else if let Some((a, b)) = range.split_once('-') {
-            (parse_cron_num(a, min, max, label)?, parse_cron_num(b, min, max, label)?)
+            (
+                parse_cron_num(a, min, max, label)?,
+                parse_cron_num(b, min, max, label)?,
+            )
         } else {
             if item.contains('/') {
-                return Err(format!(
-                    "cron {label}段 {item:?} 步长只能跟在 * 或 a-b 后"
-                ));
+                return Err(format!("cron {label}段 {item:?} 步长只能跟在 * 或 a-b 后"));
             }
             let v = parse_cron_num(range, min, max, label)?;
             (v, v)
@@ -1423,14 +1422,7 @@ impl UsageLog {
         }
     }
 
-    pub fn record(
-        &mut self,
-        plugin: &str,
-        method: &str,
-        ok: bool,
-        detail: &str,
-        unix_secs: i64,
-    ) {
+    pub fn record(&mut self, plugin: &str, method: &str, ok: bool, detail: &str, unix_secs: i64) {
         if self.capacity == 0 {
             return;
         }
@@ -1552,21 +1544,21 @@ mod tests {
     fn scheme_userinfo_and_shape_rejected() {
         let p = policy(&[]);
         for bad in [
-            "http://example.com/",               // 公网 http
+            "http://example.com/", // 公网 http
             "ftp://example.com/",
             "javascript:alert(1)",
-            "//example.com/path",                // 缺 scheme
-            "https://user:pass@example.com/",    // userinfo
+            "//example.com/path",             // 缺 scheme
+            "https://user:pass@example.com/", // userinfo
             "https://user@example.com/",
             "https://example.com/#frag",
             "https://example.com/a b",
             "https://example.com\\@evil.com/",
             "https://example.com/%zz",
-            "https://例子.com/",                 // IDN 裸非 ASCII
+            "https://例子.com/", // IDN 裸非 ASCII
             "https:///path",
             "https://example.com:0/",
             "https://example.com:99999/",
-            "https://example.com:8443/",         // 公网非 443
+            "https://example.com:8443/", // 公网非 443
             "https://exa_mple.com/",
             "https://-bad.com/",
             "https://bad..com/",
@@ -1609,12 +1601,12 @@ mod tests {
     fn numeric_ip_obfuscation_rejected() {
         let p = policy(&[]);
         for bad in [
-            "https://2130706433/",     // 127.0.0.1 整数形
-            "https://0x7f000001/",     // 十六进制
-            "https://0177.0.0.1/",     // 八进制式前导零
-            "https://127.1/",          // 缩写形
+            "https://2130706433/", // 127.0.0.1 整数形
+            "https://0x7f000001/", // 十六进制
+            "https://0177.0.0.1/", // 八进制式前导零
+            "https://127.1/",      // 缩写形
             "https://127.0.1/",
-            "https://3232235521/",     // 192.168.0.1 整数形
+            "https://3232235521/", // 192.168.0.1 整数形
         ] {
             assert!(validate_fetch_url(bad, &p).is_err(), "应拒绝 {bad}");
         }
@@ -1635,10 +1627,10 @@ mod tests {
             assert!(u.is_local, "{ok}");
         }
         for bad in [
-            "http://192.168.1.10:8080/",  // allow_local 不放行内网
+            "http://192.168.1.10:8080/", // allow_local 不放行内网
             "http://10.0.0.5/",
-            "http://example.com/",        // 公网仍须 https
-            "https://example.com:8443/",  // 公网仍只许 443
+            "http://example.com/",       // 公网仍须 https
+            "https://example.com:8443/", // 公网仍只许 443
             "https://[::ffff:192.168.0.1]/",
         ] {
             assert!(validate_fetch_url(bad, &p).is_err(), "应拒绝 {bad}");
@@ -1653,12 +1645,12 @@ mod tests {
         assert!(validate_fetch_url("https://a.b.cdn.example.org/x", &p).is_ok());
         assert!(validate_fetch_url("https://8.8.8.8/", &p).is_ok());
         for bad in [
-            "https://example.com/",            // 精确模式不含父域
-            "https://sub.api.example.com/",    // 精确模式不含子域
-            "https://cdn.example.org/",        // 通配不含 apex
+            "https://example.com/",         // 精确模式不含父域
+            "https://sub.api.example.com/", // 精确模式不含子域
+            "https://cdn.example.org/",     // 通配不含 apex
             "https://badcdn.example.org/",
             "https://evil-example.com/",
-            "https://8.8.4.4/",                // IP 只精确匹配
+            "https://8.8.4.4/", // IP 只精确匹配
         ] {
             assert!(validate_fetch_url(bad, &p).is_err(), "应拒绝 {bad}");
         }
@@ -1674,8 +1666,14 @@ mod tests {
 
     #[test]
     fn domain_pattern_validation() {
-        assert_eq!(validate_domain_pattern("API.Example.com.").unwrap(), "api.example.com");
-        assert_eq!(validate_domain_pattern("*.Example.com").unwrap(), "*.example.com");
+        assert_eq!(
+            validate_domain_pattern("API.Example.com.").unwrap(),
+            "api.example.com"
+        );
+        assert_eq!(
+            validate_domain_pattern("*.Example.com").unwrap(),
+            "*.example.com"
+        );
         assert_eq!(validate_domain_pattern("localhost").unwrap(), "localhost");
         assert_eq!(validate_domain_pattern("8.8.8.8").unwrap(), "8.8.8.8");
         assert_eq!(validate_domain_pattern("[::1]").unwrap(), "::1");
@@ -1755,7 +1753,9 @@ mod tests {
         let many: Vec<(String, String)> = (0..=MAX_HEADERS)
             .map(|i| (format!("x-h{i}"), "v".into()))
             .collect();
-        assert!(validate_fetch_request("GET", "https://api.example.com/", &many, None, &p).is_err());
+        assert!(
+            validate_fetch_request("GET", "https://api.example.com/", &many, None, &p).is_err()
+        );
         let big = vec![0u8; MAX_REQUEST_BODY_BYTES + 1];
         assert!(
             validate_fetch_request("POST", "https://api.example.com/", &[], Some(&big), &p)
@@ -1791,12 +1791,14 @@ mod tests {
             "https://example.com/a/b/c?y=2"
         );
         assert_eq!(
-            validate_redirect(&prev, "//other.example.org/p", &p).unwrap().host,
+            validate_redirect(&prev, "//other.example.org/p", &p)
+                .unwrap()
+                .host,
             "other.example.org"
         );
         for bad in [
-            "http://example.com/downgrade",   // https->http 降级
-            "https://192.168.1.1/admin",      // 跳内网
+            "http://example.com/downgrade", // https->http 降级
+            "https://192.168.1.1/admin",    // 跳内网
             "https://169.254.169.254/",
             "javascript:alert(1)",
             "data:text/html,hi",
@@ -1880,7 +1882,10 @@ mod tests {
         assert_eq!(out.status, 201);
         assert_eq!(mock.seen[1].method, "POST");
         assert_eq!(mock.seen[1].body.as_deref(), Some(&b"{}"[..]));
-        assert!(mock.seen[1].headers.iter().any(|(n, _)| n == "authorization"));
+        assert!(mock.seen[1]
+            .headers
+            .iter()
+            .any(|(n, _)| n == "authorization"));
 
         // 跳向内网被围栏拦截，transport 只被调用一次。
         let mut mock = MockTransport {
@@ -1901,8 +1906,7 @@ mod tests {
     #[test]
     fn execute_fetch_limits() {
         let p = policy(&[]);
-        let req =
-            validate_fetch_request("GET", "https://example.com/", &[], None, &p).unwrap();
+        let req = validate_fetch_request("GET", "https://example.com/", &[], None, &p).unwrap();
         // 重定向环：最多 3 跳后报错。
         let mut mock = MockTransport {
             responses: VecDeque::from([
@@ -1974,18 +1978,38 @@ mod tests {
     fn schedule_every_parse_and_clamp() {
         assert_eq!(
             parse_schedule("every:15m").unwrap(),
-            ScheduleSpec::Every { interval_secs: 900, requested_secs: 900, clamped: false }
+            ScheduleSpec::Every {
+                interval_secs: 900,
+                requested_secs: 900,
+                clamped: false
+            }
         );
         assert_eq!(
             parse_schedule("every:1h").unwrap(),
-            ScheduleSpec::Every { interval_secs: 3600, requested_secs: 3600, clamped: false }
+            ScheduleSpec::Every {
+                interval_secs: 3600,
+                requested_secs: 3600,
+                clamped: false
+            }
         );
         // 小于 60s 钳制并标注。
         assert_eq!(
             parse_schedule("every:30s").unwrap(),
-            ScheduleSpec::Every { interval_secs: 60, requested_secs: 30, clamped: true }
+            ScheduleSpec::Every {
+                interval_secs: 60,
+                requested_secs: 30,
+                clamped: true
+            }
         );
-        for bad in ["every:0m", "every:15", "every:-5m", "every:1.5h", "every:10000d", "@daily", ""] {
+        for bad in [
+            "every:0m",
+            "every:15",
+            "every:-5m",
+            "every:1.5h",
+            "every:10000d",
+            "@daily",
+            "",
+        ] {
             assert!(parse_schedule(bad).is_err(), "应拒绝 {bad:?}");
         }
         let spec = parse_schedule("every:15m").unwrap();
@@ -1996,16 +2020,16 @@ mod tests {
     #[test]
     fn schedule_cron_parse_errors() {
         for bad in [
-            "* * * *",          // 四段
-            "0 0 * * * *",      // 六段（不支持秒）
-            "60 * * * *",       // 分越界
-            "* 24 * * *",       // 时越界
-            "* * 0 * *",        // 日从 1 起
-            "* * * 13 *",       // 月越界
-            "* * * * 8",        // 周越界
-            "*/0 * * * *",      // 步长 0
-            "5-1 * * * *",      // 范围反转
-            "0 9 * * MON",      // 不支持英文名
+            "* * * *",     // 四段
+            "0 0 * * * *", // 六段（不支持秒）
+            "60 * * * *",  // 分越界
+            "* 24 * * *",  // 时越界
+            "* * 0 * *",   // 日从 1 起
+            "* * * 13 *",  // 月越界
+            "* * * * 8",   // 周越界
+            "*/0 * * * *", // 步长 0
+            "5-1 * * * *", // 范围反转
+            "0 9 * * MON", // 不支持英文名
             "0,,1 * * * *",
         ] {
             assert!(parse_schedule(bad).is_err(), "应拒绝 {bad:?}");
@@ -2045,13 +2069,13 @@ mod tests {
         // 日/周都受限取或：12 月 25 日（周五）或 12 月的周一，先到 25 日。
         let or_spec = parse_schedule("0 0 25 12 1").unwrap();
         assert_eq!(next_due(&or_spec, wed, 0), Some(1_798_156_800)); // 2026-12-25 UTC
-        // 元旦。
+                                                                     // 元旦。
         let new_year = parse_schedule("0 0 1 1 *").unwrap();
         assert_eq!(next_due(&new_year, 1_798_156_800, 0), Some(1_798_761_600)); // 2027-01-01
-        // 闰年 2/29：从 2024-01-01 起。
+                                                                                // 闰年 2/29：从 2024-01-01 起。
         let leap = parse_schedule("0 0 29 2 *").unwrap();
         assert_eq!(next_due(&leap, 1_704_067_200, 0), Some(1_709_164_800)); // 2024-02-29
-        // 永不触发。
+                                                                            // 永不触发。
         let never = parse_schedule("0 0 31 2 *").unwrap();
         assert_eq!(next_due(&never, wed, 0), None);
         // 非法时区偏移。

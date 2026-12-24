@@ -23,7 +23,9 @@ use std::time::SystemTime;
 
 use crate::assets::{AssetKind, Attachment};
 use crate::properties::{property_map, PropValue};
-use crate::vault::{extract_headings, extract_tags, split_frontmatter, word_count, Heading, TreeNode};
+use crate::vault::{
+    extract_headings, extract_tags, split_frontmatter, word_count, Heading, TreeNode,
+};
 use crate::vaultfs::content_hash;
 
 /// Notes larger than this are indexed by metadata only (no full text in
@@ -276,7 +278,8 @@ impl VaultIndex {
     pub fn remove_other_file(&mut self, rel: &str) -> bool {
         let before = self.attachments.len();
         self.attachments.retain(|a| a.rel_path != rel);
-        let removed = self.attachments.len() != before || self.bases.remove(rel) || self.canvases.remove(rel);
+        let removed =
+            self.attachments.len() != before || self.bases.remove(rel) || self.canvases.remove(rel);
         if removed {
             self.rebuild_tree();
             self.rebuild_derived();
@@ -382,7 +385,9 @@ impl VaultIndex {
         let mut deleted_hashes: Vec<(String, u64, u64)> = Vec::new(); // rel, hash, size
         let mut to_read: Vec<String> = Vec::new();
         for path in paths {
-            let Some(rel) = self.rel_of(path) else { continue };
+            let Some(rel) = self.rel_of(path) else {
+                continue;
+            };
             if is_ignored_rel(&rel) {
                 continue;
             }
@@ -396,7 +401,13 @@ impl VaultIndex {
                 let mut sub_dirs = BTreeSet::new();
                 let mut sub_notes = Vec::new();
                 let mut sub_others = Vec::new();
-                walk_vault(&self.root, &abs, &mut sub_dirs, &mut sub_notes, &mut sub_others);
+                walk_vault(
+                    &self.root,
+                    &abs,
+                    &mut sub_dirs,
+                    &mut sub_notes,
+                    &mut sub_others,
+                );
                 for o in sub_others {
                     self.upsert_other_file(&o);
                 }
@@ -443,7 +454,8 @@ impl VaultIndex {
                         }
                     }
                     self.dirs.retain(|d| !d.starts_with(&prefix));
-                    self.attachments.retain(|a| !a.rel_path.starts_with(&prefix));
+                    self.attachments
+                        .retain(|a| !a.rel_path.starts_with(&prefix));
                     self.bases.retain(|b| !b.starts_with(&prefix));
                     self.canvases.retain(|b| !b.starts_with(&prefix));
                 }
@@ -509,7 +521,8 @@ impl VaultIndex {
             if rel == old {
                 Some(new.to_string())
             } else {
-                rel.strip_prefix(&prefix).map(|rest| format!("{new}/{rest}"))
+                rel.strip_prefix(&prefix)
+                    .map(|rest| format!("{new}/{rest}"))
             }
         };
         let mut pairs = Vec::new();
@@ -566,7 +579,8 @@ impl VaultIndex {
             self.entries.remove(rel);
         }
         self.dirs.retain(|d| d != old && !d.starts_with(&prefix));
-        self.attachments.retain(|a| !a.rel_path.starts_with(&prefix));
+        self.attachments
+            .retain(|a| !a.rel_path.starts_with(&prefix));
         self.bases.retain(|b| !b.starts_with(&prefix));
         self.canvases.retain(|b| !b.starts_with(&prefix));
         self.rebuild_tree();
@@ -698,8 +712,7 @@ impl VaultIndex {
         if self.graph.is_none() {
             let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for rel in self.entries.keys() {
-                let targets: Vec<String> =
-                    self.outgoing(rel).into_iter().map(|(r, _)| r).collect();
+                let targets: Vec<String> = self.outgoing(rel).into_iter().map(|(r, _)| r).collect();
                 adj.insert(rel.clone(), targets);
             }
             self.graph = Some(adj);
@@ -730,12 +743,14 @@ impl VaultIndex {
             .filter(|t| !t.is_empty() && !t.contains(char::is_whitespace))
             .map(|t| t.to_string());
         for entry in self.entries.values() {
-            let tag_hit = tag_query.as_ref().map(|t| {
-                entry
-                    .tags
-                    .iter()
-                    .any(|tag| tag.to_lowercase() == *t || tag.to_lowercase().starts_with(&format!("{t}/")))
-            }).unwrap_or(false);
+            let tag_hit = tag_query
+                .as_ref()
+                .map(|t| {
+                    entry.tags.iter().any(|tag| {
+                        tag.to_lowercase() == *t || tag.to_lowercase().starts_with(&format!("{t}/"))
+                    })
+                })
+                .unwrap_or(false);
             let title_hit = entry.title.to_lowercase().contains(&q)
                 || entry.rel_path.to_lowercase().contains(&q)
                 || tag_hit;
@@ -879,8 +894,16 @@ pub fn is_ignored_rel(rel: &str) -> bool {
     rel.split('/').any(|p| p.starts_with('.'))
 }
 
-fn walk_vault(root: &Path, dir: &Path, dirs: &mut BTreeSet<String>, notes: &mut Vec<String>, others: &mut Vec<String>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+fn walk_vault(
+    root: &Path,
+    dir: &Path,
+    dirs: &mut BTreeSet<String>,
+    notes: &mut Vec<String>,
+    others: &mut Vec<String>,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
@@ -889,7 +912,9 @@ fn walk_vault(root: &Path, dir: &Path, dirs: &mut BTreeSet<String>, notes: &mut 
         if name.starts_with('.') {
             continue;
         }
-        let Ok(rel) = path.strip_prefix(root) else { continue };
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
         let rel = rel.to_string_lossy().replace('\\', "/");
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_symlink() {
@@ -936,12 +961,7 @@ fn read_entry(root: &Path, rel: &str) -> Option<NoteEntry> {
     Some(parse_entry(rel, content, mtime, size))
 }
 
-pub fn parse_entry(
-    rel: &str,
-    content: String,
-    mtime: Option<SystemTime>,
-    size: u64,
-) -> NoteEntry {
+pub fn parse_entry(rel: &str, content: String, mtime: Option<SystemTime>, size: u64) -> NoteEntry {
     let (frontmatter, _) = split_frontmatter(&content);
     let mut aliases = Vec::new();
     for (k, v) in &frontmatter {
@@ -1040,10 +1060,15 @@ pub fn extract_outlinks(content: &str) -> Vec<LinkRef> {
 /// no closing paren exists (stop scanning the line).
 fn take_md_link(rest: &mut &str, m: usize, out: &mut Vec<LinkRef>) -> bool {
     let after = &rest[m + 2..];
-    let Some(end) = after.find(')') else { return false };
+    let Some(end) = after.find(')') else {
+        return false;
+    };
     let raw = after[..end].trim();
     // `[text](<path with spaces>)` and `[text](path "title")` forms.
-    let raw = raw.strip_prefix('<').and_then(|r| r.strip_suffix('>')).unwrap_or(raw);
+    let raw = raw
+        .strip_prefix('<')
+        .and_then(|r| r.strip_suffix('>'))
+        .unwrap_or(raw);
     let raw = raw.split_whitespace().next().unwrap_or(raw);
     let is_image = rest[..m]
         .rfind('[')
@@ -1271,7 +1296,11 @@ fn make_snippet(content: &str, lower: &str, query_lower: &str) -> String {
     snippet
 }
 
-fn build_tree(dirs: &BTreeSet<String>, entries: &BTreeMap<String, NoteEntry>, files: &[String]) -> Vec<TreeNode> {
+fn build_tree(
+    dirs: &BTreeSet<String>,
+    entries: &BTreeMap<String, NoteEntry>,
+    files: &[String],
+) -> Vec<TreeNode> {
     fn level(
         prefix: &str,
         dirs: &BTreeSet<String>,
@@ -1280,10 +1309,7 @@ fn build_tree(dirs: &BTreeSet<String>, entries: &BTreeMap<String, NoteEntry>, fi
     ) -> Vec<TreeNode> {
         let mut nodes = Vec::new();
         // Folders first (Obsidian default), then notes, each name-sorted.
-        let mut child_dirs: Vec<&String> = dirs
-            .iter()
-            .filter(|d| parent_of(d) == prefix)
-            .collect();
+        let mut child_dirs: Vec<&String> = dirs.iter().filter(|d| parent_of(d) == prefix).collect();
         child_dirs.sort();
         for dir in child_dirs {
             nodes.push(TreeNode {
@@ -1306,10 +1332,8 @@ fn build_tree(dirs: &BTreeSet<String>, entries: &BTreeMap<String, NoteEntry>, fi
                 children: Vec::new(),
             });
         }
-        let mut child_files: Vec<&String> = files
-            .iter()
-            .filter(|f| parent_of(f) == prefix)
-            .collect();
+        let mut child_files: Vec<&String> =
+            files.iter().filter(|f| parent_of(f) == prefix).collect();
         child_files.sort();
         for file in child_files {
             nodes.push(TreeNode {
@@ -1346,6 +1370,33 @@ pub(crate) mod tests {
         dir
     }
 
+    /// Count note files on disk the way `walk_vault` sees them (.md,
+    /// skipping dot-entries and symlinks). Tests assert the index
+    /// against this instead of a hard-coded sample-vault note count,
+    /// so adding a sample note never turns the suite red.
+    pub(crate) fn count_notes_on_disk(root: &Path) -> usize {
+        let mut count = 0;
+        let Ok(rd) = std::fs::read_dir(root) else {
+            return 0;
+        };
+        for entry in rd.filter_map(|e| e.ok()) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                count += count_notes_on_disk(&entry.path());
+            } else if name.ends_with(".md") {
+                count += 1;
+            }
+        }
+        count
+    }
+
     pub(crate) fn write(root: &Path, rel: &str, content: &str) {
         let path = root.join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1357,7 +1408,8 @@ pub(crate) mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("sample-vault");
         let index = VaultIndex::build(&root);
         assert!(index.ready);
-        assert_eq!(index.len(), 10);
+        assert_eq!(index.len(), count_notes_on_disk(&root));
+        assert!(index.len() > 0);
         let welcome = index.note("欢迎使用 obnote.md").unwrap();
         assert!(welcome.tags.contains(&"入门".to_string()));
         assert!(welcome.aliases.contains(&"首页".to_string()));

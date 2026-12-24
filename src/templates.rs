@@ -219,11 +219,17 @@ mod tests {
             "# 周报\n创建于 2026-12-23 09:05"
         );
         assert_eq!(render("{{ title }}", "x", &now), "x");
-        assert_eq!(render("{{date:YYYY年MM月DD日}}", "x", &now), "2026年12月23日");
+        assert_eq!(
+            render("{{date:YYYY年MM月DD日}}", "x", &now),
+            "2026年12月23日"
+        );
         assert_eq!(render("{{time:HH:mm:ss}}", "x", &now), "09:05:07");
         assert_eq!(render("{{DATE}}", "x", &now), "2026-12-23");
         // Unknown placeholders and unclosed braces survive verbatim.
-        assert_eq!(render("{{author}} {{title}", "x", &now), "{{author}} {{title}");
+        assert_eq!(
+            render("{{author}} {{title}", "x", &now),
+            "{{author}} {{title}"
+        );
         assert_eq!(render("无变量", "x", &now), "无变量");
         assert_eq!(render("{{title}}{{title}}", "ab", &now), "abab");
     }
@@ -232,7 +238,14 @@ mod tests {
     fn utc_parts_known_timestamps() {
         assert_eq!(
             utc_parts(0),
-            DateTimeParts { year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 0 }
+            DateTimeParts {
+                year: 1970,
+                month: 1,
+                day: 1,
+                hour: 0,
+                minute: 0,
+                second: 0
+            }
         );
         // 2026-12-23T09:05:07Z
         assert_eq!(utc_parts(1798016707), parts());
@@ -251,8 +264,14 @@ mod tests {
         assert_eq!(
             list,
             vec![
-                TemplateInfo { rel: "模板/工作/周报.md".into(), name: "工作/周报".into() },
-                TemplateInfo { rel: "模板/日记.md".into(), name: "日记".into() },
+                TemplateInfo {
+                    rel: "模板/工作/周报.md".into(),
+                    name: "工作/周报".into()
+                },
+                TemplateInfo {
+                    rel: "模板/日记.md".into(),
+                    name: "日记".into()
+                },
             ]
         );
         assert!(list_templates(&dir, "").is_empty());

@@ -210,7 +210,10 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
 ];
 
 pub fn command_title(id: &str) -> Option<&'static str> {
-    COMMANDS.iter().find(|(cid, _, _)| *cid == id).map(|(_, t, _)| *t)
+    COMMANDS
+        .iter()
+        .find(|(cid, _, _)| *cid == id)
+        .map(|(_, t, _)| *t)
 }
 
 pub fn default_binding(id: &str) -> Option<Binding> {
@@ -320,14 +323,12 @@ impl Hotkeys {
     }
 
     pub fn title_of(&self, id: &str) -> Option<String> {
-        command_title(id)
-            .map(|t| t.to_string())
-            .or_else(|| {
-                self.dynamic
-                    .iter()
-                    .find(|d| d.id == id)
-                    .map(|d| d.title.clone())
-            })
+        command_title(id).map(|t| t.to_string()).or_else(|| {
+            self.dynamic
+                .iter()
+                .find(|d| d.id == id)
+                .map(|d| d.title.clone())
+        })
     }
 
     pub fn is_custom(&self, id: &str) -> bool {
@@ -385,13 +386,7 @@ impl Hotkeys {
     /// Route a keystroke to a command id. Exact modifier match:
     /// Shift/Alt variants never fall through to the unshifted
     /// binding (mod+shift+p is not the palette).
-    pub fn route(
-        &self,
-        key: &str,
-        secondary: bool,
-        shift: bool,
-        alt: bool,
-    ) -> Option<String> {
+    pub fn route(&self, key: &str, secondary: bool, shift: bool, alt: bool) -> Option<String> {
         if !secondary && !alt {
             return None;
         }
@@ -468,28 +463,88 @@ mod tests {
     #[test]
     fn defaults_route_like_the_old_hardcoded_table() {
         let hk = Hotkeys::default();
-        assert_eq!(hk.route("p", true, false, false), Some("palette".to_string()));
-        assert_eq!(hk.route("o", true, false, false), Some("quick-switcher".to_string()));
-        assert_eq!(hk.route(",", true, false, false), Some("settings".to_string()));
-        assert_eq!(hk.route("\\", true, false, false), Some("toggle-left".to_string()));
-        assert_eq!(hk.route("n", true, false, false), Some("new-note".to_string()));
-        assert_eq!(hk.route("t", true, false, false), Some("new-tab".to_string()));
-        assert_eq!(hk.route("w", true, false, false), Some("close-tab".to_string()));
-        assert_eq!(hk.route("tab", true, false, false), Some("cycle-tab".to_string()));
-        assert_eq!(hk.route("tab", true, true, false), Some("cycle-tab-back".to_string()));
+        assert_eq!(
+            hk.route("p", true, false, false),
+            Some("palette".to_string())
+        );
+        assert_eq!(
+            hk.route("o", true, false, false),
+            Some("quick-switcher".to_string())
+        );
+        assert_eq!(
+            hk.route(",", true, false, false),
+            Some("settings".to_string())
+        );
+        assert_eq!(
+            hk.route("\\", true, false, false),
+            Some("toggle-left".to_string())
+        );
+        assert_eq!(
+            hk.route("n", true, false, false),
+            Some("new-note".to_string())
+        );
+        assert_eq!(
+            hk.route("t", true, false, false),
+            Some("new-tab".to_string())
+        );
+        assert_eq!(
+            hk.route("w", true, false, false),
+            Some("close-tab".to_string())
+        );
+        assert_eq!(
+            hk.route("tab", true, false, false),
+            Some("cycle-tab".to_string())
+        );
+        assert_eq!(
+            hk.route("tab", true, true, false),
+            Some("cycle-tab-back".to_string())
+        );
         assert_eq!(hk.route("g", true, false, false), Some("graph".to_string()));
-        assert_eq!(hk.route("e", true, false, false), Some("toggle-edit".to_string()));
+        assert_eq!(
+            hk.route("e", true, false, false),
+            Some("toggle-edit".to_string())
+        );
         assert_eq!(hk.route("f", true, false, false), Some("find".to_string()));
-        assert_eq!(hk.route("h", true, false, false), Some("replace".to_string()));
-        assert_eq!(hk.route("f", true, true, false), Some("global-search".to_string()));
-        assert_eq!(hk.route("k", true, false, false), Some("insert-link".to_string()));
-        assert_eq!(hk.route("a", true, true, false), Some("ai-sidebar".to_string()));
-        assert_eq!(hk.route("\\", true, false, true), Some("split-right".to_string()));
-        assert_eq!(hk.route("-", true, false, true), Some("split-down".to_string()));
-        assert_eq!(hk.route("w", true, false, true), Some("close-split".to_string()));
-        assert_eq!(hk.route("left", true, false, true), Some("history-back".to_string()));
-        assert_eq!(hk.route("right", true, false, true), Some("history-forward".to_string()));
-        assert_eq!(hk.route("e", false, false, true), Some("insert-template".to_string()));
+        assert_eq!(
+            hk.route("h", true, false, false),
+            Some("replace".to_string())
+        );
+        assert_eq!(
+            hk.route("f", true, true, false),
+            Some("global-search".to_string())
+        );
+        assert_eq!(
+            hk.route("k", true, false, false),
+            Some("insert-link".to_string())
+        );
+        assert_eq!(
+            hk.route("a", true, true, false),
+            Some("ai-sidebar".to_string())
+        );
+        assert_eq!(
+            hk.route("\\", true, false, true),
+            Some("split-right".to_string())
+        );
+        assert_eq!(
+            hk.route("-", true, false, true),
+            Some("split-down".to_string())
+        );
+        assert_eq!(
+            hk.route("w", true, false, true),
+            Some("close-split".to_string())
+        );
+        assert_eq!(
+            hk.route("left", true, false, true),
+            Some("history-back".to_string())
+        );
+        assert_eq!(
+            hk.route("right", true, false, true),
+            Some("history-forward".to_string())
+        );
+        assert_eq!(
+            hk.route("e", false, false, true),
+            Some("insert-template".to_string())
+        );
         // Shift/Alt variants do not fall through.
         assert_eq!(hk.route("p", true, true, false), None);
         assert_eq!(hk.route("o", true, true, false), None);
@@ -504,7 +559,10 @@ mod tests {
         let mut hk = Hotkeys::default();
         hk.set("palette", parse_binding("mod+shift+p"));
         assert_eq!(hk.route("p", true, false, false), None);
-        assert_eq!(hk.route("p", true, true, false), Some("palette".to_string()));
+        assert_eq!(
+            hk.route("p", true, true, false),
+            Some("palette".to_string())
+        );
         assert!(hk.is_custom("palette"));
         hk.set("graph", None);
         assert_eq!(hk.route("g", true, false, false), None);
@@ -527,7 +585,10 @@ mod tests {
             Some(Conflict::Command("palette".to_string()))
         );
         // Own current binding is not a conflict.
-        assert_eq!(hk.conflict("palette", &parse_binding("mod+p").unwrap()), None);
+        assert_eq!(
+            hk.conflict("palette", &parse_binding("mod+p").unwrap()),
+            None
+        );
         // Fixed editor keys are refused.
         assert_eq!(
             hk.conflict("graph", &parse_binding("mod+c").unwrap()),
@@ -539,7 +600,10 @@ mod tests {
             Some(Conflict::Command("local-graph".to_string()))
         );
         // Free combination.
-        assert_eq!(hk.conflict("graph", &parse_binding("mod+shift+j").unwrap()), None);
+        assert_eq!(
+            hk.conflict("graph", &parse_binding("mod+shift+j").unwrap()),
+            None
+        );
         // After unbinding the owner the combination frees up.
         let mut hk = hk;
         hk.set("palette", None);
@@ -615,7 +679,10 @@ mod tests {
         // Suggestions colliding with palette / fixed copy are dropped.
         assert_eq!(hk.effective("plugin:evil:steal"), None);
         assert_eq!(hk.effective("plugin:evil:fixed"), None);
-        assert_eq!(hk.route("p", true, false, false), Some("palette".to_string()));
+        assert_eq!(
+            hk.route("p", true, false, false),
+            Some("palette".to_string())
+        );
         // User can rebind a plugin command; override persists by id.
         hk.set("plugin:daily-quote:open", parse_binding("mod+shift+q"));
         assert_eq!(
@@ -625,7 +692,10 @@ mod tests {
         let json = hk.to_json();
         let mut back = Hotkeys::from_json(&json);
         back.set_dynamic(hk.dynamic().to_vec());
-        assert_eq!(back.effective("plugin:daily-quote:open"), parse_binding("mod+shift+q"));
+        assert_eq!(
+            back.effective("plugin:daily-quote:open"),
+            parse_binding("mod+shift+q")
+        );
         // Conflict scan sees dynamic owners.
         assert_eq!(
             hk.conflict("graph", &parse_binding("mod+shift+q").unwrap()),
@@ -644,6 +714,9 @@ mod tests {
         assert_eq!(hk.label("insert-template", false), "Alt+E");
         assert_eq!(hk.label("history-back", false), "Ctrl+Alt+←");
         assert_eq!(hk.label("toggle-right", false), "");
-        assert_eq!(parse_binding("mod+shift+f").unwrap().to_file_string(), "mod+shift+f");
+        assert_eq!(
+            parse_binding("mod+shift+f").unwrap().to_file_string(),
+            "mod+shift+f"
+        );
     }
 }

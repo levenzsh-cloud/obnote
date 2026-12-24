@@ -105,10 +105,16 @@ mod tests {
         FindOptions::default()
     }
     fn case() -> FindOptions {
-        FindOptions { case_sensitive: true, regex: false }
+        FindOptions {
+            case_sensitive: true,
+            regex: false,
+        }
     }
     fn re() -> FindOptions {
-        FindOptions { case_sensitive: false, regex: true }
+        FindOptions {
+            case_sensitive: false,
+            regex: true,
+        }
     }
 
     #[test]
@@ -130,15 +136,25 @@ mod tests {
 
     #[test]
     fn chinese_and_empty_query() {
-        assert_eq!(find_ranges("插件系统与插件", "插件", plain()).unwrap().len(), 2);
+        assert_eq!(
+            find_ranges("插件系统与插件", "插件", plain())
+                .unwrap()
+                .len(),
+            2
+        );
         assert!(find_ranges("abc", "", plain()).unwrap().is_empty());
         assert!(find_ranges("abc", "不存在", plain()).unwrap().is_empty());
     }
 
     #[test]
     fn regex_groups_expand_in_replacement() {
-        let m = find_all("2026-12-23 与 2025-01-02", r"(\d{4})-(\d{2})-(\d{2})", "$1/$2/$3", re())
-            .unwrap();
+        let m = find_all(
+            "2026-12-23 与 2025-01-02",
+            r"(\d{4})-(\d{2})-(\d{2})",
+            "$1/$2/$3",
+            re(),
+        )
+        .unwrap();
         assert_eq!(m.len(), 2);
         assert_eq!(m[0].replacement, "2026/12/23");
         assert_eq!(m[1].replacement, "2025/01/02");
@@ -170,7 +186,10 @@ mod tests {
 
     #[test]
     fn regex_case_toggle_and_anchors() {
-        let opts = FindOptions { case_sensitive: true, regex: true };
+        let opts = FindOptions {
+            case_sensitive: true,
+            regex: true,
+        };
         assert_eq!(find_ranges("Ab ab", "ab", opts).unwrap().len(), 1);
         // Multi-line anchors: ^ matches at line starts.
         assert_eq!(find_ranges("甲\n乙\n甲", "^甲", re()).unwrap().len(), 2);

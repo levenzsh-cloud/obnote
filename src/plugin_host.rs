@@ -159,14 +159,11 @@ pub fn discover(vault_root: &Path) -> Vec<DiscoveredPlugin> {
                         // DSL) instead of code; validate it at discovery
                         // so a broken package greys out with a reason.
                         match std::fs::read_to_string(folder_path.join("plugin.json")) {
-                            Err(_) => {
-                                discovered.error = Some("缺少 plugin.json".into())
-                            }
+                            Err(_) => discovered.error = Some("缺少 plugin.json".into()),
                             Ok(text) => {
-                                if let Err(err) = crate::declarative::validate_package(
-                                    &manifest,
-                                    &text,
-                                ) {
+                                if let Err(err) =
+                                    crate::declarative::validate_package(&manifest, &text)
+                                {
                                     discovered.error = Some(err);
                                 }
                             }
@@ -209,10 +206,8 @@ pub struct NetworkScope {
 impl NetworkScope {
     pub fn of(manifest: &Manifest) -> NetworkScope {
         NetworkScope {
-            domains: crate::plugin_api::validate_network_domains(
-                &manifest.network_domains,
-            )
-            .unwrap_or_else(|_| manifest.network_domains.clone()),
+            domains: crate::plugin_api::validate_network_domains(&manifest.network_domains)
+                .unwrap_or_else(|_| manifest.network_domains.clone()),
             allow_local: manifest.allow_local_network,
         }
     }
@@ -410,11 +405,7 @@ pub fn needs_approval(manifest: &Manifest, trust: &VaultTrust) -> bool {
 }
 
 /// Gate every load passes through: restricted mode, enablement, approval.
-pub fn can_load(
-    trust: &VaultTrust,
-    enabled: bool,
-    manifest: &Manifest,
-) -> Result<(), String> {
+pub fn can_load(trust: &VaultTrust, enabled: bool, manifest: &Manifest) -> Result<(), String> {
     if !trust.trusted {
         return Err("受限模式：此 Vault 未受信任，第三方插件代码不会运行".into());
     }
@@ -485,9 +476,7 @@ pub struct HostContext {
     pub clipboard: Option<String>,
     /// Resident-index search closure for `vault.search`
     /// (query, limit) -> hits. None in trial runs.
-    pub search: Option<
-        std::sync::Arc<dyn Fn(&str, usize) -> Vec<SearchHitLite> + Send + Sync>,
-    >,
+    pub search: Option<std::sync::Arc<dyn Fn(&str, usize) -> Vec<SearchHitLite> + Send + Sync>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -496,17 +485,41 @@ pub enum Effect {
     Log(String),
     InsertText(String),
     ReplaceSelection(String),
-    SetCursor { offset: Option<usize>, line: Option<usize>, column: Option<usize> },
-    CreateNote { path: String, content: String },
-    UpdateNote { path: String, content: String },
+    SetCursor {
+        offset: Option<usize>,
+        line: Option<usize>,
+        column: Option<usize>,
+    },
+    CreateNote {
+        path: String,
+        content: String,
+    },
+    UpdateNote {
+        path: String,
+        content: String,
+    },
     /// Move to vault .trash (recoverable), like UI delete.
-    DeleteNote { path: String },
+    DeleteNote {
+        path: String,
+    },
     /// Rename with link rewriting, like UI rename.
-    RenameNote { from: String, to: String },
+    RenameNote {
+        from: String,
+        to: String,
+    },
     SetStatus(String),
-    OpenNote { path: String, new_tab: bool },
-    OpenView { view_id: String },
-    SetViewTitle { view_id: String, title: String, icon: Option<String> },
+    OpenNote {
+        path: String,
+        new_tab: bool,
+    },
+    OpenView {
+        view_id: String,
+    },
+    SetViewTitle {
+        view_id: String,
+        title: String,
+        icon: Option<String>,
+    },
     ClipboardWrite(String),
 }
 
@@ -609,10 +622,7 @@ impl HostSession {
                 &mut self.state.clipboard_limiter,
                 crate::plugin_api::RateLimiter::new(30),
             ),
-            std::mem::replace(
-                &mut self.state.ai_calls,
-                (std::time::Instant::now(), 0),
-            ),
+            std::mem::replace(&mut self.state.ai_calls, (std::time::Instant::now(), 0)),
         )
     }
 }
@@ -620,10 +630,8 @@ impl HostSession {
 /// Network policy from the (approved) manifest declaration.
 pub fn net_policy_of(manifest: &Manifest) -> crate::plugin_api::NetPolicy {
     crate::plugin_api::NetPolicy {
-        allowed_domains: crate::plugin_api::validate_network_domains(
-            &manifest.network_domains,
-        )
-        .unwrap_or_default(),
+        allowed_domains: crate::plugin_api::validate_network_domains(&manifest.network_domains)
+            .unwrap_or_default(),
         allow_local: manifest.allow_local_network,
     }
 }
@@ -643,8 +651,8 @@ pub fn required_permission(method: &str) -> Option<Permission> {
     match method {
         "vault.listNotes" | "vault.readNote" | "vault.search" | "data.query"
         | "data.getProperties" => Some(Permission::VaultRead),
-        "vault.createNote" | "vault.updateNote" | "vault.deleteNote"
-        | "vault.renameNote" | "data.setProperty" => Some(Permission::VaultWrite),
+        "vault.createNote" | "vault.updateNote" | "vault.deleteNote" | "vault.renameNote"
+        | "data.setProperty" => Some(Permission::VaultWrite),
         "editor.getActiveNote" | "editor.getSelection" => Some(Permission::EditorRead),
         "editor.insertText" | "editor.replaceSelection" | "editor.setCursor" => {
             Some(Permission::EditorWrite)
@@ -672,7 +680,10 @@ pub fn checked_note_path(raw: &str) -> Result<String, String> {
 /// Methods recorded in the permission-usage log (settings page).
 /// Details never contain bodies, clipboard text, or credentials.
 fn usage_detail(method: &str, params: &Value, response: &Value) -> Option<String> {
-    let ok = response.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let ok = response
+        .get("ok")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let err = response
         .pointer("/error/message")
         .and_then(|v| v.as_str())
@@ -729,7 +740,11 @@ fn usage_detail(method: &str, params: &Value, response: &Value) -> Option<String
             }
         }
         "ai.complete" | "ai.invoke" => {
-            if ok { "AI 补全成功".into() } else { format!("AI 补全失败：{err}") }
+            if ok {
+                "AI 补全成功".into()
+            } else {
+                format!("AI 补全失败：{err}")
+            }
         }
         "vault.deleteNote" | "vault.renameNote" => {
             let path = params
@@ -757,7 +772,10 @@ fn dispatch(state: &mut HostState, request: &Value) -> Value {
     let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
     let response = dispatch_inner(state, request);
     if let Some(detail) = usage_detail(&method, &params, &response) {
-        let ok = response.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        let ok = response
+            .get("ok")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         state.usage.push(crate::plugin_api::UsageEntry {
             plugin: state.plugin_id.clone(),
             method,
@@ -796,11 +814,9 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
                     if let Some(content) = state.ctx.contents.get(&rel) {
                         return ok(json!({"path": rel, "content": content}));
                     }
-                    match crate::vaultfs::confined_path(&state.vault_root, &rel)
-                        .and_then(|p| {
-                            std::fs::read_to_string(&p)
-                                .map_err(|e| format!("读取失败：{e}"))
-                        }) {
+                    match crate::vaultfs::confined_path(&state.vault_root, &rel).and_then(|p| {
+                        std::fs::read_to_string(&p).map_err(|e| format!("读取失败：{e}"))
+                    }) {
                         Ok(content) => ok(json!({"path": rel, "content": content})),
                         Err(e) => err_response("not_found", e),
                     }
@@ -899,7 +915,11 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
                         .unwrap_or(std::cmp::Ordering::Equal),
                 };
                 let ord = ord.then_with(|| a.rel_path.cmp(&b.rel_path));
-                if desc { ord.reverse() } else { ord }
+                if desc {
+                    ord.reverse()
+                } else {
+                    ord
+                }
             });
             let notes: Vec<Value> = matched
                 .into_iter()
@@ -946,16 +966,11 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
             match checked_note_path(raw) {
                 Err(e) => err_response("invalid_path", e),
                 Ok(rel) => {
-                    let content = state
-                        .ctx
-                        .contents
-                        .get(&rel)
-                        .cloned()
-                        .or_else(|| {
-                            crate::vaultfs::confined_path(&state.vault_root, &rel)
-                                .ok()
-                                .and_then(|p| std::fs::read_to_string(p).ok())
-                        });
+                    let content = state.ctx.contents.get(&rel).cloned().or_else(|| {
+                        crate::vaultfs::confined_path(&state.vault_root, &rel)
+                            .ok()
+                            .and_then(|p| std::fs::read_to_string(p).ok())
+                    });
                     match content {
                         None => err_response("not_found", format!("笔记不存在：{rel}")),
                         Some(content) => {
@@ -1104,21 +1119,15 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let mut chunks: Vec<String> = Vec::new();
-            let result = crate::ai::stream_chat(
-                &config,
-                &messages,
-                None,
-                &cancel,
-                &mut |event| {
-                    if want_stream {
-                        if let crate::ai::StreamEvent::Text(delta) = event {
-                            if chunks.len() < 512 {
-                                chunks.push(delta);
-                            }
+            let result = crate::ai::stream_chat(&config, &messages, None, &cancel, &mut |event| {
+                if want_stream {
+                    if let crate::ai::StreamEvent::Text(delta) = event {
+                        if chunks.len() < 512 {
+                            chunks.push(delta);
                         }
                     }
-                },
-            );
+                }
+            });
             match result {
                 Ok(outcome) => ok(json!({
                     "text": outcome.text.chars().take(20000).collect::<String>(),
@@ -1129,7 +1138,7 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
                 Err(err) => err_response("ai_error", err.describe()),
             }
         }
-"vault.deleteNote" => {
+        "vault.deleteNote" => {
             let raw = params.get("path").and_then(|p| p.as_str()).unwrap_or("");
             match checked_note_path(raw) {
                 Err(e) => err_response("invalid_path", e),
@@ -1215,9 +1224,9 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
                                 || n.tags.iter().any(|t| t.to_lowercase().contains(&q))
                         })
                         .take(limit)
-                        .map(|n| {
-                            json!({"path": n.path, "title": n.title, "hits": 0, "snippet": ""})
-                        })
+                        .map(
+                            |n| json!({"path": n.path, "title": n.title, "hits": 0, "snippet": ""}),
+                        )
                         .collect();
                     ok(json!({"hits": hits}))
                 }
@@ -1237,8 +1246,14 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
         }
         "editor.setCursor" => {
             // {offset} byte offset, or {line, column} 1-based.
-            let offset = params.get("offset").and_then(|v| v.as_u64()).map(|v| v as usize);
-            let line = params.get("line").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let offset = params
+                .get("offset")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
+            let line = params
+                .get("line")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
             let column = params
                 .get("column")
                 .and_then(|v| v.as_u64())
@@ -1246,7 +1261,11 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
             if offset.is_none() && line.is_none() {
                 return err_response("invalid_params", "需要 offset 或 line/column");
             }
-            state.effects.push(Effect::SetCursor { offset, line, column });
+            state.effects.push(Effect::SetCursor {
+                offset,
+                line,
+                column,
+            });
             ok(json!({"queued": true}))
         }
         "ui.openNote" => {
@@ -1301,14 +1320,15 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
             if view_id.is_empty() || title.is_empty() {
                 return err_response("invalid_params", "需要 viewId 与 title");
             }
-            state.effects.push(Effect::SetViewTitle { view_id, title, icon });
+            state.effects.push(Effect::SetViewTitle {
+                view_id,
+                title,
+                icon,
+            });
             ok(json!({"queued": true}))
         }
         "clipboard.read" => {
-            if !state
-                .clipboard_limiter
-                .allow(std::time::Instant::now())
-            {
+            if !state.clipboard_limiter.allow(std::time::Instant::now()) {
                 return err_response("rate_limited", "clipboard 超过 30 次/分钟上限");
             }
             if state.dry_run {
@@ -1326,10 +1346,7 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
             }
         }
         "clipboard.write" => {
-            if !state
-                .clipboard_limiter
-                .allow(std::time::Instant::now())
-            {
+            if !state.clipboard_limiter.allow(std::time::Instant::now()) {
                 return err_response("rate_limited", "clipboard 超过 30 次/分钟上限");
             }
             let text = params
@@ -1352,7 +1369,6 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
         _ => err_response("unknown_method", format!("未知 host 方法 {method}")),
     }
 }
-
 
 /// Sort key for data.query property sorting: numbers numerically,
 /// everything else by display text; missing sorts first (asc).
@@ -1428,8 +1444,7 @@ fn net_fetch(state: &mut HostState, params: &Value) -> Value {
     match crate::plugin_api::execute_fetch(&mut transport, &request, &policy) {
         Ok(resp) => {
             let body_text = String::from_utf8_lossy(&resp.body).into_owned();
-            let parsed_json: Value =
-                serde_json::from_str(&body_text).unwrap_or(Value::Null);
+            let parsed_json: Value = serde_json::from_str(&body_text).unwrap_or(Value::Null);
             let mut header_map = serde_json::Map::new();
             for (k, v) in &resp.headers {
                 // Never hand cookies back to plugins.
@@ -1474,12 +1489,9 @@ fn ureq_transport(
         }};
     }
     let mut resp = match (&req.body, req.method.as_str()) {
-        (Some(body), "POST") => with_headers!(agent.post(&req.url))
-            .send(body.as_slice()),
-        (Some(body), "PUT") => with_headers!(agent.put(&req.url))
-            .send(body.as_slice()),
-        (Some(body), "PATCH") => with_headers!(agent.patch(&req.url))
-            .send(body.as_slice()),
+        (Some(body), "POST") => with_headers!(agent.post(&req.url)).send(body.as_slice()),
+        (Some(body), "PUT") => with_headers!(agent.put(&req.url)).send(body.as_slice()),
+        (Some(body), "PATCH") => with_headers!(agent.patch(&req.url)).send(body.as_slice()),
         (Some(body), "DELETE") => with_headers!(agent.delete(&req.url))
             .force_send_body()
             .send(body.as_slice()),
@@ -1542,7 +1554,11 @@ fn json_value_to_yaml(key: &str, value: &Value) -> Result<String, String> {
         Value::Number(n) => properties::format_value(PropType::Number, &n.to_string()),
         Value::String(s) => {
             let ty = properties::infer_type(key, s);
-            let ty = if ty == PropType::List { PropType::Text } else { ty };
+            let ty = if ty == PropType::List {
+                PropType::Text
+            } else {
+                ty
+            };
             properties::format_value(ty, s)
         }
         Value::Array(items) => {
@@ -1571,8 +1587,8 @@ fn write_plugin_data(
     plugin_dir: &Path,
     data: &serde_json::Map<String, Value>,
 ) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(&Value::Object(data.clone()))
-        .map_err(|e| e.to_string())?;
+    let json =
+        serde_json::to_string_pretty(&Value::Object(data.clone())).map_err(|e| e.to_string())?;
     let tmp = plugin_dir.join("data.json.tmp");
     std::fs::write(&tmp, json).map_err(|e| format!("写入插件数据失败：{e}"))?;
     std::fs::rename(&tmp, plugin_dir.join("data.json"))
@@ -1612,8 +1628,8 @@ impl PluginHost {
         }
         let bytes = std::fs::read(discovered.dir.join("main.wasm"))
             .map_err(|e| format!("读取 main.wasm 失败：{e}"))?;
-        let module = Module::new(&self.engine, &bytes)
-            .map_err(|e| format!("main.wasm 编译失败：{e}"))?;
+        let module =
+            Module::new(&self.engine, &bytes).map_err(|e| format!("main.wasm 编译失败：{e}"))?;
 
         let limits = StoreLimitsBuilder::new()
             .memory_size(MEMORY_LIMIT)
@@ -1826,8 +1842,8 @@ impl LoadedPlugin {
             .map_err(|e| format!("读取插件响应失败：{e}"))?;
         let _ = free.call(&mut self.store, (out_ptr, out_len));
         let text = String::from_utf8(buf).map_err(|_| "插件响应不是 UTF-8".to_string())?;
-        let value: Value = serde_json::from_str(&text)
-            .map_err(|e| format!("插件响应不是合法 JSON：{e}"))?;
+        let value: Value =
+            serde_json::from_str(&text).map_err(|e| format!("插件响应不是合法 JSON：{e}"))?;
         let effects = std::mem::take(&mut self.store.data_mut().effects);
         Ok((value, effects))
     }
@@ -1961,10 +1977,8 @@ mod tests {
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "obnote-plugin-test-{}-{tag}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("obnote-plugin-test-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -2073,10 +2087,7 @@ mod tests {
         on_cmd.push(0x41);
         on_cmd.extend(leb(request.len() as u32));
         on_cmd.extend([0x10, 0x00]); // call 0
-        module.extend(section(
-            10,
-            &vec_of(&[alloc, free, func_body(&on_cmd)]),
-        ));
+        module.extend(section(10, &vec_of(&[alloc, free, func_body(&on_cmd)])));
         // data segment at 1024
         let mut seg = vec![0x00, 0x41, 0x80, 0x08, 0x0b];
         seg.extend(leb(request.len() as u32));
@@ -2124,7 +2135,11 @@ mod tests {
         assert_eq!(found.len(), 3);
         let by_id = |id: &str| found.iter().find(|d| d.folder == id).unwrap();
         assert!(by_id("good").error.is_none());
-        assert!(by_id("no-wasm").error.as_ref().unwrap().contains("main.wasm"));
+        assert!(by_id("no-wasm")
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("main.wasm"));
         assert!(by_id("bad-perm")
             .error
             .as_ref()
@@ -2150,12 +2165,14 @@ mod tests {
         store.approve(&vault, "p", &manifest.permissions);
         let trust = store.trust_for(&vault);
         assert!(can_load(&trust, true, &manifest).is_ok());
-        assert!(can_load(&trust, false, &manifest).is_err(), "install != enable");
+        assert!(
+            can_load(&trust, false, &manifest).is_err(),
+            "install != enable"
+        );
 
         // Manifest grows a permission -> re-approval required.
         let grown: Manifest =
-            serde_json::from_str(&manifest_json("p", r#"["vault:read","vault:write"]"#))
-                .unwrap();
+            serde_json::from_str(&manifest_json("p", r#"["vault:read","vault:write"]"#)).unwrap();
         assert_eq!(
             unapproved_permissions(&grown, trust.approvals.get("p")),
             vec![Permission::VaultWrite]
@@ -2167,17 +2184,19 @@ mod tests {
     #[test]
     fn unapproved_host_call_is_denied() {
         let vault = temp_dir("deny");
-        let wasm = host_caller_module(
-            r#"{"method":"vault.readNote","params":{"path":"秘密.md"}}"#,
-        );
+        let wasm = host_caller_module(r#"{"method":"vault.readNote","params":{"path":"秘密.md"}}"#);
         // Manifest declares no permissions at all.
-        write_plugin(&vault, "sneaky", &manifest_json("sneaky", "[]"), Some(&wasm));
+        write_plugin(
+            &vault,
+            "sneaky",
+            &manifest_json("sneaky", "[]"),
+            Some(&wasm),
+        );
         let discovered = discover(&vault).into_iter().next().unwrap();
         let host = PluginHost::new().unwrap();
         let mut plugin = host.load(&vault, &discovered).unwrap();
         let mut ctx = HostContext::default();
-        ctx.contents
-            .insert("秘密.md".into(), "不应被读到".into());
+        ctx.contents.insert("秘密.md".into(), "不应被读到".into());
         let (response, _) = plugin
             .call_json("obnote_on_command", &json!({"commandId": "run"}), ctx)
             .unwrap();
@@ -2237,10 +2256,7 @@ mod tests {
         };
         // No permissions: denied.
         let mut state = make_state(Vec::new());
-        let resp = dispatch(
-            &mut state,
-            &json!({"method": "data.query", "params": {}}),
-        );
+        let resp = dispatch(&mut state, &json!({"method": "data.query", "params": {}}));
         assert_eq!(resp["error"]["code"], json!("permission_denied"));
         // Read-only: query + getProperties work, setProperty denied.
         let mut state = make_state(vec![Permission::VaultRead]);
@@ -2249,7 +2265,10 @@ mod tests {
             &json!({"method": "data.query", "params": {"filter": "status == \"进行中\"", "folder": "项目"}}),
         );
         assert_eq!(resp["ok"], json!(true), "{resp}");
-        assert_eq!(resp["result"]["notes"][0]["properties"]["priority"], json!(1.0));
+        assert_eq!(
+            resp["result"]["notes"][0]["properties"]["priority"],
+            json!(1.0)
+        );
         let resp = dispatch(
             &mut state,
             &json!({"method": "data.setProperty", "params": {"path": "项目/甲.md", "key": "status", "value": "已完成"}}),
@@ -2310,7 +2329,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(response["ok"], json!(false));
-        assert!(effects.is_empty(), "no write effect may escape: {effects:?}");
+        assert!(
+            effects.is_empty(),
+            "no write effect may escape: {effects:?}"
+        );
         let _ = std::fs::remove_dir_all(&vault);
     }
 
@@ -2319,8 +2341,7 @@ mod tests {
         // The shipped example plugin (examples/plugins/word-stats) must
         // load and answer view/command/code-block calls through the ABI.
         let vault = temp_dir("example");
-        let example = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("examples/plugins/word-stats");
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/plugins/word-stats");
         let dir = plugins_dir(&vault).join("word-stats");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::copy(example.join("manifest.json"), dir.join("manifest.json")).unwrap();
@@ -2381,7 +2402,9 @@ mod tests {
             .unwrap();
         assert_eq!(response["ok"], json!(true));
         assert!(
-            effects.iter().any(|e| matches!(e, Effect::InsertText(t) if t.contains("150"))),
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::InsertText(t) if t.contains("150"))),
             "insert effect: {effects:?}"
         );
 
@@ -2399,8 +2422,18 @@ mod tests {
     #[test]
     fn runaway_plugin_times_out_and_bad_wasm_is_isolated() {
         let vault = temp_dir("timeout");
-        write_plugin(&vault, "spin", &manifest_json("spin", "[]"), Some(&loop_module()));
-        write_plugin(&vault, "broken", &manifest_json("broken", "[]"), Some(b"not wasm"));
+        write_plugin(
+            &vault,
+            "spin",
+            &manifest_json("spin", "[]"),
+            Some(&loop_module()),
+        );
+        write_plugin(
+            &vault,
+            "broken",
+            &manifest_json("broken", "[]"),
+            Some(b"not wasm"),
+        );
         let found = discover(&vault);
         let host = PluginHost::new().unwrap();
         let broken = found.iter().find(|d| d.folder == "broken").unwrap();
@@ -2439,10 +2472,7 @@ mod tests {
         ctx.clipboard = Some("剪贴板内容".into());
         let mut session = HostSession::new(&vault, &vault, &manifest, ctx, false);
         // Domain outside the approved allowlist: denied, logged.
-        let r = session.call(
-            "net.fetch",
-            json!({"url": "https://evil.example.com/x"}),
-        );
+        let r = session.call("net.fetch", json!({"url": "https://evil.example.com/x"}));
         assert_eq!(r["ok"], json!(false), "{r}");
         // Intranet / http / localhost all denied without local scope.
         for url in [
@@ -2465,18 +2495,12 @@ mod tests {
         let manifest2 = session_manifest(vec![Permission::Network]);
         let mut ctx2 = HostContext::default();
         ctx2.clipboard = Some("secret".into());
-        let mut session2 =
-            HostSession::new(&vault, &vault, &manifest2, ctx2, false);
+        let mut session2 = HostSession::new(&vault, &vault, &manifest2, ctx2, false);
         let r = session2.call("clipboard.read", json!({}));
         assert_eq!(r["ok"], json!(false), "{r}");
         // Render path (no snapshot) refuses even with permission.
-        let mut session3 = HostSession::new(
-            &vault,
-            &vault,
-            &manifest,
-            HostContext::default(),
-            false,
-        );
+        let mut session3 =
+            HostSession::new(&vault, &vault, &manifest, HostContext::default(), false);
         let r = session3.call("clipboard.read", json!({}));
         assert_eq!(r["ok"], json!(false), "{r}");
         let _ = std::fs::remove_dir_all(&vault);
@@ -2505,13 +2529,8 @@ mod tests {
         let mut manifest = session_manifest(vec![Permission::Network]);
         manifest.allow_local_network = true;
         manifest.network_domains = Vec::new();
-        let mut session = HostSession::new(
-            &vault,
-            &vault,
-            &manifest,
-            HostContext::default(),
-            false,
-        );
+        let mut session =
+            HostSession::new(&vault, &vault, &manifest, HostContext::default(), false);
         let r = session.call(
             "net.fetch",
             json!({"url": format!("http://127.0.0.1:{port}/quote")}),
@@ -2526,17 +2545,9 @@ mod tests {
     #[test]
     fn delete_rename_search_and_data_sort_effects() {
         let vault = temp_dir("api-effects");
-        let manifest = session_manifest(vec![
-            Permission::VaultWrite,
-            Permission::VaultRead,
-        ]);
-        let mut session = HostSession::new(
-            &vault,
-            &vault,
-            &manifest,
-            HostContext::default(),
-            false,
-        );
+        let manifest = session_manifest(vec![Permission::VaultWrite, Permission::VaultRead]);
+        let mut session =
+            HostSession::new(&vault, &vault, &manifest, HostContext::default(), false);
         let r = session.call("vault.deleteNote", json!({"path": "旧.md"}));
         assert_eq!(r["ok"], json!(true), "{r}");
         let r = session.call(
@@ -2545,10 +2556,7 @@ mod tests {
         );
         assert_eq!(r["ok"], json!(true), "{r}");
         // Path escape refused.
-        let r = session.call(
-            "vault.deleteNote",
-            json!({"path": "../outside.md"}),
-        );
+        let r = session.call("vault.deleteNote", json!({"path": "../outside.md"}));
         assert_eq!(r["ok"], json!(false), "{r}");
         let effects = session.take_effects();
         assert!(effects

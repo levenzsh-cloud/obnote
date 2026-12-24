@@ -6,3 +6,8 @@ examples/plugins/*/main.wasm
 
 # P6 packaging output (icons, bundles, installers)
 /build/
+*.rs.bk
+*.profraw
+crash.log
+.idea/
+.vscode/

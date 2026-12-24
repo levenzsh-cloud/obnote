@@ -97,12 +97,7 @@ fn parse_records(text: &str) -> Result<Vec<Vec<String>>, String> {
                 if c == '\r' && chars.peek() == Some(&'\n') {
                     chars.next();
                 }
-                finish_record(
-                    &mut records,
-                    &mut record,
-                    &mut field,
-                    record_has_content,
-                );
+                finish_record(&mut records, &mut record, &mut field, record_has_content);
                 record_has_content = false;
                 field_started = false;
             }
@@ -248,9 +243,7 @@ pub fn plan_import(
         let cell = |index: usize| -> &str { row.get(index).map(|s| s.as_str()).unwrap_or("") };
         let title = clean_title(cell(title_col));
         if title.is_empty() {
-            report
-                .skipped
-                .push((row_index + 1, "标题为空".to_string()));
+            report.skipped.push((row_index + 1, "标题为空".to_string()));
             continue;
         }
         let rel_path = unique_rel_path(&folder, &title, &mut used);
@@ -263,9 +256,7 @@ pub fn plan_import(
             }
             let value = cell(index);
             match role_of(index) {
-                ColumnRole::Title => {
-                    push_property(&mut properties, &table.headers[index], value)
-                }
+                ColumnRole::Title => push_property(&mut properties, &table.headers[index], value),
                 ColumnRole::Property(name) => {
                     let key = if name.trim().is_empty() {
                         table.headers[index].clone()
@@ -294,11 +285,7 @@ pub fn plan_import(
         } else {
             let mut text = String::from("---\n");
             for (key, value) in &properties {
-                text.push_str(&format!(
-                    "{}: {}\n",
-                    yaml_key(key),
-                    yaml_scalar(value)
-                ));
+                text.push_str(&format!("{}: {}\n", yaml_key(key), yaml_scalar(value)));
             }
             text.push_str("---\n\n");
             text.push_str(&body);
@@ -477,9 +464,7 @@ fn needs_quote(value: &str) -> bool {
     {
         return true;
     }
-    if value.starts_with([
-        '!', '&', '*', '|', '>', '%', '@', '`', '\'', ',', '?',
-    ]) {
+    if value.starts_with(['!', '&', '*', '|', '>', '%', '@', '`', '\'', ',', '?']) {
         return true;
     }
     // "- "、"? "、": " 与单独的 "-"/"?"/":" 是 YAML 结构指示符。
@@ -519,10 +504,9 @@ mod tests {
 
     #[test]
     fn parse_quotes_escapes_and_embedded_newline() {
-        let table = parse_csv(
-            "标题,备注\n\"含,逗号\",\"他说\"\"你好\"\"\"\n\"多行\",\"第一行\n第二行\"\n",
-        )
-        .unwrap();
+        let table =
+            parse_csv("标题,备注\n\"含,逗号\",\"他说\"\"你好\"\"\"\n\"多行\",\"第一行\n第二行\"\n")
+                .unwrap();
         assert_eq!(table.headers, vec!["标题", "备注"]);
         assert_eq!(table.rows[0], vec!["含,逗号", "他说\"你好\""]);
         assert_eq!(table.rows[1], vec!["多行", "第一行\n第二行"]);
@@ -530,8 +514,7 @@ mod tests {
 
     #[test]
     fn parse_bom_crlf_and_blank_lines() {
-        let table =
-            parse_csv("\u{feff}标题,值\r\n甲,1\r\n\r\n乙,2\r\n").unwrap();
+        let table = parse_csv("\u{feff}标题,值\r\n甲,1\r\n\r\n乙,2\r\n").unwrap();
         assert_eq!(table.headers, vec!["标题", "值"]);
         assert_eq!(table.rows, vec![vec!["甲", "1"], vec!["乙", "2"]]);
     }
@@ -591,11 +574,7 @@ mod tests {
         let (notes, report) = plan_import(&table, &plan, &existing);
         assert_eq!(
             report.created,
-            vec![
-                "导入/我的笔记 2.md",
-                "导入/我的笔记 3.md",
-                "导入/纯标题.md"
-            ]
+            vec!["导入/我的笔记 2.md", "导入/我的笔记 3.md", "导入/纯标题.md"]
         );
         assert_eq!(report.skipped, vec![(3, "标题为空".to_string())]);
         // 数字/布尔/日期裸写，含冒号与 # 开头加引号
@@ -638,7 +617,12 @@ mod tests {
     fn plan_body_join_and_ignore() {
         let table = CsvTable {
             headers: vec!["标题".into(), "正文".into(), "备注".into(), "丢弃".into()],
-            rows: vec![vec!["甲".into(), "第一段".into(), "第二段".into(), "x".into()]],
+            rows: vec![vec![
+                "甲".into(),
+                "第一段".into(),
+                "第二段".into(),
+                "x".into(),
+            ]],
         };
         let plan = ImportPlan {
             folder: "文件夹/".into(),

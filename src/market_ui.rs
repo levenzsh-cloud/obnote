@@ -110,9 +110,7 @@ impl AppView {
                     // built-in ids keep offline install capability.
                     let mut entries = market::builtin_catalog();
                     for remote in registry.plugins {
-                        if let Some(existing) =
-                            entries.iter_mut().find(|e| e.id == remote.id)
-                        {
+                        if let Some(existing) = entries.iter_mut().find(|e| e.id == remote.id) {
                             let builtin = existing.builtin;
                             *existing = remote;
                             existing.builtin = builtin;
@@ -125,8 +123,7 @@ impl AppView {
                 }
                 MarketEvent::Registry(Err(err)) => {
                     eprintln!("obnote: market registry fetch failed: {err}");
-                    self.market.source_note =
-                        "远程注册表不可用，显示内置示例目录（离线）".into();
+                    self.market.source_note = "远程注册表不可用，显示内置示例目录（离线）".into();
                 }
                 MarketEvent::Package(Ok(package)) => {
                     let trust = market::trust_level(
@@ -181,8 +178,8 @@ impl AppView {
         let (tx, rx) = channel();
         self.market.rx = Some(rx);
         std::thread::spawn(move || {
-            let result = market::download_package(&url)
-                .and_then(|bytes| market::verify_package(&bytes));
+            let result =
+                market::download_package(&url).and_then(|bytes| market::verify_package(&bytes));
             let _ = tx.send(MarketEvent::Package(result));
         });
     }
@@ -203,7 +200,11 @@ impl AppView {
             Ok(outcome) => {
                 let mut message = format!(
                     "已{}「{}」v{}（未启用，在第三方插件页启用并审批权限）",
-                    if outcome.is_update { "更新" } else { "安装" },
+                    if outcome.is_update {
+                        "更新"
+                    } else {
+                        "安装"
+                    },
                     outcome.manifest.name,
                     outcome.manifest.version
                 );
@@ -219,10 +220,7 @@ impl AppView {
                     ));
                 }
                 if let Some(signer) = &outcome.signer {
-                    message.push_str(&format!(
-                        "；签名者指纹 {}",
-                        market::fingerprint(signer)
-                    ));
+                    message.push_str(&format!("；签名者指纹 {}", market::fingerprint(signer)));
                 }
                 if outcome.backup.is_some() {
                     message.push_str("；旧版已备份，可回滚");
@@ -371,7 +369,8 @@ impl AppView {
     fn import_theme_from_path(&mut self) {
         let path = self.market.theme_import_path.trim().to_string();
         if path.is_empty() {
-            self.market.message = Some("先填写主题文件路径（.json 主题包或 Obsidian theme.css）".into());
+            self.market.message =
+                Some("先填写主题文件路径（.json 主题包或 Obsidian theme.css）".into());
             return;
         }
         let text = match std::fs::read_to_string(&path) {
@@ -388,13 +387,7 @@ impl AppView {
         let slug: String = file_name
             .to_lowercase()
             .chars()
-            .map(|ch| {
-                if ch.is_ascii_alphanumeric() {
-                    ch
-                } else {
-                    '-'
-                }
-            })
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
             .collect();
         let result = if path.ends_with(".css") {
             theme::import_obsidian_css(&text, &format!("css-{slug}"), &file_name)
@@ -480,11 +473,7 @@ impl AppView {
                     .rounded(px(resolved.radius.max(6.)))
                     .bg(c(resolved.bg_secondary))
                     .border_1()
-                    .border_color(c(if selected {
-                        resolved.accent
-                    } else {
-                        t.border
-                    }))
+                    .border_color(c(if selected { resolved.accent } else { t.border }))
                     .when(selected, |d| d.border_2())
                     .hover(|s| s.opacity(0.9))
                     .child(
@@ -533,9 +522,7 @@ impl AppView {
                                     .text_color(c(resolved.text))
                                     .child(pack.name.clone()),
                             )
-                            .when(selected, |d| {
-                                d.child(icon("check", 13., c(t.accent)))
-                            }),
+                            .when(selected, |d| d.child(icon("check", 13., c(t.accent)))),
                     )
                     .child(
                         div()
@@ -738,7 +725,11 @@ impl AppView {
                 )
                 .child(self.small_button(
                     "plugin-logs-toggle".into(),
-                    if self.market.show_logs { "收起" } else { "展开" },
+                    if self.market.show_logs {
+                        "收起"
+                    } else {
+                        "展开"
+                    },
                     false,
                     cx,
                     |this, _cx| this.market.show_logs = !this.market.show_logs,
@@ -768,7 +759,11 @@ impl AppView {
                     .py(px(3.))
                     .rounded_full()
                     .text_size(px(11.))
-                    .bg(c(if all_selected { t.bg_active } else { t.bg_hover }))
+                    .bg(c(if all_selected {
+                        t.bg_active
+                    } else {
+                        t.bg_hover
+                    }))
                     .text_color(c(t.text))
                     .child("全部")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -832,12 +827,7 @@ impl AppView {
                             .flex()
                             .gap(px(8.))
                             .text_size(px(11.))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_color(c(t.accent))
-                                    .child(id.clone()),
-                            )
+                            .child(div().flex_none().text_color(c(t.accent)).child(id.clone()))
                             .child(
                                 div()
                                     .flex_1()
@@ -865,7 +855,12 @@ impl AppView {
         }
     }
 
-    pub fn render_market_overlay(&self, win_w: f32, win_h: f32, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    pub fn render_market_overlay(
+        &self,
+        win_w: f32,
+        win_h: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
         if !self.market.open {
             return None;
         }
@@ -902,13 +897,8 @@ impl AppView {
             win_w,
             win_h,
         );
-        let modal_pos = crate::settings::modal_pos(
-            self.market_modal_pos,
-            modal_w,
-            modal_h,
-            win_w,
-            win_h,
-        );
+        let modal_pos =
+            crate::settings::modal_pos(self.market_modal_pos, modal_w, modal_h, win_w, win_h);
         let modal = overlay_panel(cx)
             .id("market-modal")
             .absolute()
@@ -944,23 +934,27 @@ impl AppView {
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(16.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c(t.text))
-                                    .child("插件市场"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(c(t.text_faint))
-                                    .child(format!(
-                                        "{}{}",
-                                        self.market.source_note,
-                                        if self.market.busy { " · 加载中…" } else { "" }
-                                    )),
-                            )),
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c(t.text))
+                                            .child("插件市场"),
+                                    )
+                                    .child(
+                                        div().text_size(px(11.)).text_color(c(t.text_faint)).child(
+                                            format!(
+                                                "{}{}",
+                                                self.market.source_note,
+                                                if self.market.busy {
+                                                    " · 加载中…"
+                                                } else {
+                                                    ""
+                                                }
+                                            ),
+                                        ),
+                                    ),
+                            ),
                         ModalKind::Market,
                         modal_pos,
                         modal_w,
@@ -1385,18 +1379,15 @@ impl AppView {
                                     .text_color(c(t.text))
                                     .child(format!("安装「{}」？", manifest.name)),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(c(t.text_faint))
-                                    .child(format!(
-                                        "{} · v{} · {} · {}",
-                                        manifest.id,
-                                        manifest.version,
-                                        manifest.kind.label(),
-                                        pending.trust.label()
-                                    )),
-                            ),
+                            .child(div().text_size(px(11.)).text_color(c(t.text_faint)).child(
+                                format!(
+                                    "{} · v{} · {} · {}",
+                                    manifest.id,
+                                    manifest.version,
+                                    manifest.kind.label(),
+                                    pending.trust.label()
+                                ),
+                            )),
                     ),
             )
             .child(

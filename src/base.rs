@@ -322,13 +322,13 @@ fn cmp_vals(a: &Val, b: &Val) -> Option<Ordering> {
         (Val::Null, _) | (_, Val::Null) => None,
         (Val::List(x), Val::List(y)) => Some(x.cmp(y)),
         (Val::List(_), _) | (_, Val::List(_)) => None,
-        (Val::Date(x), Val::Date(y)) => Some(
-            (x.days, x.secs.unwrap_or(0)).cmp(&(y.days, y.secs.unwrap_or(0))),
-        ),
+        (Val::Date(x), Val::Date(y)) => {
+            Some((x.days, x.secs.unwrap_or(0)).cmp(&(y.days, y.secs.unwrap_or(0))))
+        }
         (Val::Date(_), _) | (_, Val::Date(_)) => match (a.as_date(), b.as_date()) {
-            (Some(x), Some(y)) => Some(
-                (x.days, x.secs.unwrap_or(0)).cmp(&(y.days, y.secs.unwrap_or(0))),
-            ),
+            (Some(x), Some(y)) => {
+                Some((x.days, x.secs.unwrap_or(0)).cmp(&(y.days, y.secs.unwrap_or(0))))
+            }
             _ => Some(a.display().cmp(&b.display())),
         },
         (Val::Bool(x), Val::Bool(y)) => Some(x.cmp(y)),
@@ -400,7 +400,8 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             continue;
         }
         // 数字（含 .5 形式；1.days 的点不吞）
-        if c.is_ascii_digit() || (c == '.' && chars.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
+        if c.is_ascii_digit() || (c == '.' && chars.get(i + 1).is_some_and(|d| d.is_ascii_digit()))
+        {
             let start = i;
             while i < chars.len() && chars[i].is_ascii_digit() {
                 i += 1;
@@ -813,8 +814,14 @@ fn file_field(note: &NoteData, member: &str) -> Result<Val, String> {
                 .unwrap_or_default(),
         ),
         "size" => Val::Num(note.size as f64),
-        "mtime" => note.mtime.map(|t| Val::Date(date_from_unix(t))).unwrap_or(Val::Null),
-        "ctime" => note.ctime.map(|t| Val::Date(date_from_unix(t))).unwrap_or(Val::Null),
+        "mtime" => note
+            .mtime
+            .map(|t| Val::Date(date_from_unix(t)))
+            .unwrap_or(Val::Null),
+        "ctime" => note
+            .ctime
+            .map(|t| Val::Date(date_from_unix(t)))
+            .unwrap_or(Val::Null),
         "tags" => Val::List(note_tags(note)),
         other => return Err(format!("未知 file 成员「{other}」")),
     })
@@ -854,9 +861,11 @@ fn eval_file_method(ctx: Ctx, member: &str, args: &[Expr]) -> Result<Val, String
         }
         "hasLink" => {
             let target = arg(0)?;
-            Val::Bool(note.links.iter().any(|l| {
-                l == &target || basename_no_ext(l) == basename_no_ext(&target)
-            }))
+            Val::Bool(
+                note.links
+                    .iter()
+                    .any(|l| l == &target || basename_no_ext(l) == basename_no_ext(&target)),
+            )
         }
         "hasProperty" => Val::Bool(note.props.contains_key(&arg(0)?)),
         other => return Err(format!("未知 file 方法「{other}」")),
@@ -868,10 +877,7 @@ fn eval_member(ctx: Ctx, base: Val, member: &str, args: Option<&[Expr]>) -> Resu
         return Ok(Val::Null); // Null 传播，不报错
     }
     let eval_args = |ctx: Ctx| -> Result<Vec<Val>, String> {
-        args.unwrap_or(&[])
-            .iter()
-            .map(|e| eval(e, ctx))
-            .collect()
+        args.unwrap_or(&[]).iter().map(|e| eval(e, ctx)).collect()
     };
     let arg_str = |vals: &[Val], i: usize| -> Result<String, String> {
         vals.get(i)
@@ -916,8 +922,14 @@ fn eval_member(ctx: Ctx, base: Val, member: &str, args: Option<&[Expr]>) -> Resu
                     Val::Bool(items.iter().any(|i| i == &want))
                 }
                 "join" => Val::Str(items.join(&arg_str(&vals, 0).unwrap_or_else(|_| ", ".into()))),
-                "first" => items.first().map(|s| Val::Str(s.clone())).unwrap_or(Val::Null),
-                "last" => items.last().map(|s| Val::Str(s.clone())).unwrap_or(Val::Null),
+                "first" => items
+                    .first()
+                    .map(|s| Val::Str(s.clone()))
+                    .unwrap_or(Val::Null),
+                "last" => items
+                    .last()
+                    .map(|s| Val::Str(s.clone()))
+                    .unwrap_or(Val::Null),
                 "isEmpty" => Val::Bool(items.is_empty()),
                 other => return Err(format!("列表没有方法「{other}」")),
             })
@@ -965,18 +977,13 @@ fn arith(op: &str, a: Val, b: Val) -> Result<Val, String> {
                 }
                 _ => match (a.as_num(), b.as_num()) {
                     (Some(x), Some(y)) => Ok(Val::Num(x + y)),
-                    _ => Err(format!(
-                        "{} 与 {} 不能相加",
-                        a.type_name(),
-                        b.type_name()
-                    )),
+                    _ => Err(format!("{} 与 {} 不能相加", a.type_name(), b.type_name())),
                 },
             }
         }
         "-" => {
             if let (Val::Date(x), Val::Date(y)) = (&a, &b) {
-                let secs = (x.days - y.days) * 86400
-                    + (x.secs.unwrap_or(0) - y.secs.unwrap_or(0));
+                let secs = (x.days - y.days) * 86400 + (x.secs.unwrap_or(0) - y.secs.unwrap_or(0));
                 return Ok(Val::Num(secs as f64 / 86400.0));
             }
             if let (Val::Date(d), Some(n)) = (&a, b.as_num()) {
@@ -1025,7 +1032,10 @@ fn eval_call(ctx: Ctx, name: &str, args: &[Expr]) -> Result<Val, String> {
             Ok(Val::Null)
         };
     }
-    let vals: Vec<Val> = args.iter().map(|e| eval(e, ctx)).collect::<Result<_, _>>()?;
+    let vals: Vec<Val> = args
+        .iter()
+        .map(|e| eval(e, ctx))
+        .collect::<Result<_, _>>()?;
     let num = |i: usize| -> Result<f64, String> {
         vals.get(i)
             .and_then(|v| v.as_num())
@@ -1075,7 +1085,11 @@ fn eval_call(ctx: Ctx, name: &str, args: &[Expr]) -> Result<Val, String> {
                 let mut best = num(0)?;
                 for i in 1..vals.len() {
                     let x = num(i)?;
-                    best = if name == "min" { best.min(x) } else { best.max(x) };
+                    best = if name == "min" {
+                        best.min(x)
+                    } else {
+                        best.max(x)
+                    };
                 }
                 Val::Num(best)
             }
@@ -1248,9 +1262,7 @@ fn strip_comment(raw: &str) -> String {
             _ => {
                 if c == '"' || c == '\'' {
                     quote = Some(c);
-                } else if c == '#'
-                    && (i == 0 || chars[i - 1] == ' ' || chars[i - 1] == '\t')
-                {
+                } else if c == '#' && (i == 0 || chars[i - 1] == ' ' || chars[i - 1] == '\t') {
                     return chars[..i].iter().collect::<String>().trim_end().to_string();
                 }
             }
@@ -1265,7 +1277,10 @@ fn yaml_lines(text: &str) -> Result<Vec<Line>, String> {
     for (idx, raw) in text.lines().enumerate() {
         let no = idx + 1;
         let raw = raw.strip_suffix('\r').unwrap_or(raw);
-        let leading: String = raw.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+        let leading: String = raw
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
         if leading.contains('\t') {
             return Err(format!("第 {no} 行：缩进不能用 Tab，请用空格"));
         }
@@ -1356,9 +1371,7 @@ fn split_key(text: &str) -> Option<(String, String)> {
                     let key: String = chars[..i].iter().collect();
                     let key = key.trim();
                     // key 不能含表达式字符，否则是过滤表达式而非 map
-                    if key.is_empty()
-                        || key.chars().any(|c| "=<>!&|()[]{}\"'#,`".contains(c))
-                    {
+                    if key.is_empty() || key.chars().any(|c| "=<>!&|()[]{}\"'#,`".contains(c)) {
                         return None;
                     }
                     let rest: String = chars[i + 1..].iter().collect();
@@ -1437,7 +1450,9 @@ fn parse_flow_value(s: &str, line: usize) -> Result<Yaml, String> {
     if (s.starts_with('|') || s.starts_with('>'))
         && s[1..].chars().all(|c| "+-0123456789".contains(c))
     {
-        return Err(format!("第 {line} 行：不支持块标量（| / >），请用引号字符串"));
+        return Err(format!(
+            "第 {line} 行：不支持块标量（| / >），请用引号字符串"
+        ));
     }
     for prefix in ['&', '*', '!'] {
         if let Some(rest) = s.strip_prefix(prefix) {
@@ -1446,13 +1461,13 @@ fn parse_flow_value(s: &str, line: usize) -> Result<Yaml, String> {
                 .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
                 .count();
             if name_len > 0
-                && rest.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
-                && (name_len == rest.chars().count()
-                    || rest.chars().nth(name_len) == Some(' '))
+                && rest
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphabetic() || c == '_')
+                && (name_len == rest.chars().count() || rest.chars().nth(name_len) == Some(' '))
             {
-                return Err(format!(
-                    "第 {line} 行：不支持锚点/别名/标签（{prefix}…）"
-                ));
+                return Err(format!("第 {line} 行：不支持锚点/别名/标签（{prefix}…）"));
             }
         }
     }
@@ -1510,12 +1525,7 @@ fn parse_flow_value(s: &str, line: usize) -> Result<Yaml, String> {
 
 const MAX_YAML_DEPTH: usize = 64;
 
-fn parse_block(
-    lines: &[Line],
-    i: &mut usize,
-    indent: usize,
-    depth: usize,
-) -> Result<Yaml, String> {
+fn parse_block(lines: &[Line], i: &mut usize, indent: usize, depth: usize) -> Result<Yaml, String> {
     if depth > MAX_YAML_DEPTH {
         return Err(format!("第 {} 行：YAML 嵌套过深", lines[*i].no));
     }
@@ -1552,10 +1562,7 @@ fn parse_block(
                 let mut j = 0;
                 let item = parse_block(&sub, &mut j, content_col, depth + 1)?;
                 if j < sub.len() {
-                    return Err(format!(
-                        "第 {} 行：缩进不一致，无法解析",
-                        sub[j].no
-                    ));
+                    return Err(format!("第 {} 行：缩进不一致，无法解析", sub[j].no));
                 }
                 items.push(item);
             }
@@ -1580,10 +1587,7 @@ fn parse_block(
             } else if *i < lines.len() && lines[*i].indent > indent {
                 let child_indent = lines[*i].indent;
                 parse_block(lines, i, child_indent, depth + 1)?
-            } else if *i < lines.len()
-                && lines[*i].indent == indent
-                && is_dash(&lines[*i].text)
-            {
+            } else if *i < lines.len() && lines[*i].indent == indent && is_dash(&lines[*i].text) {
                 // YAML 允许序列与父 key 同缩进
                 parse_block(lines, i, indent, depth + 1)?
             } else {
@@ -1629,9 +1633,7 @@ fn parse_filter(y: &Yaml, depth: usize) -> Result<Filter, String> {
     }
     match &y.kind {
         YamlKind::Scalar(expr) => {
-            parse_expr(expr).map_err(|e| {
-                format!("第 {} 行：过滤表达式错误：{e}", y.line)
-            })?;
+            parse_expr(expr).map_err(|e| format!("第 {} 行：过滤表达式错误：{e}", y.line))?;
             Ok(Filter::Expr(expr.clone()))
         }
         // 直接列表 = and
@@ -1675,9 +1677,9 @@ fn scalar_list(y: &Yaml, what: &str) -> Result<Vec<String>, String> {
         YamlKind::List(items) => items
             .iter()
             .map(|item| {
-                item.as_scalar().map(|s| s.to_string()).ok_or_else(|| {
-                    format!("第 {} 行：{what} 应为字符串列表", item.line)
-                })
+                item.as_scalar()
+                    .map(|s| s.to_string())
+                    .ok_or_else(|| format!("第 {} 行：{what} 应为字符串列表", item.line))
             })
             .collect(),
         YamlKind::Scalar(s) => Ok(vec![s.clone()]),
@@ -1756,12 +1758,7 @@ fn parse_view(y: &Yaml) -> Result<Option<BaseView>, String> {
                                 });
                             }
                         }
-                        _ => {
-                            return Err(format!(
-                                "第 {} 行：sort 条目应为 map",
-                                item.line
-                            ))
-                        }
+                        _ => return Err(format!("第 {} 行：sort 条目应为 map", item.line)),
                     }
                 }
             }
@@ -1793,9 +1790,7 @@ fn parse_view(y: &Yaml) -> Result<Option<BaseView>, String> {
                 let w: f64 = v
                     .as_scalar()
                     .and_then(|s| s.parse().ok())
-                    .ok_or_else(|| {
-                        format!("第 {} 行：columnWidths.{col} 应为数字", v.line)
-                    })?;
+                    .ok_or_else(|| format!("第 {} 行：columnWidths.{col} 应为数字", v.line))?;
                 column_widths.insert(col.clone(), w);
             }
         }
@@ -1852,9 +1847,8 @@ pub fn parse_base(text: &str) -> Result<BaseDef, String> {
                     let expr = v.as_scalar().ok_or_else(|| {
                         format!("第 {} 行：公式「{name}」应为表达式字符串", v.line)
                     })?;
-                    parse_expr(expr).map_err(|e| {
-                        format!("第 {} 行：公式「{name}」表达式错误：{e}", v.line)
-                    })?;
+                    parse_expr(expr)
+                        .map_err(|e| format!("第 {} 行：公式「{name}」表达式错误：{e}", v.line))?;
                     formulas.push((name.clone(), expr.to_string()));
                 }
             }
@@ -2149,7 +2143,10 @@ fn yaml_scalar(s: &str) -> String {
         || s.eq_ignore_ascii_case("true")
         || s.eq_ignore_ascii_case("false")
         || s.parse::<f64>().is_ok()
-        || s.starts_with(['-', '?', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`'])
+        || s.starts_with([
+            '-', '?', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@',
+            '`',
+        ])
         || s.contains([':', '#', '[', ']', '{', '}', '"', '\'', '\n', '\t'])
         || s.contains(", ");
     if needs_quote {
@@ -2215,11 +2212,7 @@ pub fn to_yaml(def: &BaseDef) -> String {
     if !def.formulas.is_empty() {
         out.push_str("formulas:\n");
         for (name, expr) in &def.formulas {
-            out.push_str(&format!(
-                "  {}: {}\n",
-                yaml_scalar(name),
-                yaml_scalar(expr)
-            ));
+            out.push_str(&format!("  {}: {}\n", yaml_scalar(name), yaml_scalar(expr)));
         }
     }
     if !def.display_names.is_empty() {
@@ -2258,11 +2251,7 @@ pub fn to_yaml(def: &BaseDef) -> String {
         if !view.column_widths.is_empty() {
             out.push_str("    columnWidths:\n");
             for (col, w) in &view.column_widths {
-                out.push_str(&format!(
-                    "      {}: {}\n",
-                    yaml_scalar(col),
-                    fmt_num(*w)
-                ));
+                out.push_str(&format!("      {}: {}\n", yaml_scalar(col), fmt_num(*w)));
             }
         }
     }
@@ -2319,7 +2308,10 @@ mod tests {
         assert_eq!(def.views[0].column_widths.get("status"), Some(&120.0));
         assert_eq!(def.formulas.len(), 1);
         assert_eq!(def.formulas[0].0, "剩余天数");
-        assert_eq!(def.display_names.get("status").map(|s| s.as_str()), Some("状态"));
+        assert_eq!(
+            def.display_names.get("status").map(|s| s.as_str()),
+            Some("状态")
+        );
         assert!(matches!(def.filters, Some(Filter::And(_))));
 
         let reparsed = parse_base(&to_yaml(&def)).unwrap();
@@ -2425,10 +2417,7 @@ filters:
         assert_eq!(eval_ok(&def, &n, "1 + 2 * 3"), PropValue::Number(7.0));
         assert_eq!(eval_ok(&def, &n, "score * 2 + 1"), PropValue::Number(16.0));
         assert_eq!(eval_ok(&def, &n, "round(score)"), PropValue::Number(8.0));
-        assert_eq!(
-            eval_ok(&def, &n, "status + \"!\""),
-            text("进行中!")
-        );
+        assert_eq!(eval_ok(&def, &n, "status + \"!\""), text("进行中!"));
         assert_eq!(
             eval_ok(&def, &n, "status.contains(\"进行\")"),
             PropValue::Bool(true)
@@ -2487,9 +2476,15 @@ views:
         )
         .unwrap();
         let notes = vec![
-            with_props(note("b.md"), &[("due", PropValue::Date("2026-03-01".into()))]),
+            with_props(
+                note("b.md"),
+                &[("due", PropValue::Date("2026-03-01".into()))],
+            ),
             note("a.md"), // 无 due
-            with_props(note("c.md"), &[("due", PropValue::Date("2026-01-01".into()))]),
+            with_props(
+                note("c.md"),
+                &[("due", PropValue::Date("2026-01-01".into()))],
+            ),
         ];
         let rows = query(&def, &def.views[0], &notes);
         assert_eq!(rows, vec![2, 0, 1]); // 日期升序，Null 最后
@@ -2525,10 +2520,7 @@ views:
         assert_eq!(groups[1].1.len(), 2);
 
         // List 值取首项；无 group_by 按第一个非 file.name 列
-        let def2 = parse_base(
-            "views:\n  - type: board\n    order: [file.name, labels]\n",
-        )
-        .unwrap();
+        let def2 = parse_base("views:\n  - type: board\n    order: [file.name, labels]\n").unwrap();
         let notes2 = vec![
             with_props(
                 note("x.md"),
@@ -2547,7 +2539,10 @@ views:
         let def = parse_base(sample_base_yaml()).unwrap();
         let mut n = with_props(
             note("项目/甲.md"),
-            &[("status", text("进行中")), ("due", PropValue::Date("2999-01-01".into()))],
+            &[
+                ("status", text("进行中")),
+                ("due", PropValue::Date("2999-01-01".into())),
+            ],
         );
         n.mtime = Some(0);
         n.size = 42;
@@ -2647,7 +2642,10 @@ views:
 "#,
         )
         .unwrap();
-        assert_eq!(def.display_names.get("status").map(|s| s.as_str()), Some("状 # 态"));
+        assert_eq!(
+            def.display_names.get("status").map(|s| s.as_str()),
+            Some("状 # 态")
+        );
         assert_eq!(def.views[0].name, "看板");
         assert_eq!(def.views[0].group_by.as_deref(), Some("status"));
         assert!(def.views[0].sort[0].descending);

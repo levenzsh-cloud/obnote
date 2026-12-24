@@ -35,7 +35,11 @@ impl Span {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
     Properties(Vec<(String, String)>),
-    Heading { level: usize, spans: Vec<Span>, line: usize },
+    Heading {
+        level: usize,
+        spans: Vec<Span>,
+        line: usize,
+    },
     Paragraph(Vec<Span>),
     ListItem {
         indent: usize,
@@ -51,7 +55,10 @@ pub enum Block {
         title: String,
         body: Vec<Vec<Span>>,
     },
-    Code { lang: String, text: String },
+    Code {
+        lang: String,
+        text: String,
+    },
     Table {
         headers: Vec<String>,
         rows: Vec<Vec<String>>,
@@ -59,9 +66,15 @@ pub enum Block {
     Rule,
     /// Standalone embed line: `![[target]]` or `![[target|300]]`
     /// (image / .base / note embed; width from the `|N` suffix).
-    Embed { target: String, width: Option<f32> },
+    Embed {
+        target: String,
+        width: Option<f32>,
+    },
     /// Standalone Markdown image line: `![alt](src)`.
-    Image { alt: String, src: String },
+    Image {
+        alt: String,
+        src: String,
+    },
 }
 
 pub fn parse(content: &str) -> Vec<Block> {
@@ -148,10 +161,7 @@ pub fn parse(content: &str) -> Vec<Block> {
                     if let Some(close) = rest.find(']') {
                         let kind = rest[..close].to_lowercase();
                         let title = rest[close + 1..].trim().to_string();
-                        let body = quote_lines[1..]
-                            .iter()
-                            .map(|l| parse_inline(l))
-                            .collect();
+                        let body = quote_lines[1..].iter().map(|l| parse_inline(l)).collect();
                         blocks.push(Block::Callout {
                             kind,
                             title: if title.is_empty() {
@@ -240,7 +250,10 @@ fn split_row(row: &str) -> Vec<String> {
 fn parse_list_item(line: &str) -> Option<Block> {
     let indent = line.len() - line.trim_start().len();
     let trimmed = line.trim_start();
-    let (ordered, rest) = if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+    let (ordered, rest) = if let Some(rest) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+    {
         (None, rest)
     } else {
         let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -252,7 +265,10 @@ fn parse_list_item(line: &str) -> Option<Block> {
     };
     let (checked, rest) = if let Some(r) = rest.strip_prefix("[ ] ") {
         (Some(false), r)
-    } else if let Some(r) = rest.strip_prefix("[x] ").or_else(|| rest.strip_prefix("[X] ")) {
+    } else if let Some(r) = rest
+        .strip_prefix("[x] ")
+        .or_else(|| rest.strip_prefix("[X] "))
+    {
         (Some(true), r)
     } else {
         (None, rest)
@@ -503,9 +519,7 @@ pub fn lp_widgets(lines: &[&str]) -> Vec<LpWidget> {
             let mut j = i;
             let mut quote_lines = Vec::new();
             while j < lines.len() && lines[j].trim().starts_with('>') {
-                quote_lines.push(
-                    lines[j].trim().trim_start_matches('>').trim().to_string(),
-                );
+                quote_lines.push(lines[j].trim().trim_start_matches('>').trim().to_string());
                 j += 1;
             }
             if let Some(first) = quote_lines.first() {
@@ -513,10 +527,7 @@ pub fn lp_widgets(lines: &[&str]) -> Vec<LpWidget> {
                     if let Some(close) = rest.find(']') {
                         let kind = rest[..close].to_lowercase();
                         let title = rest[close + 1..].trim().to_string();
-                        let body = quote_lines[1..]
-                            .iter()
-                            .map(|l| parse_inline(l))
-                            .collect();
+                        let body = quote_lines[1..].iter().map(|l| parse_inline(l)).collect();
                         out.push(LpWidget {
                             start: i,
                             end: j - 1,
@@ -540,7 +551,11 @@ pub fn lp_widgets(lines: &[&str]) -> Vec<LpWidget> {
         }
         // Standalone embed / image line.
         if let Some(block) = parse_embed_line(trimmed) {
-            out.push(LpWidget { start: i, end: i, block });
+            out.push(LpWidget {
+                start: i,
+                end: i,
+                block,
+            });
         }
         i += 1;
     }
@@ -549,13 +564,10 @@ pub fn lp_widgets(lines: &[&str]) -> Vec<LpWidget> {
 
 fn is_table_separator(line: &str) -> bool {
     line.starts_with('|')
-        && line
-            .trim_matches('|')
-            .split('|')
-            .all(|cell| {
-                let cell = cell.trim().trim_matches(':');
-                cell.len() >= 3 && cell.chars().all(|c| c == '-')
-            })
+        && line.trim_matches('|').split('|').all(|cell| {
+            let cell = cell.trim().trim_matches(':');
+            cell.len() >= 3 && cell.chars().all(|c| c == '-')
+        })
 }
 
 fn split_table_row(line: &str) -> Vec<String> {
@@ -580,15 +592,82 @@ pub enum CodeToken {
 }
 
 const CODE_KEYWORDS: &[&str] = &[
-    "fn", "let", "mut", "pub", "struct", "enum", "impl", "trait", "for", "in",
-    "if", "else", "match", "return", "const", "static", "use", "mod", "async",
-    "await", "move", "ref", "self", "Self", "true", "false", "None", "Some",
-    "Ok", "Err", "function", "var", "class", "extends", "new", "typeof",
-    "instanceof", "void", "int", "float", "double", "bool", "char", "public",
-    "private", "protected", "final", "def", "import", "from", "as", "pass",
-    "lambda", "with", "try", "except", "raise", "yield", "global", "print",
-    "package", "go", "defer", "chan", "interface", "type", "switch", "case",
-    "break", "continue", "while", "do", "then", "end", "local", "nil",
+    "fn",
+    "let",
+    "mut",
+    "pub",
+    "struct",
+    "enum",
+    "impl",
+    "trait",
+    "for",
+    "in",
+    "if",
+    "else",
+    "match",
+    "return",
+    "const",
+    "static",
+    "use",
+    "mod",
+    "async",
+    "await",
+    "move",
+    "ref",
+    "self",
+    "Self",
+    "true",
+    "false",
+    "None",
+    "Some",
+    "Ok",
+    "Err",
+    "function",
+    "var",
+    "class",
+    "extends",
+    "new",
+    "typeof",
+    "instanceof",
+    "void",
+    "int",
+    "float",
+    "double",
+    "bool",
+    "char",
+    "public",
+    "private",
+    "protected",
+    "final",
+    "def",
+    "import",
+    "from",
+    "as",
+    "pass",
+    "lambda",
+    "with",
+    "try",
+    "except",
+    "raise",
+    "yield",
+    "global",
+    "print",
+    "package",
+    "go",
+    "defer",
+    "chan",
+    "interface",
+    "type",
+    "switch",
+    "case",
+    "break",
+    "continue",
+    "while",
+    "do",
+    "then",
+    "end",
+    "local",
+    "nil",
 ];
 
 /// Tokenize `text` into highlight ranges (byte ranges, sorted,
@@ -596,8 +675,19 @@ const CODE_KEYWORDS: &[&str] = &[
 pub fn highlight_code(lang: &str, text: &str) -> Vec<(std::ops::Range<usize>, CodeToken)> {
     let hash_comments = matches!(
         lang,
-        "python" | "py" | "sh" | "bash" | "shell" | "zsh" | "ruby" | "rb"
-            | "yaml" | "yml" | "toml" | "perl" | "r"
+        "python"
+            | "py"
+            | "sh"
+            | "bash"
+            | "shell"
+            | "zsh"
+            | "ruby"
+            | "rb"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "perl"
+            | "r"
     );
     let bytes = text.as_bytes();
     let mut out = Vec::new();
@@ -605,9 +695,7 @@ pub fn highlight_code(lang: &str, text: &str) -> Vec<(std::ops::Range<usize>, Co
     while i < bytes.len() {
         let b = bytes[i];
         // Comments.
-        if (!hash_comments && text[i..].starts_with("//"))
-            || (hash_comments && b == b'#')
-        {
+        if (!hash_comments && text[i..].starts_with("//")) || (hash_comments && b == b'#') {
             let end = text[i..].find('\n').map(|p| i + p).unwrap_or(text.len());
             out.push((i..end, CodeToken::Comment));
             i = end;
@@ -676,7 +764,6 @@ pub fn highlight_code(lang: &str, text: &str) -> Vec<(std::ops::Range<usize>, Co
     out
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,11 +793,25 @@ mod tests {
         assert!(matches!(&blocks[6], Block::Code { lang, .. } if lang == "rust"));
         assert!(matches!(&blocks[7], Block::Table { .. }));
         // External / markdown links + source lines.
-        let blocks = parse("# T\n\n见 [官网](https://example.com) 与 https://a.b/c。\n\n- [ ] 任务\n");
-        let Block::Paragraph(spans) = &blocks[1] else { panic!() };
-        assert!(spans.iter().any(|s| s.external && s.link.as_deref() == Some("https://example.com") && s.text == "官网"));
-        assert!(spans.iter().any(|s| s.external && s.link.as_deref() == Some("https://a.b/c")));
-        assert!(matches!(&blocks[2], Block::ListItem { checked: Some(false), line: 4, .. }));
+        let blocks =
+            parse("# T\n\n见 [官网](https://example.com) 与 https://a.b/c。\n\n- [ ] 任务\n");
+        let Block::Paragraph(spans) = &blocks[1] else {
+            panic!()
+        };
+        assert!(spans.iter().any(|s| s.external
+            && s.link.as_deref() == Some("https://example.com")
+            && s.text == "官网"));
+        assert!(spans
+            .iter()
+            .any(|s| s.external && s.link.as_deref() == Some("https://a.b/c")));
+        assert!(matches!(
+            &blocks[2],
+            Block::ListItem {
+                checked: Some(false),
+                line: 4,
+                ..
+            }
+        ));
         assert!(matches!(&blocks[0], Block::Heading { line: 0, .. }));
     }
     #[test]
@@ -719,11 +820,17 @@ mod tests {
         let lines: Vec<&str> = md.split('\n').collect();
         let widgets = lp_widgets(&lines);
         assert_eq!(widgets.len(), 4, "{widgets:?}");
-        assert!(matches!(&widgets[0].block, Block::Table { headers, rows } if headers.len() == 2 && rows.len() == 1));
+        assert!(
+            matches!(&widgets[0].block, Block::Table { headers, rows } if headers.len() == 2 && rows.len() == 1)
+        );
         assert_eq!((widgets[0].start, widgets[0].end), (5, 7));
-        assert!(matches!(&widgets[1].block, Block::Callout { kind, title, .. } if kind == "warning" && title == "注意"));
+        assert!(
+            matches!(&widgets[1].block, Block::Callout { kind, title, .. } if kind == "warning" && title == "注意")
+        );
         assert!(matches!(&widgets[2].block, Block::Code { lang, .. } if lang == "rust"));
-        assert!(matches!(&widgets[3].block, Block::Embed { target, width } if target == "架构图.svg" && *width == Some(300.)));
+        assert!(
+            matches!(&widgets[3].block, Block::Embed { target, width } if target == "架构图.svg" && *width == Some(300.))
+        );
         // Plain quote and unclosed fence are not widgets.
         let lines: Vec<&str> = "> 普通引用\n\n```rust\nfn x() {}\n".split('\n').collect();
         assert!(lp_widgets(&lines).is_empty());
@@ -733,10 +840,18 @@ mod tests {
     fn highlight_code_tokens() {
         let code = "fn main() { let s = \"hi // not comment\"; // note\n let n = 42; }";
         let toks = highlight_code("rust", code);
-        assert!(toks.iter().any(|(r, k)| *k == CodeToken::Keyword && &code[r.clone()] == "fn"));
-        assert!(toks.iter().any(|(r, k)| *k == CodeToken::Str && code[r.clone()].contains("not comment")));
-        assert!(toks.iter().any(|(r, k)| *k == CodeToken::Comment && &code[r.clone()] == "// note"));
-        assert!(toks.iter().any(|(r, k)| *k == CodeToken::Number && &code[r.clone()] == "42"));
+        assert!(toks
+            .iter()
+            .any(|(r, k)| *k == CodeToken::Keyword && &code[r.clone()] == "fn"));
+        assert!(toks
+            .iter()
+            .any(|(r, k)| *k == CodeToken::Str && code[r.clone()].contains("not comment")));
+        assert!(toks
+            .iter()
+            .any(|(r, k)| *k == CodeToken::Comment && &code[r.clone()] == "// note"));
+        assert!(toks
+            .iter()
+            .any(|(r, k)| *k == CodeToken::Number && &code[r.clone()] == "42"));
         let py = highlight_code("python", "def f(): # hi\n return 'x'");
         assert!(py.iter().any(|(_, k)| *k == CodeToken::Comment));
         assert!(py.iter().any(|(_, k)| *k == CodeToken::Keyword));

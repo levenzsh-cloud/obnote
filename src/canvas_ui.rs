@@ -9,16 +9,14 @@ use std::ops::Range;
 use std::time::Duration;
 
 use gpui::{
-    canvas as gpui_canvas, div, img, point, prelude::*, px, AnyElement,
-    Context, CursorStyle, ElementInputHandler, FontWeight, HighlightStyle,
-    Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, ScrollDelta, ScrollEvent, SharedString, StyledText,
+    canvas as gpui_canvas, div, img, point, prelude::*, px, AnyElement, Context, CursorStyle,
+    ElementInputHandler, FontWeight, HighlightStyle, Keystroke, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PathBuilder, ScrollDelta, ScrollEvent, SharedString, StyledText,
     UnderlineStyle,
 };
 
 use crate::canvas::{
-    self, CanvasDoc, CanvasNode, End, History, NodeKind, Point as CPoint,
-    Rect as CRect, Side,
+    self, CanvasDoc, CanvasNode, End, History, NodeKind, Point as CPoint, Rect as CRect, Side,
 };
 use crate::editor::EditorState;
 use crate::icons::icon;
@@ -27,7 +25,10 @@ use crate::*;
 
 #[derive(Clone)]
 enum CanvasDrag {
-    Pan { start: (f32, f32), pan: (f32, f32) },
+    Pan {
+        start: (f32, f32),
+        pan: (f32, f32),
+    },
     Move {
         ids: Vec<String>,
         start_world: (f32, f32),
@@ -266,22 +267,19 @@ impl AppView {
             let (x, y) = (wx as i64, wy as i64);
             match kind {
                 "file" => center_note.map(|note| {
-                    st.doc.add_file(x - 180, y - 110, 360, 220, note.clone(), None)
+                    st.doc
+                        .add_file(x - 180, y - 110, 360, 220, note.clone(), None)
                 }),
-                "link" => Some(st.doc.add_link(
-                    x - 200,
-                    y - 60,
-                    400,
-                    120,
-                    "https://example.com",
-                )),
-                "group" => Some(st.doc.add_group(
-                    x - 300,
-                    y - 200,
-                    600,
-                    400,
-                    Some("分组".to_string()),
-                )),
+                "link" => Some(
+                    st.doc
+                        .add_link(x - 200, y - 60, 400, 120, "https://example.com"),
+                ),
+                "group" => {
+                    Some(
+                        st.doc
+                            .add_group(x - 300, y - 200, 600, 400, Some("分组".to_string())),
+                    )
+                }
                 _ => Some(st.doc.add_text(x - 160, y - 60, 320, 120, "新卡片")),
             }
         };
@@ -464,19 +462,12 @@ impl AppView {
                     }
                     if let Some(text) = copy {
                         if !text.is_empty() {
-                            cx.write_to_clipboard(
-                                gpui::ClipboardItem::new_string(text),
-                            );
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                         }
                     }
                     if paste {
-                        if let Some(text) = cx
-                            .read_from_clipboard()
-                            .and_then(|item| item.text())
-                        {
-                            if let Some(edit) =
-                                &mut self.canvas_state(&rel).editing
-                            {
+                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                            if let Some(edit) = &mut self.canvas_state(&rel).editing {
                                 edit.editor.insert_text(&text);
                             }
                         }
@@ -576,8 +567,7 @@ impl AppView {
             }
             "a" if secondary => {
                 let st = self.canvas_state(&rel);
-                st.selection =
-                    st.doc.nodes.iter().map(|n| n.id.clone()).collect();
+                st.selection = st.doc.nodes.iter().map(|n| n.id.clone()).collect();
                 true
             }
             "escape" => {
@@ -645,8 +635,7 @@ impl AppView {
     /// global confirm dialog (Esc cancels, Enter confirms).
     fn canvas_confirm_open_link(&mut self, url: &str) {
         if !canvas::is_openable_link_url(url) {
-            self.status_msg =
-                format!("链接卡 URL 不可打开（仅支持 http/https）：{url}");
+            self.status_msg = format!("链接卡 URL 不可打开（仅支持 http/https）：{url}");
             return;
         }
         self.confirm = Some(ConfirmState {
@@ -692,17 +681,12 @@ impl AppView {
             .map(|edit| &mut edit.editor)
     }
 
-    pub(crate) fn canvas_input_text_for_range(
-        &self,
-        range: Range<usize>,
-    ) -> Option<String> {
+    pub(crate) fn canvas_input_text_for_range(&self, range: Range<usize>) -> Option<String> {
         self.canvas_edit_editor()?.text_for_utf16_range(range)
     }
 
     /// (UTF-16 selection range, reversed) for the platform.
-    pub(crate) fn canvas_input_selection(
-        &self,
-    ) -> Option<(Range<usize>, bool)> {
+    pub(crate) fn canvas_input_selection(&self) -> Option<(Range<usize>, bool)> {
         let ed = self.canvas_edit_editor()?;
         let sel = ed.selection();
         Some((
@@ -724,14 +708,9 @@ impl AppView {
         }
     }
 
-    pub(crate) fn canvas_input_commit(
-        &mut self,
-        range: Option<Range<usize>>,
-        text: &str,
-    ) {
+    pub(crate) fn canvas_input_commit(&mut self, range: Option<Range<usize>>, text: &str) {
         if let Some(ed) = self.canvas_edit_editor_mut() {
-            let byte_range = range
-                .map(|r| ed.utf16_to_byte(r.start)..ed.utf16_to_byte(r.end));
+            let byte_range = range.map(|r| ed.utf16_to_byte(r.start)..ed.utf16_to_byte(r.end));
             ed.commit_text(byte_range, text);
         }
     }
@@ -757,8 +736,7 @@ impl AppView {
             conv(r.start)..conv(r.end)
         });
         if let Some(ed) = self.canvas_edit_editor_mut() {
-            let byte_range = range
-                .map(|r| ed.utf16_to_byte(r.start)..ed.utf16_to_byte(r.end));
+            let byte_range = range.map(|r| ed.utf16_to_byte(r.start)..ed.utf16_to_byte(r.end));
             if new_text.is_empty() {
                 ed.cancel_marked();
             } else {
@@ -769,9 +747,7 @@ impl AppView {
 
     /// Candidate-window anchor: approximate caret rect in window
     /// coordinates (x, y, width, line height), refreshed at render.
-    pub(crate) fn canvas_input_caret_bounds(
-        &self,
-    ) -> Option<(f32, f32, f32, f32)> {
+    pub(crate) fn canvas_input_caret_bounds(&self) -> Option<(f32, f32, f32, f32)> {
         let rel = self.active_canvas_rel()?;
         let st = self.canvas_states.get(&rel)?;
         st.editing.as_ref()?;
@@ -779,10 +755,7 @@ impl AppView {
         Some((x, y, 2., line_h.max(18.)))
     }
 
-    pub(crate) fn canvas_input_set_selection(
-        &mut self,
-        range_utf16: Range<usize>,
-    ) {
+    pub(crate) fn canvas_input_set_selection(&mut self, range_utf16: Range<usize>) {
         if let Some(ed) = self.canvas_edit_editor_mut() {
             ed.anchor = ed.utf16_to_byte(range_utf16.start);
             ed.head = ed.utf16_to_byte(range_utf16.end);
@@ -814,10 +787,7 @@ impl AppView {
         actions.insert("back".into(), MenuAction::CanvasSendBack);
         // Color submenu: presets + none.
         let mut color_items = vec![M::new("color-none", "无颜色")];
-        actions.insert(
-            "color-none".into(),
-            MenuAction::CanvasColor { color: None },
-        );
+        actions.insert("color-none".into(), MenuAction::CanvasColor { color: None });
         for (id, name, _hex) in canvas::COLOR_PRESETS {
             let key = format!("color-{id}");
             color_items.push(M::new(&key, name).icon("palette"));
@@ -881,16 +851,15 @@ impl AppView {
         let error = st.error.clone();
         let selection = st.selection.clone();
         let selected_edge = st.selected_edge.clone();
-        let editing: Option<CanvasEditSnapshot> =
-            st.editing.as_ref().map(|edit| {
-                (
-                    edit.id.clone(),
-                    edit.editor.text.clone(),
-                    edit.editor.marked.clone(),
-                    edit.editor.anchor,
-                    edit.editor.head,
-                )
-            });
+        let editing: Option<CanvasEditSnapshot> = st.editing.as_ref().map(|edit| {
+            (
+                edit.id.clone(),
+                edit.editor.text.clone(),
+                edit.editor.marked.clone(),
+                edit.editor.anchor,
+                edit.editor.head,
+            )
+        });
         let nodes = st.doc.nodes.clone();
         let edges = st.doc.edges.clone();
         let drag = st.drag.clone();
@@ -898,71 +867,71 @@ impl AppView {
 
         // --- dot grid + edges + box-select layer (painted) ---
         let (pan, viewport) = (st.pan, st.viewport);
-        let edge_paths: Vec<(Vec<(f32, f32)>, u32, bool, Option<(f32, f32, String)>)> =
-            edges
-                .iter()
-                .filter_map(|edge| {
-                    let (a, b) = st.doc.edge_endpoints(edge)?;
-                    let (ax, ay) = st.to_screen(a.x as f32, a.y as f32);
-                    let (bx, by) = st.to_screen(b.x as f32, b.y as f32);
-                    // Cubic bezier with side-direction control points.
-                    let from_node = st.doc.node(&edge.from_node)?;
-                    let to_node = st.doc.node(&edge.to_node)?;
-                    let from_side = edge
-                        .from_side
-                        .clone()
-                        .filter(|s| s.known().is_some())
-                        .unwrap_or_else(|| {
-                            canvas::auto_side(&from_node.rect(), &to_node.rect())
-                        });
-                    let to_side = edge
-                        .to_side
-                        .clone()
-                        .filter(|s| s.known().is_some())
-                        .unwrap_or_else(|| {
-                            canvas::auto_side(&to_node.rect(), &from_node.rect())
-                        });
-                    let dir = |side: &Side| match side {
-                        Side::Right => (1., 0.),
-                        Side::Left => (-1., 0.),
-                        Side::Bottom => (0., 1.),
-                        _ => (0., -1.),
-                    };
-                    let dist = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
-                    let k = (dist * 0.4).clamp(30., 160.);
-                    let (fdx, fdy) = dir(&from_side);
-                    let (tdx, tdy) = dir(&to_side);
-                    let c1 = (ax + fdx * k, ay + fdy * k);
-                    let c2 = (bx + tdx * k, by + tdy * k);
-                    let mut pts = Vec::new();
-                    for i in 0..=24 {
-                        let u = i as f32 / 24.;
-                        let v = 1. - u;
-                        let x = v * v * v * ax
-                            + 3. * v * v * u * c1.0
-                            + 3. * v * u * u * c2.0
-                            + u * u * u * bx;
-                        let y = v * v * v * ay
-                            + 3. * v * v * u * c1.1
-                            + 3. * v * u * u * c2.1
-                            + u * u * u * by;
-                        pts.push((x, y));
-                    }
-                    let color = edge
-                        .color
-                        .as_deref()
-                        .and_then(canvas::parse_color)
-                        .map(|c| c.to_u32())
-                        .unwrap_or(t.text_faint);
-                    let arrow = edge.effective_to_end() == End::Arrow;
-                    let label = edge.label.clone().map(|l| {
-                        let mid = pts[12];
-                        (mid.0, mid.1, l)
-                    });
-                    let _ = arrow;
-                    Some((pts, color, selected_edge.as_deref() == Some(edge.id.as_str()), label))
-                })
-                .collect();
+        let edge_paths: Vec<(Vec<(f32, f32)>, u32, bool, Option<(f32, f32, String)>)> = edges
+            .iter()
+            .filter_map(|edge| {
+                let (a, b) = st.doc.edge_endpoints(edge)?;
+                let (ax, ay) = st.to_screen(a.x as f32, a.y as f32);
+                let (bx, by) = st.to_screen(b.x as f32, b.y as f32);
+                // Cubic bezier with side-direction control points.
+                let from_node = st.doc.node(&edge.from_node)?;
+                let to_node = st.doc.node(&edge.to_node)?;
+                let from_side = edge
+                    .from_side
+                    .clone()
+                    .filter(|s| s.known().is_some())
+                    .unwrap_or_else(|| canvas::auto_side(&from_node.rect(), &to_node.rect()));
+                let to_side = edge
+                    .to_side
+                    .clone()
+                    .filter(|s| s.known().is_some())
+                    .unwrap_or_else(|| canvas::auto_side(&to_node.rect(), &from_node.rect()));
+                let dir = |side: &Side| match side {
+                    Side::Right => (1., 0.),
+                    Side::Left => (-1., 0.),
+                    Side::Bottom => (0., 1.),
+                    _ => (0., -1.),
+                };
+                let dist = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
+                let k = (dist * 0.4).clamp(30., 160.);
+                let (fdx, fdy) = dir(&from_side);
+                let (tdx, tdy) = dir(&to_side);
+                let c1 = (ax + fdx * k, ay + fdy * k);
+                let c2 = (bx + tdx * k, by + tdy * k);
+                let mut pts = Vec::new();
+                for i in 0..=24 {
+                    let u = i as f32 / 24.;
+                    let v = 1. - u;
+                    let x = v * v * v * ax
+                        + 3. * v * v * u * c1.0
+                        + 3. * v * u * u * c2.0
+                        + u * u * u * bx;
+                    let y = v * v * v * ay
+                        + 3. * v * v * u * c1.1
+                        + 3. * v * u * u * c2.1
+                        + u * u * u * by;
+                    pts.push((x, y));
+                }
+                let color = edge
+                    .color
+                    .as_deref()
+                    .and_then(canvas::parse_color)
+                    .map(|c| c.to_u32())
+                    .unwrap_or(t.text_faint);
+                let arrow = edge.effective_to_end() == End::Arrow;
+                let label = edge.label.clone().map(|l| {
+                    let mid = pts[12];
+                    (mid.0, mid.1, l)
+                });
+                let _ = arrow;
+                Some((
+                    pts,
+                    color,
+                    selected_edge.as_deref() == Some(edge.id.as_str()),
+                    label,
+                ))
+            })
+            .collect();
         let edge_labels: Vec<(f32, f32, String)> = edge_paths
             .iter()
             .filter_map(|(_, _, _, l)| l.clone())
@@ -1020,8 +989,7 @@ impl AppView {
                     }
                 }
                 for (pts, color, selected, _label) in &edge_paths {
-                    let mut builder =
-                        PathBuilder::stroke(px(if *selected { 2.4 } else { 1.6 }));
+                    let mut builder = PathBuilder::stroke(px(if *selected { 2.4 } else { 1.6 }));
                     for (i, (x, y)) in pts.iter().enumerate() {
                         if i == 0 {
                             builder.move_to(point(px(ox + x), px(oy + y)));
@@ -1030,10 +998,8 @@ impl AppView {
                         }
                     }
                     if let Ok(path) = builder.build() {
-                        window.paint_path(
-                            path,
-                            c(*color).opacity(if *selected { 1. } else { 0.75 }),
-                        );
+                        window
+                            .paint_path(path, c(*color).opacity(if *selected { 1. } else { 0.75 }));
                     }
                     // Arrow head at the end point.
                     if pts.len() >= 2 {
@@ -1063,10 +1029,7 @@ impl AppView {
                 }
                 if let Some((x, y, w, h)) = box_rect {
                     window.paint_quad(gpui::fill(
-                        gpui::Bounds::new(
-                            point(px(ox + x), px(oy + y)),
-                            gpui::size(px(w), px(h)),
-                        ),
+                        gpui::Bounds::new(point(px(ox + x), px(oy + y)), gpui::size(px(w), px(h))),
                         accent.opacity(0.10),
                     ));
                     let mut builder = PathBuilder::stroke(px(1.));
@@ -1115,15 +1078,7 @@ impl AppView {
         let mut node_els: Vec<AnyElement> = Vec::new();
         for node in &nodes {
             node_els.push(self.render_canvas_node(
-                rel,
-                leaf_id,
-                node,
-                &selection,
-                &editing,
-                zoom,
-                origin,
-                demo,
-                cx,
+                rel, leaf_id, node, &selection, &editing, zoom, origin, demo, cx,
             ));
         }
 
@@ -1193,16 +1148,11 @@ impl AppView {
                             this.canvas_push_history(&rel);
                             let st = this.canvas_state(&rel);
                             let (wx, wy) = st.to_world(sx, sy);
-                            let id = st.doc.add_text(
-                                wx as i64 - 160,
-                                wy as i64 - 60,
-                                320,
-                                120,
-                                "",
-                            );
+                            let id = st
+                                .doc
+                                .add_text(wx as i64 - 160, wy as i64 - 60, 320, 120, "");
                             st.selection = [id.clone()].into_iter().collect();
-                            st.editing =
-                                Some(CanvasEdit::new(id, String::new()));
+                            st.editing = Some(CanvasEdit::new(id, String::new()));
                             this.canvas_schedule_save(&rel, cx);
                         } else if additive {
                             st.drag = Some(CanvasDrag::Box {
@@ -1216,13 +1166,10 @@ impl AppView {
                             let mut picked_edge = None;
                             for edge in &st.doc.edges {
                                 if let Some((a, b)) = st.doc.edge_endpoints(edge) {
-                                    let (mx, my) = (
-                                        (a.x + b.x) / 2. as f64,
-                                        (a.y + b.y) / 2. as f64,
-                                    );
-                                    let d = ((mx - wx as f64).powi(2)
-                                        + (my - wy as f64).powi(2))
-                                    .sqrt();
+                                    let (mx, my) =
+                                        ((a.x + b.x) / 2. as f64, (a.y + b.y) / 2. as f64);
+                                    let d = ((mx - wx as f64).powi(2) + (my - wy as f64).powi(2))
+                                        .sqrt();
                                     if d < 18. / zoom as f64 {
                                         picked_edge = Some(edge.id.clone());
                                         break;
@@ -1364,8 +1311,7 @@ impl AppView {
                                 if moved {
                                     // Drag, not a click: swallow the
                                     // synthesized click (link cards).
-                                    this.canvas_state(&rel)
-                                        .suppress_link_click = true;
+                                    this.canvas_state(&rel).suppress_link_click = true;
                                     this.canvas_schedule_save(&rel, cx);
                                 } else {
                                     // Click without move: drop the
@@ -1409,20 +1355,12 @@ impl AppView {
                                     this.canvas_push_history(&rel);
                                     let st = this.canvas_state(&rel);
                                     let to_rect = st.doc.node(&to_id).map(|n| n.rect());
-                                    let from_rect =
-                                        st.doc.node(&from_id).map(|n| n.rect());
+                                    let from_rect = st.doc.node(&from_id).map(|n| n.rect());
                                     let to_side = match (from_rect, to_rect) {
-                                        (Some(fr), Some(tr)) => {
-                                            Some(canvas::auto_side(&tr, &fr))
-                                        }
+                                        (Some(fr), Some(tr)) => Some(canvas::auto_side(&tr, &fr)),
                                         _ => None,
                                     };
-                                    st.doc.add_edge(
-                                        &from_id,
-                                        Some(from_side),
-                                        &to_id,
-                                        to_side,
-                                    );
+                                    st.doc.add_edge(&from_id, Some(from_side), &to_id, to_side);
                                     this.canvas_schedule_save(&rel, cx);
                                 }
                             }
@@ -1461,23 +1399,17 @@ impl AppView {
 }
 
 impl AppView {
-    fn render_canvas_toolbar(
-        &mut self,
-        rel: &str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_canvas_toolbar(&mut self, rel: &str, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme();
         let btn = |id: &'static str,
                    name: &'static str,
                    tip: &'static str,
                    cx: &mut Context<Self>,
                    f: fn(&mut Self, &mut Context<Self>)| {
-            icon_button(&t, id, name, false, tip).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    f(this, cx);
-                    cx.notify();
-                },
-            ))
+            icon_button(&t, id, name, false, tip).on_click(cx.listener(move |this, _, _, cx| {
+                f(this, cx);
+                cx.notify();
+            }))
         };
         let _ = rel;
         div()
@@ -1498,18 +1430,34 @@ impl AppView {
                 MouseButton::Left,
                 cx.listener(|_, _, _, cx| cx.stop_propagation()),
             )
-            .child(btn("canvas-add-text", "sticky-note", "添加文本卡片", cx, |this, cx| {
-                this.canvas_add_node("text", cx)
-            }))
-            .child(btn("canvas-add-file", "file", "添加文件卡片", cx, |this, cx| {
-                this.canvas_add_node("file", cx)
-            }))
-            .child(btn("canvas-add-link", "link", "添加链接卡片", cx, |this, cx| {
-                this.canvas_add_node("link", cx)
-            }))
-            .child(btn("canvas-add-group", "group", "添加分组", cx, |this, cx| {
-                this.canvas_add_node("group", cx)
-            }))
+            .child(btn(
+                "canvas-add-text",
+                "sticky-note",
+                "添加文本卡片",
+                cx,
+                |this, cx| this.canvas_add_node("text", cx),
+            ))
+            .child(btn(
+                "canvas-add-file",
+                "file",
+                "添加文件卡片",
+                cx,
+                |this, cx| this.canvas_add_node("file", cx),
+            ))
+            .child(btn(
+                "canvas-add-link",
+                "link",
+                "添加链接卡片",
+                cx,
+                |this, cx| this.canvas_add_node("link", cx),
+            ))
+            .child(btn(
+                "canvas-add-group",
+                "group",
+                "添加分组",
+                cx,
+                |this, cx| this.canvas_add_node("group", cx),
+            ))
             .child(div().w(px(1.)).my(px(4.)).bg(c(t.border)))
             .child(btn("canvas-undo", "undo-2", "撤销", cx, |this, cx| {
                 this.canvas_undo(false, cx)
@@ -1518,9 +1466,13 @@ impl AppView {
                 this.canvas_undo(true, cx)
             }))
             .child(div().w(px(1.)).my(px(4.)).bg(c(t.border)))
-            .child(btn("canvas-fit", "maximize", "缩放以适合", cx, |this, _cx| {
-                this.canvas_zoom_fit()
-            }))
+            .child(btn(
+                "canvas-fit",
+                "maximize",
+                "缩放以适合",
+                cx,
+                |this, _cx| this.canvas_zoom_fit(),
+            ))
             .into_any_element()
     }
 
@@ -1560,8 +1512,7 @@ impl AppView {
 
         // Card body by kind.
         let body: AnyElement = if is_editing {
-            let (_, buf, marked, anchor, head) =
-                editing.clone().unwrap_or_default();
+            let (_, buf, marked, anchor, head) = editing.clone().unwrap_or_default();
             let font_px = 14. * zoom.clamp(0.6, 1.4);
             let line_h = 20. * zoom.clamp(0.6, 1.4);
             // Approximate caret position for the IME candidate
@@ -1592,8 +1543,7 @@ impl AppView {
                 let st = self.canvas_state(rel);
                 st.edit_caret = (
                     (origin.0 + sx + 12. + x_off).min(origin.0 + sx + w - 8.),
-                    (origin.1 + sy + 10. + line * line_h)
-                        .min(origin.1 + sy + h - line_h),
+                    (origin.1 + sy + 10. + line * line_h).min(origin.1 + sy + h - line_h),
                     line_h,
                 );
             }
@@ -1614,8 +1564,7 @@ impl AppView {
             let (sel_start, sel_end) = (anchor.min(head), anchor.max(head));
             if sel_end > sel_start {
                 let mut style = HighlightStyle::default();
-                style.background_color =
-                    Some(gpui::rgb(t.accent_deep).opacity(0.45).into());
+                style.background_color = Some(gpui::rgb(t.accent_deep).opacity(0.45).into());
                 highlights.push((shift(sel_start)..shift(sel_end), style));
             }
             if let Some(m) = &marked {
@@ -1663,14 +1612,7 @@ impl AppView {
                         .flex()
                         .flex_col();
                     for (i, block) in blocks.iter().enumerate() {
-                        col = col.child(self.render_block(
-                            block,
-                            leaf_id,
-                            rel,
-                            9000 + i,
-                            None,
-                            cx,
-                        ));
+                        col = col.child(self.render_block(block, leaf_id, rel, 9000 + i, None, cx));
                     }
                     if text.trim().is_empty() {
                         col = col.child(
@@ -1705,9 +1647,7 @@ impl AppView {
                             .index
                             .note(&file)
                             .and_then(|n| n.content.clone())
-                            .map(|content| {
-                                canvas::file_card_summary(&content, 6)
-                            })
+                            .map(|content| canvas::file_card_summary(&content, 6))
                             .unwrap_or_default();
                         let file_open = file.clone();
                         div()
@@ -1718,9 +1658,7 @@ impl AppView {
                             .flex_col()
                             .child(
                                 div()
-                                    .id(SharedString::from(format!(
-                                        "canvas-file-{node_id}"
-                                    )))
+                                    .id(SharedString::from(format!("canvas-file-{node_id}")))
                                     .flex()
                                     .items_center()
                                     .gap(px(7.))
@@ -1739,17 +1677,11 @@ impl AppView {
                                             .text_color(c(t.text))
                                             .child(title),
                                     )
-                                    .child(icon(
-                                        "arrow-up-right",
-                                        13.,
-                                        c(t.text_faint),
-                                    ))
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.open_note(&file_open);
-                                            cx.notify();
-                                        },
-                                    )),
+                                    .child(icon("arrow-up-right", 13., c(t.text_faint)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_note(&file_open);
+                                        cx.notify();
+                                    })),
                             )
                             .child(
                                 div()
@@ -1771,9 +1703,7 @@ impl AppView {
                     let url_open = url.clone();
                     let rel_link = rel_owned.clone();
                     div()
-                        .id(SharedString::from(format!(
-                            "canvas-link-{node_id}"
-                        )))
+                        .id(SharedString::from(format!("canvas-link-{node_id}")))
                         .flex_1()
                         .flex()
                         .flex_col()
@@ -1784,39 +1714,32 @@ impl AppView {
                         .cursor_pointer()
                         .hover(|s| s.bg(c(t.bg_hover)))
                         .child(icon("link", 22., c(t.accent)))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(c(t.accent))
-                                .child(url),
-                        )
+                        .child(div().text_size(px(13.)).text_color(c(t.accent)).child(url))
                         .child(
                             div()
                                 .text_size(px(11.))
                                 .text_color(c(t.text_faint))
                                 .child("点击在浏览器中打开"),
                         )
-                        .on_click(cx.listener(
-                            move |this, event: &gpui::ClickEvent, _, cx| {
-                                let mods = event.modifiers();
-                                // Additive-select clicks and the click
-                                // synthesized after a drag never open.
-                                if event.click_count() != 1
-                                    || mods.shift
-                                    || mods.platform
-                                    || mods.control
-                                {
-                                    return;
-                                }
-                                let st = this.canvas_state(&rel_link);
-                                if st.suppress_link_click {
-                                    st.suppress_link_click = false;
-                                    return;
-                                }
-                                this.canvas_confirm_open_link(&url_open);
-                                cx.notify();
-                            },
-                        ))
+                        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                            let mods = event.modifiers();
+                            // Additive-select clicks and the click
+                            // synthesized after a drag never open.
+                            if event.click_count() != 1
+                                || mods.shift
+                                || mods.platform
+                                || mods.control
+                            {
+                                return;
+                            }
+                            let st = this.canvas_state(&rel_link);
+                            if st.suppress_link_click {
+                                st.suppress_link_click = false;
+                                return;
+                            }
+                            this.canvas_confirm_open_link(&url_open);
+                            cx.notify();
+                        }))
                         .into_any_element()
                 }
             }
@@ -1864,8 +1787,9 @@ impl AppView {
                         // New gesture: a stale drag-suppress (click
                         // never synthesized) must not eat this click.
                         this.canvas_state(&rel).suppress_link_click = false;
-                        let additive =
-                            event.modifiers.shift || event.modifiers.platform || event.modifiers.control;
+                        let additive = event.modifiers.shift
+                            || event.modifiers.platform
+                            || event.modifiers.control;
                         if event.click_count >= 2 {
                             // Double-click: edit text/group label.
                             let st = this.canvas_state(&rel);
@@ -1879,12 +1803,8 @@ impl AppView {
                                     } else {
                                         n.text.clone().unwrap_or_default()
                                     };
-                                    st.editing = Some(CanvasEdit::new(
-                                        node_id.clone(),
-                                        buf,
-                                    ));
-                                    st.selection =
-                                        [node_id.clone()].into_iter().collect();
+                                    st.editing = Some(CanvasEdit::new(node_id.clone(), buf));
+                                    st.selection = [node_id.clone()].into_iter().collect();
                                 }
                             }
                             cx.notify();
@@ -1901,8 +1821,7 @@ impl AppView {
                         }
                         st.selected_edge = None;
                         // Expand drag set: selected nodes + group members.
-                        let mut ids: Vec<String> =
-                            st.selection.iter().cloned().collect();
+                        let mut ids: Vec<String> = st.selection.iter().cloned().collect();
                         for id in ids.clone() {
                             if st
                                 .doc
@@ -1919,14 +1838,9 @@ impl AppView {
                         }
                         let orig: Vec<(String, i64, i64)> = ids
                             .iter()
-                            .filter_map(|id| {
-                                st.doc.node(id).map(|n| (id.clone(), n.x, n.y))
-                            })
+                            .filter_map(|id| st.doc.node(id).map(|n| (id.clone(), n.x, n.y)))
                             .collect();
-                        let (sx2, sy2) = (
-                            f32::from(event.position.x),
-                            f32::from(event.position.y),
-                        );
+                        let (sx2, sy2) = (f32::from(event.position.x), f32::from(event.position.y));
                         // World start from screen via viewport math:
                         // origin unknown here; use delta-only by
                         // storing screen/zoom in start_world and
@@ -1973,11 +1887,7 @@ impl AppView {
                 gpui_canvas(
                     |_, _, _| {},
                     move |bounds, _, window, cx| {
-                        window.handle_input(
-                            &focus,
-                            ElementInputHandler::new(bounds, entity),
-                            cx,
-                        );
+                        window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
                     },
                 )
                 .absolute()

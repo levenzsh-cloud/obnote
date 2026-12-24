@@ -265,9 +265,8 @@ impl<'a> Lexer<'a> {
         // original source spans are copied verbatim on output, so
         // `a >> b` still round-trips.
         const PUNCTS: &[&str] = &[
-            "===", "!==", "...", "?.", "??", "=>", "==", "!=", "<=", ">=", "&&", "||",
-            "++", "--", "+=", "-=", "*=", "/=", "%=", "**=", "**", "&=", "|=", "^=",
-            "&&=", "||=", "??=",
+            "===", "!==", "...", "?.", "??", "=>", "==", "!=", "<=", ">=", "&&", "||", "++", "--",
+            "+=", "-=", "*=", "/=", "%=", "**=", "**", "&=", "|=", "^=", "&&=", "||=", "??=",
         ];
         for punct in PUNCTS {
             if rest.starts_with(punct) {
@@ -312,10 +311,7 @@ fn scan_template(source: &str, start: usize) -> usize {
 /// Given offset of `{`, return offset just past the matching `}`,
 /// respecting strings/templates/comments/regex-ish slashes.
 fn scan_balanced(source: &str, open: usize) -> Option<usize> {
-    let mut lexer = Lexer {
-        source,
-        pos: open,
-    };
+    let mut lexer = Lexer { source, pos: open };
     let mut depth = 0i32;
     let mut prev_expr_end = false;
     loop {
@@ -336,7 +332,10 @@ fn scan_balanced(source: &str, open: usize) -> Option<usize> {
                 }
                 _ => prev_expr_end = false,
             },
-            TokKind::Ident | TokKind::Number | TokKind::Str | TokKind::Template
+            TokKind::Ident
+            | TokKind::Number
+            | TokKind::Str
+            | TokKind::Template
             | TokKind::Regex => prev_expr_end = true,
         }
     }
@@ -409,10 +408,7 @@ fn apply_edits(source: &str, mut edits: Vec<Edit>) -> String {
 // ---------------------------------------------------------------------------
 
 fn collect_tokens(source: &str, from: usize, max: usize) -> Vec<Tok> {
-    let mut lexer = Lexer {
-        source,
-        pos: from,
-    };
+    let mut lexer = Lexer { source, pos: from };
     let mut out = Vec::new();
     for _ in 0..max {
         let tok = lexer.next_token(false);
@@ -668,13 +664,14 @@ fn decode_entities(text: &str) -> String {
             "apos" => Some("'".to_string()),
             "nbsp" => Some("\u{00a0}".to_string()),
             _ => {
-                let code = if let Some(hex) = entity.strip_prefix("#x").or(entity.strip_prefix("#X")) {
-                    u32::from_str_radix(hex, 16).ok()
-                } else if let Some(dec) = entity.strip_prefix('#') {
-                    dec.parse::<u32>().ok()
-                } else {
-                    None
-                };
+                let code =
+                    if let Some(hex) = entity.strip_prefix("#x").or(entity.strip_prefix("#X")) {
+                        u32::from_str_radix(hex, 16).ok()
+                    } else if let Some(dec) = entity.strip_prefix('#') {
+                        dec.parse::<u32>().ok()
+                    } else {
+                        None
+                    };
                 code.and_then(char::from_u32).map(|c| c.to_string())
             }
         };
@@ -746,8 +743,7 @@ impl<'a> JsxParser<'a> {
     }
 
     fn skip_ws(&mut self) {
-        while self.pos < self.source.len()
-            && self.source.as_bytes()[self.pos].is_ascii_whitespace()
+        while self.pos < self.source.len() && self.source.as_bytes()[self.pos].is_ascii_whitespace()
         {
             self.pos += 1;
         }
@@ -949,10 +945,7 @@ impl<'a> JsxParser<'a> {
                 if Some(close.as_str()) != tag {
                     return Err(self.error(
                         element_start,
-                        format!(
-                            "JSX 闭合标签不匹配：<{}> 对 </{close}>",
-                            tag.unwrap_or("")
-                        ),
+                        format!("JSX 闭合标签不匹配：<{}> 对 </{close}>", tag.unwrap_or("")),
                     ));
                 }
                 return Ok(children);
@@ -960,20 +953,21 @@ impl<'a> JsxParser<'a> {
             match self.peek_char() {
                 Some('<') => {
                     let next = self.source[self.pos + 1..].chars().next();
-                    if next.map(|c| c.is_alphabetic() || c == '_' || c == '$' || c == '>')
+                    if next
+                        .map(|c| c.is_alphabetic() || c == '_' || c == '$' || c == '>')
                         .unwrap_or(false)
                     {
                         children.push(self.parse_element()?);
                     } else {
-                        return Err(self.error(self.pos, "JSX 子内容中的 < 不合法（文本请用 &lt;）"));
+                        return Err(
+                            self.error(self.pos, "JSX 子内容中的 < 不合法（文本请用 &lt;）")
+                        );
                     }
                 }
                 Some('{') => {
                     if let Some(expr) = self.parse_expr_container()? {
                         if expr.starts_with("...") {
-                            return Err(
-                                self.error(self.pos, "JSX 子内容不支持 {...spread}")
-                            );
+                            return Err(self.error(self.pos, "JSX 子内容不支持 {...spread}"));
                         }
                         children.push(expr);
                     }
@@ -987,9 +981,7 @@ impl<'a> JsxParser<'a> {
                         }
                         self.pos += ch.len_utf8();
                     }
-                    if let Some(text) =
-                        normalize_jsx_text(&self.source[text_start..self.pos])
-                    {
+                    if let Some(text) = normalize_jsx_text(&self.source[text_start..self.pos]) {
                         children.push(json_quote(&text));
                     }
                 }
@@ -1005,7 +997,11 @@ fn format_attrs(attrs: &[(String, String)]) -> String {
             let key = if name
                 .chars()
                 .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-                && !name.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+                && !name
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false)
             {
                 name.clone()
             } else {
@@ -1038,8 +1034,22 @@ fn parse_jsx(source: &str, start: usize) -> Result<(String, usize), TranspileErr
 // ---------------------------------------------------------------------------
 
 const NON_EXPR_END_IDENTS: &[&str] = &[
-    "return", "typeof", "void", "delete", "in", "of", "instanceof", "new", "case",
-    "throw", "yield", "await", "else", "do", "extends", "implements",
+    "return",
+    "typeof",
+    "void",
+    "delete",
+    "in",
+    "of",
+    "instanceof",
+    "new",
+    "case",
+    "throw",
+    "yield",
+    "await",
+    "else",
+    "do",
+    "extends",
+    "implements",
 ];
 
 struct Walker<'a> {
@@ -1133,10 +1143,11 @@ impl<'a> Walker<'a> {
     fn peek_second(&mut self) -> Tok {
         let first = self.peek();
         let mut lexer = self.lexer.clone();
-        let regex_allowed = !matches!(first.kind, TokKind::Ident | TokKind::Number
-            | TokKind::Str | TokKind::Template | TokKind::Regex)
-            && !(first.kind == TokKind::Punct
-                && matches!(self.text(first), ")" | "]" | "}"));
+        let regex_allowed = !matches!(
+            first.kind,
+            TokKind::Ident | TokKind::Number | TokKind::Str | TokKind::Template | TokKind::Regex
+        ) && !(first.kind == TokKind::Punct
+            && matches!(self.text(first), ")" | "]" | "}"));
         lexer.next_token(regex_allowed)
     }
 
@@ -1169,9 +1180,7 @@ impl<'a> Walker<'a> {
     fn statement_position(&self) -> bool {
         match self.prev {
             None => true,
-            Some(tok) => {
-                tok.kind == TokKind::Punct && matches!(self.text(tok), ";" | "{" | "}")
-            }
+            Some(tok) => tok.kind == TokKind::Punct && matches!(self.text(tok), ";" | "{" | "}"),
         }
     }
 
@@ -1203,15 +1212,11 @@ impl<'a> Walker<'a> {
                             }
                             prev_expr_end = true;
                         }
-                        "<" if !prev_expr_end
-                            || matches!(prev_punct, ";" | "{" | "}") =>
-                        {
+                        "<" if !prev_expr_end || matches!(prev_punct, ";" | "{" | "}") => {
                             // Possible JSX: skip the whole element.
                             let next = self.source[tok.end..].chars().next();
                             if next
-                                .map(|c| {
-                                    c.is_alphabetic() || c == '_' || c == '$' || c == '>'
-                                })
+                                .map(|c| c.is_alphabetic() || c == '_' || c == '$' || c == '>')
                                 .unwrap_or(false)
                             {
                                 if let Ok((_, end)) = parse_jsx(self.source, tok.start) {
@@ -1255,11 +1260,7 @@ impl<'a> Walker<'a> {
     /// The segment end is pre-scanned (JSX-aware) so units that
     /// step() consumes whole (params, functions, classes) cannot
     /// disturb depth accounting.
-    fn walk_until(
-        &mut self,
-        stops: &[&str],
-        asi_idents: &[&str],
-    ) -> Result<(), TranspileError> {
+    fn walk_until(&mut self, stops: &[&str], asi_idents: &[&str]) -> Result<(), TranspileError> {
         let end = self.scan_segment_end(stops, asi_idents);
         loop {
             let tok = self.peek();
@@ -1292,8 +1293,7 @@ impl<'a> Walker<'a> {
                 if tok.kind == TokKind::Ident
                     && asi_idents.contains(&tok.text(self.source))
                     && (tok.text(self.source) == "implements"
-                        || (prev_expr_end
-                            && self.source[prev_end..tok.start].contains('\n')))
+                        || (prev_expr_end && self.source[prev_end..tok.start].contains('\n')))
                 {
                     return tok.start;
                 }
@@ -1313,14 +1313,10 @@ impl<'a> Walker<'a> {
                             depth -= 1;
                             prev_expr_end = true;
                         }
-                        "<" if !prev_expr_end
-                            || matches!(prev_punct, ";" | "{" | "}") =>
-                        {
+                        "<" if !prev_expr_end || matches!(prev_punct, ";" | "{" | "}") => {
                             let next = self.source[tok.end..].chars().next();
                             if next
-                                .map(|c| {
-                                    c.is_alphabetic() || c == '_' || c == '$' || c == '>'
-                                })
+                                .map(|c| c.is_alphabetic() || c == '_' || c == '$' || c == '>')
                                 .unwrap_or(false)
                             {
                                 if let Ok((_, end)) = parse_jsx(self.source, tok.start) {
@@ -1424,19 +1420,14 @@ impl<'a> Walker<'a> {
             "export" if self.brace_depth == 0 && self.statement_position() => {
                 return self.walk_export();
             }
-            "interface"
-                if self.statement_position() && second.kind == TokKind::Ident =>
-            {
+            "interface" if self.statement_position() && second.kind == TokKind::Ident => {
                 return self.delete_interface();
             }
             "type"
-                if self.statement_position()
-                    && second.kind == TokKind::Ident
-                    && {
-                        let toks = collect_tokens(self.source, tok.start, 8);
-                        tok_is(self.source, &toks, 2, "=")
-                            || tok_is(self.source, &toks, 2, "<")
-                    } =>
+                if self.statement_position() && second.kind == TokKind::Ident && {
+                    let toks = collect_tokens(self.source, tok.start, 8);
+                    tok_is(self.source, &toks, 2, "=") || tok_is(self.source, &toks, 2, "<")
+                } =>
             {
                 return self.delete_type_alias();
             }
@@ -1465,26 +1456,22 @@ impl<'a> Walker<'a> {
                 self.walk_function()?;
                 return Ok(());
             }
-            "class" if second.kind == TokKind::Ident || second_text == "{" || second_text == "extends" => {
+            "class"
+                if second.kind == TokKind::Ident
+                    || second_text == "{"
+                    || second_text == "extends" =>
+            {
                 // `x.class` / `{class: 1}` are not declarations.
-                let prev_is_dot = self
-                    .prev
-                    .map(|p| self.text(p) == ".")
-                    .unwrap_or(false);
+                let prev_is_dot = self.prev.map(|p| self.text(p) == ".").unwrap_or(false);
                 if !prev_is_dot {
                     self.walk_class()?;
                     return Ok(());
                 }
             }
             "const" | "let" | "var" => {
-                let prev_is_dot = self
-                    .prev
-                    .map(|p| self.text(p) == ".")
-                    .unwrap_or(false);
+                let prev_is_dot = self.prev.map(|p| self.text(p) == ".").unwrap_or(false);
                 if !prev_is_dot
-                    && (second.kind == TokKind::Ident
-                        || second_text == "{"
-                        || second_text == "[")
+                    && (second.kind == TokKind::Ident || second_text == "{" || second_text == "[")
                 {
                     if name == "const" && second_text == "enum" {
                         return Err(self.error(
@@ -1501,9 +1488,7 @@ impl<'a> Walker<'a> {
                     if let Some(end) = type_end_at(self.source, second.start) {
                         self.delete(tok.start, end);
                         // Consume tokens through the type end.
-                        while self.peek().kind != TokKind::Eof
-                            && self.peek().start < end
-                        {
+                        while self.peek().kind != TokKind::Eof && self.peek().start < end {
                             self.bump();
                         }
                         // The cast result is still an expression end.
@@ -1513,10 +1498,7 @@ impl<'a> Walker<'a> {
                 }
             }
             "require" if second_text == "(" => {
-                let prev_is_dot = self
-                    .prev
-                    .map(|p| self.text(p) == ".")
-                    .unwrap_or(false);
+                let prev_is_dot = self.prev.map(|p| self.text(p) == ".").unwrap_or(false);
                 if !prev_is_dot {
                     self.bump();
                     self.replace(tok.start, tok.end, "__require".to_string());
@@ -1574,14 +1556,34 @@ impl<'a> Walker<'a> {
             return None;
         }
         const TYPE_KEYWORDS: &[&str] = &[
-            "string", "number", "boolean", "any", "unknown", "never", "void",
-            "object", "symbol", "bigint", "undefined", "null", "true", "false",
-            "this", "keyof", "typeof", "readonly", "infer",
+            "string",
+            "number",
+            "boolean",
+            "any",
+            "unknown",
+            "never",
+            "void",
+            "object",
+            "symbol",
+            "bigint",
+            "undefined",
+            "null",
+            "true",
+            "false",
+            "this",
+            "keyof",
+            "typeof",
+            "readonly",
+            "infer",
         ];
         let typeish = segment.iter().any(|t| {
             let text = t.text(self.source);
             (t.kind == TokKind::Ident
-                && (text.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)
+                && (text
+                    .chars()
+                    .next()
+                    .map(|c| c.is_uppercase())
+                    .unwrap_or(false)
                     || TYPE_KEYWORDS.contains(&text)))
                 || matches!(text, "[" | "|" | "&" | "{" | "." | "<" | ",")
                 || t.kind == TokKind::Str
@@ -1622,10 +1624,37 @@ impl<'a> Walker<'a> {
                     && (second.kind == TokKind::Eof
                         || matches!(
                             second_text,
-                            "." | "(" | "[" | ";" | "," | ")" | "]" | "}" | ":" | "?"
-                                | "&&" | "||" | "??" | "==" | "===" | "!=" | "!=="
-                                | "<" | ">" | "<=" | ">=" | "+" | "-" | "*" | "/"
-                                | "%" | "**" | "&" | "|" | "^" | "<<" | ">>"
+                            "." | "("
+                                | "["
+                                | ";"
+                                | ","
+                                | ")"
+                                | "]"
+                                | "}"
+                                | ":"
+                                | "?"
+                                | "&&"
+                                | "||"
+                                | "??"
+                                | "=="
+                                | "==="
+                                | "!="
+                                | "!=="
+                                | "<"
+                                | ">"
+                                | "<="
+                                | ">="
+                                | "+"
+                                | "-"
+                                | "*"
+                                | "/"
+                                | "%"
+                                | "**"
+                                | "&"
+                                | "|"
+                                | "^"
+                                | "<<"
+                                | ">>"
                         ))
                 {
                     self.bump();
@@ -1661,9 +1690,7 @@ impl<'a> Walker<'a> {
                         let is_arrow = tok_is(self.source, &after, 0, "=>")
                             || (tok_is(self.source, &after, 0, ":")
                                 && type_end_at(self.source, after[1].start)
-                                    .map(|end| {
-                                        self.source[end..].trim_start().starts_with("=>")
-                                    })
+                                    .map(|end| self.source[end..].trim_start().starts_with("=>"))
                                     .unwrap_or(false));
                         if is_arrow {
                             let generics_end = toks[angle_end - 1].end;
@@ -1735,9 +1762,7 @@ impl<'a> Walker<'a> {
         if tok_is(self.source, &after, 0, ":") && after.len() > 1 {
             if let Some(end) = type_end_at(self.source, after[1].start) {
                 let rest = self.source[end..].trim_start();
-                return rest.starts_with('{')
-                    || rest.starts_with("=>")
-                    || rest.starts_with(';');
+                return rest.starts_with('{') || rest.starts_with("=>") || rest.starts_with(';');
             }
         }
         false
@@ -1768,9 +1793,7 @@ impl<'a> Walker<'a> {
                 )
             {
                 let second = self.peek_second();
-                if second.kind == TokKind::Ident
-                    || matches!(self.text(second), "{" | "[" | "...")
-                {
+                if second.kind == TokKind::Ident || matches!(self.text(second), "{" | "[" | "...") {
                     self.bump();
                     self.delete(tok.start, tok.end);
                     continue;
@@ -2008,8 +2031,8 @@ impl<'a> Walker<'a> {
                 let tok = self.peek();
                 if tok.kind == TokKind::Ident {
                     match self.text(tok) {
-                        "public" | "private" | "protected" | "readonly"
-                        | "abstract" | "declare" | "override" => {
+                        "public" | "private" | "protected" | "readonly" | "abstract"
+                        | "declare" | "override" => {
                             let second = self.peek_second();
                             if second.kind == TokKind::Ident
                                 || matches!(
@@ -2026,10 +2049,7 @@ impl<'a> Walker<'a> {
                         "accessor" => {
                             let second = self.peek_second();
                             if second.kind == TokKind::Ident {
-                                return Err(self.error(
-                                    tok.start,
-                                    "TSX 插件不支持 accessor 字段",
-                                ));
+                                return Err(self.error(tok.start, "TSX 插件不支持 accessor 字段"));
                             }
                         }
                         _ => {}
@@ -2079,9 +2099,7 @@ impl<'a> Walker<'a> {
                 let open = self.peek();
                 if let Some((close, _)) = self.scan_matching(open) {
                     self.bump();
-                    while self.peek().kind != TokKind::Eof
-                        && self.peek().start < close.start
-                    {
+                    while self.peek().kind != TokKind::Eof && self.peek().start < close.start {
                         self.step()?;
                     }
                     if self.peek().start == close.start {
@@ -2130,8 +2148,17 @@ impl<'a> Walker<'a> {
                 self.walk_until(
                     &[";", "}"],
                     &[
-                        "public", "private", "protected", "readonly", "static",
-                        "async", "abstract", "declare", "override", "get", "set",
+                        "public",
+                        "private",
+                        "protected",
+                        "readonly",
+                        "static",
+                        "async",
+                        "abstract",
+                        "declare",
+                        "override",
+                        "get",
+                        "set",
                     ],
                 )?;
             }
@@ -2176,9 +2203,8 @@ impl<'a> Walker<'a> {
                 self.walk_until(
                     &[",", ";", ")"],
                     &[
-                        "const", "let", "var", "function", "class", "import",
-                        "export", "return", "if", "for", "while", "switch",
-                        "throw", "try", "do",
+                        "const", "let", "var", "function", "class", "import", "export", "return",
+                        "if", "for", "while", "switch", "throw", "try", "do",
                     ],
                 )?;
             }
@@ -2206,11 +2232,12 @@ impl<'a> Walker<'a> {
             if tok.kind != TokKind::Ident {
                 continue;
             }
-            let prev = if i == 0 { "" } else { toks[i - 1].text(self.source) };
-            let next = toks
-                .get(i + 1)
-                .map(|t| t.text(self.source))
-                .unwrap_or("");
+            let prev = if i == 0 {
+                ""
+            } else {
+                toks[i - 1].text(self.source)
+            };
+            let next = toks.get(i + 1).map(|t| t.text(self.source)).unwrap_or("");
             if matches!(prev, "{" | "," | "[" | ":" | "...") && next != ":" {
                 names.push(tok.text(self.source).to_string());
             }
@@ -2235,9 +2262,7 @@ impl<'a> Walker<'a> {
         }
         Err(self.error(
             offset,
-            format!(
-                "TSX 插件只允许相对 import 与 \"obnote\"，不允许裸模块/网络 import：{spec}"
-            ),
+            format!("TSX 插件只允许相对 import 与 \"obnote\"，不允许裸模块/网络 import：{spec}"),
         ))
     }
 
@@ -2428,9 +2453,7 @@ impl<'a> Walker<'a> {
                 // Inline type specifier: { type Foo, bar }
                 if self.at_ident("type") {
                     let second = self.peek_second();
-                    if second.kind == TokKind::Ident
-                        && self.text(second) != "as"
-                    {
+                    if second.kind == TokKind::Ident && self.text(second) != "as" {
                         self.bump(); // type
                         self.bump(); // name
                         if self.at_ident("as") {
@@ -2464,7 +2487,11 @@ impl<'a> Walker<'a> {
             }
         }
         if !self.at_ident("from") {
-            return Err(err_at(self.source, self.peek().start, "import 语句缺少 from"));
+            return Err(err_at(
+                self.source,
+                self.peek().start,
+                "import 语句缺少 from",
+            ));
         }
         self.bump(); // from
         let spec_tok = self.peek();
@@ -2535,10 +2562,8 @@ impl<'a> Walker<'a> {
             let default_tok = self.bump();
             if self.at_ident("function")
                 || self.at_ident("class")
-                || (self.at_ident("async")
-                    && self.peek_second().text(self.source) == "function")
-                || (self.at_ident("abstract")
-                    && self.peek_second().text(self.source) == "class")
+                || (self.at_ident("async") && self.peek_second().text(self.source) == "function")
+                || (self.at_ident("abstract") && self.peek_second().text(self.source) == "class")
             {
                 // Anonymous declaration needs assignment form:
                 // export default function () {} / class extends B {}
@@ -2560,11 +2585,7 @@ impl<'a> Walker<'a> {
                         .unwrap_or(false)
                 };
                 if anonymous {
-                    self.replace(
-                        start,
-                        default_tok.end,
-                        "__exports.default =".to_string(),
-                    );
+                    self.replace(start, default_tok.end, "__exports.default =".to_string());
                     self.walk_declaration()?;
                 } else {
                     self.delete(start, default_tok.end);
@@ -2656,9 +2677,7 @@ impl<'a> Walker<'a> {
                     if self.at_ident("as") {
                         self.bump();
                         let name_tok = self.peek();
-                        if name_tok.kind == TokKind::Ident
-                            || name_tok.kind == TokKind::Str
-                        {
+                        if name_tok.kind == TokKind::Ident || name_tok.kind == TokKind::Str {
                             exported = if name_tok.kind == TokKind::Str {
                                 self.string_value(name_tok)
                             } else {
@@ -2677,9 +2696,7 @@ impl<'a> Walker<'a> {
                 self.bump();
                 let spec_tok = self.peek();
                 if spec_tok.kind != TokKind::Str {
-                    return Err(
-                        self.error(spec_tok.start, "export 来源必须是字符串字面量")
-                    );
+                    return Err(self.error(spec_tok.start, "export 来源必须是字符串字面量"));
                 }
                 self.bump();
                 let spec = self.string_value(spec_tok);
@@ -2690,10 +2707,7 @@ impl<'a> Walker<'a> {
                 }
                 self.temp_counter += 1;
                 let tmp = format!("__re{}", self.temp_counter);
-                let mut parts = vec![format!(
-                    "const {tmp} = __require({});",
-                    json_quote(&spec)
-                )];
+                let mut parts = vec![format!("const {tmp} = __require({});", json_quote(&spec))];
                 for (local, exported) in &items {
                     parts.push(format!(
                         "__exports[{}] = {tmp}[{}];",
@@ -2800,14 +2814,20 @@ mod tests {
         let out = t("const x = <View style={{gap: 8}}><Text>你好 {name}</Text><Button onClick={() => go()}>点</Button></View>;");
         assert!(out.contains("__h(View, {style: {gap: 8}}"), "{out}");
         assert!(out.contains("__h(Text, null, \"你好 \", name)"), "{out}");
-        assert!(out.contains("__h(Button, {onClick: () => go()}, \"点\")"), "{out}");
+        assert!(
+            out.contains("__h(Button, {onClick: () => go()}, \"点\")"),
+            "{out}"
+        );
     }
 
     #[test]
     fn jsx_fragment_spread_boolean_entities() {
         let out = t("const x = <><Card {...props} title=\"a &amp; b\" hidden /><div>裸 &lt;标签&gt;</div></>;");
         assert!(out.contains("__h(__Fragment, null,"), "{out}");
-        assert!(out.contains("Object.assign({}, props, {title: \"a & b\", hidden: true})"), "{out}");
+        assert!(
+            out.contains("Object.assign({}, props, {title: \"a & b\", hidden: true})"),
+            "{out}"
+        );
         assert!(out.contains("__h(\"div\", null, \"裸 <标签>\")"), "{out}");
     }
 
@@ -2827,7 +2847,8 @@ mod tests {
 
     #[test]
     fn comparison_not_jsx() {
-        let out = t("if (a < b && c > d) { x = a < b ? 1 : 2; } const y = list.filter(n => n < 3);");
+        let out =
+            t("if (a < b && c > d) { x = a < b ? 1 : 2; } const y = list.filter(n => n < 3);");
         assert!(!out.contains("__h("), "{out}");
         assert!(out.contains("a < b"), "{out}");
     }
@@ -2835,7 +2856,10 @@ mod tests {
     #[test]
     fn imports_all_forms() {
         let out = t("import def, { a, b as c, type T } from \"./mod\";\nimport * as ns from \"obnote\";\nimport \"./side\";\nimport type { X } from \"./types\";");
-        assert!(out.contains("const __imp1 = __require(\"./mod\");"), "{out}");
+        assert!(
+            out.contains("const __imp1 = __require(\"./mod\");"),
+            "{out}"
+        );
         assert!(out.contains("const def = __imp1.default;"), "{out}");
         assert!(out.contains("const {a, b: c} = __imp1;"), "{out}");
         assert!(out.contains("const ns = __require(\"obnote\");"), "{out}");
@@ -2858,7 +2882,10 @@ mod tests {
         assert!(out.contains("__exports.f = f;"), "{out}");
         assert!(out.contains("__exports[\"b\"] = a;"), "{out}");
         assert!(out.contains("__exports.default = main;"), "{out}");
-        assert!(out.contains("Object.assign(__exports, __require(\"./re\"));"), "{out}");
+        assert!(
+            out.contains("Object.assign(__exports, __require(\"./re\"));"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -2876,7 +2903,10 @@ mod tests {
         let out = t("const [n, setN] = useState<number>(0);\nconst m = new Map<string, number>();\nconst v = (x as string).length;\nconst w = y satisfies Record<string, number>;\nconst z = maybe!.field;");
         assert!(out.contains("useState(0)"), "{out}");
         assert!(out.contains("new Map()"), "{out}");
-        assert!(out.contains("(x ).length") || out.contains("(x).length"), "{out}");
+        assert!(
+            out.contains("(x ).length") || out.contains("(x).length"),
+            "{out}"
+        );
         assert!(out.contains("const w = y"), "{out}");
         assert!(out.contains("maybe.field"), "{out}");
     }
@@ -2895,7 +2925,10 @@ mod tests {
         assert!(!out.contains("implements"), "{out}");
         assert!(out.contains("count = 0;"), "{out}");
         assert!(out.contains("name;"), "{out}");
-        assert!(out.contains("constructor( svc)") || out.contains("constructor(svc)"), "{out}");
+        assert!(
+            out.contains("constructor( svc)") || out.contains("constructor(svc)"),
+            "{out}"
+        );
         assert!(out.contains("async load(id)"), "{out}");
         assert!(out.contains("get size()"), "{out}");
     }
@@ -2958,7 +2991,10 @@ obnote.views.register("main", () => {
     #[test]
     fn destructuring_defaults_and_rest() {
         let out = t("function f({a = 1, ...rest}: Props, [x, y]: Pair) { return a + x; }\nconst {p, q: renamed = 2} = obj as Obj;");
-        assert!(out.contains("function f({a = 1, ...rest}, [x, y])"), "{out}");
+        assert!(
+            out.contains("function f({a = 1, ...rest}, [x, y])"),
+            "{out}"
+        );
         assert!(out.contains("const {p, q: renamed = 2} = obj"), "{out}");
     }
 

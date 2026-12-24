@@ -67,9 +67,7 @@ pub fn heading_level(line: &str) -> Option<u8> {
     }
     let rest = &line[indent..];
     let hashes = rest.chars().take_while(|c| *c == '#').count();
-    if (1..=6).contains(&hashes)
-        && (rest.len() == hashes || rest[hashes..].starts_with(' '))
-    {
+    if (1..=6).contains(&hashes) && (rest.len() == hashes || rest[hashes..].starts_with(' ')) {
         Some(hashes as u8)
     } else {
         None
@@ -246,13 +244,13 @@ mod tests {
         lines.iter().copied().collect()
     }
 
-    const DOC: &str = "# 标题\nintro\n## 甲\n甲一\n甲二\n### 甲子\n子内容\n## 乙\n乙内容\n# 二级外\n尾";
+    const DOC: &str =
+        "# 标题\nintro\n## 甲\n甲一\n甲二\n### 甲子\n子内容\n## 乙\n乙内容\n# 二级外\n尾";
 
     #[test]
     fn heading_range_until_same_or_higher() {
         let ranges = foldable_ranges(DOC);
-        let by_header: Vec<(usize, usize)> =
-            ranges.iter().map(|r| (r.header, r.end)).collect();
+        let by_header: Vec<(usize, usize)> = ranges.iter().map(|r| (r.header, r.end)).collect();
         // # 标题 hides everything until the next H1 (line 9).
         assert!(by_header.contains(&(0, 9)), "{by_header:?}");
         // ## 甲 hides until ## 乙 (line 7), incl. the ### subsection.

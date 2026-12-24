@@ -222,11 +222,8 @@ impl AppView {
                             }
                         }
                     }
-                    self.status_msg = format!(
-                        "已批准 {}（{} 个文件落盘）",
-                        item.title,
-                        written.len()
-                    );
+                    self.status_msg =
+                        format!("已批准 {}（{} 个文件落盘）", item.title, written.len());
                 }
                 Err(err) => self.status_msg = format!("批准失败：{err}"),
             }
@@ -442,8 +439,7 @@ impl AppView {
                         };
                         match generated {
                             Ok(package) => {
-                                let trial =
-                                    ai_generate::trial_run(&vault_root, &package, ctx);
+                                let trial = ai_generate::trial_run(&vault_root, &package, ctx);
                                 GenerateEvent::Plugin(Ok((package, trial)))
                             }
                             Err(err) => GenerateEvent::Plugin(Err(err)),
@@ -520,16 +516,18 @@ impl AppView {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "obnote".into());
         let snippet = mcp_server::client_config_snippet_pretty(&exe, &self.index.root);
-        body = body.child(self.setting_row(
-            "stdio 客户端配置",
-            &format!("命令：{exe} mcp --vault {}", self.index.root.display()),
-            small_button(&t, "mcp-copy-snippet".into(), "复制配置片段", true, false)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.mcp_copy_snippet(cx);
-                    cx.notify();
-                }))
-                .into_any_element(),
-        ));
+        body = body.child(
+            self.setting_row(
+                "stdio 客户端配置",
+                &format!("命令：{exe} mcp --vault {}", self.index.root.display()),
+                small_button(&t, "mcp-copy-snippet".into(), "复制配置片段", true, false)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mcp_copy_snippet(cx);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ),
+        );
         body = body.child(
             div()
                 .px(px(2.))
@@ -541,71 +539,77 @@ impl AppView {
                 .text_color(c(t.code_fg))
                 .child(snippet),
         );
-        body = body.child(self.setting_row(
-            "HTTP 模式（127.0.0.1）",
-            &format!(
-                "POST http://127.0.0.1:{}/mcp，Bearer token 鉴权。{}",
-                server.http_port,
-                if self.mcp.http.is_some() {
-                    "正在监听。"
-                } else {
-                    "未监听。"
-                }
+        body = body.child(
+            self.setting_row(
+                "HTTP 模式（127.0.0.1）",
+                &format!(
+                    "POST http://127.0.0.1:{}/mcp，Bearer token 鉴权。{}",
+                    server.http_port,
+                    if self.mcp.http.is_some() {
+                        "正在监听。"
+                    } else {
+                        "未监听。"
+                    }
+                ),
+                self.mcp_toggle("mcp-http", server.http_enabled, cx, |this, on| {
+                    this.mcp_set_http(on)
+                })
+                .into_any_element(),
             ),
-            self.mcp_toggle("mcp-http", server.http_enabled, cx, |this, on| {
-                this.mcp_set_http(on)
-            })
-            .into_any_element(),
-        ));
+        );
         let token_shown = if server.token.is_empty() {
             "开启后自动生成".to_string()
         } else {
             format!("{}••••••••", &server.token[..8.min(server.token.len())])
         };
-        body = body.child(self.setting_row(
-            "HTTP Token",
-            &token_shown,
-            div()
-                .flex()
-                .gap(px(8.))
-                .child(
-                    small_button(&t, "mcp-copy-token".into(), "复制 token", false, false)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                this.mcp.server.token.clone(),
-                            ));
-                            this.status_msg = "token 已复制".into();
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    small_button(&t, "mcp-regen-token".into(), "重新生成", false, false)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.mcp.server.token = mcp_server::generate_token();
-                            this.mcp_save_server();
-                            if this.mcp.server.http_enabled {
-                                this.mcp_set_http(true);
-                            }
-                            this.status_msg = "token 已重新生成".into();
-                            cx.notify();
-                        })),
-                )
-                .into_any_element(),
-        ));
-        body = body.child(self.setting_row(
-            "审核中心",
-            &format!(
-                "{} 个待审核 ChangeSet（MCP/Agent 提议的写操作在此批准）",
-                self.mcp.review_seen_pending
+        body = body.child(
+            self.setting_row(
+                "HTTP Token",
+                &token_shown,
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(
+                        small_button(&t, "mcp-copy-token".into(), "复制 token", false, false)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    this.mcp.server.token.clone(),
+                                ));
+                                this.status_msg = "token 已复制".into();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        small_button(&t, "mcp-regen-token".into(), "重新生成", false, false)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.mcp.server.token = mcp_server::generate_token();
+                                this.mcp_save_server();
+                                if this.mcp.server.http_enabled {
+                                    this.mcp_set_http(true);
+                                }
+                                this.status_msg = "token 已重新生成".into();
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
             ),
-            small_button(&t, "mcp-open-review".into(), "打开审核中心", false, false)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.settings_open = false;
-                    this.open_review_center();
-                    cx.notify();
-                }))
-                .into_any_element(),
-        ));
+        );
+        body = body.child(
+            self.setting_row(
+                "审核中心",
+                &format!(
+                    "{} 个待审核 ChangeSet（MCP/Agent 提议的写操作在此批准）",
+                    self.mcp.review_seen_pending
+                ),
+                small_button(&t, "mcp-open-review".into(), "打开审核中心", false, false)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_open = false;
+                        this.open_review_center();
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ),
+        );
 
         // External clients.
         body = body.child(
@@ -642,68 +646,67 @@ impl AppView {
             let name_d = name.clone();
             let name_t = name.clone();
             let name_x = name.clone();
-            body = body.child(self.setting_row(
-                &name,
-                &format!("{} · {status}", config.summary()),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(c(t.text_faint))
-                            .child("信任"),
-                    )
-                    .child(self.mcp_toggle(
-                        &format!("mcp-trust-{name}"),
-                        trusted,
-                        cx,
-                        move |this, on| {
-                            if let Some(cfg) = this
-                                .mcp
-                                .clients_file
-                                .servers
-                                .iter_mut()
-                                .find(|s| s.name == name_t)
-                            {
-                                cfg.trusted = on;
-                            }
-                            if let Some(client) = this.mcp.connected.get_mut(&name_t) {
-                                client.config.trusted = on;
-                            }
-                            this.mcp_save_clients();
-                        },
-                    ))
-                    .child(if connected.is_some() {
-                        small_button(&t, format!("mcp-disc-{name}"), "断开", false, false)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.mcp_disconnect(&name_d);
-                                cx.notify();
-                            }))
-                            .into_any_element()
-                    } else {
-                        small_button(&t, format!("mcp-conn-{name}"), "连接", true, false)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.mcp_connect(&name_c);
-                                cx.notify();
-                            }))
-                            .into_any_element()
-                    })
-                    .child(
-                        small_button(&t, format!("mcp-del-{name}"), "删除", false, true)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.mcp_disconnect(&name_x);
-                                this.mcp
+            body = body.child(
+                self.setting_row(
+                    &name,
+                    &format!("{} · {status}", config.summary()),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(c(t.text_faint))
+                                .child("信任"),
+                        )
+                        .child(self.mcp_toggle(
+                            &format!("mcp-trust-{name}"),
+                            trusted,
+                            cx,
+                            move |this, on| {
+                                if let Some(cfg) = this
+                                    .mcp
                                     .clients_file
                                     .servers
-                                    .retain(|s| s.name != name_x);
+                                    .iter_mut()
+                                    .find(|s| s.name == name_t)
+                                {
+                                    cfg.trusted = on;
+                                }
+                                if let Some(client) = this.mcp.connected.get_mut(&name_t) {
+                                    client.config.trusted = on;
+                                }
                                 this.mcp_save_clients();
-                                cx.notify();
-                            })),
-                    )
-                    .into_any_element(),
-            ));
+                            },
+                        ))
+                        .child(if connected.is_some() {
+                            small_button(&t, format!("mcp-disc-{name}"), "断开", false, false)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.mcp_disconnect(&name_d);
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        } else {
+                            small_button(&t, format!("mcp-conn-{name}"), "连接", true, false)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.mcp_connect(&name_c);
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        })
+                        .child(
+                            small_button(&t, format!("mcp-del-{name}"), "删除", false, true)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.mcp_disconnect(&name_x);
+                                    this.mcp.clients_file.servers.retain(|s| s.name != name_x);
+                                    this.mcp_save_clients();
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                ),
+            );
             if let Some(client) = connected {
                 let tools: Vec<String> = client
                     .tools
@@ -725,71 +728,116 @@ impl AppView {
 
         // Add-client form.
         let http = self.mcp.draft_transport_http;
-        body = body.child(self.setting_row(
-            "添加 server",
-            "名称只允许小写字母/数字/-_；stdio 为显式命令+参数（不经 shell）。",
-            div()
-                .flex()
-                .gap(px(6.))
-                .child(
-                    small_button(&t, "mcp-draft-stdio".into(), "stdio", !http, false)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.mcp.draft_transport_http = false;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    small_button(&t, "mcp-draft-http".into(), "HTTP", http, false)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.mcp.draft_transport_http = true;
-                            cx.notify();
-                        })),
+        body =
+            body.child(
+                self.setting_row(
+                    "添加 server",
+                    "名称只允许小写字母/数字/-_；stdio 为显式命令+参数（不经 shell）。",
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .child(
+                            small_button(&t, "mcp-draft-stdio".into(), "stdio", !http, false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mcp.draft_transport_http = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            small_button(&t, "mcp-draft-http".into(), "HTTP", http, false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mcp.draft_transport_http = true;
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                ),
+            );
+        body = body.child(
+            self.setting_row(
+                "名称",
+                "如 weather、github",
+                self.ai_text_field(
+                    TextField::McpClientName,
+                    &self.mcp.draft_name,
+                    "名称",
+                    false,
+                    cx,
                 )
                 .into_any_element(),
-        ));
-        body = body.child(self.setting_row(
-            "名称",
-            "如 weather、github",
-            self.ai_text_field(TextField::McpClientName, &self.mcp.draft_name, "名称", false, cx)
-                .into_any_element(),
-        ));
+            ),
+        );
         if http {
-            body = body.child(self.setting_row(
-                "URL",
-                "MCP HTTP 端点，如 http://127.0.0.1:8080/mcp",
-                self.ai_text_field(TextField::McpClientUrl, &self.mcp.draft_url, "https://…/mcp", false, cx)
+            body = body.child(
+                self.setting_row(
+                    "URL",
+                    "MCP HTTP 端点，如 http://127.0.0.1:8080/mcp",
+                    self.ai_text_field(
+                        TextField::McpClientUrl,
+                        &self.mcp.draft_url,
+                        "https://…/mcp",
+                        false,
+                        cx,
+                    )
                     .into_any_element(),
-            ));
-            body = body.child(self.setting_row(
-                "Token（可选）",
-                "Bearer token，存 Vault 外配置（0600）。",
-                self.ai_text_field(TextField::McpClientToken, &self.mcp.draft_token, "token", true, cx)
+                ),
+            );
+            body = body.child(
+                self.setting_row(
+                    "Token（可选）",
+                    "Bearer token，存 Vault 外配置（0600）。",
+                    self.ai_text_field(
+                        TextField::McpClientToken,
+                        &self.mcp.draft_token,
+                        "token",
+                        true,
+                        cx,
+                    )
                     .into_any_element(),
-            ));
+                ),
+            );
         } else {
-            body = body.child(self.setting_row(
-                "命令",
-                "可执行文件，如 npx / uvx / 绝对路径",
-                self.ai_text_field(TextField::McpClientCommand, &self.mcp.draft_command, "npx", false, cx)
+            body = body.child(
+                self.setting_row(
+                    "命令",
+                    "可执行文件，如 npx / uvx / 绝对路径",
+                    self.ai_text_field(
+                        TextField::McpClientCommand,
+                        &self.mcp.draft_command,
+                        "npx",
+                        false,
+                        cx,
+                    )
                     .into_any_element(),
-            ));
-            body = body.child(self.setting_row(
-                "参数",
-                "空格分隔，如 -y @modelcontextprotocol/server-filesystem /tmp",
-                self.ai_text_field(TextField::McpClientArgs, &self.mcp.draft_args, "-y …", false, cx)
+                ),
+            );
+            body = body.child(
+                self.setting_row(
+                    "参数",
+                    "空格分隔，如 -y @modelcontextprotocol/server-filesystem /tmp",
+                    self.ai_text_field(
+                        TextField::McpClientArgs,
+                        &self.mcp.draft_args,
+                        "-y …",
+                        false,
+                        cx,
+                    )
                     .into_any_element(),
-            ));
+                ),
+            );
         }
-        body = body.child(self.setting_row(
-            "",
-            "",
-            small_button(&t, "mcp-add-client".into(), "添加并连接", true, false)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.mcp_add_client();
-                    cx.notify();
-                }))
-                .into_any_element(),
-        ));
+        body = body.child(
+            self.setting_row(
+                "",
+                "",
+                small_button(&t, "mcp-add-client".into(), "添加并连接", true, false)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mcp_add_client();
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ),
+        );
         ("MCP".into(), body)
     }
 
@@ -1000,24 +1048,21 @@ impl AppView {
                     ),
             )
             .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(c(t.text_faint))
-                    .child(
-                        item.changeset
-                            .files
-                            .iter()
-                            .map(|f| {
-                                format!(
-                                    "{}{}（{} 处变更）",
-                                    if f.is_new { "新建 " } else { "" },
-                                    f.rel_path,
-                                    f.hunks.len()
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" · "),
-                    ),
+                div().text_size(px(11.)).text_color(c(t.text_faint)).child(
+                    item.changeset
+                        .files
+                        .iter()
+                        .map(|f| {
+                            format!(
+                                "{}{}（{} 处变更）",
+                                if f.is_new { "新建 " } else { "" },
+                                f.rel_path,
+                                f.hunks.len()
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                ),
             );
         if expanded {
             for (fi, file) in item.changeset.files.iter().enumerate() {
@@ -1083,10 +1128,12 @@ impl AppView {
                                     false,
                                     false,
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.review_toggle_hunk(&item_id, fi, hi);
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.review_toggle_hunk(&item_id, fi, hi);
+                                        cx.notify();
+                                    },
+                                )),
                             ),
                     );
                 }
@@ -1100,7 +1147,11 @@ impl AppView {
                     small_button(
                         &t,
                         format!("review-toggle-{}", item.id),
-                        if expanded { "收起 diff" } else { "查看 diff" },
+                        if expanded {
+                            "收起 diff"
+                        } else {
+                            "查看 diff"
+                        },
                         false,
                         false,
                     )
@@ -1116,16 +1167,28 @@ impl AppView {
                 )
                 .child(div().flex_1())
                 .child(
-                    small_button(&t, format!("review-reject-{}", item.id), "拒绝", false, true)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.review_decide(&id_reject, false, cx);
-                        })),
+                    small_button(
+                        &t,
+                        format!("review-reject-{}", item.id),
+                        "拒绝",
+                        false,
+                        true,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.review_decide(&id_reject, false, cx);
+                    })),
                 )
                 .child(
-                    small_button(&t, format!("review-approve-{}", item.id), "批准并落盘", true, false)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.review_decide(&id_approve, true, cx);
-                        })),
+                    small_button(
+                        &t,
+                        format!("review-approve-{}", item.id),
+                        "批准并落盘",
+                        true,
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.review_decide(&id_approve, true, cx);
+                    })),
                 ),
         )
     }
@@ -1333,7 +1396,12 @@ impl AppView {
                             schema,
                             &self.schema_theme(),
                             &self.plugin_input,
-                            &(std::rc::Rc::new(|_: String, _: serde_json::Value, _: &mut gpui::Window, _: &mut gpui::App| {}) as crate::schema_ui::EventHandler),
+                            &(std::rc::Rc::new(
+                                |_: String,
+                                 _: serde_json::Value,
+                                 _: &mut gpui::Window,
+                                 _: &mut gpui::App| {},
+                            ) as crate::schema_ui::EventHandler),
                         )),
                 );
             }
@@ -1344,11 +1412,17 @@ impl AppView {
                     .child("已安装（未启用）。设置 → 第三方插件中信任并批准后启用。")
                     .into_any_element()
             } else {
-                small_button(&t, "gen-install".into(), "审核无误，安装（不启用）", true, false)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.generate_install(cx);
-                    }))
-                    .into_any_element()
+                small_button(
+                    &t,
+                    "gen-install".into(),
+                    "审核无误，安装（不启用）",
+                    true,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.generate_install(cx);
+                }))
+                .into_any_element()
             });
         }
         if let Some(yaml) = &gen.base_yaml {
@@ -1363,7 +1437,11 @@ impl AppView {
                         .text_color(c(t.code_fg))
                         .child(format!(
                             "{}{yaml}",
-                            if gen.base_mock { "# Mock 模板生成\n" } else { "" }
+                            if gen.base_mock {
+                                "# Mock 模板生成\n"
+                            } else {
+                                ""
+                            }
                         )),
                 )
                 .child(
@@ -1383,10 +1461,7 @@ impl AppView {
     /// Agent tool table: built-ins + loaded plugin commands + ext MCP
     /// tools (command = tool, one registry).
     pub fn agent_tool_defs(&self) -> serde_json::Value {
-        let mut tools = ai::agent_tools()
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let mut tools = ai::agent_tools().as_array().cloned().unwrap_or_default();
         for cmd in &self.registry.commands {
             if let crate::plugin::CommandAction::PluginCommand {
                 plugin_id,

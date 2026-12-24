@@ -409,7 +409,9 @@ fn render_node(
             // Line height only grows for an explicitly sized node, so
             // default text keeps its historical 19px leading.
             let style = style_of(node, t);
-            let explicit = style.font_size.or_else(|| clamp_num(node.get("size"), 10., 32.));
+            let explicit = style
+                .font_size
+                .or_else(|| clamp_num(node.get("size"), 10., 32.));
             let size = explicit.unwrap_or(t.ui_font_size);
             let line_height = explicit.map_or(19., |size| (size * 1.45).max(19.));
             apply_text_style(
@@ -476,9 +478,7 @@ fn render_node(
                     .py(px(5.))
                     .rounded(px(6.))
                     .text_size(px(t.ui_font_size))
-                    .when(primary, |d| {
-                        d.bg(c(t.accent_deep)).text_color(c(0xffffff))
-                    })
+                    .when(primary, |d| d.bg(c(t.accent_deep)).text_color(c(0xffffff)))
                     .when(!primary, |d| {
                         d.bg(c(t.bg_hover))
                             .border_1()
@@ -599,18 +599,11 @@ fn render_node(
                         .justify_center()
                         .when(checked, |d| d.bg(c(t.accent_deep)))
                         .when(!checked, |d| {
-                            d.bg(c(t.bg_primary))
-                                .border_1()
-                                .border_color(c(t.border))
+                            d.bg(c(t.bg_primary)).border_1().border_color(c(t.border))
                         })
                         .when(!disabled, |d| d.hover(|st| st.opacity(0.85)))
                         .when(checked, |d| {
-                            d.child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(c(0xffffff))
-                                    .child("✓"),
-                            )
+                            d.child(div().text_size(px(11.)).text_color(c(0xffffff)).child("✓"))
                         })
                         .on_click(move |_, window, cx| {
                             if !disabled && !event.is_empty() {
@@ -749,9 +742,7 @@ fn render_node(
                         .py(px(4.))
                         .rounded(px(6.))
                         .text_size(px(12.))
-                        .when(selected, |d| {
-                            d.bg(c(t.accent_deep)).text_color(c(0xffffff))
-                        })
+                        .when(selected, |d| d.bg(c(t.accent_deep)).text_color(c(0xffffff)))
                         .when(!selected, |d| {
                             d.bg(c(t.bg_hover)).text_color(c(t.text_muted))
                         })
@@ -818,9 +809,7 @@ fn render_node(
                                 .px(px(8.))
                                 .py(px(5.))
                                 .rounded(px(6.))
-                                .when(clickable, |d| {
-                                    d.hover(|st| st.bg(c(t.bg_hover)))
-                                })
+                                .when(clickable, |d| d.hover(|st| st.bg(c(t.bg_hover))))
                                 .child(
                                     div()
                                         .flex_1()
@@ -878,21 +867,19 @@ fn render_node(
                 .border_1()
                 .border_color(c(t.border));
             if !columns.is_empty() {
-                table = table.child(
-                    div().flex().bg(c(t.bg_secondary)).children(
-                        columns.iter().map(|col| {
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .px(px(10.))
-                                .py(px(6.))
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c(t.text))
-                                .child(col.clone())
-                        }),
-                    ),
-                );
+                table = table.child(div().flex().bg(c(t.bg_secondary)).children(
+                    columns.iter().map(|col| {
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .px(px(10.))
+                            .py(px(6.))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(t.text))
+                            .child(col.clone())
+                    }),
+                ));
             }
             for row in rows.into_iter().take(MAX_CHILDREN) {
                 let cells: Vec<String> = row
@@ -1056,10 +1043,8 @@ mod tests {
     fn vault_image_resolution_is_confined() {
         // No root: placeholder path.
         assert_eq!(resolve_vault_image(None, "a.png"), None);
-        let root = std::env::temp_dir().join(format!(
-            "obnote-schema-ui-test-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("obnote-schema-ui-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("attachments")).unwrap();
         std::fs::write(root.join("attachments/a.png"), b"png").unwrap();
@@ -1074,7 +1059,10 @@ mod tests {
         // Escapes, absolute paths and missing files degrade.
         assert_eq!(resolve_vault_image(Some(&root), "../a.png"), None);
         assert_eq!(resolve_vault_image(Some(&root), "/etc/passwd"), None);
-        assert_eq!(resolve_vault_image(Some(&root), "attachments/nope.png"), None);
+        assert_eq!(
+            resolve_vault_image(Some(&root), "attachments/nope.png"),
+            None
+        );
         assert_eq!(resolve_vault_image(Some(&root), ""), None);
         let _ = std::fs::remove_dir_all(&root);
     }

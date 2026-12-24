@@ -84,14 +84,23 @@ pub fn redact(text: &str) -> String {
         let sensitive = prev_was_sensitive_key
             || trimmed.starts_with("sk-")
             || lower.starts_with("bearer")
-            || ["api_key", "apikey", "api-key", "token", "secret", "password"]
-                .iter()
-                .any(|k| lower.contains(k) && (lower.contains('=') || lower.contains(':')));
+            || [
+                "api_key", "apikey", "api-key", "token", "secret", "password",
+            ]
+            .iter()
+            .any(|k| lower.contains(k) && (lower.contains('=') || lower.contains(':')));
         // `token: value` / `Bearer value`: the value is the next token.
         prev_was_sensitive_key = lower == "bearer"
-            || ["api_key:", "apikey:", "api-key:", "token:", "secret:", "password:"]
-                .iter()
-                .any(|k| lower.ends_with(k));
+            || [
+                "api_key:",
+                "apikey:",
+                "api-key:",
+                "token:",
+                "secret:",
+                "password:",
+            ]
+            .iter()
+            .any(|k| lower.ends_with(k));
         if sensitive && (trimmed.len() > 8 || !lower.contains('=') && !lower.contains(':')) {
             // Keep the field name, drop the value.
             let cut = token
@@ -235,7 +244,10 @@ pub fn version_newer(candidate: &str, current: &str) -> bool {
     }
     let (a, b) = (parts(candidate), parts(current));
     for i in 0..a.len().max(b.len()) {
-        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
+        let (x, y) = (
+            a.get(i).copied().unwrap_or(0),
+            b.get(i).copied().unwrap_or(0),
+        );
         if x != y {
             return x > y;
         }
@@ -313,9 +325,7 @@ pub fn forget_vault(path: &Path) {
     let vaults: Vec<String> = recent_vaults()
         .into_iter()
         .map(|p| p.to_string_lossy().into_owned())
-        .filter(|p| {
-            p != &canonical.to_string_lossy() && p != &path.to_string_lossy()
-        })
+        .filter(|p| p != &canonical.to_string_lossy() && p != &path.to_string_lossy())
         .collect();
     write_recent(vaults);
 }

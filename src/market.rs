@@ -43,7 +43,13 @@ use crate::plugin_host;
 pub const PACKAGE_EXT: &str = "obnote-plugin";
 const MAX_PACKAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
-const ALLOWED_FILES: &[&str] = &["manifest.json", "main.wasm", "plugin.json", "README.md", "signature.json"];
+const ALLOWED_FILES: &[&str] = &[
+    "manifest.json",
+    "main.wasm",
+    "plugin.json",
+    "README.md",
+    "signature.json",
+];
 
 /// TSX packages add flat source modules (`main.tsx`, `util.ts`):
 /// same flat-name fence, conservative charset, no dotfiles.
@@ -225,10 +231,7 @@ fn canonical_payload(files: &BTreeMap<String, String>) -> Vec<u8> {
     out.into_bytes()
 }
 
-pub fn sign_files(
-    files: &[(String, Vec<u8>)],
-    key: &SigningKey,
-) -> SignatureFile {
+pub fn sign_files(files: &[(String, Vec<u8>)], key: &SigningKey) -> SignatureFile {
     let hashes: BTreeMap<String, String> = files
         .iter()
         .filter(|(n, _)| n != "signature.json")
@@ -249,8 +252,8 @@ pub fn verify_signature(files: &[(String, Vec<u8>)]) -> Result<Option<String>, S
     let Some((_, sig_bytes)) = files.iter().find(|(n, _)| n == "signature.json") else {
         return Ok(None);
     };
-    let sig: SignatureFile = serde_json::from_slice(sig_bytes)
-        .map_err(|e| format!("signature.json 解析失败：{e}"))?;
+    let sig: SignatureFile =
+        serde_json::from_slice(sig_bytes).map_err(|e| format!("signature.json 解析失败：{e}"))?;
     if sig.algorithm != "ed25519" {
         return Err(format!("不支持的签名算法：{}", sig.algorithm));
     }
@@ -266,8 +269,7 @@ pub fn verify_signature(files: &[(String, Vec<u8>)]) -> Result<Option<String>, S
     let key_bytes: [u8; 32] = from_hex(&sig.public_key)?
         .try_into()
         .map_err(|_| "公钥长度不合法".to_string())?;
-    let verifying = VerifyingKey::from_bytes(&key_bytes)
-        .map_err(|e| format!("公钥不合法：{e}"))?;
+    let verifying = VerifyingKey::from_bytes(&key_bytes).map_err(|e| format!("公钥不合法：{e}"))?;
     let sig_bytes: [u8; 64] = from_hex(&sig.signature)?
         .try_into()
         .map_err(|_| "签名长度不合法".to_string())?;
@@ -358,7 +360,11 @@ impl AuthorTrustStore {
     }
 
     pub fn keys(&self) -> Vec<String> {
-        self.file.authors.iter().map(|a| a.public_key.clone()).collect()
+        self.file
+            .authors
+            .iter()
+            .map(|a| a.public_key.clone())
+            .collect()
     }
 
     pub fn authors(&self) -> &[TrustedAuthor] {
@@ -397,10 +403,7 @@ impl AuthorTrustStore {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        &tmp,
-                        std::fs::Permissions::from_mode(0o600),
-                    );
+                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
                 }
                 let _ = std::fs::rename(&tmp, &self.path);
             }
@@ -474,12 +477,7 @@ pub fn verify_package(bytes: &[u8]) -> Result<VerifiedPackage, String> {
 
 pub fn version_tuple(v: &str) -> Vec<u64> {
     v.split('.')
-        .map(|p| {
-            p.trim()
-                .trim_start_matches('v')
-                .parse::<u64>()
-                .unwrap_or(0)
-        })
+        .map(|p| p.trim().trim_start_matches('v').parse::<u64>().unwrap_or(0))
         .collect()
 }
 
@@ -540,8 +538,7 @@ pub fn install_package(
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(|e| format!("创建暂存目录失败：{e}"))?;
     for (name, bytes) in &package.files {
-        std::fs::write(staging.join(name), bytes)
-            .map_err(|e| format!("写入 {name} 失败：{e}"))?;
+        std::fs::write(staging.join(name), bytes).map_err(|e| format!("写入 {name} 失败：{e}"))?;
     }
     // Preserve plugin data across updates / reinstall-after-keep-data.
     let old_data = dest.join("data.json");
@@ -953,12 +950,7 @@ pub fn builtin_package_files(id: &str) -> Option<Vec<(String, Vec<u8>)>> {
         ],
         _ => return None,
     };
-    Some(
-        files
-            .into_iter()
-            .map(|(n, b)| (n.to_string(), b))
-            .collect(),
-    )
+    Some(files.into_iter().map(|(n, b)| (n.to_string(), b)).collect())
 }
 
 /// Fetch a remote registry catalog (https only, except localhost for
@@ -993,7 +985,9 @@ fn download_bytes(url: &str, cap: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut buf = [0u8; 8192];
     loop {
-        let n = reader.read(&mut buf).map_err(|e| format!("下载失败：{e}"))?;
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("下载失败：{e}"))?;
         if n == 0 {
             break;
         }
@@ -1023,8 +1017,7 @@ struct KeyFile {
 }
 
 fn load_signing_key(path: &Path) -> Result<SigningKey, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("读取密钥文件失败：{e}"))?;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("读取密钥文件失败：{e}"))?;
     let key_file: KeyFile =
         serde_json::from_str(&text).map_err(|e| format!("密钥文件解析失败：{e}"))?;
     let seed: [u8; 32] = from_hex(&key_file.secret_seed)?
@@ -1060,8 +1053,7 @@ fn collect_package_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
         for name in sources {
             files.push((
                 name.clone(),
-                std::fs::read(dir.join(&name))
-                    .map_err(|e| format!("读取 {name} 失败：{e}"))?,
+                std::fs::read(dir.join(&name)).map_err(|e| format!("读取 {name} 失败：{e}"))?,
             ));
         }
     }
@@ -1072,9 +1064,7 @@ fn collect_package_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
 }
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].clone())
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
 pub fn run_cli(args: &[String]) -> i32 {
@@ -1085,8 +1075,8 @@ pub fn run_cli(args: &[String]) -> i32 {
     let result: Result<String, String> = (|| {
         match command {
             "keygen" => {
-                let out = arg_value(args, "--out")
-                    .unwrap_or_else(|| "obnote-signing-key.json".into());
+                let out =
+                    arg_value(args, "--out").unwrap_or_else(|| "obnote-signing-key.json".into());
                 let mut seed = [0u8; 32];
                 getrandom::fill(&mut seed).map_err(|e| format!("生成随机种子失败：{e}"))?;
                 let key = SigningKey::from_bytes(&seed);
@@ -1094,18 +1084,12 @@ pub fn run_cli(args: &[String]) -> i32 {
                     public_key: to_hex(key.verifying_key().as_bytes()),
                     secret_seed: to_hex(&seed),
                 };
-                std::fs::write(
-                    &out,
-                    serde_json::to_string_pretty(&key_file).unwrap(),
-                )
-                .map_err(|e| format!("写入密钥文件失败：{e}"))?;
+                std::fs::write(&out, serde_json::to_string_pretty(&key_file).unwrap())
+                    .map_err(|e| format!("写入密钥文件失败：{e}"))?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        &out,
-                        std::fs::Permissions::from_mode(0o600),
-                    );
+                    let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600));
                 }
                 Ok(format!(
                     "已生成签名密钥：{out}\n公钥：{}\n指纹：{}\n⚠️ secretSeed 是私钥，勿提交到仓库、勿分享。",
@@ -1114,9 +1098,9 @@ pub fn run_cli(args: &[String]) -> i32 {
                 ))
             }
             "pack" => {
-                let dir = args
-                    .get(3)
-                    .ok_or("usage: obnote plugin pack <插件目录> [--key 密钥文件] [--out 输出包]")?;
+                let dir = args.get(3).ok_or(
+                    "usage: obnote plugin pack <插件目录> [--key 密钥文件] [--out 输出包]",
+                )?;
                 let mut files = collect_package_files(Path::new(dir))?;
                 // Validate before packing so broken packages never ship.
                 let probe = tar_write(&files);
@@ -1130,7 +1114,10 @@ pub fn run_cli(args: &[String]) -> i32 {
                     ));
                 }
                 let out = arg_value(args, "--out").unwrap_or_else(|| {
-                    format!("{}-{}.{}", verified.manifest.id, verified.manifest.version, PACKAGE_EXT)
+                    format!(
+                        "{}-{}.{}",
+                        verified.manifest.id, verified.manifest.version, PACKAGE_EXT
+                    )
                 });
                 std::fs::write(&out, tar_write(&files))
                     .map_err(|e| format!("写入插件包失败：{e}"))?;
@@ -1150,8 +1137,8 @@ pub fn run_cli(args: &[String]) -> i32 {
                     .get(3)
                     .ok_or("usage: obnote plugin sign <插件包> --key 密钥文件 [--out 输出包]")?;
                 let key_path = arg_value(args, "--key").ok_or("缺少 --key 密钥文件")?;
-                let bytes = std::fs::read(package_path)
-                    .map_err(|e| format!("读取插件包失败：{e}"))?;
+                let bytes =
+                    std::fs::read(package_path).map_err(|e| format!("读取插件包失败：{e}"))?;
                 let mut files = tar_read(&bytes)?;
                 files.retain(|(n, _)| n != "signature.json");
                 let key = load_signing_key(Path::new(&key_path))?;
@@ -1169,11 +1156,9 @@ pub fn run_cli(args: &[String]) -> i32 {
                 ))
             }
             "verify" => {
-                let package_path = args
-                    .get(3)
-                    .ok_or("usage: obnote plugin verify <插件包>")?;
-                let bytes = std::fs::read(package_path)
-                    .map_err(|e| format!("读取插件包失败：{e}"))?;
+                let package_path = args.get(3).ok_or("usage: obnote plugin verify <插件包>")?;
+                let bytes =
+                    std::fs::read(package_path).map_err(|e| format!("读取插件包失败：{e}"))?;
                 let verified = verify_package(&bytes)?;
                 let level = trust_level(
                     verified.signer.as_deref(),
@@ -1193,9 +1178,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                         .unwrap_or_default()
                 ))
             }
-            other => Err(format!(
-                "未知子命令 {other}（keygen|pack|sign|verify）"
-            )),
+            other => Err(format!("未知子命令 {other}（keygen|pack|sign|verify）")),
         }
     })();
     match result {
@@ -1243,10 +1226,8 @@ mod tests {
     }
 
     fn temp_vault(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "obnote-market-test-{}-{tag}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("obnote-market-test-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -1258,7 +1239,12 @@ mod tests {
         let bytes = tar_write(&files);
         assert_eq!(tar_read(&bytes).unwrap(), files);
         // Path escape / nested / unknown files refuse the package.
-        for evil in ["../evil.json", "sub/manifest.json", "/etc/passwd", "evil.sh"] {
+        for evil in [
+            "../evil.json",
+            "sub/manifest.json",
+            "/etc/passwd",
+            "evil.sh",
+        ] {
             let bad = tar_write(&[(evil.to_string(), b"x".to_vec())]);
             assert!(tar_read(&bad).is_err(), "{evil} 应被拒绝");
         }
@@ -1305,8 +1291,8 @@ mod tests {
         added.retain(|(n, _)| n != "README.md");
         assert!(verify_package(&tar_write(&added)).is_err());
         // Unsigned package verifies but reports no signer.
-        let unsigned = verify_package(&tar_write(&declarative_files("1.0.0", &["vault:read"])))
-            .unwrap();
+        let unsigned =
+            verify_package(&tar_write(&declarative_files("1.0.0", &["vault:read"]))).unwrap();
         assert!(unsigned.signer.is_none());
     }
 

@@ -76,8 +76,8 @@ pub const HOST_METHODS: &[&str] = &[
 ];
 
 pub const SCHEMA_TYPES: &[&str] = &[
-    "column", "row", "card", "heading", "text", "badge", "divider", "progress", "button",
-    "toggle", "input", "textarea", "select", "list", "table",
+    "column", "row", "card", "heading", "text", "badge", "divider", "progress", "button", "toggle",
+    "input", "textarea", "select", "list", "table",
 ];
 
 const MAX_STEPS: usize = 500;
@@ -144,8 +144,7 @@ pub fn parse_plugin_def(text: &str) -> Result<PluginDef, String> {
         .as_object()
         .ok_or_else(|| "plugin.json 顶层必须是对象".to_string())?;
     for key in root.keys() {
-        if !["commands", "views", "codeBlocks", "settingsPage", "events"].contains(&key.as_str())
-        {
+        if !["commands", "views", "codeBlocks", "settingsPage", "events"].contains(&key.as_str()) {
             return Err(format!("plugin.json 未知顶层键 {key}"));
         }
     }
@@ -524,7 +523,11 @@ fn split_top<'a>(expr: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
                     if depth == 0 && expr[i..].starts_with(op) {
                         // Avoid splitting `>=` on `>`, `==` handled by
                         // caller order, and unary minus after operator.
-                        if op == "-" && (i == 0 || "+-*/(<>=!&|".contains(expr[..i].trim_end().chars().last().unwrap_or(' '))) {
+                        if op == "-"
+                            && (i == 0
+                                || "+-*/(<>=!&|"
+                                    .contains(expr[..i].trim_end().chars().last().unwrap_or(' ')))
+                        {
                             // unary minus: not a binary split
                         } else if !(op == ">" && expr[i..].starts_with(">="))
                             && !(op == "<" && expr[i..].starts_with("<="))
@@ -547,7 +550,10 @@ pub fn render_template(vars: &Vars, value: &Value) -> Value {
     match value {
         Value::String(s) => {
             let trimmed = s.trim();
-            if trimmed.starts_with("{{") && trimmed.ends_with("}}") && trimmed.matches("{{").count() == 1 {
+            if trimmed.starts_with("{{")
+                && trimmed.ends_with("}}")
+                && trimmed.matches("{{").count() == 1
+            {
                 return eval_expr(vars, &trimmed[2..trimmed.len() - 2]);
             }
             let mut out = String::new();
@@ -613,14 +619,21 @@ impl<'a> Interpreter<'a> {
                 .map(|p| render_template(&self.vars, p))
                 .unwrap_or_else(|| json!({}));
             let response = self.session.call(call, params);
-            let ok = response.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ok = response
+                .get("ok")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             if !ok {
                 let message = response
                     .pointer("/error/message")
                     .and_then(|v| v.as_str())
                     .unwrap_or("host 调用失败")
                     .to_string();
-                if obj.get("optional").and_then(|v| v.as_bool()).unwrap_or(false) {
+                if obj
+                    .get("optional")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
                     if let Some(name) = obj.get("as").and_then(|v| v.as_str()) {
                         self.vars.insert(name.to_string(), Value::Null);
                     }
@@ -675,8 +688,15 @@ impl<'a> Interpreter<'a> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("item")
                 .to_string();
-            let body = obj.get("do").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-            let collect = obj.get("collect").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let body = obj
+                .get("do")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let collect = obj
+                .get("collect")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             let mut collected = Vec::new();
             for (index, item) in items.into_iter().enumerate() {
                 self.vars.insert(as_name.clone(), item);
@@ -807,13 +827,8 @@ impl DeclarativePlugin {
         ctx: HostContext,
         dry_run: bool,
     ) -> Result<(Value, Vec<Effect>), String> {
-        let mut session = HostSession::new(
-            &self.vault_root,
-            &self.dir,
-            &self.manifest,
-            ctx,
-            dry_run,
-        );
+        let mut session =
+            HostSession::new(&self.vault_root, &self.dir, &self.manifest, ctx, dry_run);
         session.set_limiters(
             std::mem::replace(
                 &mut self.net_limiter,
@@ -823,16 +838,16 @@ impl DeclarativePlugin {
                 &mut self.clipboard_limiter,
                 crate::plugin_api::RateLimiter::new(30),
             ),
-            std::mem::replace(
-                &mut self.ai_calls,
-                (std::time::Instant::now(), 0),
-            ),
+            std::mem::replace(&mut self.ai_calls, (std::time::Instant::now(), 0)),
         );
         let mut vars = Vars::new();
         vars.insert("today".into(), json!(today_utc()));
         let entry = match export {
             "obnote_on_command" => {
-                let id = payload.get("commandId").and_then(|v| v.as_str()).unwrap_or("");
+                let id = payload
+                    .get("commandId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 vars.insert("args".into(), payload.clone());
                 self.def
                     .commands
@@ -857,7 +872,10 @@ impl DeclarativePlugin {
             }
             "obnote_on_event" => {
                 let view_id = payload.get("viewId").and_then(|v| v.as_str()).unwrap_or("");
-                let event_id = payload.get("eventId").and_then(|v| v.as_str()).unwrap_or("");
+                let event_id = payload
+                    .get("eventId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 vars.insert(
                     "event".into(),
                     payload.get("payload").cloned().unwrap_or_else(|| json!({})),
@@ -881,7 +899,10 @@ impl DeclarativePlugin {
                 }
             }
             "obnote_on_code_block" => {
-                let lang = payload.get("language").and_then(|v| v.as_str()).unwrap_or("");
+                let lang = payload
+                    .get("language")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 vars.insert("input".into(), payload.clone());
                 self.def
                     .code_blocks
@@ -975,7 +996,8 @@ mod tests {
     }"#;
 
     fn temp_vault(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("obnote-decl-test-{}-{tag}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("obnote-decl-test-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -986,12 +1008,8 @@ mod tests {
         let def = validate_package(&manifest(vec![Permission::VaultRead]), PACKAGE).unwrap();
         let dir = temp_vault("run");
         std::fs::write(dir.join("a.md"), "# A\n").unwrap();
-        let mut plugin = DeclarativePlugin::from_package(
-            &dir,
-            &dir,
-            manifest(vec![Permission::VaultRead]),
-            def,
-        );
+        let mut plugin =
+            DeclarativePlugin::from_package(&dir, &dir, manifest(vec![Permission::VaultRead]), def);
         let ctx = HostContext {
             notes: vec![crate::plugin_host::NoteInfo {
                 path: "a.md".into(),
@@ -1002,10 +1020,16 @@ mod tests {
             ..Default::default()
         };
         let (value, effects) = plugin
-            .call_json("obnote_on_command", &json!({"commandId": "hello"}), ctx.clone())
+            .call_json(
+                "obnote_on_command",
+                &json!({"commandId": "hello"}),
+                ctx.clone(),
+            )
             .unwrap();
         assert_eq!(value["openView"], "main");
-        assert!(effects.iter().any(|e| matches!(e, Effect::Notice(m) if m.contains("共 1 篇"))));
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::Notice(m) if m.contains("共 1 篇"))));
 
         let (schema, _) = plugin
             .call_json("obnote_on_view_render", &json!({"viewId": "main"}), ctx)
@@ -1034,12 +1058,18 @@ mod tests {
         // Runtime gate: approved set without vault:read refuses the call.
         let def = validate_package(&manifest(vec![Permission::VaultRead]), PACKAGE).unwrap();
         let dir = temp_vault("gate");
-        let mut plugin =
-            DeclarativePlugin::from_package(&dir, &dir, manifest(vec![]), def);
+        let mut plugin = DeclarativePlugin::from_package(&dir, &dir, manifest(vec![]), def);
         let err = plugin
-            .call_json("obnote_on_command", &json!({"commandId": "hello"}), HostContext::default())
+            .call_json(
+                "obnote_on_command",
+                &json!({"commandId": "hello"}),
+                HostContext::default(),
+            )
             .unwrap_err();
-        assert!(err.contains("permission") || err.contains("未批准"), "{err}");
+        assert!(
+            err.contains("permission") || err.contains("未批准"),
+            "{err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1048,7 +1078,10 @@ mod tests {
         let mut vars = Vars::new();
         vars.insert("n".into(), json!({"count": 3, "name": "插件"}));
         assert_eq!(eval_expr(&vars, "n.count + 2"), json!(5.));
-        assert_eq!(eval_expr(&vars, "n.count > 2 && n.name contains \"插\""), json!(true));
+        assert_eq!(
+            eval_expr(&vars, "n.count > 2 && n.name contains \"插\""),
+            json!(true)
+        );
         assert_eq!(eval_expr(&vars, "!false"), json!(true));
         assert_eq!(
             render_template(&vars, &json!("共 {{n.count}} 个{{n.name}}")),
@@ -1069,8 +1102,7 @@ mod tests {
         )
         .unwrap();
         let dir = temp_vault("daily-quote");
-        let mut plugin =
-            DeclarativePlugin::from_package(&dir, &dir, manifest, def);
+        let mut plugin = DeclarativePlugin::from_package(&dir, &dir, manifest, def);
         // Dry run: net.fetch returns the mock, insert still queues.
         let (_value, effects) = plugin
             .call_json_dry(
@@ -1081,9 +1113,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            effects
-                .iter()
-                .any(|e| matches!(e, Effect::InsertText(_))),
+            effects.iter().any(|e| matches!(e, Effect::InsertText(_))),
             "{effects:?}"
         );
         // Host event handler by name.
@@ -1096,12 +1126,9 @@ mod tests {
             )
             .unwrap();
         assert!(
-            effects
-                .iter()
-                .any(|e| matches!(e, Effect::SetStatus(_))),
+            effects.iter().any(|e| matches!(e, Effect::SetStatus(_))),
             "{effects:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 }

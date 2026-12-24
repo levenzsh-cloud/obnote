@@ -19,37 +19,137 @@ fn icon_svg(paths: &str) -> String {
 /// mirrored in docs/plugin-sdk.md for plugin authors).
 #[allow(dead_code)]
 pub const ICON_NAMES: &[&str] = &[
-    "search", "file-search", "graph", "git-fork", "calendar",
-    "calendar-days", "calendar-clock", "command", "terminal", "file",
-    "file-plus", "folder", "bookmark", "settings", "panel-left",
-    "panel-right", "square-pen", "pen-line", "folder-plus",
-    "arrow-down-up", "arrow-up-down", "arrow-up-narrow-wide", "fold",
-    "chevrons-down-up", "chevrons-up-down", "arrow-left", "arrow-right",
-    "ellipsis", "book-open", "x", "chevron-down", "chevron-up",
-    "chevron-right", "plus", "link", "list", "tag", "tags", "sparkles",
-    "lightbulb", "pen", "eye", "check", "arrow-up-right", "vault",
-    "columns", "rows", "keyboard", "puzzle", "plug", "server", "info",
-    "sliders", "type", "palette", "sun", "moon", "table", "lock", "pin",
-    "hash", "square-check", "shield-check", "image", "paperclip",
-    "database", "layout-grid", "layout-dashboard", "square-kanban",
-    "trash", "filter", "arrow-up", "arrow-down", "sigma", "clock",
-    "upload", "music", "video", "refresh-cw", "crosshair", "copy",
-    "scissors", "clipboard-paste", "bold", "italic", "merge", "history",
-    "external-link", "folder-open", "file-output", "list-checks",
-    "text-cursor", "locate-fixed", "panel-bottom", "undo-2", "redo-2",
-    "clipboard-list", "circle-check", "flame", "circle-help",
-    "triangle-alert", "circle-x", "zap", "bug", "quote",
-    "layout-template", "loader-circle", "rotate-ccw", "replace", "minus",
-    "shapes", "maximize", "group", "sticky-note",
+    "search",
+    "file-search",
+    "graph",
+    "git-fork",
+    "calendar",
+    "calendar-days",
+    "calendar-clock",
+    "command",
+    "terminal",
+    "file",
+    "file-plus",
+    "folder",
+    "bookmark",
+    "settings",
+    "panel-left",
+    "panel-right",
+    "square-pen",
+    "pen-line",
+    "folder-plus",
+    "arrow-down-up",
+    "arrow-up-down",
+    "arrow-up-narrow-wide",
+    "fold",
+    "chevrons-down-up",
+    "chevrons-up-down",
+    "arrow-left",
+    "arrow-right",
+    "ellipsis",
+    "book-open",
+    "x",
+    "chevron-down",
+    "chevron-up",
+    "chevron-right",
+    "plus",
+    "link",
+    "list",
+    "tag",
+    "tags",
+    "sparkles",
+    "lightbulb",
+    "pen",
+    "eye",
+    "check",
+    "arrow-up-right",
+    "vault",
+    "columns",
+    "rows",
+    "keyboard",
+    "puzzle",
+    "plug",
+    "server",
+    "info",
+    "sliders",
+    "type",
+    "palette",
+    "sun",
+    "moon",
+    "table",
+    "lock",
+    "pin",
+    "hash",
+    "square-check",
+    "shield-check",
+    "image",
+    "paperclip",
+    "database",
+    "layout-grid",
+    "layout-dashboard",
+    "square-kanban",
+    "trash",
+    "filter",
+    "arrow-up",
+    "arrow-down",
+    "sigma",
+    "clock",
+    "upload",
+    "music",
+    "video",
+    "refresh-cw",
+    "crosshair",
+    "copy",
+    "scissors",
+    "clipboard-paste",
+    "bold",
+    "italic",
+    "merge",
+    "history",
+    "external-link",
+    "folder-open",
+    "file-output",
+    "list-checks",
+    "text-cursor",
+    "locate-fixed",
+    "panel-bottom",
+    "undo-2",
+    "redo-2",
+    "clipboard-list",
+    "circle-check",
+    "flame",
+    "circle-help",
+    "triangle-alert",
+    "circle-x",
+    "zap",
+    "bug",
+    "quote",
+    "layout-template",
+    "loader-circle",
+    "rotate-ccw",
+    "replace",
+    "minus",
+    "shapes",
+    "maximize",
+    "group",
+    "sticky-note",
 ];
 
 pub fn icon_paths(name: &str) -> Option<&'static str> {
     Some(match name {
         "minus" => r#"<path d="M5 12h14"/>"#,
-        "shapes" => r#"<path d="M8.3 10a.7.7 0 1 1 0-1.4.7.7 0 0 1 0 1.4Z"/><path d="M12 2.7 19.3 15H4.7Z"/><rect x="3" y="14" width="7" height="7" rx="1"/><circle cx="17.5" cy="17.5" r="3.5"/>"#,
-        "maximize" => r#"<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M16 3h3a2 2 0 0 1 2 2v3"/><path d="M8 21H5a2 2 0 0 1-2-2v-3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>"#,
-        "group" => r#"<path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><rect x="7" y="7" width="10" height="10" rx="1"/>"#,
-        "sticky-note" => r#"<path d="M16 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8Z"/><path d="M15 3v4a2 2 0 0 0 2 2h4"/>"#,
+        "shapes" => {
+            r#"<path d="M8.3 10a.7.7 0 1 1 0-1.4.7.7 0 0 1 0 1.4Z"/><path d="M12 2.7 19.3 15H4.7Z"/><rect x="3" y="14" width="7" height="7" rx="1"/><circle cx="17.5" cy="17.5" r="3.5"/>"#
+        }
+        "maximize" => {
+            r#"<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M16 3h3a2 2 0 0 1 2 2v3"/><path d="M8 21H5a2 2 0 0 1-2-2v-3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>"#
+        }
+        "group" => {
+            r#"<path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><rect x="7" y="7" width="10" height="10" rx="1"/>"#
+        }
+        "sticky-note" => {
+            r#"<path d="M16 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8Z"/><path d="M15 3v4a2 2 0 0 0 2 2h4"/>"#
+        }
         "search" => r#"<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>"#,
         "replace" => {
             r#"<path d="M14 4c0-1.1.9-2 2-2h2a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2h-2a2 2 0 0 1-2-2Z"/><path d="M10 20c0 1.1-.9 2-2 2H6a2 2 0 0 1-2-2v-2a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2Z"/><path d="m7 17 3-3-3-3"/><path d="m17 7-3 3 3 3"/>"#
@@ -91,7 +191,9 @@ pub fn icon_paths(name: &str) -> Option<&'static str> {
             r#"<circle cx="12" cy="12" r="3"/><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/>"#
         }
         "panel-left" => r#"<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9.5 4v16"/>"#,
-        "panel-right" => r#"<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M14.5 4v16"/>"#,
+        "panel-right" => {
+            r#"<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M14.5 4v16"/>"#
+        }
         "square-pen" => {
             r#"<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.4 2.6a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4Z"/>"#
         }
@@ -106,16 +208,16 @@ pub fn icon_paths(name: &str) -> Option<&'static str> {
         "arrow-up-narrow-wide" => {
             r#"<path d="M3 5h6M3 10h9M3 15h12"/><path d="m16 21 3.5-3.5L23 21M19.5 17.5V21"/>"#
         }
-        "fold" => {
-            r#"<path d="m7 15 5 5 5-5M7 9l5-5 5 5"/>"#
-        }
+        "fold" => r#"<path d="m7 15 5 5 5-5M7 9l5-5 5 5"/>"#,
         // Collapse-all (folders expanded): chevrons converge.
         "chevrons-down-up" => r#"<path d="m7 15 5-5 5 5M7 9l5 5 5-5"/>"#,
         // Expand-all (folders collapsed): chevrons diverge.
         "chevrons-up-down" => r#"<path d="m7 9 5-5 5 5M7 15l5 5 5-5"/>"#,
         "arrow-left" => r#"<path d="M19 12H5M12 19l-7-7 7-7"/>"#,
         "arrow-right" => r#"<path d="M5 12h14M12 5l7 7-7 7"/>"#,
-        "ellipsis" => r##"<circle cx="5" cy="12" r=".6" fill="#ffffff"/><circle cx="12" cy="12" r=".6" fill="#ffffff"/><circle cx="19" cy="12" r=".6" fill="#ffffff"/>"##,
+        "ellipsis" => {
+            r##"<circle cx="5" cy="12" r=".6" fill="#ffffff"/><circle cx="12" cy="12" r=".6" fill="#ffffff"/><circle cx="19" cy="12" r=".6" fill="#ffffff"/>"##
+        }
         "book-open" => {
             r#"<path d="M2 4h6a4 4 0 0 1 4 4v12a3 3 0 0 0-3-3H2Z"/><path d="M22 4h-6a4 4 0 0 0-4 4v12a3 3 0 0 1 3-3h7Z"/>"#
         }
@@ -167,12 +269,16 @@ pub fn icon_paths(name: &str) -> Option<&'static str> {
             r#"<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>"#
         }
         "info" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/>"#,
-        "sliders" => r#"<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h13M21 18h-1"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="19" cy="18" r="2"/>"#,
+        "sliders" => {
+            r#"<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h13M21 18h-1"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="19" cy="18" r="2"/>"#
+        }
         "type" => r#"<path d="M5 7V5h14v2M12 5v14M9 19h6"/>"#,
         "palette" => {
             r##"<circle cx="12" cy="12" r="9"/><circle cx="8.5" cy="10" r=".8" fill="#ffffff"/><circle cx="12" cy="7.5" r=".8" fill="#ffffff"/><circle cx="15.5" cy="10" r=".8" fill="#ffffff"/><path d="M12 21c4 0 9-2.7 9-9"/>"##
         }
-        "sun" => r#"<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>"#,
+        "sun" => {
+            r#"<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>"#
+        }
         "moon" => r#"<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>"#,
         "table" => {
             r#"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18M15 3v18"/>"#
@@ -180,9 +286,7 @@ pub fn icon_paths(name: &str) -> Option<&'static str> {
         "lock" => {
             r#"<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>"#
         }
-        "pin" => {
-            r#"<path d="M12 17v5M9 3h6l1 7 3 3H5l3-3z"/>"#
-        }
+        "pin" => r#"<path d="M12 17v5M9 3h6l1 7 3 3H5l3-3z"/>"#,
         "hash" => r#"<path d="M4 9h16M4 15h16M10 3 8 21M16 3l-2 18"/>"#,
         "square-check" => {
             r#"<rect x="3" y="3" width="18" height="18" rx="3"/><path d="m8.5 12.5 2.5 2.5 5-6"/>"#
@@ -208,40 +312,30 @@ pub fn icon_paths(name: &str) -> Option<&'static str> {
         "square-kanban" => {
             r#"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M8 7v7M12 7v10M16 7v4"/>"#
         }
-        "trash" => {
-            r#"<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>"#
-        }
+        "trash" => r#"<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>"#,
         "filter" => r#"<path d="M4 5h16l-6 7v5l-4 2v-7z"/>"#,
         "arrow-up" => r#"<path d="M12 19V5M5 12l7-7 7 7"/>"#,
         "arrow-down" => r#"<path d="M12 5v14M19 12l-7 7-7-7"/>"#,
         "sigma" => r#"<path d="M18 5H7l7 7-7 7h11"/>"#,
-        "clock" => {
-            r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>"#
-        }
+        "clock" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>"#,
         "globe" => {
             r#"<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18"/>"#
         }
-        "upload" => {
-            r#"<path d="M12 16V4M6 10l6-6 6 6"/><path d="M4 20h16"/>"#
-        }
+        "upload" => r#"<path d="M12 16V4M6 10l6-6 6 6"/><path d="M4 20h16"/>"#,
         "music" => {
             r#"<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>"#
         }
         "video" => {
             r#"<rect x="2" y="5" width="14" height="14" rx="2"/><path d="m16 10 6-3v10l-6-3"/>"#
         }
-        "refresh-cw" => {
-            r#"<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/>"#
-        }
+        "refresh-cw" => r#"<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/>"#,
         "crosshair" => {
             r##"<circle cx="12" cy="12" r="7"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/><circle cx="12" cy="12" r=".8" fill="#ffffff"/>"##
         }
         "clipboard-list" => {
             r#"<rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M9 12h6M9 16h4"/>"#
         }
-        "circle-check" => {
-            r#"<circle cx="12" cy="12" r="9"/><path d="m8.5 12.5 2.5 2.5 5-6"/>"#
-        }
+        "circle-check" => r#"<circle cx="12" cy="12" r="9"/><path d="m8.5 12.5 2.5 2.5 5-6"/>"#,
         "flame" => {
             r#"<path d="M12 22c4 0 7-2.9 7-7 0-3-2-5.5-3.5-7C14 6.5 13 4.5 13 2c-3 2-5 4.5-5 7-1-.5-1.8-1.3-2.3-2.5C5 8 5 10 5 12a7 7 0 0 0 7 10z"/>"#
         }
@@ -251,9 +345,7 @@ pub fn icon_paths(name: &str) -> Option<&'static str> {
         "triangle-alert" => {
             r#"<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/>"#
         }
-        "circle-x" => {
-            r#"<circle cx="12" cy="12" r="9"/><path d="m15 9-6 6M9 9l6 6"/>"#
-        }
+        "circle-x" => r#"<circle cx="12" cy="12" r="9"/><path d="m15 9-6 6M9 9l6 6"/>"#,
         "zap" => r#"<path d="M13 2 4.5 13.5H11L9.5 22 19 10h-6.5z"/>"#,
         "bug" => {
             r#"<path d="M8 2v4M16 2v4M12 8v13"/><rect x="5" y="6" width="14" height="14" rx="7"/><path d="M2 13h3M19 13h3M3 8l3 2M21 8l-3 2M3 19l3-2M21 19l-3-2"/>"#
@@ -267,16 +359,12 @@ pub fn icon_paths(name: &str) -> Option<&'static str> {
         "clipboard-paste" => {
             r#"<path d="M8 4h8a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"/><path d="M9 2h6v4H9zM12 12v6M9 15l3 3 3-3"/>"#
         }
-        "bold" => {
-            r#"<path d="M6 4h7a4 4 0 0 1 0 8H6zM6 12h8a4 4 0 0 1 0 8H6z"/>"#
-        }
+        "bold" => r#"<path d="M6 4h7a4 4 0 0 1 0 8H6zM6 12h8a4 4 0 0 1 0 8H6z"/>"#,
         "italic" => r#"<path d="M19 4h-9M14 20H5M15 4 9 20"/>"#,
         "merge" => {
             r#"<path d="m8 6 4-4 4 4M12 2v10.3a4 4 0 0 1-1.17 2.83L4 22M20 22l-4.83-4.83"/>"#
         }
-        "history" => {
-            r#"<path d="M3 12a9 9 0 1 0 2.64-6.36L3 8"/><path d="M3 3v5h5M12 7v5l4 2"/>"#
-        }
+        "history" => r#"<path d="M3 12a9 9 0 1 0 2.64-6.36L3 8"/><path d="M3 3v5h5M12 7v5l4 2"/>"#,
         "external-link" => {
             r#"<path d="M15 3h6v6M10 14 21 3M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/>"#
         }
@@ -286,16 +374,14 @@ pub fn icon_paths(name: &str) -> Option<&'static str> {
         "file-output" => {
             r#"<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4M9 15l3-3 3 3M12 12v9"/>"#
         }
-        "list-checks" => {
-            r#"<path d="m3 17 2 2 4-4M3 7l2 2 4-4M13 6h8M13 12h8M13 18h8"/>"#
-        }
-        "text-cursor" => {
-            r#"<path d="M12 4v16M8 6V4h8v2M8 20v-2h8v2"/>"#
-        }
+        "list-checks" => r#"<path d="m3 17 2 2 4-4M3 7l2 2 4-4M13 6h8M13 12h8M13 18h8"/>"#,
+        "text-cursor" => r#"<path d="M12 4v16M8 6V4h8v2M8 20v-2h8v2"/>"#,
         "locate-fixed" => {
             r#"<circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="7"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/>"#
         }
-        "panel-bottom" => r#"<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 14.5h18"/>"#,
+        "panel-bottom" => {
+            r#"<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 14.5h18"/>"#
+        }
         "undo-2" => r#"<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>"#,
         "redo-2" => r#"<path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/>"#,
         "quote" => {
@@ -304,9 +390,7 @@ pub fn icon_paths(name: &str) -> Option<&'static str> {
         "layout-template" => {
             r#"<rect x="3" y="3" width="18" height="7" rx="1"/><rect x="3" y="14" width="9" height="7" rx="1"/><rect x="16" y="14" width="5" height="7" rx="1"/>"#
         }
-        "loader-circle" => {
-            r#"<path d="M21 12a9 9 0 1 1-6.2-8.56"/>"#
-        }
+        "loader-circle" => r#"<path d="M21 12a9 9 0 1 1-6.2-8.56"/>"#,
         "rotate-ccw" => {
             r#"<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>"#
         }
@@ -333,7 +417,10 @@ mod tests {
     fn registry_names_all_resolve_and_are_unique() {
         let mut seen = std::collections::HashSet::new();
         for name in ICON_NAMES {
-            assert!(icon_paths(name).is_some(), "ICON_NAMES entry {name} has no paths");
+            assert!(
+                icon_paths(name).is_some(),
+                "ICON_NAMES entry {name} has no paths"
+            );
             assert!(seen.insert(name), "duplicate icon name {name}");
         }
         assert!(icon_paths("definitely-not-an-icon").is_none());
@@ -428,9 +515,7 @@ mod tests {
             }
             let source = std::fs::read_to_string(&path).unwrap();
             for name in used_icon_names(&source) {
-                if name.is_empty()
-                    || !name.chars().all(|c| c.is_ascii_lowercase() || c == '-')
-                {
+                if name.is_empty() || !name.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
                     continue;
                 }
                 checked += 1;

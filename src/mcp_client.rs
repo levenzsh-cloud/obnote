@@ -149,11 +149,7 @@ impl ExtTool {
     /// Wire name for function calling (OpenAI-compatible APIs only
     /// allow [a-zA-Z0-9_-], so dots become double underscores).
     pub fn wire_name(&self) -> String {
-        format!(
-            "ext__{}__{}",
-            sanitize(&self.server),
-            sanitize(&self.name)
-        )
+        format!("ext__{}__{}", sanitize(&self.server), sanitize(&self.name))
     }
     pub fn to_function_def(&self) -> Value {
         json!({"type": "function", "function": {
@@ -293,9 +289,7 @@ impl McpClient {
                 writeln!(stdin, "{msg}").map_err(|e| format!("写入 MCP server 失败：{e}"))?;
                 stdin.flush().map_err(|e| e.to_string())
             }
-            Transport::Http { url, token } => {
-                http_post(url, token, &msg).map(|_| ())
-            }
+            Transport::Http { url, token } => http_post(url, token, &msg).map(|_| ()),
         }
     }
 
@@ -330,7 +324,9 @@ impl McpClient {
         if let Some(err) = resp.get("error") {
             return Err(format!(
                 "MCP server 错误：{}",
-                err.get("message").and_then(|m| m.as_str()).unwrap_or("unknown")
+                err.get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("unknown")
             ));
         }
         Ok(resp.get("result").cloned().unwrap_or(Value::Null))
@@ -339,10 +335,7 @@ impl McpClient {
     /// Call one tool; returns the text content (structured content
     /// stringified when present). Errors are strings, never panics.
     pub fn call_tool(&mut self, name: &str, arguments: Value) -> Result<String, String> {
-        let result = self.request(
-            "tools/call",
-            json!({"name": name, "arguments": arguments}),
-        )?;
+        let result = self.request("tools/call", json!({"name": name, "arguments": arguments}))?;
         if result.get("isError").and_then(|v| v.as_bool()) == Some(true) {
             let text = extract_text(&result);
             return Err(if text.is_empty() {
@@ -448,8 +441,7 @@ mod tests {
     fn http_client_against_own_server() {
         // Dogfood both directions: our MCP client discovers and calls
         // tools on our MCP server over HTTP + bearer token.
-        let dir = std::env::temp_dir()
-            .join(format!("obnote-mcp-http-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("obnote-mcp-http-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.md"), "# A\n\n沙箱隔离说明。\n").unwrap();
@@ -488,10 +480,7 @@ mod tests {
         assert!(text.contains("a.md"), "{text}");
         // Write tool via client only queues a ChangeSet.
         let text = client
-            .call_tool(
-                "note.create",
-                json!({"path": "b.md", "content": "# B\n"}),
-            )
+            .call_tool("note.create", json!({"path": "b.md", "content": "# B\n"}))
             .unwrap();
         assert!(text.contains("pending_review"), "{text}");
         assert!(!dir.join("b.md").exists());

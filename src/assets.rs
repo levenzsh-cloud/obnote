@@ -242,11 +242,7 @@ fn is_attachment_target(raw_target: &str) -> bool {
     }
     let decoded = percent_decode(target);
     let ext = extension_of(&decoded);
-    !ext.is_empty()
-        && !matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "md" | "base" | "canvas"
-        )
+    !ext.is_empty() && !matches!(ext.to_ascii_lowercase().as_str(), "md" | "base" | "canvas")
 }
 
 // ---------------------------------------------------------------------------
@@ -357,7 +353,11 @@ fn parse_md_ref(content: &str, start: usize) -> Option<(RefSpan, usize)> {
         if content[dest_start..dest_end].contains('\n') {
             return None;
         }
-        (content[dest_start..dest_end].to_string(), true, dest_end + 1)
+        (
+            content[dest_start..dest_end].to_string(),
+            true,
+            dest_end + 1,
+        )
     } else {
         // 无尖括号：目标到空白或未配对的 `)` 为止，文件名内的配对括号保留。
         let dest_start = p;
@@ -505,8 +505,8 @@ pub fn rewrite_asset_refs(content: &str, old_rel: &str, new_rel: &str) -> String
     for span in &refs {
         let target = normalized_target(&span.target);
         let has_dir = target.contains('/');
-        let matched = target == old_norm
-            || (!has_dir && file_name(&target) == file_name(&old_norm));
+        let matched =
+            target == old_norm || (!has_dir && file_name(&target) == file_name(&old_norm));
         if !matched {
             continue;
         }

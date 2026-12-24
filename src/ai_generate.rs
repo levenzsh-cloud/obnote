@@ -32,13 +32,8 @@ pub struct GeneratedPackage {
 
 #[derive(Debug, Clone)]
 pub enum GeneratedBody {
-    Declarative {
-        plugin_json: String,
-        def: PluginDef,
-    },
-    Tsx {
-        main_tsx: String,
-    },
+    Declarative { plugin_json: String, def: PluginDef },
+    Tsx { main_tsx: String },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -88,7 +83,10 @@ fn mock_package(description: &str) -> (Value, Value) {
     let view = json!([{"id": "main", "title": name, "icon": "sparkles",
                        "placement": "sidebar"}]);
 
-    if ["统计", "字数", "计数"].iter().any(|k| description.contains(k)) {
+    if ["统计", "字数", "计数"]
+        .iter()
+        .any(|k| description.contains(k))
+    {
         return (
             manifest(
                 json!(["vault:read"]),
@@ -119,7 +117,10 @@ fn mock_package(description: &str) -> (Value, Value) {
             }),
         );
     }
-    if ["待办", "任务", "项目", "看板", "状态"].iter().any(|k| description.contains(k)) {
+    if ["待办", "任务", "项目", "看板", "状态"]
+        .iter()
+        .any(|k| description.contains(k))
+    {
         return (
             manifest(
                 json!(["vault:read"]),
@@ -148,7 +149,10 @@ fn mock_package(description: &str) -> (Value, Value) {
             }),
         );
     }
-    if ["日记", "每日", "今天"].iter().any(|k| description.contains(k)) {
+    if ["日记", "每日", "今天"]
+        .iter()
+        .any(|k| description.contains(k))
+    {
         return (
             manifest(
                 json!(["vault:write"]),
@@ -182,7 +186,10 @@ fn mock_package(description: &str) -> (Value, Value) {
             }),
         );
     }
-    if ["总结", "摘要", "改写", "翻译"].iter().any(|k| description.contains(k)) {
+    if ["总结", "摘要", "改写", "翻译"]
+        .iter()
+        .any(|k| description.contains(k))
+    {
         return (
             manifest(
                 json!(["editor:read", "ai:invoke"]),
@@ -274,8 +281,7 @@ fn extract_json(text: &str) -> Result<Value, String> {
     // Fall back to the outermost {...} span.
     let start = trimmed.find('{').ok_or("AI 回复中没有 JSON")?;
     let end = trimmed.rfind('}').ok_or("AI 回复中没有 JSON")?;
-    serde_json::from_str(&trimmed[start..=end])
-        .map_err(|e| format!("AI 生成的 JSON 解析失败：{e}"))
+    serde_json::from_str(&trimmed[start..=end]).map_err(|e| format!("AI 生成的 JSON 解析失败：{e}"))
 }
 
 fn package_from_value(value: &Value, mock: bool) -> Result<GeneratedPackage, String> {
@@ -284,10 +290,9 @@ fn package_from_value(value: &Value, mock: bool) -> Result<GeneratedPackage, Str
         .ok_or("生成结果缺少 manifest")?
         .clone();
     let plugin_value = value.get("plugin").ok_or("生成结果缺少 plugin")?.clone();
-    let manifest: Manifest = serde_json::from_value(manifest_value)
-        .map_err(|e| format!("manifest 解析失败：{e}"))?;
-    let plugin_json =
-        serde_json::to_string_pretty(&plugin_value).map_err(|e| e.to_string())?;
+    let manifest: Manifest =
+        serde_json::from_value(manifest_value).map_err(|e| format!("manifest 解析失败：{e}"))?;
+    let plugin_json = serde_json::to_string_pretty(&plugin_value).map_err(|e| e.to_string())?;
     let def = declarative::validate_package(&manifest, &plugin_json)?;
     Ok(GeneratedPackage {
         manifest,
@@ -298,10 +303,7 @@ fn package_from_value(value: &Value, mock: bool) -> Result<GeneratedPackage, Str
 
 /// Generate a package from a description. Mock provider → templates;
 /// real provider → one generation + at most one repair round.
-pub fn generate_package(
-    config: &AiConfig,
-    description: &str,
-) -> Result<GeneratedPackage, String> {
+pub fn generate_package(config: &AiConfig, description: &str) -> Result<GeneratedPackage, String> {
     let description = description.trim();
     if description.is_empty() {
         return Err("请先描述想要的插件".into());
@@ -317,11 +319,8 @@ pub fn generate_package(
     ];
     let mut last_err = String::new();
     for attempt in 0..2 {
-        let outcome = ai::complete(config, &messages, &cancel)
-            .map_err(|e| e.describe())?;
-        match extract_json(&outcome.text)
-            .and_then(|v| package_from_value(&v, false))
-        {
+        let outcome = ai::complete(config, &messages, &cancel).map_err(|e| e.describe())?;
+        match extract_json(&outcome.text).and_then(|v| package_from_value(&v, false)) {
             Ok(package) => return Ok(package),
             Err(err) => {
                 last_err = err.clone();
@@ -336,17 +335,15 @@ pub fn generate_package(
             }
         }
     }
-    Err(format!("AI 生成的插件未通过校验（已尝试修复一轮）：{last_err}"))
+    Err(format!(
+        "AI 生成的插件未通过校验（已尝试修复一轮）：{last_err}"
+    ))
 }
 
 /// Dry-run every entry: commands, views, code blocks, settings page.
 /// Writes are captured as effects and reported, never applied;
 /// ai.complete returns mock text. `ctx` should be a realistic snapshot.
-pub fn trial_run(
-    vault_root: &Path,
-    package: &GeneratedPackage,
-    ctx: HostContext,
-) -> TrialReport {
+pub fn trial_run(vault_root: &Path, package: &GeneratedPackage, ctx: HostContext) -> TrialReport {
     let mut report = TrialReport::default();
     let dir = vault_root
         .join(".obnote")
@@ -396,50 +393,47 @@ pub fn trial_run(
             }
         }
     };
-    let mut run = |report: &mut TrialReport,
-                   label: &str,
-                   export: &str,
-                   payload: Value|
-     -> Option<Value> {
-        match plugin.call(export, &payload, ctx.clone()) {
-            Ok((value, effects)) => {
-                report.lines.push(format!("✓ {label} 试运行通过"));
-                for effect in &effects {
-                    report.lines.push(match effect {
-                        Effect::Notice(m) => format!("  通知：{m}"),
-                        Effect::CreateNote { path, .. } => {
-                            format!("  将新建笔记 {path}（试运行未落盘）")
-                        }
-                        Effect::UpdateNote { path, .. } => {
-                            format!("  将修改笔记 {path}（试运行未落盘）")
-                        }
-                        Effect::InsertText(_) => "  将向编辑器插入文本".into(),
-                        Effect::SetStatus(t) => format!("  状态栏：{t}"),
-                        Effect::Log(m) => format!("  日志：{m}"),
-                        Effect::DeleteNote { path } => {
-                            format!("  将删除笔记 {path}（移入 .trash，试运行未执行）")
-                        }
-                        Effect::RenameNote { from, to } => {
-                            format!("  将重命名 {from} → {to}（试运行未执行）")
-                        }
-                        Effect::ReplaceSelection(_) => "  将替换选区".into(),
-                        Effect::SetCursor { .. } => "  将移动光标".into(),
-                        Effect::OpenNote { path, .. } => format!("  将打开 {path}"),
-                        Effect::OpenView { view_id } => format!("  将打开视图 {view_id}"),
-                        Effect::SetViewTitle { title, .. } => {
-                            format!("  将设置视图标题「{title}」")
-                        }
-                        Effect::ClipboardWrite(_) => "  将写入剪贴板".into(),
-                    });
+    let mut run =
+        |report: &mut TrialReport, label: &str, export: &str, payload: Value| -> Option<Value> {
+            match plugin.call(export, &payload, ctx.clone()) {
+                Ok((value, effects)) => {
+                    report.lines.push(format!("✓ {label} 试运行通过"));
+                    for effect in &effects {
+                        report.lines.push(match effect {
+                            Effect::Notice(m) => format!("  通知：{m}"),
+                            Effect::CreateNote { path, .. } => {
+                                format!("  将新建笔记 {path}（试运行未落盘）")
+                            }
+                            Effect::UpdateNote { path, .. } => {
+                                format!("  将修改笔记 {path}（试运行未落盘）")
+                            }
+                            Effect::InsertText(_) => "  将向编辑器插入文本".into(),
+                            Effect::SetStatus(t) => format!("  状态栏：{t}"),
+                            Effect::Log(m) => format!("  日志：{m}"),
+                            Effect::DeleteNote { path } => {
+                                format!("  将删除笔记 {path}（移入 .trash，试运行未执行）")
+                            }
+                            Effect::RenameNote { from, to } => {
+                                format!("  将重命名 {from} → {to}（试运行未执行）")
+                            }
+                            Effect::ReplaceSelection(_) => "  将替换选区".into(),
+                            Effect::SetCursor { .. } => "  将移动光标".into(),
+                            Effect::OpenNote { path, .. } => format!("  将打开 {path}"),
+                            Effect::OpenView { view_id } => format!("  将打开视图 {view_id}"),
+                            Effect::SetViewTitle { title, .. } => {
+                                format!("  将设置视图标题「{title}」")
+                            }
+                            Effect::ClipboardWrite(_) => "  将写入剪贴板".into(),
+                        });
+                    }
+                    Some(value)
                 }
-                Some(value)
+                Err(err) => {
+                    report.lines.push(format!("✗ {label} 试运行失败：{err}"));
+                    None
+                }
             }
-            Err(err) => {
-                report.lines.push(format!("✗ {label} 试运行失败：{err}"));
-                None
-            }
-        }
-    };
+        };
     for cmd in &package.manifest.contributes.commands {
         run(
             &mut report,
@@ -541,7 +535,6 @@ pub fn install_package(vault_root: &Path, package: &GeneratedPackage) -> Result<
     }
     Ok(())
 }
-
 
 // ---------------------------------------------------------------------------
 // AI-generated TSX plugins (main track: models write React-style TSX
@@ -653,16 +646,13 @@ fn tsx_package_from_value(value: &Value, mock: bool) -> Result<GeneratedPackage,
         .and_then(|v| v.as_str())
         .ok_or("生成结果缺少 mainTsx 源码")?
         .to_string();
-    let manifest: Manifest = serde_json::from_value(manifest_value)
-        .map_err(|e| format!("manifest 解析失败：{e}"))?;
+    let manifest: Manifest =
+        serde_json::from_value(manifest_value).map_err(|e| format!("manifest 解析失败：{e}"))?;
     if manifest.kind != crate::plugin::PluginKind::Tsx {
         return Err("manifest.kind 必须是 \"tsx\"".into());
     }
     manifest.validate(crate::plugin_host::APP_VERSION)?;
-    crate::tsx::validate_tsx_package(
-        &manifest,
-        &[("main.tsx".into(), main_tsx.clone())],
-    )?;
+    crate::tsx::validate_tsx_package(&manifest, &[("main.tsx".into(), main_tsx.clone())])?;
     // Registration/manifest alignment is a load-time check; run it
     // now (dry-run) so the repair loop can fix mismatches.
     let dir = std::env::temp_dir();
@@ -694,10 +684,7 @@ pub fn generate_tsx_package(
     }
     if config.provider == ProviderKind::Mock {
         let (manifest, main_tsx) = mock_tsx_package(description);
-        return tsx_package_from_value(
-            &json!({"manifest": manifest, "mainTsx": main_tsx}),
-            true,
-        );
+        return tsx_package_from_value(&json!({"manifest": manifest, "mainTsx": main_tsx}), true);
     }
     let cancel = Arc::new(AtomicBool::new(false));
     let mut messages = vec![
@@ -706,11 +693,8 @@ pub fn generate_tsx_package(
     ];
     let mut last_err = String::new();
     for attempt in 0..2 {
-        let outcome = ai::complete(config, &messages, &cancel)
-            .map_err(|e| e.describe())?;
-        match extract_json(&outcome.text)
-            .and_then(|v| tsx_package_from_value(&v, false))
-        {
+        let outcome = ai::complete(config, &messages, &cancel).map_err(|e| e.describe())?;
+        match extract_json(&outcome.text).and_then(|v| tsx_package_from_value(&v, false)) {
             Ok(package) => return Ok(package),
             Err(err) => {
                 last_err = err.clone();
@@ -752,7 +736,10 @@ fn mock_base_yaml(description: &str) -> String {
          properties:\n  status:\n    displayName: 状态\n  priority:\n    displayName: 优先级\n  due:\n    displayName: 截止\n  formula.remaining:\n    displayName: 剩余天数\n\
          views:\n  - type: table\n    name: 表格\n    order: [file.name, status, priority, due, formula.remaining]\n    sort:\n      - property: priority\n        direction: ASC\n",
     );
-    if ["看板", "状态", "board"].iter().any(|k| description.contains(k)) {
+    if ["看板", "状态", "board"]
+        .iter()
+        .any(|k| description.contains(k))
+    {
         yaml.push_str(
             "  - type: board\n    name: 看板\n    groupBy: status\n    order: [file.name, priority, due]\n",
         );
@@ -807,7 +794,9 @@ pub fn generate_base(config: &AiConfig, description: &str) -> Result<(String, bo
             ));
         }
     }
-    Err(format!("AI 生成的 .base 未通过校验（已尝试修复一轮）：{last_err}"))
+    Err(format!(
+        "AI 生成的 .base 未通过校验（已尝试修复一轮）：{last_err}"
+    ))
 }
 
 #[cfg(test)]
@@ -816,7 +805,8 @@ mod tests {
     use crate::plugin_host::NoteInfo;
 
     fn temp_vault(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("obnote-gen-test-{}-{tag}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("obnote-gen-test-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -836,7 +826,10 @@ mod tests {
         ] {
             let package = generate_package(&config, description).unwrap();
             assert!(package.mock);
-            assert_eq!(package.manifest.kind, crate::plugin::PluginKind::Declarative);
+            assert_eq!(
+                package.manifest.kind,
+                crate::plugin::PluginKind::Declarative
+            );
             let ctx = HostContext {
                 notes: vec![NoteInfo {
                     path: "a.md".into(),
@@ -870,15 +863,21 @@ mod tests {
         // Permission overreach.
         let (mut manifest, plugin) = mock_package("统计字数");
         manifest["permissions"] = json!(["vault:read", "vault:write", "network"]);
-        assert!(package_from_value(&json!({"manifest": manifest, "plugin": plugin}), true).is_err());
+        assert!(
+            package_from_value(&json!({"manifest": manifest, "plugin": plugin}), true).is_err()
+        );
         // Unknown host method.
         let (manifest, mut plugin) = mock_package("统计字数");
         plugin["commands"]["stats"]["actions"][0]["call"] = json!("os.exec");
-        assert!(package_from_value(&json!({"manifest": manifest, "plugin": plugin}), true).is_err());
+        assert!(
+            package_from_value(&json!({"manifest": manifest, "plugin": plugin}), true).is_err()
+        );
         // Unknown schema node.
         let (manifest, mut plugin) = mock_package("统计字数");
         plugin["views"]["main"]["schema"]["children"][0]["type"] = json!("iframe");
-        assert!(package_from_value(&json!({"manifest": manifest, "plugin": plugin}), true).is_err());
+        assert!(
+            package_from_value(&json!({"manifest": manifest, "plugin": plugin}), true).is_err()
+        );
     }
 
     #[test]

@@ -460,10 +460,7 @@ impl Node {
                 *next_id += 1;
                 let new_leaf_id = *next_id;
                 *next_id += 1;
-                let old = std::mem::replace(
-                    self,
-                    Node::Leaf(Leaf::new(u64::MAX, Vec::new())),
-                );
+                let old = std::mem::replace(self, Node::Leaf(Leaf::new(u64::MAX, Vec::new())));
                 let new_tabs = tab.into_iter().collect();
                 *self = Node::Split {
                     id: split_id,
@@ -553,11 +550,7 @@ impl Node {
         match self {
             Node::Leaf(_) => false,
             Node::Split {
-                id,
-                ratio: r,
-                a,
-                b,
-                ..
+                id, ratio: r, a, b, ..
             } => {
                 if *id == split_id {
                     *r = clamp_ratio(ratio);
@@ -753,29 +746,51 @@ mod tests {
         let mut leaf = Leaf::new(1, vec!["a.md".into(), "b.md".into()]);
         leaf.active = 0;
         // Plain click replaces the current (unpinned) tab.
-        assert_eq!(open_policy(&leaf, "c.md", OpenMode::Current), OpenOutcome::Replace(0));
-        assert_eq!(leaf.open_with("c.md", OpenMode::Current, TabMode::LivePreview).as_deref(), Some("a.md"));
+        assert_eq!(
+            open_policy(&leaf, "c.md", OpenMode::Current),
+            OpenOutcome::Replace(0)
+        );
+        assert_eq!(
+            leaf.open_with("c.md", OpenMode::Current, TabMode::LivePreview)
+                .as_deref(),
+            Some("a.md")
+        );
         assert_eq!(leaf.tabs, vec!["c.md".to_string(), "b.md".to_string()]);
         assert_eq!(leaf.active_tab(), Some("c.md"));
         // Already open here: focus, never duplicate (both modes).
-        assert_eq!(open_policy(&leaf, "b.md", OpenMode::Current), OpenOutcome::Focus(1));
-        assert_eq!(open_policy(&leaf, "b.md", OpenMode::NewTab), OpenOutcome::Focus(1));
+        assert_eq!(
+            open_policy(&leaf, "b.md", OpenMode::Current),
+            OpenOutcome::Focus(1)
+        );
+        assert_eq!(
+            open_policy(&leaf, "b.md", OpenMode::NewTab),
+            OpenOutcome::Focus(1)
+        );
         leaf.open_with("b.md", OpenMode::NewTab, TabMode::LivePreview);
         assert_eq!(leaf.tabs.len(), 2);
         assert_eq!(leaf.active_tab(), Some("b.md"));
         // Ctrl/middle click appends.
-        assert_eq!(open_policy(&leaf, "d.md", OpenMode::NewTab), OpenOutcome::Append);
+        assert_eq!(
+            open_policy(&leaf, "d.md", OpenMode::NewTab),
+            OpenOutcome::Append
+        );
         leaf.open_with("d.md", OpenMode::NewTab, TabMode::LivePreview);
         assert_eq!(leaf.tabs.len(), 3);
         // Pinned active tab is never replaced.
         leaf.toggle_pin("d.md");
-        assert_eq!(open_policy(&leaf, "e.md", OpenMode::Current), OpenOutcome::Append);
+        assert_eq!(
+            open_policy(&leaf, "e.md", OpenMode::Current),
+            OpenOutcome::Append
+        );
         leaf.open_with("e.md", OpenMode::Current, TabMode::LivePreview);
         assert_eq!(leaf.active_tab(), Some("e.md"));
         assert!(leaf.tabs.contains(&"d.md".to_string()));
         // Empty leaf appends.
         let mut empty = Leaf::new(2, vec![]);
-        assert_eq!(open_policy(&empty, "x.md", OpenMode::Current), OpenOutcome::Append);
+        assert_eq!(
+            open_policy(&empty, "x.md", OpenMode::Current),
+            OpenOutcome::Append
+        );
         empty.open_with("x.md", OpenMode::Current, TabMode::LivePreview);
         assert_eq!(empty.active_tab(), Some("x.md"));
     }
@@ -826,7 +841,10 @@ mod tests {
         // Unknown future fields are ignored, known modes kept.
         let future = r#"{"kind":"leaf","id":1,"tabs":["a.md"],"active":0,"modes":{"a.md":"live-preview"},"zzz":1}"#;
         let node: Node = serde_json::from_str(future).unwrap();
-        assert_eq!(node.leaf(1).unwrap().active_mode(), Some(TabMode::LivePreview));
+        assert_eq!(
+            node.leaf(1).unwrap().active_mode(),
+            Some(TabMode::LivePreview)
+        );
     }
 
     #[test]

@@ -41,12 +41,7 @@ pub fn thumb_geometry(
 /// Inverse of `thumb_geometry`: scroll_top for a thumb whose top is
 /// at `thumb_y` within the track. Used while dragging (the caller
 /// subtracts the grab offset inside the thumb first).
-pub fn scroll_top_for_thumb_y(
-    viewport_h: f32,
-    content_h: f32,
-    thumb_y: f32,
-    track_h: f32,
-) -> f32 {
+pub fn scroll_top_for_thumb_y(viewport_h: f32, content_h: f32, thumb_y: f32, track_h: f32) -> f32 {
     let max_scroll = (content_h - viewport_h).max(0.);
     if max_scroll == 0. || track_h <= TRACK_PAD * 2. {
         return 0.;
@@ -144,17 +139,11 @@ mod tests {
     fn track_click_pages_but_thumb_click_drags() {
         // Viewport 500, content 2000, at top: thumb ~124 tall at y=2.
         let thumb = thumb_geometry(500., 2000., 0., 500.).unwrap();
-        assert_eq!(
-            page_scroll_top(500., 2000., 0., 500., thumb.y + 1.),
-            None
-        );
+        assert_eq!(page_scroll_top(500., 2000., 0., 500., thumb.y + 1.), None);
         // Below the thumb: page down 450.
         close(page_scroll_top(500., 2000., 0., 500., 400.).unwrap(), 450.);
         // Above the thumb while scrolled: page up, clamped at 0.
-        close(
-            page_scroll_top(500., 2000., 300., 500., 2.).unwrap(),
-            0.,
-        );
+        close(page_scroll_top(500., 2000., 300., 500., 2.).unwrap(), 0.);
         // Page down clamps at max scroll.
         close(
             page_scroll_top(500., 2000., 1400., 500., 499.).unwrap(),

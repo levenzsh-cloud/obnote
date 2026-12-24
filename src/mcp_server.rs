@@ -115,7 +115,10 @@ pub fn generate_token() -> String {
         seed ^= seed >> 12;
         seed ^= seed << 25;
         seed ^= seed >> 27;
-        out.push_str(&format!("{:08x}", (seed.wrapping_mul(0x2545F4914F6CDD1D) >> 32) as u32));
+        out.push_str(&format!(
+            "{:08x}",
+            (seed.wrapping_mul(0x2545F4914F6CDD1D) >> 32) as u32
+        ));
     }
     out
 }
@@ -221,11 +224,7 @@ pub fn validate_args(schema: &Value, args: &Value) -> Result<(), String> {
         .and_then(|p| p.as_object())
         .cloned()
         .unwrap_or_default();
-    if schema
-        .get("additionalProperties")
-        .and_then(|v| v.as_bool())
-        == Some(false)
-    {
+    if schema.get("additionalProperties").and_then(|v| v.as_bool()) == Some(false) {
         for key in args.keys() {
             if !props.contains_key(key) {
                 return Err(format!("未知参数 {key}"));
@@ -415,9 +414,7 @@ impl McpServer {
                     .unwrap_or_else(|| json!({}));
                 match self.call_tool(name, &args) {
                     Ok(structured) => rpc_result(id, tool_result(structured, false)),
-                    Err(message) => {
-                        rpc_result(id, tool_result(json!({"error": message}), true))
-                    }
+                    Err(message) => rpc_result(id, tool_result(json!({"error": message}), true)),
                 }
             }
             "resources/list" => {
@@ -493,7 +490,12 @@ impl McpServer {
     fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         let schema = tool_schema(name).ok_or_else(|| format!("未知工具 {name}"))?;
         validate_args(&schema, args)?;
-        let s = |key: &str| args.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let s = |key: &str| {
+            args.get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
         match name {
             "vault.search" => {
                 self.refresh_index();
@@ -523,13 +525,16 @@ impl McpServer {
                     .values()
                     .filter(|n| {
                         folder.is_empty()
-                            || n.rel_path.starts_with(&format!("{}/", folder.trim_end_matches('/')))
+                            || n.rel_path
+                                .starts_with(&format!("{}/", folder.trim_end_matches('/')))
                     })
                     .take(limit)
-                    .map(|n| json!({
-                        "path": n.rel_path, "title": n.title,
-                        "tags": n.tags, "wordCount": n.word_count,
-                    }))
+                    .map(|n| {
+                        json!({
+                            "path": n.rel_path, "title": n.title,
+                            "tags": n.tags, "wordCount": n.word_count,
+                        })
+                    })
                     .collect();
                 Ok(json!({"notes": notes, "total": self.index.entries.len()}))
             }
@@ -548,8 +553,7 @@ impl McpServer {
                 if !s("tag").is_empty() {
                     filters.push(Filter::Expr(format!(
                         "file.hasTag({})",
-                        serde_json::to_string(s("tag").trim_start_matches('#'))
-                            .unwrap_or_default()
+                        serde_json::to_string(s("tag").trim_start_matches('#')).unwrap_or_default()
                     )));
                 }
                 let def = BaseDef {
@@ -568,10 +572,12 @@ impl McpServer {
                     .iter()
                     .filter(|n| base::matches(&def, n))
                     .take(limit)
-                    .map(|n| json!({
-                        "path": n.rel_path, "title": n.title, "tags": n.tags,
-                        "properties": props_json(&n.props),
-                    }))
+                    .map(|n| {
+                        json!({
+                            "path": n.rel_path, "title": n.title, "tags": n.tags,
+                            "properties": props_json(&n.props),
+                        })
+                    })
                     .collect();
                 Ok(json!({"notes": notes}))
             }
@@ -600,14 +606,20 @@ impl McpServer {
                 if name == "note.create" && !before.is_empty() {
                     return Err(format!("{rel} 已存在，请用 note.update"));
                 }
-                if name == "note.update" && before.is_empty() && !self.index.entries.contains_key(&rel)
+                if name == "note.update"
+                    && before.is_empty()
+                    && !self.index.entries.contains_key(&rel)
                 {
                     // Updating a missing note is a create in disguise;
                     // still fine as a proposal (before = "").
                 }
                 let title = format!(
                     "MCP {} {}",
-                    if name == "note.create" { "新建" } else { "修改" },
+                    if name == "note.create" {
+                        "新建"
+                    } else {
+                        "修改"
+                    },
                     rel
                 );
                 let item = changeset_store::submit(
@@ -680,7 +692,14 @@ fn json_to_yaml(key: &str, value: &Value) -> Result<String, String> {
         Value::Number(n) => format_value(PropType::Number, &n.to_string()),
         Value::String(s) => {
             let ty = infer_type(key, s);
-            format_value(if ty == PropType::List { PropType::Text } else { ty }, s)
+            format_value(
+                if ty == PropType::List {
+                    PropType::Text
+                } else {
+                    ty
+                },
+                s,
+            )
         }
         Value::Array(items) => {
             let parts: Vec<String> = items
@@ -864,7 +883,11 @@ fn handle_http(stream: &mut std::net::TcpStream, server: &mut McpServer, token: 
     let msg: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
-            respond(stream, 400, &rpc_error(Value::Null, -32700, &e.to_string()).to_string());
+            respond(
+                stream,
+                400,
+                &rpc_error(Value::Null, -32700, &e.to_string()).to_string(),
+            );
             return;
         }
     };
@@ -875,9 +898,7 @@ fn handle_http(stream: &mut std::net::TcpStream, server: &mut McpServer, token: 
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|w| w == needle)
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 #[cfg(test)]
@@ -885,7 +906,8 @@ mod tests {
     use super::*;
 
     fn temp_vault(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("obnote-mcp-test-{}-{tag}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("obnote-mcp-test-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("项目")).unwrap();
         std::fs::write(
@@ -980,7 +1002,11 @@ mod tests {
     fn write_tools_only_queue_changesets() {
         let dir = temp_vault("writes");
         let mut server = McpServer::new(&dir);
-        rpc(&mut server, "initialize", json!({"protocolVersion": "2025-06-18"}));
+        rpc(
+            &mut server,
+            "initialize",
+            json!({"protocolVersion": "2025-06-18"}),
+        );
 
         let resp = rpc(
             &mut server,
@@ -990,7 +1016,10 @@ mod tests {
         );
         let receipt = &resp["result"]["structuredContent"];
         assert_eq!(receipt["status"], "pending_review");
-        assert!(!dir.join("新笔记.md").exists(), "must not write before approval");
+        assert!(
+            !dir.join("新笔记.md").exists(),
+            "must not write before approval"
+        );
         assert_eq!(changeset_store::pending_count(&dir), 1);
 
         let resp = rpc(
@@ -999,7 +1028,10 @@ mod tests {
             json!({"name": "property.set",
                    "arguments": {"path": "项目/计划.md", "key": "status", "value": "已完成"}}),
         );
-        assert_eq!(resp["result"]["structuredContent"]["status"], "pending_review");
+        assert_eq!(
+            resp["result"]["structuredContent"]["status"],
+            "pending_review"
+        );
         assert!(std::fs::read_to_string(dir.join("项目/计划.md"))
             .unwrap()
             .contains("status: 进行中"));
@@ -1011,14 +1043,26 @@ mod tests {
     fn path_escape_and_schema_validation() {
         let dir = temp_vault("escape");
         let mut server = McpServer::new(&dir);
-        rpc(&mut server, "initialize", json!({"protocolVersion": "2025-06-18"}));
-        for path in ["../evil.md", "/etc/passwd.md", ".obnote/settings.md", "x.txt"] {
+        rpc(
+            &mut server,
+            "initialize",
+            json!({"protocolVersion": "2025-06-18"}),
+        );
+        for path in [
+            "../evil.md",
+            "/etc/passwd.md",
+            ".obnote/settings.md",
+            "x.txt",
+        ] {
             let resp = rpc(
                 &mut server,
                 "tools/call",
                 json!({"name": "note.read", "arguments": {"path": path}}),
             );
-            assert_eq!(resp["result"]["isError"], true, "path {path} must be refused");
+            assert_eq!(
+                resp["result"]["isError"], true,
+                "path {path} must be refused"
+            );
         }
         // Schema: missing required, unknown param, wrong type, oversize.
         for args in [

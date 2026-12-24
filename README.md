@@ -36,6 +36,21 @@ macOS `scripts/package-macos.sh --dmg`、Windows
 `scripts/package-windows.ps1`、Linux `scripts/package-linux.sh --deb`。
 从源码运行见下节。变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 
+## 回归门禁（推送前必跑）
+
+```sh
+scripts/gate.sh           # fmt --check + build(-D warnings) + cargo test
+scripts/gate.sh --clippy  # 附带 clippy（存量警告清零前仅报告不拦截）
+```
+
+任一步红即停，修绿再推。CI（`.github/workflows/ci.yml`，三平台
+fmt/build/test + cargo-deny）与 gate 同口径；workflow 文件因推送
+通道无 workflow 权限，需在 GitHub 网页手动添加/更新（repo →
+Add file → Create new file → 路径 `.github/workflows/ci.yml` →
+粘贴本地同名文件内容 → Commit；`release.yml` 同理）。
+`target/` 超 10G 时 gate 会提示安全清理（`cargo clean` 只删构建
+产物）；可选装 sccache 并设 `RUSTC_WRAPPER=sccache` 加速。
+
 ## 技术栈
 
 - Rust（stable，GPUI 不承诺 MSRV，跟踪最新 stable；本机验证 1.100.1）

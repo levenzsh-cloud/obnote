@@ -34,7 +34,10 @@ pub fn split_frontmatter(content: &str) -> (Vec<(String, String)>, &str) {
     let mut props = Vec::new();
     for line in rest[..end].lines() {
         if let Some((k, v)) = line.split_once(':') {
-            props.push((k.trim().to_string(), v.trim().trim_matches(|c| c == '[' || c == ']').to_string()));
+            props.push((
+                k.trim().to_string(),
+                v.trim().trim_matches(|c| c == '[' || c == ']').to_string(),
+            ));
         }
     }
     let body = &rest[end + 4..];
@@ -92,7 +95,9 @@ pub fn extract_tags(content: &str) -> Vec<String> {
             in_code = !in_code;
             continue;
         }
-        if in_code || line.trim_start().starts_with('#') && line.contains(' ') && !line.contains(" #") {
+        if in_code
+            || line.trim_start().starts_with('#') && line.contains(' ') && !line.contains(" #")
+        {
             // heading lines are not tags; still scan for inline tags below
             if in_code {
                 continue;

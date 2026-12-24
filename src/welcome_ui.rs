@@ -495,10 +495,9 @@ impl AppView {
             cx.notify();
             return;
         }
-        let canonical =
-            std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        let current = std::fs::canonicalize(&self.index.root)
-            .unwrap_or_else(|_| self.index.root.clone());
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let current =
+            std::fs::canonicalize(&self.index.root).unwrap_or_else(|_| self.index.root.clone());
         if canonical == current {
             self.vault_switcher_open = false;
             cx.notify();
@@ -635,8 +634,8 @@ impl AppView {
             return None;
         }
         let t = self.theme();
-        let current = std::fs::canonicalize(&self.index.root)
-            .unwrap_or_else(|_| self.index.root.clone());
+        let current =
+            std::fs::canonicalize(&self.index.root).unwrap_or_else(|_| self.index.root.clone());
         let mut panel = crate::overlay_panel(cx)
             .absolute()
             .left(px(52.))
@@ -671,14 +670,12 @@ impl AppView {
                             .text_color(c(t.text_muted))
                             .child("名称"),
                     )
-                    .child(
-                        div().px(px(12.)).child(self.welcome_input(
-                            TextField::VaultNewName,
-                            &self.vault_new_name.clone(),
-                            "我的 Vault",
-                            cx,
-                        )),
-                    )
+                    .child(div().px(px(12.)).child(self.welcome_input(
+                        TextField::VaultNewName,
+                        &self.vault_new_name.clone(),
+                        "我的 Vault",
+                        cx,
+                    )))
                     .child(
                         div()
                             .px(px(12.))
@@ -687,14 +684,12 @@ impl AppView {
                             .text_color(c(t.text_muted))
                             .child("存放位置"),
                     )
-                    .child(
-                        div().px(px(12.)).child(self.welcome_input(
-                            TextField::VaultNewParent,
-                            &self.vault_new_parent.clone(),
-                            "/path/to/parent",
-                            cx,
-                        )),
-                    )
+                    .child(div().px(px(12.)).child(self.welcome_input(
+                        TextField::VaultNewParent,
+                        &self.vault_new_parent.clone(),
+                        "/path/to/parent",
+                        cx,
+                    )))
                     .child(
                         div()
                             .flex()
@@ -730,14 +725,12 @@ impl AppView {
                             .text_color(c(t.text_muted))
                             .child("已有文件夹路径"),
                     )
-                    .child(
-                        div().px(px(12.)).child(self.welcome_input(
-                            TextField::VaultOpenPath,
-                            &self.vault_open_path.clone(),
-                            "/path/to/vault",
-                            cx,
-                        )),
-                    )
+                    .child(div().px(px(12.)).child(self.welcome_input(
+                        TextField::VaultOpenPath,
+                        &self.vault_open_path.clone(),
+                        "/path/to/vault",
+                        cx,
+                    )))
                     .child(
                         div()
                             .flex()
@@ -773,14 +766,14 @@ impl AppView {
             }
             _ => {
                 let mut recents = release::recent_vaults();
-                if !recents.iter().any(|p| {
-                    std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == current
-                }) {
+                if !recents
+                    .iter()
+                    .any(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == current)
+                {
                     recents.insert(0, current.clone());
                 }
                 for (i, path) in recents.iter().enumerate() {
-                    let canon =
-                        std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+                    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
                     let is_current = canon == current;
                     let name = path
                         .file_name()
@@ -789,9 +782,7 @@ impl AppView {
                     let target = path.clone();
                     let remove_target = path.clone();
                     let trailing: Option<gpui::AnyElement> = if is_current {
-                        Some(
-                            icon("check", 15., c(t.accent)).into_any_element(),
-                        )
+                        Some(icon("check", 15., c(t.accent)).into_any_element())
                     } else {
                         Some(
                             div()
@@ -824,13 +815,7 @@ impl AppView {
                     ));
                 }
                 panel = panel
-                    .child(
-                        div()
-                            .h(px(1.))
-                            .mx(px(12.))
-                            .my(px(6.))
-                            .bg(c(t.border)),
-                    )
+                    .child(div().h(px(1.)).mx(px(12.)).my(px(6.)).bg(c(t.border)))
                     .child(self.switcher_row(
                         "vault-open-folder".into(),
                         "folder",

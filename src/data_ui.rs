@@ -5,7 +5,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use gpui::{div, img, prelude::*, px, AnyElement, Context, CursorStyle, Div, MouseButton, MouseDownEvent, SharedString, Stateful};
+use gpui::{
+    div, img, prelude::*, px, AnyElement, Context, CursorStyle, Div, MouseButton, MouseDownEvent,
+    SharedString, Stateful,
+};
 
 use crate::assets::{format_size, reference_map, AssetKind};
 use crate::base::{self, BaseDef, BaseView, NoteData, ViewKind};
@@ -203,9 +206,7 @@ impl AppView {
     pub fn load_prop_types(&mut self) {
         let path = self.index.root.join(".obnote/property-types.json");
         if let Ok(text) = std::fs::read_to_string(path) {
-            if let Ok(map) =
-                serde_json::from_str::<BTreeMap<String, String>>(&text)
-            {
+            if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&text) {
                 self.prop_types = map
                     .into_iter()
                     .filter_map(|(k, v)| PropType::from_str(&v).map(|t| (k, t)))
@@ -248,30 +249,28 @@ impl AppView {
             // Obsidian shows an "添加属性" affordance on hover; keep a
             // quiet one-line entry so properties are discoverable.
             let rel_owned = rel.to_string();
-            return div()
-                .mb(px(12.))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("prop-add-{rel}")))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .text_size(px(self.ui_fs()))
-                        .text_color(c(t.text_faint))
-                        .hover(|s| s.text_color(c(t.text_muted)))
-                        .child(icon("plus", 14., c(t.text_faint)))
-                        .child("添加属性")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_active_input(ActiveInput::Prop);
-                            this.prop_edit = Some(PropEdit {
-                                rel: rel_owned.clone(),
-                                key: String::new(),
-                                buffer: String::new(),
-                                editing_key: true,
-                            });
-                            cx.notify();
-                        })),
-                );
+            return div().mb(px(12.)).child(
+                div()
+                    .id(SharedString::from(format!("prop-add-{rel}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(self.ui_fs()))
+                    .text_color(c(t.text_faint))
+                    .hover(|s| s.text_color(c(t.text_muted)))
+                    .child(icon("plus", 14., c(t.text_faint)))
+                    .child("添加属性")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_active_input(ActiveInput::Prop);
+                        this.prop_edit = Some(PropEdit {
+                            rel: rel_owned.clone(),
+                            key: String::new(),
+                            buffer: String::new(),
+                            editing_key: true,
+                        });
+                        cx.notify();
+                    })),
+            );
         }
         let collapsed = self.props_collapsed.contains(rel);
         let rel_owned = rel.to_string();
@@ -290,7 +289,11 @@ impl AppView {
                 .gap(px(4.))
                 .py(px(2.))
                 .child(icon(
-                    if collapsed { "chevron-right" } else { "chevron-down" },
+                    if collapsed {
+                        "chevron-right"
+                    } else {
+                        "chevron-down"
+                    },
                     14.,
                     c(t.text_faint),
                 ))
@@ -323,7 +326,8 @@ impl AppView {
         }
         if !collapsed {
             for prop in &parsed.properties {
-                panel = panel.child(self.render_property_row(rel, prop, parsed.error.is_some(), cx));
+                panel =
+                    panel.child(self.render_property_row(rel, prop, parsed.error.is_some(), cx));
             }
             // New-property editing row / add affordance.
             if let Some(edit) = &self.prop_edit {
@@ -347,7 +351,7 @@ impl AppView {
                     .child("添加属性")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_active_input(ActiveInput::Prop);
-                            this.prop_edit = Some(PropEdit {
+                        this.prop_edit = Some(PropEdit {
                             rel: rel_owned.clone(),
                             key: String::new(),
                             buffer: String::new(),
@@ -459,7 +463,9 @@ impl AppView {
                         }))
                         .into_any_element()
                 }
-                PropValue::List(items) if matches!(ty, PropType::Tags | PropType::Aliases | PropType::List) => {
+                PropValue::List(items)
+                    if matches!(ty, PropType::Tags | PropType::Aliases | PropType::List) =>
+                {
                     let mut row = div().flex().flex_wrap().gap(px(5.)).flex_1().min_w(px(0.));
                     for item in items {
                         row = row.child(
@@ -479,7 +485,10 @@ impl AppView {
                     }
                     if items.is_empty() {
                         row = row.child(
-                            div().text_size(px(13.5)).text_color(c(t.text_faint)).child("空"),
+                            div()
+                                .text_size(px(13.5))
+                                .text_color(c(t.text_faint))
+                                .child("空"),
                         );
                     }
                     row.into_any_element()
@@ -494,9 +503,7 @@ impl AppView {
                         .hover(|s| s.text_color(c(t.accent_deep)))
                         .child(target.clone())
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(dest) =
-                                this.index.resolve_link(&target, Some(&rel2))
-                            {
+                            if let Some(dest) = this.index.resolve_link(&target, Some(&rel2)) {
                                 this.open_note(&dest);
                             } else {
                                 this.status_msg = format!("未找到链接目标：{target}");
@@ -632,7 +639,12 @@ impl AppView {
                 },
             );
         }
-        items.push(menu::MenuItem::new("del", "删除属性").icon("trash").danger().sep());
+        items.push(
+            menu::MenuItem::new("del", "删除属性")
+                .icon("trash")
+                .danger()
+                .sep(),
+        );
         actions.insert("del".into(), MenuAction::PropDelete { rel, key });
         self.context_menu = Some(OpenMenu {
             x,
@@ -652,9 +664,7 @@ pub fn compare_prop(a: &PropValue, b: &PropValue) -> std::cmp::Ordering {
         (PropValue::Null, PropValue::Null) => Ordering::Equal,
         (PropValue::Null, _) => Ordering::Greater,
         (_, PropValue::Null) => Ordering::Less,
-        (PropValue::Number(x), PropValue::Number(y)) => {
-            x.partial_cmp(y).unwrap_or(Ordering::Equal)
-        }
+        (PropValue::Number(x), PropValue::Number(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
         (PropValue::Bool(x), PropValue::Bool(y)) => x.cmp(y),
         _ => a.display().cmp(&b.display()),
     }
@@ -687,7 +697,11 @@ impl AppView {
                     &base::cell_value(def, &notes[a], &col),
                     &base::cell_value(def, &notes[b], &col),
                 );
-                if desc { ord.reverse() } else { ord }
+                if desc {
+                    ord.reverse()
+                } else {
+                    ord
+                }
             });
         }
         if !state.filter.trim().is_empty() {
@@ -943,7 +957,9 @@ impl AppView {
         if group == "（无）" {
             return;
         }
-        let Ok(def) = self.load_base_def(rel) else { return };
+        let Ok(def) = self.load_base_def(rel) else {
+            return;
+        };
         let view = &def.views[view_idx.min(def.views.len().saturating_sub(1))];
         let Some(group_by) = view.group_by.clone() else {
             return;
@@ -958,7 +974,11 @@ impl AppView {
             }
             Some(v) => {
                 let d = v.display();
-                if d.is_empty() { "（无）".into() } else { d }
+                if d.is_empty() {
+                    "（无）".into()
+                } else {
+                    d
+                }
             }
             None => "（无）".into(),
         };
@@ -977,19 +997,14 @@ impl AppView {
         };
         match self.write_property(&card_rel, &group_by, ty, &group) {
             Ok(()) => {
-                self.status_msg =
-                    format!("已将 {} 移到「{group}」", index::title_of(&card_rel));
+                self.status_msg = format!("已将 {} 移到「{group}」", index::title_of(&card_rel));
             }
             Err(e) => self.status_msg = e,
         }
     }
 
     fn col_width(&self, rel: &str, view: &BaseView, column: &str) -> f32 {
-        if let Some(w) = self
-            .base_col_widths
-            .get(rel)
-            .and_then(|m| m.get(column))
-        {
+        if let Some(w) = self.base_col_widths.get(rel).and_then(|m| m.get(column)) {
             return *w as f32;
         }
         if let Some(w) = view.column_widths.get(column) {
@@ -1111,17 +1126,14 @@ impl AppView {
                                         &this
                                             .load_base_def(&rel_drag)
                                             .map(|d| {
-                                                d.views
-                                                    .into_iter()
-                                                    .next()
-                                                    .unwrap_or(BaseView {
-                                                        kind: ViewKind::Table,
-                                                        name: String::new(),
-                                                        columns: Vec::new(),
-                                                        sort: Vec::new(),
-                                                        group_by: None,
-                                                        column_widths: BTreeMap::new(),
-                                                    })
+                                                d.views.into_iter().next().unwrap_or(BaseView {
+                                                    kind: ViewKind::Table,
+                                                    name: String::new(),
+                                                    columns: Vec::new(),
+                                                    sort: Vec::new(),
+                                                    group_by: None,
+                                                    column_widths: BTreeMap::new(),
+                                                })
                                             })
                                             .unwrap_or(BaseView {
                                                 kind: ViewKind::Table,
@@ -1322,12 +1334,12 @@ impl AppView {
                     } else {
                         this.set_active_input(ActiveInput::BaseCell);
                         if let Some(s) = this.base_states.get_mut(&base_rel) {
-                        s.editing = Some(CellEdit {
-                            rel: note_rel.clone(),
-                            column: column_owned.clone(),
-                            buffer: initial.clone(),
-                        });
-                        s.filter_focused = false;
+                            s.editing = Some(CellEdit {
+                                rel: note_rel.clone(),
+                                column: column_owned.clone(),
+                                buffer: initial.clone(),
+                            });
+                            s.filter_focused = false;
                         }
                     }
                 }
@@ -1439,7 +1451,10 @@ impl AppView {
             .as_deref()
             == Some(note.rel_path.as_str());
         let mut card = div()
-            .id(SharedString::from(format!("base-card-{rel}-{}", note.rel_path)))
+            .id(SharedString::from(format!(
+                "base-card-{rel}-{}",
+                note.rel_path
+            )))
             .flex()
             .flex_col()
             .gap(px(5.))
@@ -1604,7 +1619,13 @@ impl AppView {
             (Some(AssetKind::Video), "视频"),
             (Some(AssetKind::Other), "其他"),
         ];
-        let mut chips = div().flex().flex_wrap().gap(px(5.)).px(px(10.)).py(px(8.)).flex_none();
+        let mut chips = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(5.))
+            .px(px(10.))
+            .py(px(8.))
+            .flex_none();
         for (kind, label) in kinds {
             let active = self.asset_filter == kind;
             chips = chips.child(
@@ -1975,13 +1996,21 @@ impl AppView {
                         rel
                     )),
             )
-            .child(self.data_button("asset-tab-open", "使用默认应用打开", false, cx, move |this, cx| {
-                this.run_menu_action(
-                    MenuAction::OpenDefault { rel: rel_open.clone() },
-                    cx,
-                );
-                cx.notify();
-            }))
+            .child(self.data_button(
+                "asset-tab-open",
+                "使用默认应用打开",
+                false,
+                cx,
+                move |this, cx| {
+                    this.run_menu_action(
+                        MenuAction::OpenDefault {
+                            rel: rel_open.clone(),
+                        },
+                        cx,
+                    );
+                    cx.notify();
+                },
+            ))
             .into_any_element()
     }
 
@@ -2019,8 +2048,7 @@ impl AppView {
         if let Some(notes) = refs.get(old_rel) {
             for note_rel in notes.clone() {
                 if let Some(content) = self.note_content(&note_rel) {
-                    let rewritten =
-                        crate::assets::rewrite_asset_refs(&content, old_rel, &new_rel);
+                    let rewritten = crate::assets::rewrite_asset_refs(&content, old_rel, &new_rel);
                     if rewritten != content
                         && self.write_note_content(&note_rel, &rewritten).is_ok()
                     {
@@ -2133,8 +2161,7 @@ impl AppView {
         let mut created = 0;
         let mut failures = Vec::new();
         for note in &notes {
-            match vaultfs::atomic_write(&self.index.root, &note.rel_path, note.content.as_bytes())
-            {
+            match vaultfs::atomic_write(&self.index.root, &note.rel_path, note.content.as_bytes()) {
                 Ok(()) => {
                     self.record_self_write(&note.rel_path, &note.content);
                     self.index.upsert_content(&note.rel_path, &note.content);
@@ -2174,56 +2201,65 @@ impl AppView {
     ) -> Option<AnyElement> {
         let csv = self.csv.as_ref()?;
         let t = self.theme();
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .p(px(20.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(icon("upload", 18., c(t.accent)))
-                    .child(
-                        div()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c(t.text))
-                            .child("导入 CSV"),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("csv-close")
-                            .child(icon("x", 16., c(t.text_muted)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.csv = None;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(c(t.text_muted))
-                    .child("每行生成一篇笔记：标题列作文件名，属性列写入 frontmatter，正文列作正文。"),
-            );
+        let mut body =
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .p(px(20.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(icon("upload", 18., c(t.accent)))
+                        .child(
+                            div()
+                                .text_size(px(16.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(t.text))
+                                .child("导入 CSV"),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .id("csv-close")
+                                .child(icon("x", 16., c(t.text_muted)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.csv = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(div().text_size(px(12.5)).text_color(c(t.text_muted)).child(
+                    "每行生成一篇笔记：标题列作文件名，属性列写入 frontmatter，正文列作正文。",
+                ));
         // Path row
         body = body.child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(self.csv_input("csv-path", &csv.path, "CSV 文件路径（或用选择文件）", csv.focus == CsvFocus::Path, cx, CsvFocus::Path))
-                .child(self.data_button("csv-pick", "选择文件…", false, cx, |this, cx| {
-                    this.open_csv_import(cx);
-                    cx.notify();
-                }))
-                .child(self.data_button("csv-preview", "预览", false, cx, |this, cx| {
-                    this.csv_load_preview();
-                    cx.notify();
-                })),
+                .child(self.csv_input(
+                    "csv-path",
+                    &csv.path,
+                    "CSV 文件路径（或用选择文件）",
+                    csv.focus == CsvFocus::Path,
+                    cx,
+                    CsvFocus::Path,
+                ))
+                .child(
+                    self.data_button("csv-pick", "选择文件…", false, cx, |this, cx| {
+                        this.open_csv_import(cx);
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    self.data_button("csv-preview", "预览", false, cx, |this, cx| {
+                        this.csv_load_preview();
+                        cx.notify();
+                    }),
+                ),
         );
         body = body.child(
             div()
@@ -2238,7 +2274,14 @@ impl AppView {
                         .text_color(c(t.text_muted))
                         .child("目标文件夹"),
                 )
-                .child(self.csv_input("csv-folder", &csv.folder, "留空 = Vault 根目录", csv.focus == CsvFocus::Folder, cx, CsvFocus::Folder)),
+                .child(self.csv_input(
+                    "csv-folder",
+                    &csv.folder,
+                    "留空 = Vault 根目录",
+                    csv.focus == CsvFocus::Folder,
+                    cx,
+                    CsvFocus::Folder,
+                )),
         );
         if let Some(err) = &csv.error {
             body = body.child(
@@ -2253,16 +2296,13 @@ impl AppView {
             );
         }
         if let Some(table) = &csv.table {
-            body = body.child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(c(t.text_muted))
-                    .child(format!(
-                        "共 {} 行、{} 列。点击每列右侧按钮切换映射：",
-                        table.rows.len(),
-                        table.headers.len()
-                    )),
-            );
+            body = body.child(div().text_size(px(12.5)).text_color(c(t.text_muted)).child(
+                format!(
+                    "共 {} 行、{} 列。点击每列右侧按钮切换映射：",
+                    table.rows.len(),
+                    table.headers.len()
+                ),
+            ));
             let mut mapping = div().flex().flex_col().gap(px(4.));
             for (i, header) in table.headers.iter().enumerate() {
                 let role_label = match csv.roles.get(i) {
@@ -2312,14 +2352,12 @@ impl AppView {
                                 if let Some(csv) = &mut this.csv {
                                     if let Some(role) = csv.roles.get_mut(i) {
                                         *role = match role {
-                                            ColumnRole::Title => {
-                                                ColumnRole::Property(
-                                                    csv.table
-                                                        .as_ref()
-                                                        .and_then(|t| t.headers.get(i).cloned())
-                                                        .unwrap_or_default(),
-                                                )
-                                            }
+                                            ColumnRole::Title => ColumnRole::Property(
+                                                csv.table
+                                                    .as_ref()
+                                                    .and_then(|t| t.headers.get(i).cloned())
+                                                    .unwrap_or_default(),
+                                            ),
                                             ColumnRole::Property(_) => ColumnRole::Body,
                                             ColumnRole::Body => ColumnRole::Ignore,
                                             ColumnRole::Ignore => ColumnRole::Title,
@@ -2337,10 +2375,12 @@ impl AppView {
                     .flex()
                     .justify_end()
                     .gap(px(8.))
-                    .child(self.data_button("csv-cancel", "取消", false, cx, |this, cx| {
-                        this.csv = None;
-                        cx.notify();
-                    }))
+                    .child(
+                        self.data_button("csv-cancel", "取消", false, cx, |this, cx| {
+                            this.csv = None;
+                            cx.notify();
+                        }),
+                    )
                     .child(
                         div()
                             .id("csv-import-run")
@@ -2422,7 +2462,11 @@ impl AppView {
             .border_1()
             .border_color(c(if focused { t.accent } else { t.border }))
             .text_size(px(self.ui_fs()))
-            .text_color(c(if value.is_empty() { t.text_faint } else { t.text }))
+            .text_color(c(if value.is_empty() {
+                t.text_faint
+            } else {
+                t.text
+            }))
             .child(if value.is_empty() {
                 placeholder.to_string()
             } else if focused {
@@ -2499,14 +2543,12 @@ impl AppView {
         }
         if AssetKind::from_path(&resolved) == AssetKind::Image {
             let w = width.unwrap_or(640.).min(760.);
-            return div()
-                .mb(px(14.))
-                .child(
-                    img(self.index.root.join(&resolved))
-                        .w(px(w))
-                        .max_w_full()
-                        .rounded(px(8.)),
-                );
+            return div().mb(px(14.)).child(
+                img(self.index.root.join(&resolved))
+                    .w(px(w))
+                    .max_w_full()
+                    .rounded(px(8.)),
+            );
         }
         let rel_open = resolved.clone();
         div()
@@ -2592,8 +2634,7 @@ impl AppView {
     pub fn handle_dropped_files(&mut self, paths: &[std::path::PathBuf]) {
         let mut inserted = 0;
         for path in paths {
-            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned())
-            else {
+            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
             if name.ends_with(".md") {
@@ -2608,7 +2649,10 @@ impl AppView {
                 }
                 continue;
             }
-            let ext = name.rsplit_once('.').map(|(_, e)| e.to_string()).unwrap_or_default();
+            let ext = name
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_string())
+                .unwrap_or_default();
             if let Ok(bytes) = std::fs::read(path) {
                 let folder = self
                     .settings
@@ -2616,7 +2660,11 @@ impl AppView {
                     .trim()
                     .trim_matches('/')
                     .to_string();
-                let folder = if folder.is_empty() { "附件".into() } else { folder };
+                let folder = if folder.is_empty() {
+                    "附件".into()
+                } else {
+                    folder
+                };
                 let mut rel = format!("{folder}/{name}");
                 let mut n = 1;
                 while self.index.root.join(&rel).exists() {
@@ -2644,11 +2692,7 @@ impl AppView {
             n += 1;
             rel = format!("未命名数据库 {n}.base");
         }
-        match vaultfs::atomic_write(
-            &self.index.root,
-            &rel,
-            base::sample_base_yaml().as_bytes(),
-        ) {
+        match vaultfs::atomic_write(&self.index.root, &rel, base::sample_base_yaml().as_bytes()) {
             Ok(()) => {
                 self.index.upsert_other_file(&rel);
                 self.open_note(&rel);
@@ -2669,7 +2713,11 @@ impl AppView {
             match ks.key.as_str() {
                 "escape" => self.csv = None,
                 "enter" => {
-                    let has_table = self.csv.as_ref().map(|c| c.table.is_some()).unwrap_or(false);
+                    let has_table = self
+                        .csv
+                        .as_ref()
+                        .map(|c| c.table.is_some())
+                        .unwrap_or(false);
                     if has_table {
                         self.csv_run_import();
                     } else {
@@ -2832,7 +2880,9 @@ impl AppView {
     }
 
     pub(crate) fn commit_prop_edit(&mut self) {
-        let Some(edit) = self.prop_edit.take() else { return };
+        let Some(edit) = self.prop_edit.take() else {
+            return;
+        };
         if edit.editing_key {
             let key = edit.key.trim().to_string();
             if key.is_empty() {

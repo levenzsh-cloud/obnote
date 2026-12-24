@@ -189,8 +189,7 @@ impl EditorState {
             let (start, end) = (a.min(h), a.max(h));
             if let Some(last) = merged.last_mut() {
                 let (ls, le) = (last.0.min(last.1), last.0.max(last.1));
-                let overlaps = start < le
-                    || (start == le && (ls == le || start == end));
+                let overlaps = start < le || (start == le && (ls == le || start == end));
                 if overlaps {
                     *last = (ls, le.max(end));
                     continue;
@@ -399,7 +398,10 @@ impl EditorState {
             }
         }
         // Keep plain indentation.
-        let indent: String = line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+        let indent: String = line
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
         let at = self.head;
         if prefix_len >= indent.len() && !indent.is_empty() {
             self.replace(at..at, &format!("\n{indent}"), EditKind::Other);
@@ -418,27 +420,27 @@ impl EditorState {
         let line = self.text[line_start..line_end].to_string();
         let indent_len = line.len() - line.trim_start().len();
         let rest = &line[indent_len..];
-        let (range, replacement): (Range<usize>, &str) =
-            if let Some(marker_len) = ["- ", "* ", "+ "]
+        let (range, replacement): (Range<usize>, &str) = if let Some(marker_len) =
+            ["- ", "* ", "+ "]
                 .iter()
                 .find(|m| rest.starts_with(**m))
                 .map(|m| m.len())
-            {
-                let after = &rest[marker_len..];
-                if after.starts_with("[ ] ") || after.starts_with("[ ]\t") {
-                    let at = line_start + indent_len + marker_len + 1;
-                    (at..at + 1, "x")
-                } else if after.starts_with("[x] ") || after.starts_with("[X] ") {
-                    let at = line_start + indent_len + marker_len + 1;
-                    (at..at + 1, " ")
-                } else {
-                    let at = line_start + indent_len + marker_len;
-                    (at..at, "[ ] ")
-                }
+        {
+            let after = &rest[marker_len..];
+            if after.starts_with("[ ] ") || after.starts_with("[ ]\t") {
+                let at = line_start + indent_len + marker_len + 1;
+                (at..at + 1, "x")
+            } else if after.starts_with("[x] ") || after.starts_with("[X] ") {
+                let at = line_start + indent_len + marker_len + 1;
+                (at..at + 1, " ")
             } else {
-                let at = line_start + indent_len;
-                (at..at, "- [ ] ")
-            };
+                let at = line_start + indent_len + marker_len;
+                (at..at, "[ ] ")
+            }
+        } else {
+            let at = line_start + indent_len;
+            (at..at, "- [ ] ")
+        };
         let (anchor, head) = (self.anchor, self.head);
         let delta = replacement.len() as i64 - (range.end - range.start) as i64;
         let range_end = range.end;
@@ -505,8 +507,7 @@ impl EditorState {
             return;
         }
         if self.is_multi() {
-            let replacements =
-                ranges.into_iter().map(|r| (r, String::new())).collect();
+            let replacements = ranges.into_iter().map(|r| (r, String::new())).collect();
             self.apply_replacements(replacements, EditKind::Other);
         } else if let Some(r) = ranges.into_iter().next() {
             self.replace(r, "", EditKind::Other);
@@ -636,7 +637,11 @@ impl EditorState {
             self.head = sel.end - m;
         } else {
             let inner = self.text[sel.clone()].to_string();
-            self.replace(sel.clone(), &format!("{marker}{inner}{marker}"), EditKind::Other);
+            self.replace(
+                sel.clone(),
+                &format!("{marker}{inner}{marker}"),
+                EditKind::Other,
+            );
             self.anchor = sel.start + m;
             self.head = sel.end + m;
         }
@@ -696,7 +701,11 @@ impl EditorState {
             .chain(self.extra.iter().copied())
             .map(|(a, h)| {
                 let target = f(&self.text, a, h);
-                if extend { (a, target) } else { (target, target) }
+                if extend {
+                    (a, target)
+                } else {
+                    (target, target)
+                }
             })
             .collect();
         self.set_cursors(cursors);
@@ -751,7 +760,11 @@ impl EditorState {
                 .unwrap_or(text.len());
             let line = &text[start..end];
             let first_non_ws = start + (line.len() - line.trim_start().len());
-            if h == first_non_ws { start } else { first_non_ws }
+            if h == first_non_ws {
+                start
+            } else {
+                first_non_ws
+            }
         });
     }
 
@@ -1039,8 +1052,8 @@ pub fn next_grapheme(text: &str, offset: usize) -> usize {
 #[derive(PartialEq, Clone, Copy)]
 enum CharClass {
     Space,
-    Word,  // alphanumeric + underscore
-    Cjk,   // each run of CJK is a word
+    Word, // alphanumeric + underscore
+    Cjk,  // each run of CJK is a word
     Punct,
 }
 
@@ -1151,7 +1164,11 @@ fn list_marker(line: &str) -> Option<(String, usize)> {
     // Task / bullet: -, *, + optionally followed by [ ] / [x]
     for bullet in ['-', '*', '+'] {
         if let Some(after) = rest.strip_prefix(bullet) {
-            if let Some(task) = after.strip_prefix(" [ ] ").or_else(|| after.strip_prefix(" [x] ")).or_else(|| after.strip_prefix(" [X] ")) {
+            if let Some(task) = after
+                .strip_prefix(" [ ] ")
+                .or_else(|| after.strip_prefix(" [x] "))
+                .or_else(|| after.strip_prefix(" [X] "))
+            {
                 let content = line.len() - task.len();
                 return Some((line[..content].to_string(), content));
             }
@@ -1166,7 +1183,11 @@ fn list_marker(line: &str) -> Option<(String, usize)> {
         }
     }
     // Ordered: 1. or 1)
-    let digits: usize = rest.chars().take_while(|c| c.is_ascii_digit()).map(|c| c.len_utf8()).sum();
+    let digits: usize = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .map(|c| c.len_utf8())
+        .sum();
     if digits > 0 {
         let after = &rest[digits..];
         if after.starts_with(". ") || after.starts_with(") ") {
@@ -1179,9 +1200,7 @@ fn list_marker(line: &str) -> Option<(String, usize)> {
 
 fn next_marker(marker: &str) -> String {
     // Task items continue unchecked.
-    let marker = marker
-        .replace("[x]", "[ ]")
-        .replace("[X]", "[ ]");
+    let marker = marker.replace("[x]", "[ ]").replace("[X]", "[ ]");
     // Ordered items increment.
     let indent_len = marker.len() - marker.trim_start().len();
     let rest = &marker[indent_len..];
@@ -1258,7 +1277,11 @@ struct LineBuilder {
 
 impl LineBuilder {
     fn new() -> Self {
-        LineBuilder { text: String::new(), map: vec![0], spans: Vec::new() }
+        LineBuilder {
+            text: String::new(),
+            map: vec![0],
+            spans: Vec::new(),
+        }
     }
     fn push(&mut self, source: &str, source_start: usize, kind: SpanKind) {
         if source.is_empty() {
@@ -1303,7 +1326,13 @@ pub fn display_line(line: &str, hide_markers: bool) -> DisplayLine {
             b.push(&rest[..hashes + 1], 0, SpanKind::Marker);
         }
         let base = hashes + 1;
-        inline_spans(&mut b, &rest[base..], base, hide_markers, SpanKind::Heading(hashes as u8));
+        inline_spans(
+            &mut b,
+            &rest[base..],
+            base,
+            hide_markers,
+            SpanKind::Heading(hashes as u8),
+        );
         return finish(b, line.len());
     }
     // Quote / callout
@@ -1332,7 +1361,12 @@ pub fn display_line(line: &str, hide_markers: bool) -> DisplayLine {
                 b.push("☑ ", indent_len, SpanKind::Marker);
             } else if m.contains("[ ]") {
                 b.push("☐ ", indent_len, SpanKind::Marker);
-            } else if m.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+            } else if m
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_digit())
+                .unwrap_or(false)
+            {
                 b.push(m, indent_len, SpanKind::Marker);
             } else {
                 b.push("• ", indent_len, SpanKind::Marker);
@@ -1341,7 +1375,13 @@ pub fn display_line(line: &str, hide_markers: bool) -> DisplayLine {
         } else {
             b.push(&marker, 0, SpanKind::Marker);
         }
-        inline_spans(&mut b, &line[content_start..], content_start, hide_markers, SpanKind::Text);
+        inline_spans(
+            &mut b,
+            &line[content_start..],
+            content_start,
+            hide_markers,
+            SpanKind::Text,
+        );
         return finish(b, line.len());
     }
     inline_spans(&mut b, rest, 0, hide_markers, SpanKind::Text);
@@ -1359,16 +1399,14 @@ fn finish(mut b: LineBuilder, source_len: usize) -> DisplayLine {
             }
         }
     }
-    DisplayLine { text: b.text, map: b.map, spans: b.spans }
+    DisplayLine {
+        text: b.text,
+        map: b.map,
+        spans: b.spans,
+    }
 }
 
-fn inline_spans(
-    b: &mut LineBuilder,
-    text: &str,
-    base: usize,
-    hide: bool,
-    default_kind: SpanKind,
-) {
+fn inline_spans(b: &mut LineBuilder, text: &str, base: usize, hide: bool, default_kind: SpanKind) {
     let bytes = text.as_bytes();
     let mut i = 0usize;
     let mut plain_start = 0usize;
@@ -1494,7 +1532,11 @@ fn inline_spans(
                     } else {
                         b.push("[", base + i, SpanKind::Marker);
                         b.push(&rest[1..close], base + i + 1, SpanKind::Link);
-                        b.push(&rest[close..close + end + 1], base + i + close, SpanKind::Marker);
+                        b.push(
+                            &rest[close..close + end + 1],
+                            base + i + close,
+                            SpanKind::Marker,
+                        );
                     }
                     i = i + close + end + 1;
                     plain_start = i;
@@ -1504,12 +1546,18 @@ fn inline_spans(
         }
         // #tag (not at line start heading, requires word char after #)
         if rest.starts_with('#')
-            && rest[1..].chars().next().map(|c| c.is_alphanumeric() || c == '_').unwrap_or(false)
+            && rest[1..]
+                .chars()
+                .next()
+                .map(|c| c.is_alphanumeric() || c == '_')
+                .unwrap_or(false)
             && (i == 0 || bytes[i - 1] == b' ')
         {
             let len: usize = rest
                 .chars()
-                .take_while(|c| *c == '#' || c.is_alphanumeric() || *c == '_' || *c == '/' || *c == '-')
+                .take_while(|c| {
+                    *c == '#' || c.is_alphanumeric() || *c == '_' || *c == '/' || *c == '-'
+                })
                 .map(|c| c.len_utf8())
                 .sum();
             flush_plain(b, i, plain_start);
@@ -1529,7 +1577,10 @@ fn inline_spans(
 #[derive(Debug, Clone, PartialEq)]
 pub enum InlineTarget {
     /// `[[target]]` / `[[target|alias]]` / `[[target#heading]]`.
-    Wiki { target: String, anchor: Option<String> },
+    Wiki {
+        target: String,
+        anchor: Option<String>,
+    },
     /// `[label](url)` or a bare URL. `external` = http(s)/mailto.
     Url { url: String, external: bool },
     /// `#tag`.
@@ -1622,7 +1673,10 @@ pub fn link_at(line: &str, col: usize) -> Option<InlineHit> {
             if range.contains(&col) && url.len() > 8 {
                 return Some(InlineHit {
                     range,
-                    target: InlineTarget::Url { url, external: true },
+                    target: InlineTarget::Url {
+                        url,
+                        external: true,
+                    },
                 });
             }
             i = range.end.max(i + 1);
@@ -1913,28 +1967,60 @@ mod tests {
     fn link_at_resolves_wiki_url_tag() {
         let line = "见 [[双链与图谱|别名]] 和 [[项目/计划#切片]] 与 [官网](https://example.com) #工作流 尾";
         let hit = link_at(line, line.find("别名").unwrap()).unwrap();
-        assert_eq!(hit.target, InlineTarget::Wiki { target: "双链与图谱".into(), anchor: None });
+        assert_eq!(
+            hit.target,
+            InlineTarget::Wiki {
+                target: "双链与图谱".into(),
+                anchor: None
+            }
+        );
         let hit = link_at(line, line.find("切片").unwrap()).unwrap();
-        assert_eq!(hit.target, InlineTarget::Wiki { target: "项目/计划".into(), anchor: Some("切片".into()) });
+        assert_eq!(
+            hit.target,
+            InlineTarget::Wiki {
+                target: "项目/计划".into(),
+                anchor: Some("切片".into())
+            }
+        );
         let hit = link_at(line, line.find("官网").unwrap()).unwrap();
-        assert_eq!(hit.target, InlineTarget::Url { url: "https://example.com".into(), external: true });
+        assert_eq!(
+            hit.target,
+            InlineTarget::Url {
+                url: "https://example.com".into(),
+                external: true
+            }
+        );
         let hit = link_at(line, line.find("工作流").unwrap()).unwrap();
-        assert_eq!(hit.target, InlineTarget::Tag { tag: "工作流".into() });
+        assert_eq!(
+            hit.target,
+            InlineTarget::Tag {
+                tag: "工作流".into()
+            }
+        );
         assert!(link_at(line, 0).is_none());
         assert!(link_at("`[[不是链接]]`", 3).is_none());
         assert!(link_at("# 标题", 2).is_none());
         let bare = "看 https://a.b/c。";
         assert_eq!(
             link_at(bare, 8).unwrap().target,
-            InlineTarget::Url { url: "https://a.b/c".into(), external: true }
+            InlineTarget::Url {
+                url: "https://a.b/c".into(),
+                external: true
+            }
         );
     }
 
     #[test]
     fn toggle_task_line_flips_only_task_lines() {
         let text = "# T\n\n- [ ] 甲\n- 普通\n  - [x] 乙\n";
-        assert_eq!(toggle_task_line(text, 2).unwrap(), "# T\n\n- [x] 甲\n- 普通\n  - [x] 乙\n");
-        assert_eq!(toggle_task_line(text, 4).unwrap(), "# T\n\n- [ ] 甲\n- 普通\n  - [ ] 乙\n");
+        assert_eq!(
+            toggle_task_line(text, 2).unwrap(),
+            "# T\n\n- [x] 甲\n- 普通\n  - [x] 乙\n"
+        );
+        assert_eq!(
+            toggle_task_line(text, 4).unwrap(),
+            "# T\n\n- [ ] 甲\n- 普通\n  - [ ] 乙\n"
+        );
         assert_eq!(toggle_task_line(text, 3), None);
         assert_eq!(toggle_task_line(text, 99), None);
         assert_eq!(task_checkbox_range("- [ ] x"), Some(2..5));

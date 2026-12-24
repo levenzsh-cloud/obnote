@@ -151,12 +151,7 @@ impl TreeSelection {
     /// (Shift+arrow) the range anchor..=cursor is selected. Returns
     /// the new cursor row index (for scroll-into-view), or None when
     /// there is nowhere to move.
-    pub fn move_cursor(
-        &mut self,
-        visible: &[TreeRow],
-        delta: i32,
-        extend: bool,
-    ) -> Option<usize> {
+    pub fn move_cursor(&mut self, visible: &[TreeRow], delta: i32, extend: bool) -> Option<usize> {
         if visible.is_empty() {
             return None;
         }
@@ -303,12 +298,36 @@ mod tests {
     fn rows() -> Vec<TreeRow> {
         // 项目/ (a, b), 知识库/ (c), 根.md — render order.
         vec![
-            TreeRow { rel: "项目".into(), is_dir: true, depth: 0 },
-            TreeRow { rel: "项目/a.md".into(), is_dir: false, depth: 1 },
-            TreeRow { rel: "项目/b.md".into(), is_dir: false, depth: 1 },
-            TreeRow { rel: "知识库".into(), is_dir: true, depth: 0 },
-            TreeRow { rel: "知识库/c.md".into(), is_dir: false, depth: 1 },
-            TreeRow { rel: "根.md".into(), is_dir: false, depth: 0 },
+            TreeRow {
+                rel: "项目".into(),
+                is_dir: true,
+                depth: 0,
+            },
+            TreeRow {
+                rel: "项目/a.md".into(),
+                is_dir: false,
+                depth: 1,
+            },
+            TreeRow {
+                rel: "项目/b.md".into(),
+                is_dir: false,
+                depth: 1,
+            },
+            TreeRow {
+                rel: "知识库".into(),
+                is_dir: true,
+                depth: 0,
+            },
+            TreeRow {
+                rel: "知识库/c.md".into(),
+                is_dir: false,
+                depth: 1,
+            },
+            TreeRow {
+                rel: "根.md".into(),
+                is_dir: false,
+                depth: 0,
+            },
         ]
     }
 
@@ -343,7 +362,10 @@ mod tests {
         assert_eq!(sel.cursor.as_deref(), Some("根.md"));
         // Re-range upwards from the same anchor.
         sel.select_range(&visible, "项目");
-        assert_eq!(sel.ordered(&visible), vec!["项目", "项目/a.md", "项目/b.md"]);
+        assert_eq!(
+            sel.ordered(&visible),
+            vec!["项目", "项目/a.md", "项目/b.md"]
+        );
         // No anchor: degrades to single select.
         let mut sel = TreeSelection::default();
         sel.select_range(&visible, "根.md");
@@ -455,7 +477,10 @@ mod tests {
             vec![("项目".to_string(), "知识库/项目".to_string())]
         );
         // Onto itself / into own subtree: refused.
-        assert_eq!(plan_move(&src(&["项目"]), "项目"), Err(DropReject::IntoOwnSubtree));
+        assert_eq!(
+            plan_move(&src(&["项目"]), "项目"),
+            Err(DropReject::IntoOwnSubtree)
+        );
         assert_eq!(
             plan_move(&src(&["项目"]), "项目/子"),
             Err(DropReject::IntoOwnSubtree)
@@ -465,7 +490,10 @@ mod tests {
             plan_move(&src(&["项目/a.md"]), "项目"),
             Err(DropReject::AlreadyThere)
         );
-        assert_eq!(plan_move(&src(&["根.md"]), ""), Err(DropReject::AlreadyThere));
+        assert_eq!(
+            plan_move(&src(&["根.md"]), ""),
+            Err(DropReject::AlreadyThere)
+        );
         // Mixed batch: the already-there item is skipped, rest move.
         assert_eq!(
             plan_move(&src(&["项目/a.md", "根.md"]), "项目").unwrap(),

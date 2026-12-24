@@ -50,7 +50,10 @@ impl Permission {
             Permission::VaultWrite => ("写入 Vault", "新建或修改 Vault 中的笔记（经安全写通道）"),
             Permission::EditorRead => ("读取编辑器", "读取当前笔记与选区"),
             Permission::EditorWrite => ("修改编辑器", "向当前笔记插入或替换文本"),
-            Permission::Network => ("网络访问", "经宿主代理向已批准域名发起 HTTPS 请求（禁内网、限大小与速率）"),
+            Permission::Network => (
+                "网络访问",
+                "经宿主代理向已批准域名发起 HTTPS 请求（禁内网、限大小与速率）",
+            ),
             Permission::Clipboard => ("剪贴板", "读取或写入系统剪贴板（读取会记入权限使用日志）"),
             Permission::AiInvoke => ("调用 AI", "通过宿主调用已配置的大模型（P3 起）"),
         }
@@ -254,7 +257,10 @@ impl Manifest {
                 .chars()
                 .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || "-_.".contains(ch))
         {
-            return Err(format!("插件 id 不合法：{:?}（只允许小写字母/数字/-_.）", self.id));
+            return Err(format!(
+                "插件 id 不合法：{:?}（只允许小写字母/数字/-_.）",
+                self.id
+            ));
         }
         if self.name.trim().is_empty() {
             return Err("manifest 缺少 name".into());
@@ -266,9 +272,7 @@ impl Manifest {
             crate::plugin_api::validate_domain_pattern(domain)
                 .map_err(|e| format!("networkDomains 不合法：{e}"))?;
         }
-        if !self.network_domains.is_empty()
-            && !self.permissions.contains(&Permission::Network)
-        {
+        if !self.network_domains.is_empty() && !self.permissions.contains(&Permission::Network) {
             return Err("声明了 networkDomains 但未声明 network 权限".into());
         }
         if self.allow_local_network && !self.permissions.contains(&Permission::Network) {
@@ -279,10 +283,7 @@ impl Manifest {
                 return Err(format!("未知事件订阅：{event}"));
             };
             if !self.permissions.contains(&needed) {
-                return Err(format!(
-                    "订阅事件 {event} 需要 {} 权限",
-                    needed.as_str()
-                ));
+                return Err(format!("订阅事件 {event} 需要 {} 权限", needed.as_str()));
             }
         }
         for sched in &self.contributes.schedules {
@@ -356,8 +357,14 @@ pub enum CommandAction {
     OpenReviewCenter,
     OpenMcpSettings,
     GeneratePlugin,
-    PluginCommand { plugin_id: String, command_id: String },
-    OpenPluginView { plugin_id: String, view_id: String },
+    PluginCommand {
+        plugin_id: String,
+        command_id: String,
+    },
+    OpenPluginView {
+        plugin_id: String,
+        view_id: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -474,10 +481,7 @@ impl Registry {
                 action_for(&item.command)
             };
             if let Some(action) = action {
-                let context_action = item
-                    .context_command
-                    .as_deref()
-                    .and_then(|c| action_for(c));
+                let context_action = item.context_command.as_deref().and_then(|c| action_for(c));
                 self.ribbon.push(RibbonItem {
                     plugin_id: manifest.id.clone(),
                     icon: item.icon.clone(),
@@ -557,12 +561,7 @@ impl Registry {
     }
 }
 
-fn core_manifest(
-    id: &str,
-    name: &str,
-    description: &str,
-    contributes: Contributes,
-) -> Manifest {
+fn core_manifest(id: &str, name: &str, description: &str, contributes: Contributes) -> Manifest {
     Manifest {
         id: id.into(),
         name: name.into(),
@@ -669,7 +668,7 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
                     icon: "sparkles".into(),
                     tooltip: "AI 助手".into(),
                     command: "open-ai".into(),
-                        context_command: None,
+                    context_command: None,
                 }],
                 ..Default::default()
             },
@@ -691,7 +690,7 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
                     icon: "shield-check".into(),
                     tooltip: "审核中心".into(),
                     command: "open-review".into(),
-                        context_command: None,
+                    context_command: None,
                 }],
                 ..Default::default()
             },
@@ -868,23 +867,45 @@ mod tests {
     fn core_plugins_use_contributes_shape() {
         let r = build_registry_with(PluginOptions::default(), &[]);
         // Graph/daily/inspiration contribute ribbon + command via registry.
-        for pid in ["core.graph", "core.daily", "core.inspiration", "core.templates"] {
+        for pid in [
+            "core.graph",
+            "core.daily",
+            "core.inspiration",
+            "core.templates",
+        ] {
             assert!(r.ribbon.iter().any(|i| i.plugin_id == pid), "{pid} ribbon");
-            assert!(r.commands.iter().any(|c| c.plugin_id == pid), "{pid} command");
+            assert!(
+                r.commands.iter().any(|c| c.plugin_id == pid),
+                "{pid} command"
+            );
         }
         assert!(r.status.iter().any(|s| s.plugin_id == "core.inspiration"));
         assert!(r.commands.len() >= 12);
         // Toggles remove contributions entirely.
         let off = build_registry_with(
-            PluginOptions { inspiration: false, graph: false, canvas: false, daily: false, templates: false },
+            PluginOptions {
+                inspiration: false,
+                graph: false,
+                canvas: false,
+                daily: false,
+                templates: false,
+            },
             &[],
         );
         // Toggleable core plugins vanish; core.workspace/core.data stay.
-        for pid in ["core.graph", "core.daily", "core.inspiration", "core.templates"] {
+        for pid in [
+            "core.graph",
+            "core.daily",
+            "core.inspiration",
+            "core.templates",
+        ] {
             assert!(!off.ribbon.iter().any(|i| i.plugin_id == pid), "{pid} off");
         }
         assert!(off.ribbon.iter().any(|i| i.plugin_id == "core.data"));
-        assert!(!off.commands.iter().any(|c| c.action == CommandAction::OpenGraph));
+        assert!(!off
+            .commands
+            .iter()
+            .any(|c| c.action == CommandAction::OpenGraph));
     }
 
     #[test]

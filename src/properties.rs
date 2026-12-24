@@ -266,20 +266,14 @@ pub fn format_value(ty: PropType, input: &str) -> Result<String, String> {
         PropType::Checkbox => match input.trim().to_ascii_lowercase().as_str() {
             "true" => Ok("true".to_string()),
             "false" => Ok("false".to_string()),
-            _ => Err(format!(
-                "复选框只能是 true 或 false：「{}」",
-                input.trim()
-            )),
+            _ => Err(format!("复选框只能是 true 或 false：「{}」", input.trim())),
         },
         PropType::Date => {
             let v = input.trim();
             if is_valid_date(v) {
                 Ok(v.to_string())
             } else {
-                Err(format!(
-                    "日期格式不正确，应为合法的 YYYY-MM-DD：「{}」",
-                    v
-                ))
+                Err(format!("日期格式不正确，应为合法的 YYYY-MM-DD：「{}」", v))
             }
         }
         PropType::Datetime => {
@@ -303,7 +297,9 @@ pub fn format_value(ty: PropType, input: &str) -> Result<String, String> {
                 if ty == PropType::Tags {
                     let tag = item.strip_prefix('#').unwrap_or(item);
                     if tag.is_empty()
-                        || tag.chars().any(|c| c.is_whitespace() || "#,[]{}".contains(c))
+                        || tag
+                            .chars()
+                            .any(|c| c.is_whitespace() || "#,[]{}".contains(c))
                     {
                         return Err(format!("标签格式不正确：「{}」", item));
                     }
@@ -316,18 +312,14 @@ pub fn format_value(ty: PropType, input: &str) -> Result<String, String> {
         }
         PropType::Link => {
             let mut v = input.trim().to_string();
-            if (v.starts_with('"') || v.starts_with('\''))
-                && parse_quoted_scalar(&v).is_ok()
-            {
+            if (v.starts_with('"') || v.starts_with('\'')) && parse_quoted_scalar(&v).is_ok() {
                 v = parse_quoted_scalar(&v).unwrap();
             }
             let inner = match link_inner(v.trim()) {
                 Some(inner) => inner,
                 None => v.trim().to_string(),
             };
-            if inner.is_empty()
-                || inner.contains(['[', ']', '\n', '\r'])
-            {
+            if inner.is_empty() || inner.contains(['[', ']', '\n', '\r']) {
                 return Err(format!("链接目标不正确：「{}」", input.trim()));
             }
             Ok(quote_double(&format!("[[{}]]", inner)))
@@ -387,10 +379,18 @@ pub fn set_property(content: &str, key: &str, yaml_value: &str) -> Result<String
                 replacement.push_str(&extra.text);
                 replacement.push_str(ending);
             }
-            Ok(replace_lines(content, &doc, entry.start_line, entry.end_line, &replacement))
+            Ok(replace_lines(
+                content,
+                &doc,
+                entry.start_line,
+                entry.end_line,
+                &replacement,
+            ))
         }
         None => {
-            let closing = doc.closing_line.expect("has_frontmatter 必有 closing fence");
+            let closing = doc
+                .closing_line
+                .expect("has_frontmatter 必有 closing fence");
             let insert_at = doc.lines[closing].start;
             let mut out = String::with_capacity(content.len() + key.len() + value.len() + 4);
             out.push_str(&content[..insert_at]);
@@ -594,7 +594,9 @@ fn is_indented(line: &str) -> bool {
 }
 
 fn indent_width(line: &str) -> usize {
-    line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count()
+    line.bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count()
 }
 
 fn has_tab_indent(line: &str) -> bool {
@@ -622,12 +624,8 @@ fn parse_document(content: &str) -> Doc {
     if !(content.starts_with("---\n") || content.starts_with("---\r\n")) {
         return empty(lines);
     }
-    let closing = (1..lines.len()).find(|&i| {
-        lines[i]
-            .content(content)
-            .trim_end_matches([' ', '\t'])
-            == "---"
-    });
+    let closing = (1..lines.len())
+        .find(|&i| lines[i].content(content).trim_end_matches([' ', '\t']) == "---");
     let closing = match closing {
         Some(c) => c,
         None => return empty(lines),
@@ -809,10 +807,7 @@ fn find_key_separator(line: &str) -> Option<(String, usize, bool)> {
             '#' if depth == 0 && (prev == ' ' || prev == '\t') => return None,
             ':' if depth == 0 => {
                 let after = idx + 1;
-                if after == line.len()
-                    || bytes[after] == b' '
-                    || bytes[after] == b'\t'
-                {
+                if after == line.len() || bytes[after] == b' ' || bytes[after] == b'\t' {
                     let key = line[..idx].trim().to_string();
                     if key.is_empty() {
                         return None;
@@ -876,11 +871,7 @@ fn parse_entry(
     let line_no = key_line + 1;
 
     let raw_with_body = |inline: &str| -> String {
-        let body_text = body
-            .iter()
-            .map(|(_, l)| *l)
-            .collect::<Vec<_>>()
-            .join("\n");
+        let body_text = body.iter().map(|(_, l)| *l).collect::<Vec<_>>().join("\n");
         if inline.is_empty() {
             body_text
         } else if body_text.is_empty() {
@@ -912,10 +903,7 @@ fn parse_entry(
                 };
                 return (
                     prop,
-                    Some(format!(
-                        "第 {} 行 YAML 语法错误：不能用 tab 缩进",
-                        idx + 1
-                    )),
+                    Some(format!("第 {} 行 YAML 语法错误：不能用 tab 缩进", idx + 1)),
                     Vec::new(),
                 );
             }
@@ -1067,11 +1055,9 @@ fn classify(
             return error("行内列表未闭合".to_string());
         }
         return match parse_inline_list(inline_raw) {
-            Ok(items) => Class::Editable(
-                list_ty(key),
-                PropValue::List(items),
-                inline_raw.to_string(),
-            ),
+            Ok(items) => {
+                Class::Editable(list_ty(key), PropValue::List(items), inline_raw.to_string())
+            }
             Err(ListError::Complex) => readonly_raw(list_ty(key)),
             Err(ListError::Syntax(msg)) => error(msg),
         };
@@ -1285,7 +1271,9 @@ fn scalar_typed_value(key: &str, raw: &str, decoded: Option<&str>) -> (PropType,
 
 /// 裸标量合法性：返回错误说明（真实 YAML 解析器会拒绝的写法）。
 fn plain_scalar_error(v: &str) -> Option<String> {
-    if v == "-" || v == "?" || v == ":"
+    if v == "-"
+        || v == "?"
+        || v == ":"
         || v.starts_with("- ")
         || v.starts_with("? ")
         || v.starts_with(": ")
@@ -1312,7 +1300,9 @@ fn is_block_scalar_header(v: &str) -> Option<()> {
         return Some(());
     }
     // 允许 [+-]?[0-9]? 或 [0-9][+-]? 的组合。
-    let ok = rest.chars().all(|c| c == '+' || c == '-' || c.is_ascii_digit())
+    let ok = rest
+        .chars()
+        .all(|c| c == '+' || c == '-' || c.is_ascii_digit())
         && rest.chars().filter(|c| *c == '+' || *c == '-').count() <= 1
         && rest.chars().filter(|c| c.is_ascii_digit()).count() <= 1
         && rest.len() <= 2;
@@ -1414,7 +1404,10 @@ fn find_flow_close(v: &str, open: char, close: char) -> Option<usize> {
             }
             _ => {
                 if (c == '"' || c == '\'')
-                    && matches!(prev_nonspace, None | Some('[') | Some('{') | Some(',') | Some(':'))
+                    && matches!(
+                        prev_nonspace,
+                        None | Some('[') | Some('{') | Some(',') | Some(':')
+                    )
                 {
                     quote = Some(c);
                 } else if c == open {
@@ -1519,7 +1512,10 @@ fn split_flow(inner: &str) -> Vec<String> {
             }
             _ => {
                 if (c == '"' || c == '\'')
-                    && matches!(prev_nonspace, None | Some('[') | Some('{') | Some(',') | Some(':'))
+                    && matches!(
+                        prev_nonspace,
+                        None | Some('[') | Some('{') | Some(',') | Some(':')
+                    )
                 {
                     quote = Some(c);
                 } else if c == '[' || c == '{' {
@@ -1635,9 +1631,7 @@ fn parse_quoted(s: &str) -> Result<(String, usize), String> {
                 match c {
                     '"' => return Ok((out, idx + 1)),
                     '\\' => {
-                        let (_, esc) = iter
-                            .next()
-                            .ok_or_else(|| "双引号未闭合".to_string())?;
+                        let (_, esc) = iter.next().ok_or_else(|| "双引号未闭合".to_string())?;
                         match esc {
                             '0' => out.push('\0'),
                             'a' => out.push('\u{7}'),
@@ -1664,17 +1658,16 @@ fn parse_quoted(s: &str) -> Result<(String, usize), String> {
                                 };
                                 let mut code: u32 = 0;
                                 for _ in 0..digits {
-                                    let (_, h) = iter.next().ok_or_else(|| {
-                                        "双引号转义不完整".to_string()
-                                    })?;
-                                    let d = h.to_digit(16).ok_or_else(|| {
-                                        "双引号转义不正确".to_string()
-                                    })?;
+                                    let (_, h) = iter
+                                        .next()
+                                        .ok_or_else(|| "双引号转义不完整".to_string())?;
+                                    let d = h
+                                        .to_digit(16)
+                                        .ok_or_else(|| "双引号转义不正确".to_string())?;
                                     code = code * 16 + d;
                                 }
-                                let ch = char::from_u32(code).ok_or_else(|| {
-                                    "双引号转义不正确".to_string()
-                                })?;
+                                let ch = char::from_u32(code)
+                                    .ok_or_else(|| "双引号转义不正确".to_string())?;
                                 out.push(ch);
                             }
                             _ => return Err("双引号转义不正确".to_string()),
@@ -1729,12 +1722,11 @@ fn is_number_str(v: &str) -> bool {
     }
     match mantissa.split_once('.') {
         Some((int_part, frac_part)) => {
-            let int_ok =
-                !int_part.is_empty() && int_part.bytes().all(|b| b.is_ascii_digit());
-            let frac_ok =
-                !frac_part.is_empty() && frac_part.bytes().all(|b| b.is_ascii_digit());
+            let int_ok = !int_part.is_empty() && int_part.bytes().all(|b| b.is_ascii_digit());
+            let frac_ok = !frac_part.is_empty() && frac_part.bytes().all(|b| b.is_ascii_digit());
             // "1." 与 ".5" 合法，"." 不合法。
-            (int_ok || int_part.is_empty()) && (frac_ok || frac_part.is_empty())
+            (int_ok || int_part.is_empty())
+                && (frac_ok || frac_part.is_empty())
                 && (int_ok || frac_ok)
         }
         None => !mantissa.is_empty() && mantissa.bytes().all(|b| b.is_ascii_digit()),
@@ -1845,11 +1837,7 @@ fn is_valid_datetime(v: &str) -> bool {
                 }
             } else if tb.len() == 4 {
                 match (tz[..2].parse::<u32>(), tz[2..].parse::<u32>()) {
-                    (Ok(h), Ok(m))
-                        if tz.bytes().all(|c| c.is_ascii_digit()) =>
-                    {
-                        (h, m)
-                    }
+                    (Ok(h), Ok(m)) if tz.bytes().all(|c| c.is_ascii_digit()) => (h, m),
                     _ => return false,
                 }
             } else if tb.len() == 5 && tb[2] == b':' {
@@ -2119,13 +2107,19 @@ mod tests {
         let parsed = parse_properties(content);
         assert!(parsed.has_frontmatter);
         assert!(parsed.error.is_none(), "{:?}", parsed.error);
-        assert_eq!(prop(&parsed, "title").value, PropValue::Text("你好世界".into()));
+        assert_eq!(
+            prop(&parsed, "title").value,
+            PropValue::Text("你好世界".into())
+        );
         assert_eq!(prop(&parsed, "title").ty, PropType::Text);
         assert_eq!(prop(&parsed, "count").value, PropValue::Number(-3.5));
         assert_eq!(prop(&parsed, "count").ty, PropType::Number);
         assert_eq!(prop(&parsed, "done").value, PropValue::Bool(true));
         assert_eq!(prop(&parsed, "done").ty, PropType::Checkbox);
-        assert_eq!(prop(&parsed, "due").value, PropValue::Date("2026-12-23".into()));
+        assert_eq!(
+            prop(&parsed, "due").value,
+            PropValue::Date("2026-12-23".into())
+        );
         assert_eq!(prop(&parsed, "due").ty, PropType::Date);
         assert_eq!(prop(&parsed, "at").ty, PropType::Datetime);
         assert_eq!(prop(&parsed, "empty").value, PropValue::Null);
@@ -2134,10 +2128,19 @@ mod tests {
         // 引号数字是文本，不是数字。
         assert_eq!(prop(&parsed, "quoted").value, PropValue::Text("123".into()));
         assert_eq!(prop(&parsed, "quoted").ty, PropType::Text);
-        assert_eq!(prop(&parsed, "single").value, PropValue::Text("it's".into()));
-        assert_eq!(prop(&parsed, "link").value, PropValue::Link("目标笔记".into()));
+        assert_eq!(
+            prop(&parsed, "single").value,
+            PropValue::Text("it's".into())
+        );
+        assert_eq!(
+            prop(&parsed, "link").value,
+            PropValue::Link("目标笔记".into())
+        );
         assert_eq!(prop(&parsed, "link").ty, PropType::Link);
-        assert_eq!(prop(&parsed, "bare_link").value, PropValue::Link("另一篇|别名".into()));
+        assert_eq!(
+            prop(&parsed, "bare_link").value,
+            PropValue::Link("另一篇|别名".into())
+        );
         assert!(parsed.properties.iter().all(|p| p.editable));
     }
 
@@ -2147,7 +2150,10 @@ mod tests {
         let parsed = parse_properties(content);
         assert!(parsed.error.is_none(), "{:?}", parsed.error);
         assert_eq!(parsed.properties.len(), 4);
-        assert_eq!(prop(&parsed, "status").value, PropValue::Text("进行中".into()));
+        assert_eq!(
+            prop(&parsed, "status").value,
+            PropValue::Text("进行中".into())
+        );
         assert_eq!(prop(&parsed, "status").raw, "进行中");
         assert_eq!(prop(&parsed, "note").value, PropValue::Text("a # b".into()));
         assert_eq!(prop(&parsed, "plain").value, PropValue::Text("a#b".into()));
@@ -2224,7 +2230,8 @@ mod tests {
 
     #[test]
     fn block_list_same_indent_and_aliases() {
-        let content = "---\naliases:\n- 别名一\n- 别名二\nrelated:\n  - \"[[甲]]\"\n  - \"[[乙]]\"\n---\n";
+        let content =
+            "---\naliases:\n- 别名一\n- 别名二\nrelated:\n  - \"[[甲]]\"\n  - \"[[乙]]\"\n---\n";
         let parsed = parse_properties(content);
         assert!(parsed.error.is_none(), "{:?}", parsed.error);
         assert_eq!(prop(&parsed, "aliases").ty, PropType::Aliases);
@@ -2326,7 +2333,10 @@ mod tests {
         assert_eq!(format_value(PropType::Number, "+007").unwrap(), "7");
         assert_eq!(format_value(PropType::Checkbox, "True").unwrap(), "true");
         assert_eq!(format_value(PropType::Checkbox, "false").unwrap(), "false");
-        assert_eq!(format_value(PropType::Date, "2024-02-29").unwrap(), "2024-02-29");
+        assert_eq!(
+            format_value(PropType::Date, "2024-02-29").unwrap(),
+            "2024-02-29"
+        );
         assert_eq!(
             format_value(PropType::Datetime, "2026-01-01t09:30:00z").unwrap(),
             "2026-01-01T09:30:00Z"
@@ -2352,7 +2362,10 @@ mod tests {
             format_value(PropType::Aliases, "John Doe, 小明").unwrap(),
             "[John Doe, 小明]"
         );
-        assert_eq!(format_value(PropType::Link, "目标").unwrap(), "\"[[目标]]\"");
+        assert_eq!(
+            format_value(PropType::Link, "目标").unwrap(),
+            "\"[[目标]]\""
+        );
         assert_eq!(
             format_value(PropType::Link, "[[目标]]").unwrap(),
             "\"[[目标]]\""
@@ -2478,7 +2491,10 @@ mod tests {
         let content = "---\r\ntitle: x # 注释\r\nstatus: 进行中\r\n---\r\n正文\r\n";
         let parsed = parse_properties(content);
         assert!(parsed.error.is_none(), "{:?}", parsed.error);
-        assert_eq!(prop(&parsed, "status").value, PropValue::Text("进行中".into()));
+        assert_eq!(
+            prop(&parsed, "status").value,
+            PropValue::Text("进行中".into())
+        );
         // 就地替换保留 CRLF。
         let out = set_property(content, "status", "已完成").unwrap();
         assert_eq!(
@@ -2501,7 +2517,8 @@ mod tests {
 
     #[test]
     fn property_map_only_parseable() {
-        let content = "---\ntitle: x\ncount: 3\nnested:\n  a: 1\ntags: [甲, 乙]\ntitle: 重复\n---\n";
+        let content =
+            "---\ntitle: x\ncount: 3\nnested:\n  a: 1\ntags: [甲, 乙]\ntitle: 重复\n---\n";
         let map = property_map(content);
         assert_eq!(map.get("title"), Some(&PropValue::Text("x".into())));
         assert_eq!(map.get("count"), Some(&PropValue::Number(3.0)));

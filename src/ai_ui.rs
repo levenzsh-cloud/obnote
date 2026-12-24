@@ -89,7 +89,9 @@ impl AiState {
         }
     }
     pub fn current(&self) -> Option<&AiSession> {
-        self.sessions.iter().find(|s| Some(&s.id) == self.current_id.as_ref())
+        self.sessions
+            .iter()
+            .find(|s| Some(&s.id) == self.current_id.as_ref())
     }
     pub fn current_mut(&mut self) -> Option<&mut AiSession> {
         let id = self.current_id.clone()?;
@@ -229,7 +231,11 @@ impl AppView {
                     _ => Some((
                         n.rel_path.clone(),
                         n.hash,
-                        format!("{}\n{}", n.title, content.chars().take(2000).collect::<String>()),
+                        format!(
+                            "{}\n{}",
+                            n.title,
+                            content.chars().take(2000).collect::<String>()
+                        ),
                     )),
                 }
             })
@@ -357,13 +363,21 @@ impl AppView {
             let msgs = vec![
                 ChatMessage::new(
                     "system",
-                    format!("{} [[obnote:new-note]] 只输出笔记 Markdown 全文。", ai::SYSTEM_EDIT),
+                    format!(
+                        "{} [[obnote:new-note]] 只输出笔记 Markdown 全文。",
+                        ai::SYSTEM_EDIT
+                    ),
                 ),
                 ChatMessage::new("user", topic.clone()),
             ];
             return Ok((
                 msgs,
-                EditTarget { rel: rel.clone(), before_full: String::new(), range: None, is_new_note: true },
+                EditTarget {
+                    rel: rel.clone(),
+                    before_full: String::new(),
+                    range: None,
+                    is_new_note: true,
+                },
                 format!("新建笔记 {rel}"),
             ));
         }
@@ -391,8 +405,17 @@ impl AppView {
         ];
         Ok((
             msgs,
-            EditTarget { rel: rel.clone(), before_full: full, range, is_new_note: false },
-            format!("{}《{}》", prompt.chars().take(16).collect::<String>(), crate::index::title_of(&rel)),
+            EditTarget {
+                rel: rel.clone(),
+                before_full: full,
+                range,
+                is_new_note: false,
+            },
+            format!(
+                "{}《{}》",
+                prompt.chars().take(16).collect::<String>(),
+                crate::index::title_of(&rel)
+            ),
         ))
     }
 
@@ -426,20 +449,17 @@ impl AppView {
             .name("obnote-ai".into())
             .spawn(move || {
                 let tx2 = tx.clone();
-                let result = ai::stream_chat(
-                    &config,
-                    &messages,
-                    tools.as_ref(),
-                    &cancel,
-                    &mut |event| match event {
-                        StreamEvent::Text(text) => {
-                            let _ = tx2.send(AiJobEvent::Delta(text));
+                let result =
+                    ai::stream_chat(&config, &messages, tools.as_ref(), &cancel, &mut |event| {
+                        match event {
+                            StreamEvent::Text(text) => {
+                                let _ = tx2.send(AiJobEvent::Delta(text));
+                            }
+                            StreamEvent::ToolCallStarted(name) => {
+                                let _ = tx2.send(AiJobEvent::ToolStarted(name));
+                            }
                         }
-                        StreamEvent::ToolCallStarted(name) => {
-                            let _ = tx2.send(AiJobEvent::ToolStarted(name));
-                        }
-                    },
-                );
+                    });
                 let _ = tx.send(AiJobEvent::Done(result));
             })
             .ok();
@@ -498,7 +518,9 @@ impl AppView {
     }
 
     fn ai_finish(&mut self, result: Result<ChatOutcome, AiError>, cx: &mut Context<Self>) {
-        let Some(mut job) = self.ai.job.take() else { return };
+        let Some(mut job) = self.ai.job.take() else {
+            return;
+        };
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(err) => {
@@ -508,7 +530,8 @@ impl AppView {
                             last.content = err.describe();
                             last.role = "error".into();
                         } else {
-                            last.content.push_str(&format!("\n\n（{}）", err.describe()));
+                            last.content
+                                .push_str(&format!("\n\n（{}）", err.describe()));
                         }
                     }
                 }
@@ -681,7 +704,12 @@ impl AppView {
     fn ai_exec_tool(&mut self, call: &ai::ToolCall, job: &mut AiJob) -> (String, String) {
         let args: serde_json::Value =
             serde_json::from_str(&call.arguments).unwrap_or(serde_json::json!({}));
-        let arg = |key: &str| args.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let arg = |key: &str| {
+            args.get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
         match call.name.as_str() {
             "vault_search" => {
                 let query = arg("query");
@@ -712,7 +740,10 @@ impl AppView {
                         content.chars().take(8000).collect(),
                         format!("note_read {path}"),
                     ),
-                    None => (format!("笔记不存在：{path}"), format!("note_read {path}（不存在）")),
+                    None => (
+                        format!("笔记不存在：{path}"),
+                        format!("note_read {path}（不存在）"),
+                    ),
                 }
             }
             "data_query" => {
@@ -751,7 +782,11 @@ impl AppView {
                     .map(|n| format!("{}（{}）", n.title, n.rel_path))
                     .collect();
                 (
-                    if matched.is_empty() { "无匹配".into() } else { matched.join("\n") },
+                    if matched.is_empty() {
+                        "无匹配".into()
+                    } else {
+                        matched.join("\n")
+                    },
                     format!("data_query → {} 条", matched.len()),
                 )
             }
@@ -759,7 +794,10 @@ impl AppView {
                 let path = arg("path");
                 let content = arg("content");
                 if !path.ends_with(".md") || path.starts_with(".obnote/") {
-                    return (format!("路径不合法：{path}"), format!("{} 拒绝 {path}", call.name));
+                    return (
+                        format!("路径不合法：{path}"),
+                        format!("{} 拒绝 {path}", call.name),
+                    );
                 }
                 let before = self
                     .index
@@ -772,24 +810,22 @@ impl AppView {
                     format!("{} 提议 {}（待审核）", call.name, path),
                 )
             }
-            other if other.starts_with("ext__") => {
-                match self.ext_tool_for_wire(other) {
-                    Some((server, tool)) => {
-                        let result = match self.mcp.connected.get_mut(&server) {
-                            Some(client) => client.call_tool(&tool, args.clone()),
-                            None => Err(format!("MCP server {server} 未连接")),
-                        };
-                        match result {
-                            Ok(text) => (text, format!("ext.{server}.{tool} → ok")),
-                            Err(err) => (
-                                format!("外部工具失败：{err}"),
-                                format!("ext.{server}.{tool} → 失败"),
-                            ),
-                        }
+            other if other.starts_with("ext__") => match self.ext_tool_for_wire(other) {
+                Some((server, tool)) => {
+                    let result = match self.mcp.connected.get_mut(&server) {
+                        Some(client) => client.call_tool(&tool, args.clone()),
+                        None => Err(format!("MCP server {server} 未连接")),
+                    };
+                    match result {
+                        Ok(text) => (text, format!("ext.{server}.{tool} → ok")),
+                        Err(err) => (
+                            format!("外部工具失败：{err}"),
+                            format!("ext.{server}.{tool} → 失败"),
+                        ),
                     }
-                    None => (format!("未知外部工具 {other}"), format!("未知工具 {other}")),
                 }
-            }
+                None => (format!("未知外部工具 {other}"), format!("未知工具 {other}")),
+            },
             other if other.starts_with("plugin__") => {
                 // Plugin command via the unified registry. Write
                 // effects become proposed ChangeSet files — Agent
@@ -806,7 +842,11 @@ impl AppView {
                             command_id.replace(['.', '-'], "_")
                         );
                         if wire == other {
-                            return Some((plugin_id.clone(), command_id.clone(), cmd.title.clone()));
+                            return Some((
+                                plugin_id.clone(),
+                                command_id.clone(),
+                                cmd.title.clone(),
+                            ));
                         }
                     }
                     None
@@ -836,14 +876,21 @@ impl AppView {
                                 let mut notes = Vec::new();
                                 for effect in effects {
                                     match effect {
-                                        crate::plugin_host::Effect::CreateNote { path, content }
-                                        | crate::plugin_host::Effect::UpdateNote { path, content } => {
+                                        crate::plugin_host::Effect::CreateNote {
+                                            path,
+                                            content,
+                                        }
+                                        | crate::plugin_host::Effect::UpdateNote {
+                                            path,
+                                            content,
+                                        } => {
                                             let before = self
                                                 .index
                                                 .note(&path)
                                                 .and_then(|n| n.content.clone())
                                                 .unwrap_or_default();
-                                            job.proposed.push(ai::diff_file(&path, &before, &content));
+                                            job.proposed
+                                                .push(ai::diff_file(&path, &before, &content));
                                             notes.push(format!("提议修改 {path}（待审核）"));
                                         }
                                         crate::plugin_host::Effect::Notice(m) => notes.push(m),
@@ -901,8 +948,12 @@ impl AppView {
     /// Apply the accepted hunks of a message's ChangeSet to disk.
     pub fn ai_apply_changeset(&mut self, msg_idx: usize, cx: &mut Context<Self>) {
         let changeset = {
-            let Some(session) = self.ai.current() else { return };
-            let Some(msg) = session.messages.get(msg_idx) else { return };
+            let Some(session) = self.ai.current() else {
+                return;
+            };
+            let Some(msg) = session.messages.get(msg_idx) else {
+                return;
+            };
             let Some(cs) = &msg.changeset else { return };
             if cs.applied {
                 return;
@@ -1050,19 +1101,20 @@ impl AppView {
                         ),
                 )
                 .child(
-                    icon_button(&t, "ai-sessions", "list", self.ai.show_sessions, "会话列表").on_click(
-                        cx.listener(|this, _, _, cx| {
+                    icon_button(&t, "ai-sessions", "list", self.ai.show_sessions, "会话列表")
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.ai.show_sessions = !this.ai.show_sessions;
                             cx.notify();
-                        }),
-                    ),
+                        })),
                 )
-                .child(icon_button(&t, "ai-new", "plus", false, "新建会话").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.ai_new_session();
-                        cx.notify();
-                    },
-                ))),
+                .child(
+                    icon_button(&t, "ai-new", "plus", false, "新建会话").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.ai_new_session();
+                            cx.notify();
+                        },
+                    )),
+                ),
         );
 
         // Mode segmented control.
@@ -1088,7 +1140,11 @@ impl AppView {
                     .when(selected, |d| d.bg(c(t.bg_active)))
                     .hover(|s| s.bg(c(t.bg_hover)))
                     .text_size(px(12.))
-                    .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
                     .text_color(c(if selected { t.text } else { t.text_muted }))
                     .child(mode.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1195,9 +1251,7 @@ impl AppView {
                             .text_size(px(11.))
                             .line_height(px(16.))
                             .text_color(c(t.text_muted))
-                            .child(format!(
-                                "该 MCP server 未标记信任。参数：{args_preview}"
-                            )),
+                            .child(format!("该 MCP server 未标记信任。参数：{args_preview}")),
                     )
                     .child(
                         div()
@@ -1503,9 +1557,19 @@ impl AppView {
             .flex_wrap()
             .gap(px(6.))
             .child(chip("chip-current", current_label, self.ai.ctx_current, cx))
-            .child(chip("chip-selection", "选区".into(), self.ai.ctx_selection, cx))
+            .child(chip(
+                "chip-selection",
+                "选区".into(),
+                self.ai.ctx_selection,
+                cx,
+            ))
             .child(chip("chip-tabs", "打开的 Tab".into(), self.ai.ctx_tabs, cx))
-            .child(chip("chip-vault", "整个 Vault 检索".into(), self.ai.ctx_vault, cx))
+            .child(chip(
+                "chip-vault",
+                "整个 Vault 检索".into(),
+                self.ai.ctx_vault,
+                cx,
+            ))
     }
 
     fn render_ai_input(&self, cx: &mut Context<Self>) -> Div {
@@ -1526,9 +1590,9 @@ impl AppView {
             }
         } else {
             match self.ai.mode {
-            AiMode::Ask => "问 Vault 里的任何事…（Enter 发送）",
-            AiMode::Edit => "编辑指令，如「改写得更简洁」或「新建笔记：主题」",
-            AiMode::Agent => "让 Agent 检索/整理，如「查一下插件沙箱设计」",
+                AiMode::Ask => "问 Vault 里的任何事…（Enter 发送）",
+                AiMode::Edit => "编辑指令，如「改写得更简洁」或「新建笔记：主题」",
+                AiMode::Agent => "让 Agent 检索/整理，如「查一下插件沙箱设计」",
             }
         };
         let display = if text.is_empty() {
@@ -1546,7 +1610,11 @@ impl AppView {
                         .text_size(px(self.ui_fs()))
                         .line_height(px(19.))
                         .text_color(c(t.text))
-                        .child(if line.is_empty() { " ".to_string() } else { line.to_string() }),
+                        .child(if line.is_empty() {
+                            " ".to_string()
+                        } else {
+                            line.to_string()
+                        }),
                 );
             }
             if marked.is_some() {
@@ -1561,85 +1629,87 @@ impl AppView {
         };
         let streaming = self.ai.streaming;
         let this_gen_open = self.mcp.generate_open;
-        div()
-            .p(px(12.))
-            .child(
-                div()
-                    .id("ai-input")
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .p(px(10.))
-                    .rounded(px(10.))
-                    .bg(c(t.bg_primary))
-                    .border_1()
-                    .border_color(c(if self.ai.input_focused { t.accent } else { t.border }))
-                    .cursor_text()
-                    .child(display)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
+        div().p(px(12.)).child(
+            div()
+                .id("ai-input")
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .p(px(10.))
+                .rounded(px(10.))
+                .bg(c(t.bg_primary))
+                .border_1()
+                .border_color(c(if self.ai.input_focused {
+                    t.accent
+                } else {
+                    t.border
+                }))
+                .cursor_text()
+                .child(display)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(11.))
+                                .text_color(c(t.text_faint))
+                                .child(format!(
+                                    "{} · {}",
+                                    self.ai.config.provider.label(),
+                                    self.ai.config.model
+                                )),
+                        )
+                        .when(streaming, |d| {
+                            d.child(
                                 div()
-                                    .flex_1()
-                                    .text_size(px(11.))
-                                    .text_color(c(t.text_faint))
-                                    .child(format!(
-                                        "{} · {}",
-                                        self.ai.config.provider.label(),
-                                        self.ai.config.model
-                                    )),
+                                    .id("ai-stop")
+                                    .px(px(12.))
+                                    .py(px(5.))
+                                    .rounded(px(6.))
+                                    .bg(c(0xc93a32))
+                                    .text_size(px(12.))
+                                    .text_color(c(0xffffff))
+                                    .child("停止")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ai_stop();
+                                        cx.notify();
+                                    })),
                             )
-                            .when(streaming, |d| {
-                                d.child(
-                                    div()
-                                        .id("ai-stop")
-                                        .px(px(12.))
-                                        .py(px(5.))
-                                        .rounded(px(6.))
-                                        .bg(c(0xc93a32))
-                                        .text_size(px(12.))
-                                        .text_color(c(0xffffff))
-                                        .child("停止")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.ai_stop();
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .when(!streaming, |d| {
-                                d.child(
-                                    div()
-                                        .id("ai-send")
-                                        .px(px(12.))
-                                        .py(px(5.))
-                                        .rounded(px(6.))
-                                        .bg(c(t.accent_deep))
-                                        .hover(|s| s.opacity(0.88))
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(c(0xffffff))
-                                        .child(if this_gen_open { "生成" } else { "发送" })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.ai_send(cx);
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
-                            this.set_active_input(ActiveInput::Ai);
-                            let x = f32::from(event.position.x);
-                            let y = f32::from(event.position.y);
-                            *this.ai.input_rect.borrow_mut() = (x, y, 240., 60.);
-                            cx.notify();
+                        })
+                        .when(!streaming, |d| {
+                            d.child(
+                                div()
+                                    .id("ai-send")
+                                    .px(px(12.))
+                                    .py(px(5.))
+                                    .rounded(px(6.))
+                                    .bg(c(t.accent_deep))
+                                    .hover(|s| s.opacity(0.88))
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(0xffffff))
+                                    .child(if this_gen_open { "生成" } else { "发送" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ai_send(cx);
+                                        cx.notify();
+                                    })),
+                            )
                         }),
-                    ),
-            )
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                        this.set_active_input(ActiveInput::Ai);
+                        let x = f32::from(event.position.x);
+                        let y = f32::from(event.position.y);
+                        *this.ai.input_rect.borrow_mut() = (x, y, 240., 60.);
+                        cx.notify();
+                    }),
+                ),
+        )
     }
 
     fn render_ai_message(&self, idx: usize, msg: &AiMsg, cx: &mut Context<Self>) -> Div {
@@ -1796,7 +1866,12 @@ impl AppView {
                     .line_height(px(20.))
                     .text_color(c(t.text))
                     .child(styled_spans(&spans, &t)),
-                Block::ListItem { indent, ordered, spans, .. } => div()
+                Block::ListItem {
+                    indent,
+                    ordered,
+                    spans,
+                    ..
+                } => div()
                     .flex()
                     .gap(px(6.))
                     .pl(px(indent as f32 * 14.))
@@ -1831,7 +1906,11 @@ impl AppView {
                             .pt(px(6.))
                             .text_size(px(10.))
                             .text_color(c(t.text_faint))
-                            .child(if lang.is_empty() { "code".to_string() } else { lang }),
+                            .child(if lang.is_empty() {
+                                "code".to_string()
+                            } else {
+                                lang
+                            }),
                     )
                     .child(
                         div()
@@ -1928,7 +2007,12 @@ impl AppView {
         out
     }
 
-    fn render_changeset(&self, msg_idx: usize, changeset: &ChangeSet, cx: &mut Context<Self>) -> Div {
+    fn render_changeset(
+        &self,
+        msg_idx: usize,
+        changeset: &ChangeSet,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let t = self.theme();
         let mut card = div()
             .flex()
@@ -2010,7 +2094,10 @@ impl AppView {
                 }
                 if hunk.before.len() > 12 {
                     hunk_div = hunk_div.child(
-                        div().px(px(8.)).text_size(px(11.)).text_color(c(t.text_faint))
+                        div()
+                            .px(px(8.))
+                            .text_size(px(11.))
+                            .text_color(c(t.text_faint))
                             .child(format!("… 省略 {} 行", hunk.before.len() - 12)),
                     );
                 }
@@ -2029,7 +2116,10 @@ impl AppView {
                 }
                 if hunk.after.len() > 12 {
                     hunk_div = hunk_div.child(
-                        div().px(px(8.)).text_size(px(11.)).text_color(c(t.text_faint))
+                        div()
+                            .px(px(8.))
+                            .text_size(px(11.))
+                            .text_color(c(t.text_faint))
                             .child(format!("… 省略 {} 行", hunk.after.len() - 12)),
                     );
                 }
@@ -2042,10 +2132,22 @@ impl AppView {
                             .py(px(6.))
                             .bg(c(t.bg_primary_alt))
                             .child(self.hunk_button(
-                                msg_idx, fi, hi, HunkState::Accepted, "接受", state, cx,
+                                msg_idx,
+                                fi,
+                                hi,
+                                HunkState::Accepted,
+                                "接受",
+                                state,
+                                cx,
                             ))
                             .child(self.hunk_button(
-                                msg_idx, fi, hi, HunkState::Rejected, "拒绝", state, cx,
+                                msg_idx,
+                                fi,
+                                hi,
+                                HunkState::Rejected,
+                                "拒绝",
+                                state,
+                                cx,
                             )),
                     );
                 }
@@ -2125,19 +2227,31 @@ impl AppView {
         div()
             .id(SharedString::from(format!(
                 "hunk-{msg_idx}-{fi}-{hi}-{}",
-                if target == HunkState::Accepted { "a" } else { "r" }
+                if target == HunkState::Accepted {
+                    "a"
+                } else {
+                    "r"
+                }
             )))
             .px(px(10.))
             .py(px(3.))
             .rounded(px(5.))
             .when(active, |d| {
-                d.bg(rgb(if target == HunkState::Accepted { 0x3fb950 } else { 0xc93a32 })
-                    .opacity(0.25))
+                d.bg(rgb(if target == HunkState::Accepted {
+                    0x3fb950
+                } else {
+                    0xc93a32
+                })
+                .opacity(0.25))
             })
             .when(!active, |d| d.bg(c(t.bg_hover)))
             .hover(|s| s.opacity(0.85))
             .text_size(px(11.))
-            .font_weight(if active { FontWeight::BOLD } else { FontWeight::NORMAL })
+            .font_weight(if active {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            })
             .text_color(c(t.text))
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2147,9 +2261,7 @@ impl AppView {
                         .get_mut(msg_idx)
                         .and_then(|m| m.changeset.as_mut())
                     {
-                        if let Some(hunk) =
-                            cs.files.get_mut(fi).and_then(|f| f.hunks.get_mut(hi))
-                        {
+                        if let Some(hunk) = cs.files.get_mut(fi).and_then(|f| f.hunks.get_mut(hi)) {
                             hunk.state = target;
                         }
                     }
@@ -2180,7 +2292,12 @@ impl AppView {
         let mut body = div().flex().flex_col();
 
         // Provider picker (chips).
-        let mut providers = div().flex().flex_wrap().gap(px(6.)).w(px(320.)).justify_end();
+        let mut providers = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .w(px(320.))
+            .justify_end();
         for kind in ProviderKind::all() {
             let selected = config.provider == kind;
             providers = providers.child(
@@ -2209,30 +2326,46 @@ impl AppView {
             "OpenAI 兼容接口；Ollama 走本地 http://localhost:11434/v1。Mock 为离线演示（摘录拼装）。",
             providers.into_any_element(),
         ));
-        body = body.child(self.setting_row(
-            "Base URL",
-            "接口根地址，如 https://api.deepseek.com/v1。",
-            self.ai_text_field(TextField::AiBaseUrl, &config.base_url, "https://…/v1", false, cx)
+        body = body.child(
+            self.setting_row(
+                "Base URL",
+                "接口根地址，如 https://api.deepseek.com/v1。",
+                self.ai_text_field(
+                    TextField::AiBaseUrl,
+                    &config.base_url,
+                    "https://…/v1",
+                    false,
+                    cx,
+                )
                 .into_any_element(),
-        ));
-        body = body.child(self.setting_row(
-            "模型",
-            "Chat 模型名，如 deepseek-chat / qwen-plus / gpt-4o-mini。",
-            self.ai_text_field(TextField::AiModel, &config.model, "model", false, cx)
+            ),
+        );
+        body = body.child(
+            self.setting_row(
+                "模型",
+                "Chat 模型名，如 deepseek-chat / qwen-plus / gpt-4o-mini。",
+                self.ai_text_field(TextField::AiModel, &config.model, "model", false, cx)
+                    .into_any_element(),
+            ),
+        );
+        body = body.child(
+            self.setting_row(
+                "API Key",
+                "只存 Vault 外的应用配置目录（0600），不进 Vault/日志/插件；系统钥匙串后置。",
+                self.ai_text_field(
+                    TextField::AiApiKey,
+                    &config.api_key,
+                    if config.provider.needs_key() {
+                        "sk-…"
+                    } else {
+                        "本地/Mock 无需 Key"
+                    },
+                    true,
+                    cx,
+                )
                 .into_any_element(),
-        ));
-        body = body.child(self.setting_row(
-            "API Key",
-            "只存 Vault 外的应用配置目录（0600），不进 Vault/日志/插件；系统钥匙串后置。",
-            self.ai_text_field(
-                TextField::AiApiKey,
-                &config.api_key,
-                if config.provider.needs_key() { "sk-…" } else { "本地/Mock 无需 Key" },
-                true,
-                cx,
-            )
-            .into_any_element(),
-        ));
+            ),
+        );
         body = body.child(self.setting_row(
             "Embedding 模型（可选）",
             "配置后 Ask 检索融合向量相似度（索引存 .obnote/embeddings.json，可重建）；留空纯 BM25。",
@@ -2245,66 +2378,74 @@ impl AppView {
             )
             .into_any_element(),
         ));
-        body = body.child(self.setting_row(
-            "温度",
-            "0–2，越高越发散（默认 0.7）。",
-            self.ai_text_field(
-                TextField::AiTemperature,
-                &format!("{}", config.temperature),
-                "0.7",
-                false,
-                cx,
-            )
-            .into_any_element(),
-        ));
-        body = body.child(self.setting_row(
-            "Max tokens",
-            "单次回复上限（默认 2048）。",
-            self.ai_text_field(
-                TextField::AiMaxTokens,
-                &format!("{}", config.max_tokens),
-                "2048",
-                false,
-                cx,
-            )
-            .into_any_element(),
-        ));
-        body = body.child(self.setting_row(
-            "Agent 步数上限",
-            "单次 Agent 任务的工具调用轮数预算（1–30，默认 6）。轨迹保存在会话中。",
-            self.ai_text_field(
-                TextField::AiAgentSteps,
-                &format!("{}", config.agent_max_steps),
-                "6",
-                false,
-                cx,
-            )
-            .into_any_element(),
-        ));
+        body = body.child(
+            self.setting_row(
+                "温度",
+                "0–2，越高越发散（默认 0.7）。",
+                self.ai_text_field(
+                    TextField::AiTemperature,
+                    &format!("{}", config.temperature),
+                    "0.7",
+                    false,
+                    cx,
+                )
+                .into_any_element(),
+            ),
+        );
+        body = body.child(
+            self.setting_row(
+                "Max tokens",
+                "单次回复上限（默认 2048）。",
+                self.ai_text_field(
+                    TextField::AiMaxTokens,
+                    &format!("{}", config.max_tokens),
+                    "2048",
+                    false,
+                    cx,
+                )
+                .into_any_element(),
+            ),
+        );
+        body = body.child(
+            self.setting_row(
+                "Agent 步数上限",
+                "单次 Agent 任务的工具调用轮数预算（1–30，默认 6）。轨迹保存在会话中。",
+                self.ai_text_field(
+                    TextField::AiAgentSteps,
+                    &format!("{}", config.agent_max_steps),
+                    "6",
+                    false,
+                    cx,
+                )
+                .into_any_element(),
+            ),
+        );
         let test_label = self
             .ai
             .test_result
             .clone()
             .unwrap_or_else(|| "尚未测试".into());
-        body = body.child(self.setting_row(
-            "连接测试",
-            &test_label,
-            div()
-                .id("ai-test-conn")
-                .px(px(14.))
-                .py(px(6.))
-                .rounded(px(6.))
-                .bg(c(t.accent_deep))
-                .hover(|s| s.opacity(0.88))
-                .text_size(px(self.ui_fs()))
-                .text_color(c(0xffffff))
-                .child("测试连接")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.ai_test_connection();
-                    cx.notify();
-                }))
-                .into_any_element(),
-        ));
+        body = body.child(
+            self.setting_row(
+                "连接测试",
+                &test_label,
+                div()
+                    .id("ai-test-conn")
+                    .px(px(14.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .bg(c(t.accent_deep))
+                    .hover(|s| s.opacity(0.88))
+                    .text_size(px(self.ui_fs()))
+                    .text_color(c(0xffffff))
+                    .child("测试连接")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.ai_test_connection();
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ),
+        );
         ("AI".into(), body)
     }
 
@@ -2338,7 +2479,11 @@ impl AppView {
             .border_color(c(if editing { t.accent } else { t.border }))
             .cursor_text()
             .text_size(px(self.ui_fs()))
-            .text_color(c(if value.is_empty() { t.text_faint } else { t.text }))
+            .text_color(c(if value.is_empty() {
+                t.text_faint
+            } else {
+                t.text
+            }))
             .child(shown)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.editing_field = Some(field);

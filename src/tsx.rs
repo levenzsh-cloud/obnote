@@ -215,8 +215,8 @@ impl TsxPlugin {
             modules.insert(name.clone(), js);
         }
 
-        let runtime = rquickjs::Runtime::new()
-            .map_err(|e| format!("QuickJS 运行时初始化失败：{e}"))?;
+        let runtime =
+            rquickjs::Runtime::new().map_err(|e| format!("QuickJS 运行时初始化失败：{e}"))?;
         runtime.set_memory_limit(MEMORY_LIMIT);
         runtime.set_max_stack_size(STACK_LIMIT);
         let deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
@@ -271,8 +271,7 @@ impl TsxPlugin {
         let registered = registered?;
         plugin.validate_registrations(&registered)?;
         if let Some(state) = restored_state {
-            plugin.deadline
-                .set(Some(Instant::now() + RENDER_TIMEOUT));
+            plugin.deadline.set(Some(Instant::now() + RENDER_TIMEOUT));
             let _ = plugin.eval_json(&format!(
                 "__obnoteRestoreState({})",
                 serde_json::to_string(state).unwrap_or_else(|_| "null".into())
@@ -343,7 +342,11 @@ impl TsxPlugin {
         };
         check(
             "命令",
-            m.contributes.commands.iter().map(|c| c.id.clone()).collect(),
+            m.contributes
+                .commands
+                .iter()
+                .map(|c| c.id.clone())
+                .collect(),
             ids("commands"),
             true,
         )?;
@@ -372,9 +375,7 @@ impl TsxPlugin {
             return Err("TSX 插件注册了设置页但 manifest 未声明 settingsPage".into());
         }
         if m.contributes.settings_page && !has_settings {
-            return Err(
-                "TSX 插件未注册 manifest 声明的设置页（obnote.settings.register）".into(),
-            );
+            return Err("TSX 插件未注册 manifest 声明的设置页（obnote.settings.register）".into());
         }
         Ok(())
     }
@@ -435,12 +436,14 @@ impl TsxPlugin {
             let text: String = ctx.eval(script).map_err(|e| js_error(&ctx, e))?;
             // Pump microtasks so async handlers progress; bounded
             // by the interrupt deadline.
-            ctx.drain_jobs().map_err(|e| format!("JS 任务泵失败：{e}"))?;
+            ctx.drain_jobs()
+                .map_err(|e| format!("JS 任务泵失败：{e}"))?;
             Ok::<String, String>(text)
         });
         match result {
-            Ok(text) => serde_json::from_str(&text)
-                .map_err(|e| format!("TSX 运行时返回了非法 JSON：{e}")),
+            Ok(text) => {
+                serde_json::from_str(&text).map_err(|e| format!("TSX 运行时返回了非法 JSON：{e}"))
+            }
             Err(err) => {
                 if self
                     .deadline
@@ -529,11 +532,7 @@ impl TsxPlugin {
                 shared.async_in_flight = shared.async_in_flight.saturating_sub(1);
                 match shared.session.as_mut() {
                     Some(session) => {
-                        session.set_limiters(
-                            done.limiters.0,
-                            done.limiters.1,
-                            done.limiters.2,
-                        );
+                        session.set_limiters(done.limiters.0, done.limiters.1, done.limiters.2);
                     }
                     None => shared.limiters = Some(done.limiters),
                 }
@@ -560,9 +559,7 @@ impl TsxPlugin {
                         .filter_map(|v| v.as_str().map(|s| s.to_string()))
                         .collect();
                 }
-                if let Some(results) =
-                    value.get("commandResults").and_then(|v| v.as_array())
-                {
+                if let Some(results) = value.get("commandResults").and_then(|v| v.as_array()) {
                     out.command_results = results.clone();
                 }
                 if let Some(errors) = value.get("errors").and_then(|v| v.as_array()) {
@@ -643,8 +640,7 @@ fn read_source_files(dir: &Path) -> Result<Vec<(String, String)>, String> {
     let mut total = 0usize;
     for entry in entries.flatten() {
         let path = entry.path();
-        let Some(name) = path.file_name().map(|s| s.to_string_lossy().into_owned())
-        else {
+        let Some(name) = path.file_name().map(|s| s.to_string_lossy().into_owned()) else {
             continue;
         };
         if !(name.ends_with(".tsx") || name.ends_with(".ts")) || !path.is_file() {
@@ -678,10 +674,7 @@ fn read_source_files(dir: &Path) -> Result<Vec<(String, String)>, String> {
 /// and AI generation: entry exists, every module transpiles, and
 /// statically-visible host calls only use declared permissions
 /// (dynamic dispatch is still gated per-call at runtime).
-pub fn validate_tsx_package(
-    manifest: &Manifest,
-    files: &[(String, String)],
-) -> Result<(), String> {
+pub fn validate_tsx_package(manifest: &Manifest, files: &[(String, String)]) -> Result<(), String> {
     if !files.iter().any(|(n, _)| n == "main.tsx") {
         return Err("TSX 插件包缺少 main.tsx".into());
     }
@@ -1596,7 +1589,9 @@ mod tests {
             .unwrap();
         assert!(schema.to_string().contains("计数 1"), "{schema}");
         assert!(
-            effects.iter().any(|e| matches!(e, Effect::Log(m) if m.contains("effect"))),
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::Log(m) if m.contains("effect"))),
             "{effects:?}"
         );
     }
@@ -1625,9 +1620,9 @@ mod tests {
             )
             .unwrap();
         assert!(
-            effects.iter().any(
-                |e| matches!(e, Effect::Notice(m) if m == "拒绝:permission_denied")
-            ),
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::Notice(m) if m == "拒绝:permission_denied")),
             "{effects:?}"
         );
     }
@@ -1781,8 +1776,7 @@ mod tests {
 
     #[test]
     fn task_board_example_end_to_end() {
-        let dir = std::env::temp_dir()
-            .join(format!("obnote-tsx-taskboard-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("obnote-tsx-taskboard-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -1790,10 +1784,9 @@ mod tests {
             "# 任务\n\n- [ ] 写周报\n- [x] 开会\n- [ ] 买菜\n",
         )
         .unwrap();
-        let manifest: Manifest = serde_json::from_str(include_str!(
-            "../examples/plugins/task-board/manifest.json"
-        ))
-        .unwrap();
+        let manifest: Manifest =
+            serde_json::from_str(include_str!("../examples/plugins/task-board/manifest.json"))
+                .unwrap();
         let mut plugin = TsxPlugin::from_sources(
             &dir,
             &dir,
@@ -1822,10 +1815,7 @@ mod tests {
                 ctx.clone(),
             )
             .unwrap();
-        assert!(
-            !schema.to_string().contains("插件视图出错"),
-            "{schema}"
-        );
+        assert!(!schema.to_string().contains("插件视图出错"), "{schema}");
         // Effects load tasks async; poll then re-render dirty view.
         let mut schema = schema;
         for _ in 0..50 {

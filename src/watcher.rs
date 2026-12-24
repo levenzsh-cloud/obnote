@@ -68,10 +68,7 @@ pub fn start(root: &Path) -> WatcherHandle {
     }
 }
 
-fn start_notify(
-    root: &Path,
-    raw_tx: Sender<Vec<PathBuf>>,
-) -> Option<notify::RecommendedWatcher> {
+fn start_notify(root: &Path, raw_tx: Sender<Vec<PathBuf>>) -> Option<notify::RecommendedWatcher> {
     use notify::{EventKind, RecursiveMode, Watcher};
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(event) = res {
@@ -130,14 +127,18 @@ pub fn take_snapshot(root: &Path) -> Snapshot {
 }
 
 fn snapshot_dir(root: &Path, dir: &Path, snap: &mut Snapshot) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in rd.filter_map(|e| e.ok()) {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
         }
         let path = entry.path();
-        let Ok(rel) = path.strip_prefix(root) else { continue };
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
         let rel = rel.to_string_lossy().replace('\\', "/");
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_symlink() {
@@ -193,7 +194,7 @@ fn poll_loop(root: &Path, raw_tx: Sender<Vec<PathBuf>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::tests::{temp_vault, write};
+    use crate::index::tests::{count_notes_on_disk, temp_vault, write};
     use crate::index::VaultIndex;
     use std::collections::HashMap;
 
@@ -223,7 +224,7 @@ mod tests {
         let root = temp_vault("external");
         copy_dir(&src, &root);
         let mut index = VaultIndex::build(&root);
-        assert_eq!(index.len(), 10);
+        assert_eq!(index.len(), count_notes_on_disk(&root));
         let no_self: HashMap<String, u64> = HashMap::new();
 
         // External modify.
@@ -233,10 +234,7 @@ mod tests {
         std::fs::write(&target, &content).unwrap();
         let report = index.reconcile_paths(&[target.clone()], &no_self);
         assert_eq!(report.modified, vec!["收集箱.md".to_string()]);
-        assert!(index
-            .tag_counts()
-            .iter()
-            .any(|(t, _)| t == "外部标签"));
+        assert!(index.tag_counts().iter().any(|(t, _)| t == "外部标签"));
         assert!(index
             .backlinks("欢迎使用 obnote.md")
             .iter()
@@ -279,8 +277,7 @@ mod tests {
 
         // External delete.
         std::fs::remove_file(root.join("新文件夹/改名后.md")).unwrap();
-        let report =
-            index.reconcile_paths(&[root.join("新文件夹/改名后.md")], &no_self);
+        let report = index.reconcile_paths(&[root.join("新文件夹/改名后.md")], &no_self);
         assert_eq!(report.deleted, vec!["新文件夹/改名后.md".to_string()]);
         assert!(!index.contains("新文件夹/改名后.md"));
 

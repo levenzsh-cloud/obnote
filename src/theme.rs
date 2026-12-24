@@ -365,9 +365,9 @@ pub fn resolve(
     let mut radius = if pack.radius > 0. { pack.radius } else { 8. };
     let mut density = if pack.density > 0. { pack.density } else { 1.0 };
     let apply = |tokens: &BTreeMap<String, String>,
-                     colors: &mut BTreeMap<&'static str, u32>,
-                     radius: &mut f32,
-                     density: &mut f32| {
+                 colors: &mut BTreeMap<&'static str, u32>,
+                 radius: &mut f32,
+                 density: &mut f32| {
         for (name, value) in tokens {
             match name.as_str() {
                 "radius" => {
@@ -518,7 +518,11 @@ const CSS_VAR_MAP: &[(&str, &str)] = &[
 /// Import an Obsidian `theme.css`: scan `--var: value;` declarations,
 /// map the supported subset, infer dark/light from bgPrimary
 /// luminance. Returns (pack, mapped count, ignored count).
-pub fn import_obsidian_css(css: &str, id: &str, name: &str) -> Result<(ThemePack, usize, usize), String> {
+pub fn import_obsidian_css(
+    css: &str,
+    id: &str,
+    name: &str,
+) -> Result<(ThemePack, usize, usize), String> {
     let mut tokens = BTreeMap::new();
     let mut ignored = 0usize;
     for decl in css.split(';') {

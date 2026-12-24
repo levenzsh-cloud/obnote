@@ -147,7 +147,11 @@ impl IdGen {
     pub fn with_seed(seed: u64) -> Self {
         // xorshift state must be non-zero.
         IdGen {
-            state: if seed == 0 { 0x2545_F491_4F6C_DD1D } else { seed },
+            state: if seed == 0 {
+                0x2545_F491_4F6C_DD1D
+            } else {
+                seed
+            },
         }
     }
 
@@ -444,9 +448,7 @@ fn de_opt_lenient_string<'de, D: Deserializer<'de>>(
 fn lenient_i64(v: &Value, default: i64) -> Option<i64> {
     match v {
         Value::Null => Some(default),
-        Value::Number(n) => n
-            .as_i64()
-            .or_else(|| n.as_f64().map(|f| f.round() as i64)),
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.round() as i64)),
         Value::String(s) => s
             .trim()
             .parse::<i64>()
@@ -613,34 +615,18 @@ impl CanvasNode {
 pub struct CanvasEdge {
     #[serde(default, deserialize_with = "de_lenient_string")]
     pub id: String,
-    #[serde(
-        rename = "fromNode",
-        default,
-        deserialize_with = "de_lenient_string"
-    )]
+    #[serde(rename = "fromNode", default, deserialize_with = "de_lenient_string")]
     pub from_node: String,
     /// `None` = omitted in the file; geometry picks the side facing
     /// the other node.
-    #[serde(
-        rename = "fromSide",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "fromSide", default, skip_serializing_if = "Option::is_none")]
     pub from_side: Option<Side>,
     /// `None` = omitted; spec default is `End::None`.
-    #[serde(
-        rename = "fromEnd",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "fromEnd", default, skip_serializing_if = "Option::is_none")]
     pub from_end: Option<End>,
     #[serde(rename = "toNode", default, deserialize_with = "de_lenient_string")]
     pub to_node: String,
-    #[serde(
-        rename = "toSide",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "toSide", default, skip_serializing_if = "Option::is_none")]
     pub to_side: Option<Side>,
     /// `None` = omitted; spec default is `End::Arrow`.
     #[serde(rename = "toEnd", default, skip_serializing_if = "Option::is_none")]
@@ -829,10 +815,7 @@ impl Rect {
     /// Positive-area overlap (touching edges do not intersect).
     pub fn intersects(&self, other: &Rect) -> bool {
         let (a, b) = (self.normalized(), other.normalized());
-        a.x < b.x + b.width
-            && b.x < a.x + a.width
-            && a.y < b.y + b.height
-            && b.y < a.y + a.height
+        a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
     }
 
     pub fn union(&self, other: &Rect) -> Rect {
@@ -1163,10 +1146,7 @@ impl CanvasDoc {
         to_node: &str,
         to_side: Option<Side>,
     ) -> Option<String> {
-        if from_node == to_node
-            || self.node(from_node).is_none()
-            || self.node(to_node).is_none()
-        {
+        if from_node == to_node || self.node(from_node).is_none() || self.node(to_node).is_none() {
             return None;
         }
         let id = self.fresh_id();
@@ -1194,8 +1174,7 @@ impl CanvasDoc {
         if self.nodes.len() == before {
             return false;
         }
-        self.edges
-            .retain(|e| e.from_node != id && e.to_node != id);
+        self.edges.retain(|e| e.from_node != id && e.to_node != id);
         true
     }
 
@@ -1505,12 +1484,12 @@ impl CanvasDoc {
         let node_rect = node.rect();
         self.nodes
             .iter()
-            .filter(|g| {
-                g.is_group() && g.id != node_id && g.rect().contains_rect(&node_rect)
-            })
+            .filter(|g| g.is_group() && g.id != node_id && g.rect().contains_rect(&node_rect))
             .min_by(|a, b| {
                 let area = |n: &CanvasNode| (n.width as f64) * (n.height as f64);
-                area(a).partial_cmp(&area(b)).unwrap_or(std::cmp::Ordering::Equal)
+                area(a)
+                    .partial_cmp(&area(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
             })
             .map(|g| g.id.clone())
     }
@@ -1546,7 +1525,11 @@ impl CanvasDoc {
             ids.map(|list| list.iter().map(|s| s.as_str()).collect());
         self.nodes
             .iter()
-            .filter(|n| wanted.as_ref().is_none_or(|set| set.contains(n.id.as_str())))
+            .filter(|n| {
+                wanted
+                    .as_ref()
+                    .is_none_or(|set| set.contains(n.id.as_str()))
+            })
             .map(|n| n.rect())
             .reduce(|acc, r| acc.union(&r))
     }
@@ -1867,8 +1850,7 @@ pub fn file_card_summary(content: &str, max_lines: usize) -> String {
             || t.starts_with("```")
             || t.starts_with("~~~")
             || matches!(t, "---" | "***" | "___" | "...")
-            || (t.starts_with('|')
-                && t.chars().all(|ch| matches!(ch, '|' | '-' | ':' | ' ')))
+            || (t.starts_with('|') && t.chars().all(|ch| matches!(ch, '|' | '-' | ':' | ' ')))
         {
             continue;
         }
@@ -1909,10 +1891,7 @@ pub fn is_openable_link_url(url: &str) -> bool {
         return false;
     };
     // Authority ends at the first path/query/fragment delimiter.
-    let authority = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     // Strip any userinfo; what remains must be host[:port].
     let host_port = authority
         .rsplit_once('@')
@@ -2066,14 +2045,26 @@ mod tests {
         }"#;
         let doc = CanvasDoc::parse(input).unwrap();
         assert_eq!(doc.nodes[0].kind, NodeKind::Unknown("mindmap".into()));
-        assert_eq!(doc.edges[0].from_side, Some(Side::Unknown("diagonal".into())));
+        assert_eq!(
+            doc.edges[0].from_side,
+            Some(Side::Unknown("diagonal".into()))
+        );
         assert_eq!(doc.edges[0].to_end, Some(End::Unknown("diamond".into())));
         assert_eq!(doc.extra["version"], Value::from(9));
 
         let reparsed = CanvasDoc::parse(&doc.to_json()).unwrap();
         assert_eq!(doc, reparsed);
         let json = doc.to_json();
-        for needle in ["mindmap", "branches", "pluginData", "customFlag", "diagonal", "diamond", "weight", "createdBy"] {
+        for needle in [
+            "mindmap",
+            "branches",
+            "pluginData",
+            "customFlag",
+            "diagonal",
+            "diamond",
+            "weight",
+            "createdBy",
+        ] {
             assert!(json.contains(needle), "lost {needle}: {json}");
         }
     }
@@ -2112,8 +2103,9 @@ mod tests {
         assert_eq!(doc.nodes[3].kind, NodeKind::Group);
         // Missing ids are assigned, unique, 16 hex digits.
         let ids: Vec<&str> = doc.nodes.iter().map(|n| n.id.as_str()).collect();
-        assert!(ids[1..].iter().all(|id| id.len() == 16
-            && id.chars().all(|c| c.is_ascii_hexdigit())));
+        assert!(ids[1..]
+            .iter()
+            .all(|id| id.len() == 16 && id.chars().all(|c| c.is_ascii_hexdigit())));
         assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
     }
 
@@ -2205,7 +2197,10 @@ mod tests {
             (MIN_NODE_WIDTH, MIN_NODE_HEIGHT)
         );
         assert!(doc.set_node_rect(&a, 0, 0, 300, 90));
-        assert_eq!(doc.node(&a).unwrap().rect(), Rect::new(0.0, 0.0, 300.0, 90.0));
+        assert_eq!(
+            doc.node(&a).unwrap().rect(),
+            Rect::new(0.0, 0.0, 300.0, 90.0)
+        );
 
         assert!(doc.set_node_color(&a, Some("5")));
         assert!(doc.set_node_color(&a, Some("#12abEF")));
@@ -2224,12 +2219,16 @@ mod tests {
         let a = doc.add_text(0, 0, 100, 60, "a");
         let b = doc.add_text(200, 0, 100, 60, "b");
         let c = doc.add_text(400, 0, 100, 60, "c");
-        doc.add_edge(&a, Some(Side::Right), &b, Some(Side::Left)).unwrap();
+        doc.add_edge(&a, Some(Side::Right), &b, Some(Side::Left))
+            .unwrap();
         doc.add_edge(&b, None, &c, None).unwrap();
 
         let a2 = doc.duplicate_node(&a, 20, 20).unwrap();
         assert_ne!(a2, a);
-        assert_eq!((doc.node(&a2).unwrap().x, doc.node(&a2).unwrap().y), (20, 20));
+        assert_eq!(
+            (doc.node(&a2).unwrap().x, doc.node(&a2).unwrap().y),
+            (20, 20)
+        );
         assert_eq!(doc.node(&a2).unwrap().text.as_deref(), Some("a"));
         // On top, edges not copied for a single duplicate.
         assert_eq!(doc.nodes.last().unwrap().id, a2);
@@ -2254,9 +2253,7 @@ mod tests {
         let a = doc.add_text(0, 0, 100, 60, "a");
         let b = doc.add_text(0, 0, 100, 60, "b");
         let c = doc.add_text(0, 0, 100, 60, "c");
-        let order = |doc: &CanvasDoc| {
-            doc.nodes.iter().map(|n| n.id.clone()).collect::<Vec<_>>()
-        };
+        let order = |doc: &CanvasDoc| doc.nodes.iter().map(|n| n.id.clone()).collect::<Vec<_>>();
         assert_eq!(order(&doc), vec![a.clone(), b.clone(), c.clone()]);
         assert!(doc.bring_to_front(&a));
         assert_eq!(order(&doc), vec![b.clone(), c.clone(), a.clone()]);
@@ -2279,12 +2276,24 @@ mod tests {
         // Group added last (top of z-order) still loses to cards.
         let group = doc.add_group(-100, -100, 600, 400, None);
 
-        assert_eq!(doc.hit_test_id(Point::new(60.0, 30.0)).as_deref(), Some(over.as_str()));
-        assert_eq!(doc.hit_test_id(Point::new(10.0, 10.0)).as_deref(), Some(under.as_str()));
-        assert_eq!(doc.hit_test_id(Point::new(-50.0, -50.0)).as_deref(), Some(group.as_str()));
+        assert_eq!(
+            doc.hit_test_id(Point::new(60.0, 30.0)).as_deref(),
+            Some(over.as_str())
+        );
+        assert_eq!(
+            doc.hit_test_id(Point::new(10.0, 10.0)).as_deref(),
+            Some(under.as_str())
+        );
+        assert_eq!(
+            doc.hit_test_id(Point::new(-50.0, -50.0)).as_deref(),
+            Some(group.as_str())
+        );
         assert_eq!(doc.hit_test_id(Point::new(1000.0, 1000.0)), None);
         // Half-open: the right edge belongs to whatever is beyond.
-        assert_eq!(doc.hit_test_id(Point::new(250.0, 30.0)).as_deref(), Some(group.as_str()));
+        assert_eq!(
+            doc.hit_test_id(Point::new(250.0, 30.0)).as_deref(),
+            Some(group.as_str())
+        );
     }
 
     #[test]
@@ -2303,7 +2312,9 @@ mod tests {
             doc.rect_select_mode(partial, SelectMode::Intersecting),
             vec![a.clone(), b.clone()]
         );
-        assert!(doc.rect_select(Rect::new(0.0, 500.0, 10.0, 10.0)).is_empty());
+        assert!(doc
+            .rect_select(Rect::new(0.0, 500.0, 10.0, 10.0))
+            .is_empty());
         let _ = c;
     }
 
@@ -2331,10 +2342,22 @@ mod tests {
         // Moving the outer group carries members (incl. the nested
         // group) once; partial/outside stay.
         assert!(doc.move_group(&group, 1000, 1000));
-        assert_eq!((doc.node(&inside).unwrap().x, doc.node(&inside).unwrap().y), (1100, 1100));
-        assert_eq!((doc.node(&nested).unwrap().x, doc.node(&nested).unwrap().y), (1050, 1050));
-        assert_eq!((doc.node(&partial).unwrap().x, doc.node(&partial).unwrap().y), (350, 100));
-        assert_eq!((doc.node(&outside).unwrap().x, doc.node(&outside).unwrap().y), (600, 100));
+        assert_eq!(
+            (doc.node(&inside).unwrap().x, doc.node(&inside).unwrap().y),
+            (1100, 1100)
+        );
+        assert_eq!(
+            (doc.node(&nested).unwrap().x, doc.node(&nested).unwrap().y),
+            (1050, 1050)
+        );
+        assert_eq!(
+            (doc.node(&partial).unwrap().x, doc.node(&partial).unwrap().y),
+            (350, 100)
+        );
+        assert_eq!(
+            (doc.node(&outside).unwrap().x, doc.node(&outside).unwrap().y),
+            (600, 100)
+        );
         assert!(!doc.move_group(&inside, 0, 0));
     }
 
@@ -2346,7 +2369,9 @@ mod tests {
         let below = doc.add_text(10, 300, 100, 60, "below");
 
         // Explicit sides: side midpoints.
-        let e = doc.add_edge(&a, Some(Side::Right), &b, Some(Side::Left)).unwrap();
+        let e = doc
+            .add_edge(&a, Some(Side::Right), &b, Some(Side::Left))
+            .unwrap();
         let (from, to) = doc.edge_endpoints(doc.edge(&e).unwrap()).unwrap();
         assert_eq!(from, Point::new(100.0, 30.0));
         assert_eq!(to, Point::new(300.0, 40.0));
@@ -2373,7 +2398,10 @@ mod tests {
         assert_eq!(doc.content_bounds(None), None);
         let a = doc.add_text(-100, -50, 100, 60, "a");
         let b = doc.add_text(200, 100, 100, 60, "b");
-        assert_eq!(doc.content_bounds(None), Some(Rect::new(-100.0, -50.0, 400.0, 210.0)));
+        assert_eq!(
+            doc.content_bounds(None),
+            Some(Rect::new(-100.0, -50.0, 400.0, 210.0))
+        );
         assert_eq!(
             doc.content_bounds(Some(&[b])),
             Some(Rect::new(200.0, 100.0, 100.0, 60.0))
@@ -2385,7 +2413,14 @@ mod tests {
     #[test]
     fn colors() {
         assert_eq!(COLOR_PRESETS.len(), 6);
-        assert_eq!(parse_color("1"), Some(Rgb { r: 0xE9, g: 0x31, b: 0x47 }));
+        assert_eq!(
+            parse_color("1"),
+            Some(Rgb {
+                r: 0xE9,
+                g: 0x31,
+                b: 0x47
+            })
+        );
         assert_eq!(parse_color("6").unwrap().to_hex(), "#7852EE");
         assert_eq!(parse_color("#00ff00"), Some(Rgb { r: 0, g: 255, b: 0 }));
         assert_eq!(parse_color("#0F0"), Some(Rgb { r: 0, g: 255, b: 0 }));
@@ -2415,7 +2450,9 @@ mod tests {
         assert!(warnings.iter().any(|w| w.contains("duplicate node id")));
         assert!(warnings.iter().any(|w| w.contains("invalid color")));
         assert!(warnings.iter().any(|w| w.contains("missing \"file\"")));
-        assert!(warnings.iter().any(|w| w.contains("missing node \"ghost\"")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("missing node \"ghost\"")));
     }
 
     #[test]
