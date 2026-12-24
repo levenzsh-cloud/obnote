@@ -15,18 +15,50 @@ use crate::workspace::Node;
 /// keeps that narrow width.
 pub const SIDEBAR_MIN: f32 = 80.;
 pub const SIDEBAR_COLLAPSE_AT: f32 = 80.;
-pub const SIDEBAR_MAX: f32 = 480.;
+/// Sanity ceiling for a *stored* width (corrupt workspace.json);
+/// the real drag maximum is geometric — see `sidebar_max_width`.
+/// Obsidian has no fixed cap: a sidebar can be dragged until it
+/// meets the opposite sidebar and the center is squeezed away.
+pub const SIDEBAR_STORED_MAX: f32 = 10000.;
 pub const LEFT_DEFAULT: f32 = 260.;
 pub const RIGHT_DEFAULT: f32 = 280.;
 
 pub fn clamp_sidebar(w: f32) -> f32 {
-    w.clamp(SIDEBAR_MIN, SIDEBAR_MAX)
+    if w.is_finite() {
+        w.clamp(SIDEBAR_MIN, SIDEBAR_STORED_MAX)
+    } else {
+        LEFT_DEFAULT
+    }
+}
+
+/// Widest a sidebar may be dragged in this window: everything
+/// except the ribbon and the opposite sidebar's current width
+/// (0 when the opposite side is collapsed, so it can reach the
+/// window edge). The center pane may be squeezed to nothing.
+pub fn sidebar_max_width(win_w: f32, ribbon_w: f32, other_w: f32) -> f32 {
+    (win_w - ribbon_w - other_w.max(0.)).max(0.)
 }
 
 /// Live width while dragging a sidebar divider: follows the pointer
-/// with no lower floor (0 = fully shut), capped at the max.
-pub fn sidebar_drag_width(start_w: f32, delta: f32) -> f32 {
-    (start_w + delta).clamp(0., SIDEBAR_MAX)
+/// with no lower floor (0 = fully shut), capped at the geometric
+/// maximum for the current window.
+pub fn sidebar_drag_width(start_w: f32, delta: f32, max_w: f32) -> f32 {
+    (start_w + delta).clamp(0., max_w.max(0.))
+}
+
+/// Display widths when the stored sidebars no longer fit (window
+/// shrank after a drag-to-max): shrink both proportionally for
+/// display only, so growing the window back restores the stored
+/// widths untouched.
+pub fn fit_sidebar_widths(left: f32, right: f32, win_w: f32, ribbon_w: f32) -> (f32, f32) {
+    let avail = (win_w - ribbon_w).max(0.);
+    let total = left.max(0.) + right.max(0.);
+    if total <= avail || total <= 0. {
+        (left.max(0.), right.max(0.))
+    } else {
+        let scale = avail / total;
+        (left.max(0.) * scale, right.max(0.) * scale)
+    }
 }
 
 /// Whether releasing the divider at this live width collapses the
@@ -51,6 +83,37 @@ pub fn clamp_modal_size(w: f32, h: f32, win_w: f32, win_h: f32) -> (f32, f32) {
     let w = w.clamp(MODAL_MIN_W, MODAL_MAX_W).min((win_w - 32.).max(320.));
     let h = h.clamp(MODAL_MIN_H, MODAL_MAX_H).min((win_h - 32.).max(320.));
     (w, h)
+}
+
+/// Top-left position of a draggable modal. `None` (never dragged,
+/// or double-click recenter) centers it; a dragged position is
+/// persisted in workspace.json and restored on reopen. The modal
+/// is kept fully inside the window when it fits, so its title bar
+/// (the drag zone) can never be lost off-screen; a modal larger
+/// than the window pins to the top-left.
+pub fn modal_pos(
+    stored: Option<(f32, f32)>,
+    modal_w: f32,
+    modal_h: f32,
+    win_w: f32,
+    win_h: f32,
+) -> (f32, f32) {
+    let (x, y) = stored.unwrap_or(((win_w - modal_w) / 2., (win_h - modal_h) / 2.));
+    clamp_modal_pos(x, y, modal_w, modal_h, win_w, win_h)
+}
+
+pub fn clamp_modal_pos(
+    x: f32,
+    y: f32,
+    modal_w: f32,
+    modal_h: f32,
+    win_w: f32,
+    win_h: f32,
+) -> (f32, f32) {
+    (
+        x.clamp(0., (win_w - modal_w).max(0.)),
+        y.clamp(0., (win_h - modal_h).max(0.)),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,6 +308,12 @@ pub struct WorkspaceState {
     pub market_modal_w: f32,
     #[serde(default = "default_market_modal_h")]
     pub market_modal_h: f32,
+    /// Dragged modal top-left positions; None = centered (the
+    /// default, and what double-clicking the title restores).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_modal_pos: Option<(f32, f32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_modal_pos: Option<(f32, f32)>,
 }
 
 fn default_settings_modal_w() -> f32 { SETTINGS_MODAL_DEFAULT.0 }
@@ -278,6 +347,8 @@ impl Default for WorkspaceState {
             settings_modal_h: SETTINGS_MODAL_DEFAULT.1,
             market_modal_w: MARKET_MODAL_DEFAULT.0,
             market_modal_h: MARKET_MODAL_DEFAULT.1,
+            settings_modal_pos: None,
+            market_modal_pos: None,
         }
     }
 }
@@ -379,23 +450,74 @@ mod tests {
     #[test]
     fn sidebar_width_clamps() {
         assert_eq!(clamp_sidebar(10.), SIDEBAR_MIN);
-        assert_eq!(clamp_sidebar(999.), SIDEBAR_MAX);
+        // No 480 cap any more: a dragged-to-max width survives.
+        assert_eq!(clamp_sidebar(999.), 999.);
         assert_eq!(clamp_sidebar(300.), 300.);
         // Narrow-but-kept widths survive a reload (no 180 floor).
         assert_eq!(clamp_sidebar(120.), 120.);
+        // Corrupt values are contained.
+        assert_eq!(clamp_sidebar(f32::NAN), LEFT_DEFAULT);
+        assert_eq!(clamp_sidebar(1e9), SIDEBAR_STORED_MAX);
     }
 
     #[test]
     fn sidebar_drag_collapses_below_threshold() {
-        // Drag follows the pointer all the way to 0, capped at max.
-        assert_eq!(sidebar_drag_width(260., -100.), 160.);
-        assert_eq!(sidebar_drag_width(260., -400.), 0.);
-        assert_eq!(sidebar_drag_width(260., 400.), SIDEBAR_MAX);
+        // Drag follows the pointer all the way to 0, capped at the
+        // geometric max (window - ribbon - opposite sidebar).
+        let max = sidebar_max_width(1440., 44., 280.);
+        assert_eq!(max, 1116.);
+        assert_eq!(sidebar_drag_width(260., -100., max), 160.);
+        assert_eq!(sidebar_drag_width(260., -400., max), 0.);
+        assert_eq!(sidebar_drag_width(260., 4000., max), max);
+        // Opposite side collapsed: drag reaches the window edge.
+        assert_eq!(sidebar_max_width(1440., 44., 0.), 1396.);
+        assert_eq!(sidebar_max_width(300., 44., 280.), 0.);
         // Release below the threshold collapses; at/above keeps.
         assert!(sidebar_collapses_at(0.));
         assert!(sidebar_collapses_at(79.));
         assert!(!sidebar_collapses_at(SIDEBAR_COLLAPSE_AT));
         assert!(!sidebar_collapses_at(120.));
+    }
+
+    #[test]
+    fn sidebar_display_fit_shrinks_proportionally() {
+        // Fits: unchanged.
+        assert_eq!(fit_sidebar_widths(260., 280., 1440., 44.), (260., 280.));
+        // Window shrank below stored total: proportional display
+        // shrink, center squeezed to 0, nothing overflows.
+        let (l, r) = fit_sidebar_widths(1116., 280., 1000., 44.);
+        assert!((l + r - 956.).abs() < 0.01);
+        assert!(l > r);
+        // One side collapsed, other dragged to max, then shrink.
+        assert_eq!(fit_sidebar_widths(1396., 0., 1000., 44.), (956., 0.));
+    }
+
+    #[test]
+    fn modal_position_centers_clamps_and_persists() {
+        // Never dragged: centered.
+        assert_eq!(modal_pos(None, 900., 640., 1440., 900.), (270., 130.));
+        // Dragged inside: kept as-is.
+        assert_eq!(
+            modal_pos(Some((40., 30.)), 900., 640., 1440., 900.),
+            (40., 30.)
+        );
+        // Dragged past an edge: clamped fully inside the window.
+        assert_eq!(
+            modal_pos(Some((9999., -50.)), 900., 640., 1440., 900.),
+            (540., 0.)
+        );
+        // Window shrank under a persisted position: re-clamped.
+        assert_eq!(
+            modal_pos(Some((500., 200.)), 900., 640., 1000., 700.),
+            (100., 60.)
+        );
+        // Legacy workspace.json without positions = centered.
+        let legacy = r#"{"left_width":300.0,"right_width":280.0,
+            "left_visible":true,"right_visible":true,"layout":null,
+            "focused_leaf":1}"#;
+        let w: WorkspaceState = serde_json::from_str(legacy).unwrap();
+        assert_eq!(w.settings_modal_pos, None);
+        assert_eq!(w.market_modal_pos, None);
     }
 
     #[test]
@@ -444,6 +566,8 @@ mod tests {
         w.right_view = "tags".into();
         w.collapsed_dirs = vec!["项目".into(), "知识库/子".into()];
         w.sort_by_mtime = true;
+        w.left_width = 1116.; // dragged-to-max width persists
+        w.settings_modal_pos = Some((40., 30.));
         w.histories.insert(
             "1".into(),
             crate::workspace::NavHistory {

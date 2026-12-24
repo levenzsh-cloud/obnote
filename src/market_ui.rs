@@ -14,7 +14,10 @@ use crate::icons::icon;
 use crate::market::{self, CatalogEntry, TrustLevel, VerifiedPackage};
 use crate::settings::ThemeKind;
 use crate::theme::{self, ThemePack};
-use crate::{c, modal_resize_handle, overlay_panel, overlay_scrim, AppView, ModalKind, TextField};
+use crate::{
+    c, modal_drag_zone, modal_resize_handle, overlay_panel, overlay_scrim, AppView, ModalKind,
+    TextField,
+};
 
 pub enum MarketEvent {
     Registry(Result<market::Registry, String>),
@@ -899,9 +902,18 @@ impl AppView {
             win_w,
             win_h,
         );
+        let modal_pos = crate::settings::modal_pos(
+            self.market_modal_pos,
+            modal_w,
+            modal_h,
+            win_w,
+            win_h,
+        );
         let modal = overlay_panel(cx)
             .id("market-modal")
-            .relative()
+            .absolute()
+            .left(px(modal_pos.0))
+            .top(px(modal_pos.1))
             .w(px(modal_w))
             .h(px(modal_h))
             .flex()
@@ -920,12 +932,18 @@ impl AppView {
                     .px(px(24.))
                     .pt(px(20.))
                     .pb(px(12.))
-                    .child(icon("puzzle", 20., c(t.accent)))
-                    .child(
+                    .child(modal_drag_zone(
                         div()
+                            .id("market-drag-title")
                             .flex()
-                            .flex_col()
-                            .gap(px(2.))
+                            .items_center()
+                            .gap(px(12.))
+                            .child(icon("puzzle", 20., c(t.accent)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
                             .child(
                                 div()
                                     .text_size(px(16.))
@@ -942,9 +960,25 @@ impl AppView {
                                         self.market.source_note,
                                         if self.market.busy { " · 加载中…" } else { "" }
                                     )),
-                            ),
-                    )
-                    .child(div().flex_1())
+                            )),
+                        ModalKind::Market,
+                        modal_pos,
+                        modal_w,
+                        modal_h,
+                        win_w,
+                        win_h,
+                        cx,
+                    ))
+                    .child(modal_drag_zone(
+                        div().id("market-drag-blank").flex_1().h(px(36.)),
+                        ModalKind::Market,
+                        modal_pos,
+                        modal_w,
+                        modal_h,
+                        win_w,
+                        win_h,
+                        cx,
+                    ))
                     .child(self.text_field_control(
                         TextField::MarketSearch,
                         &self.market.query.clone(),
@@ -996,14 +1030,12 @@ impl AppView {
                 ModalKind::Market,
                 modal_w,
                 modal_h,
+                modal_pos,
                 &t,
                 cx,
             ));
         Some(
             overlay_scrim("market-scrim")
-                .flex()
-                .items_center()
-                .justify_center()
                 .bg(rgb(0x000000).opacity(t.scrim))
                 .on_mouse_down(
                     gpui::MouseButton::Left,

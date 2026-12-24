@@ -309,9 +309,21 @@ enum Drag {
     RightSidebar { start_x: f32, start_w: f32 },
     Split { id: u64, dir: SplitDir, origin: f32, extent: f32 },
     Slider { kind: SliderKind, x0: f32, width: f32 },
-    /// Drag-resizing a centered modal from its bottom-right handle.
-    /// The modal stays centered, so size grows at 2x pointer delta.
+    /// Drag-resizing a modal from its bottom-right handle: the
+    /// top-left stays put, size follows the pointer 1:1.
     ModalResize { kind: ModalKind, start_x: f32, start_y: f32, start_w: f32, start_h: f32 },
+    /// Drag-moving a modal by its title zone. Position is clamped
+    /// inside the window (captured at drag start) and persisted.
+    ModalMove {
+        kind: ModalKind,
+        start_x: f32,
+        start_y: f32,
+        start_pos: (f32, f32),
+        modal_w: f32,
+        modal_h: f32,
+        win_w: f32,
+        win_h: f32,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -705,6 +717,13 @@ struct AppView {
     settings_modal_h: f32,
     market_modal_w: f32,
     market_modal_h: f32,
+    /// Dragged modal positions (None = centered), persisted.
+    settings_modal_pos: Option<(f32, f32)>,
+    market_modal_pos: Option<(f32, f32)>,
+    /// Last rendered window size; drag geometry (sidebar maximum)
+    /// is computed from it outside render.
+    win_w: f32,
+    win_h: f32,
     hotkey_query: String,
     /// Rebindable hotkeys (overrides over defaults, hotkeys.rs).
     hotkeys: hotkeys::Hotkeys,
@@ -1221,6 +1240,10 @@ impl AppView {
             settings_modal_h: ws.settings_modal_h,
             market_modal_w: ws.market_modal_w,
             market_modal_h: ws.market_modal_h,
+            settings_modal_pos: ws.settings_modal_pos,
+            market_modal_pos: ws.market_modal_pos,
+            win_w: 1440.,
+            win_h: 900.,
             collapsed_dirs: ws.collapsed_dirs.iter().cloned().collect(),
             left_visible: ws.left_visible,
             right_visible: ws.right_visible,
@@ -1932,6 +1955,25 @@ impl AppView {
                 view.status_msg = "插件已更新 欢迎使用 obnote.md".into();
             }
         }
+        if demo.starts_with("fix4-") {
+            view.settings.theme = ThemeKind::Light;
+            view.settings.theme_id = "light".into();
+            if demo == "fix4-modal-drag" {
+                // Settings modal dragged off-center (persisted pos).
+                view.settings_open = true;
+                view.settings_page = SettingsPage::CommunityPlugins;
+                view.settings_modal_pos = Some((36., 28.));
+            }
+            if demo == "fix4-left-max" {
+                // Left sidebar dragged to the right sidebar's edge:
+                // center squeezed away (1440 window assumed; the
+                // display fit clamps to the real window).
+                view.left_width = 1440. - 44. - view.right_width;
+            }
+            if demo == "fix4-right-max" {
+                view.right_width = 1440. - 44. - view.left_width;
+            }
+        }
         if demo == "settings-hotkeys" {
             // Screenshot state: recording the palette binding while a
             // steal-conflict prompt is open for the graph command.
@@ -2029,7 +2071,7 @@ impl AppView {
     /// rendered width — centrally, so every toggle path (topbar,
     /// hotkey, command, search-for-tag) animates the same way.
     /// Divider drags snap (the pointer owns the width).
-    fn sidebar_widths(&mut self, cx: &mut Context<Self>) -> (f32, f32) {
+    fn sidebar_widths(&mut self, win_w: f32, cx: &mut Context<Self>) -> (f32, f32) {
         fn step(
             shown: &mut f32,
             anim: &mut Option<SidebarAnim>,
@@ -2104,7 +2146,11 @@ impl AppView {
             matches!(self.drag, Some(Drag::RightSidebar { .. })),
         );
         self.ensure_anim_ticker(cx);
-        (left, right)
+        // A dragged-to-max sidebar plus a shrunken window must not
+        // overflow: shrink proportionally for display only (the
+        // stored widths return when the window grows back).
+        let ribbon_w = if self.settings.show_ribbon { 44. } else { 0. };
+        settings::fit_sidebar_widths(left, right, win_w, ribbon_w)
     }
 
     fn anim_active(&self) -> bool {
@@ -2213,6 +2259,8 @@ impl AppView {
             settings_modal_h: self.settings_modal_h,
             market_modal_w: self.market_modal_w,
             market_modal_h: self.market_modal_h,
+            settings_modal_pos: self.settings_modal_pos,
+            market_modal_pos: self.market_modal_pos,
         }
         .save(&self.index.root);
     }
@@ -4255,10 +4303,19 @@ impl AppView {
         let y = f32::from(event.position.y);
         match drag {
             Drag::LeftSidebar { start_x, start_w } => {
-                self.left_width = settings::sidebar_drag_width(start_w, x - start_x);
+                // No fixed cap: drag until the divider meets the
+                // right sidebar (or the window edge when it is
+                // collapsed), squeezing the center away (Obsidian).
+                let ribbon_w = if self.settings.show_ribbon { 44. } else { 0. };
+                let other = if self.right_visible { self.right_width } else { 0. };
+                let max = settings::sidebar_max_width(self.win_w, ribbon_w, other);
+                self.left_width = settings::sidebar_drag_width(start_w, x - start_x, max);
             }
             Drag::RightSidebar { start_x, start_w } => {
-                self.right_width = settings::sidebar_drag_width(start_w, start_x - x);
+                let ribbon_w = if self.settings.show_ribbon { 44. } else { 0. };
+                let other = if self.left_visible { self.left_width } else { 0. };
+                let max = settings::sidebar_max_width(self.win_w, ribbon_w, other);
+                self.right_width = settings::sidebar_drag_width(start_w, start_x - x, max);
             }
             Drag::Split {
                 id,
@@ -4282,12 +4339,12 @@ impl AppView {
                 }
             }
             Drag::ModalResize { kind, start_x, start_y, start_w, start_h } => {
-                // Centered modal: corner moves at half the size
-                // delta, so size follows 2x the pointer delta and
-                // the grabbed corner tracks the pointer.
-                let w = (start_w + (x - start_x) * 2.)
+                // Top-left anchored (position was pinned explicit
+                // at drag start): size follows the pointer 1:1 and
+                // the grabbed corner tracks it.
+                let w = (start_w + (x - start_x))
                     .clamp(settings::MODAL_MIN_W, settings::MODAL_MAX_W);
-                let h = (start_h + (y - start_y) * 2.)
+                let h = (start_h + (y - start_y))
                     .clamp(settings::MODAL_MIN_H, settings::MODAL_MAX_H);
                 match kind {
                     ModalKind::Settings => {
@@ -4298,6 +4355,29 @@ impl AppView {
                         self.market_modal_w = w;
                         self.market_modal_h = h;
                     }
+                }
+            }
+            Drag::ModalMove {
+                kind,
+                start_x,
+                start_y,
+                start_pos,
+                modal_w,
+                modal_h,
+                win_w,
+                win_h,
+            } => {
+                let pos = settings::clamp_modal_pos(
+                    start_pos.0 + (x - start_x),
+                    start_pos.1 + (y - start_y),
+                    modal_w,
+                    modal_h,
+                    win_w,
+                    win_h,
+                );
+                match kind {
+                    ModalKind::Settings => self.settings_modal_pos = Some(pos),
+                    ModalKind::Market => self.market_modal_pos = Some(pos),
                 }
             }
         }
@@ -8140,14 +8220,59 @@ fn overlay_panel(cx: &mut Context<AppView>) -> Div {
         )
 }
 
-/// Bottom-right drag-resize handle for centered modals (settings /
-/// market): subtle diagonal grip, nwse cursor, double-click resets
-/// to the default size. Mouse-down starts Drag::ModalResize; the
-/// root mouse-move/up handlers drive and persist it.
+/// Title/blank zone that drag-moves a modal (Obsidian settings /
+/// market dialogs are draggable). Attach only to non-interactive
+/// areas so inner controls keep their clicks; double-click
+/// recenters. Position persists in workspace.json across reopen.
+fn modal_drag_zone(
+    el: Stateful<Div>,
+    kind: ModalKind,
+    pos: (f32, f32),
+    modal_w: f32,
+    modal_h: f32,
+    win_w: f32,
+    win_h: f32,
+    cx: &mut Context<AppView>,
+) -> Stateful<Div> {
+    el.cursor(CursorStyle::OpenHand).on_mouse_down(
+        MouseButton::Left,
+        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+            cx.stop_propagation();
+            if event.click_count >= 2 {
+                match kind {
+                    ModalKind::Settings => this.settings_modal_pos = None,
+                    ModalKind::Market => this.market_modal_pos = None,
+                }
+                this.drag = None;
+                this.persist_workspace();
+            } else {
+                this.drag = Some(Drag::ModalMove {
+                    kind,
+                    start_x: f32::from(event.position.x),
+                    start_y: f32::from(event.position.y),
+                    start_pos: pos,
+                    modal_w,
+                    modal_h,
+                    win_w,
+                    win_h,
+                });
+            }
+            cx.notify();
+        }),
+    )
+}
+
+/// Bottom-right drag-resize handle for modals (settings / market):
+/// subtle diagonal grip, nwse cursor, double-click resets to the
+/// default size and recenters. Mouse-down pins the current
+/// position explicit (so resize anchors the top-left instead of
+/// re-centering) and starts Drag::ModalResize; the root
+/// mouse-move/up handlers drive and persist it.
 fn modal_resize_handle(
     kind: ModalKind,
     cur_w: f32,
     cur_h: f32,
+    pos: (f32, f32),
     t: &Theme,
     cx: &mut Context<AppView>,
 ) -> Stateful<Div> {
@@ -8190,15 +8315,21 @@ fn modal_resize_handle(
                         ModalKind::Settings => {
                             this.settings_modal_w = w;
                             this.settings_modal_h = h;
+                            this.settings_modal_pos = None;
                         }
                         ModalKind::Market => {
                             this.market_modal_w = w;
                             this.market_modal_h = h;
+                            this.market_modal_pos = None;
                         }
                     }
                     this.drag = None;
                     this.persist_workspace();
                 } else {
+                    match kind {
+                        ModalKind::Settings => this.settings_modal_pos = Some(pos),
+                        ModalKind::Market => this.market_modal_pos = Some(pos),
+                    }
                     this.drag = Some(Drag::ModalResize {
                         kind,
                         start_x: f32::from(event.position.x),
@@ -12477,9 +12608,20 @@ impl AppView {
 
         // Segments follow the animated widths; the collapsed
         // minimum keeps the toggle (and mac traffic lights) put.
-        let left_seg_w = (ribbon_w + left_disp).max(traffic_pad + 44.);
-        let right_seg_w = right_disp.max(44.);
-        let center_w = (win_w - left_seg_w - right_seg_w).max(200.);
+        // A sidebar dragged to max squeezes the center tab bar to
+        // nothing, but both toggles stay inside the window: shrink
+        // the larger segment when the two would overflow.
+        let mut left_seg_w = (ribbon_w + left_disp).max(traffic_pad + 44.);
+        let mut right_seg_w = right_disp.max(44.);
+        if left_seg_w + right_seg_w > win_w {
+            let excess = left_seg_w + right_seg_w - win_w;
+            if left_seg_w >= right_seg_w {
+                left_seg_w = (left_seg_w - excess).max(44.);
+            } else {
+                right_seg_w = (right_seg_w - excess).max(44.);
+            }
+        }
+        let center_w = (win_w - left_seg_w - right_seg_w).max(0.);
 
         // --- left segment ---
         let mut left_seg = div()
@@ -12538,7 +12680,7 @@ impl AppView {
         // --- center: top leaves' tab bars ---
         let mut leaves = Vec::new();
         Self::top_leaves(&self.layout, center_w, &mut leaves);
-        let mut center = div().flex_1().min_w(px(0.)).h_full().flex();
+        let mut center = div().flex_1().min_w(px(0.)).h_full().flex().overflow_hidden();
         let mut center_x = left_seg_w;
         for (i, (leaf, w)) in leaves.iter().enumerate() {
             if i > 0 {
@@ -15058,6 +15200,13 @@ impl AppView {
             win_w,
             win_h,
         );
+        let modal_pos = settings::modal_pos(
+            self.settings_modal_pos,
+            modal_w,
+            modal_h,
+            win_w,
+            win_h,
+        );
         let nav_item = |label: &'static str,
                         icon_name: &'static str,
                         page: SettingsPage,
@@ -15123,7 +15272,16 @@ impl AppView {
             .rounded_bl(px(11.))
             .border_r_1()
             .border_color(c(t.border))
-            .child(nav_header("选项"))
+            .child(modal_drag_zone(
+                nav_header("选项").id("settings-drag-nav"),
+                ModalKind::Settings,
+                modal_pos,
+                modal_w,
+                modal_h,
+                win_w,
+                win_h,
+                cx,
+            ))
             .child(nav_item("编辑器", "type", SettingsPage::Editor, cx))
             .child(nav_item("文件与链接", "link", SettingsPage::FilesLinks, cx))
             .child(nav_item("外观", "palette", SettingsPage::Appearance, cx))
@@ -15138,7 +15296,16 @@ impl AppView {
                 SettingsPage::CommunityPlugins,
                 cx,
             ))
-            .child(div().flex_1())
+            .child(modal_drag_zone(
+                div().id("settings-drag-nav-blank").flex_1(),
+                ModalKind::Settings,
+                modal_pos,
+                modal_w,
+                modal_h,
+                win_w,
+                win_h,
+                cx,
+            ))
             .child(nav_item("关于", "info", SettingsPage::About, cx));
 
         let (title, content) = self.settings_page_content(modal_w, win_w, cx);
@@ -15157,16 +15324,32 @@ impl AppView {
                     .px(px(32.))
                     .pt(px(24.))
                     .pb(px(4.))
-                    .child(
+                    .child(modal_drag_zone(
                         div()
+                            .id("settings-drag-title")
                             .flex_1()
+                            .py(px(4.))
                             .text_size(px(20.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c(t.text))
                             .child(title),
-                    )
+                        ModalKind::Settings,
+                        modal_pos,
+                        modal_w,
+                        modal_h,
+                        win_w,
+                        win_h,
+                        cx,
+                    ))
                     .child(
-                        icon_button(&t, "settings-close", "x", false, "关闭设置 (Esc)").on_click(cx.listener(
+                        icon_button(&t, "settings-close", "x", false, "关闭设置 (Esc)")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.settings_open = false;
                                 this.editing_field = None;
@@ -15194,9 +15377,6 @@ impl AppView {
             ));
 
         overlay_scrim("settings-scrim")
-            .flex()
-            .items_center()
-            .justify_center()
             .bg(rgb(0x000000).opacity(t.scrim))
             .on_mouse_down(
                 MouseButton::Left,
@@ -15210,7 +15390,9 @@ impl AppView {
             .child(
                 overlay_panel(cx)
                     .id("settings-modal")
-                    .relative()
+                    .absolute()
+                    .left(px(modal_pos.0))
+                    .top(px(modal_pos.1))
                     .w(px(modal_w))
                     .h(px(modal_h))
                     .flex()
@@ -15229,6 +15411,7 @@ impl AppView {
                         ModalKind::Settings,
                         modal_w,
                         modal_h,
+                        modal_pos,
                         &t,
                         cx,
                     )),
@@ -16689,14 +16872,19 @@ impl Render for AppView {
         let win = window.bounds().size;
         let win_w = f32::from(win.width);
         let win_h = f32::from(win.height);
+        self.win_w = win_w;
+        self.win_h = win_h;
         let ribbon_w = if self.settings.show_ribbon { 44. } else { 0. };
-        let (left_w, right_w) = self.sidebar_widths(cx);
+        let (left_w, right_w) = self.sidebar_widths(win_w, cx);
         let status_h = if self.settings.show_status_bar { 26. } else { 0. };
+        // A sidebar dragged to max squeezes the center to nothing
+        // (Obsidian); leaf/tab state is untouched, drag back to
+        // restore. The center container clips at its real width.
         let center_rect = (
             ribbon_w + left_w,
             32.,
-            (win_w - ribbon_w - left_w - right_w).max(200.),
-            (win_h - status_h - 32.).max(200.),
+            (win_w - ribbon_w - left_w - right_w).max(0.),
+            (win_h - status_h - 32.).max(0.),
         );
         let layout = self.layout.clone();
         div()
@@ -16790,6 +16978,7 @@ impl Render for AppView {
                             .flex_1()
                             .min_w(px(0.))
                             .h_full()
+                            .overflow_hidden()
                             .child(self.render_node(&layout, center_rect, true, window, cx)),
                     )
                     .when(right_w > 0.5, |d| {
@@ -17213,6 +17402,14 @@ mod tab_slice_tests {
             "settings-resize-handle",
             "rounded_tl(px(11.))",
             "rounded_br(px(11.))",
+            // Modal drag-move (2026-12-24 Mac report): title zones
+            // wired for both modals, position persisted.
+            "fn modal_drag_zone",
+            "Drag::ModalMove",
+            "settings-drag-title",
+            "settings_modal_pos",
+            // Sidebar drag-to-max: geometric cap, no 480 ceiling.
+            "sidebar_max_width",
         ] {
             assert!(src.contains(needle), "missing {needle}");
         }
@@ -17221,6 +17418,7 @@ mod tab_slice_tests {
         )
         .unwrap();
         assert!(market_src.contains("market-resize-handle") || market_src.contains("ModalKind::Market"));
+        assert!(market_src.contains("market-drag-title"), "market modal drag zone missing");
     }
 
     #[test]
