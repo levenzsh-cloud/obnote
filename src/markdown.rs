@@ -187,10 +187,13 @@ pub fn parse(content: &str) -> Vec<Block> {
             i += 1;
             continue;
         }
-        // paragraph: gather until blank line or block start
+        // paragraph: gather until blank line or block start.
+        // Capped at 100 lines per block so a blank-line-free long
+        // document still virtualizes in reading mode (a small
+        // paragraph gap appears every 100 lines there).
         let mut para = vec![trimmed.to_string()];
         i += 1;
-        while i < lines.len() {
+        while i < lines.len() && para.len() < 100 {
             let next = lines[i].trim();
             if next.is_empty()
                 || next.starts_with('#')
@@ -292,90 +295,108 @@ pub fn is_external_url(url: &str) -> bool {
 /// Inline parsing: **bold**, *italic*, `code`, ==highlight==, [[link|alias]],
 /// #tag. Deliberately small; nested emphasis beyond bold is out of S0 scope.
 pub fn parse_inline(text: &str) -> Vec<Span> {
+    // Byte-indexed scan (the previous char-indexed version built
+    // `rest` String per char: O(n^2) on long paragraphs, which
+    // froze reading mode on a 10k-line note). Marker searches are
+    // capped at 8KiB so unmatched markers stay linear too; an
+    // inline span longer than that renders as plain text.
+    const MARKER_WINDOW: usize = 8192;
+    fn find_capped(haystack: &str, needle: &str) -> Option<usize> {
+        let mut end = haystack.len().min(MARKER_WINDOW);
+        while end > 0 && !haystack.is_char_boundary(end) {
+            end -= 1;
+        }
+        haystack[..end].find(needle)
+    }
+    fn prev_char(text: &str, i: usize) -> Option<char> {
+        text[..i].chars().next_back()
+    }
     let mut spans = Vec::new();
     let mut buf = String::new();
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    let flush = |buf: &mut String, spans: &mut Vec<Span>| {
-        if !buf.is_empty() {
-            spans.push(Span::plain(std::mem::take(buf)));
-        }
-    };
-    while i < chars.len() {
-        let rest: String = chars[i..].iter().collect();
+    let mut i = 0usize;
+    macro_rules! flush {
+        () => {
+            if !buf.is_empty() {
+                spans.push(Span::plain(std::mem::take(&mut buf)));
+            }
+        };
+    }
+    while i < text.len() {
+        let rest = &text[i..];
+        let ch = rest.chars().next().unwrap();
         if let Some(after) = rest.strip_prefix("[[") {
-            if let Some(end) = after.find("]]") {
+            if let Some(end) = find_capped(after, "]]") {
                 let inner = &after[..end];
                 let (target, label) = match inner.split_once('|') {
                     Some((t, l)) => (t.trim(), l.trim()),
                     None => (inner.trim(), inner.trim()),
                 };
-                flush(&mut buf, &mut spans);
+                flush!();
                 spans.push(Span {
                     text: label.to_string(),
                     link: Some(target.to_string()),
                     ..Default::default()
                 });
-                i += 2 + after[..end].chars().count() + 2;
+                i += 2 + end + 2;
                 continue;
             }
         }
         if let Some(after) = rest.strip_prefix("**") {
-            if let Some(end) = after.find("**") {
-                flush(&mut buf, &mut spans);
+            if let Some(end) = find_capped(after, "**") {
+                flush!();
                 spans.push(Span {
                     text: after[..end].to_string(),
                     bold: true,
                     ..Default::default()
                 });
-                i += 2 + after[..end].chars().count() + 2;
+                i += 2 + end + 2;
                 continue;
             }
         }
         if let Some(after) = rest.strip_prefix("==") {
-            if let Some(end) = after.find("==") {
-                flush(&mut buf, &mut spans);
+            if let Some(end) = find_capped(after, "==") {
+                flush!();
                 spans.push(Span {
                     text: after[..end].to_string(),
                     highlight: true,
                     ..Default::default()
                 });
-                i += 2 + after[..end].chars().count() + 2;
+                i += 2 + end + 2;
                 continue;
             }
         }
-        if chars[i] == '`' {
-            if let Some(end) = rest[1..].find('`') {
-                flush(&mut buf, &mut spans);
+        if ch == '`' {
+            if let Some(end) = find_capped(&rest[1..], "`") {
+                flush!();
                 spans.push(Span {
                     text: rest[1..1 + end].to_string(),
                     code: true,
                     ..Default::default()
                 });
-                i += 1 + rest[1..1 + end].chars().count() + 1;
+                i += 1 + end + 1;
                 continue;
             }
         }
-        if chars[i] == '*' && !rest.starts_with("**") {
-            if let Some(end) = rest[1..].find('*') {
+        if ch == '*' && !rest.starts_with("**") {
+            if let Some(end) = find_capped(&rest[1..], "*") {
                 if end > 0 {
-                    flush(&mut buf, &mut spans);
+                    flush!();
                     spans.push(Span {
                         text: rest[1..1 + end].to_string(),
                         italic: true,
                         ..Default::default()
                     });
-                    i += 1 + rest[1..1 + end].chars().count() + 1;
+                    i += 1 + end + 1;
                     continue;
                 }
             }
         }
         // [label](url) markdown link (not image: `![` handled by caller
         // for standalone lines; inline images degrade to a link span).
-        if chars[i] == '[' && (i == 0 || chars[i - 1] != '[') {
-            if let Some(close) = rest.find("](") {
+        if ch == '[' && prev_char(text, i) != Some('[') {
+            if let Some(close) = find_capped(rest, "](") {
                 if close > 1 {
-                    if let Some(end) = rest[close + 2..].find(')') {
+                    if let Some(end) = find_capped(&rest[close + 2..], ")") {
                         let label = &rest[1..close];
                         let url = rest[close + 2..close + 2 + end]
                             .trim()
@@ -384,14 +405,14 @@ pub fn parse_inline(text: &str) -> Vec<Span> {
                             .next()
                             .unwrap_or("");
                         if !url.is_empty() {
-                            flush(&mut buf, &mut spans);
+                            flush!();
                             spans.push(Span {
                                 text: label.to_string(),
                                 link: Some(url.to_string()),
                                 external: is_external_url(url),
                                 ..Default::default()
                             });
-                            i += rest[..close + 2 + end + 1].chars().count();
+                            i += close + 2 + end + 1;
                             continue;
                         }
                     }
@@ -400,48 +421,52 @@ pub fn parse_inline(text: &str) -> Vec<Span> {
         }
         // Bare URL
         if (rest.starts_with("https://") || rest.starts_with("http://"))
-            && (i == 0 || chars[i - 1].is_whitespace() || chars[i - 1] == '(')
+            && prev_char(text, i).is_none_or(|c| c.is_whitespace() || c == '(')
         {
-            let url: String = rest
-                .chars()
-                .take_while(|c| !c.is_whitespace() && *c != '<' && *c != '>')
-                .collect();
-            let url = url.trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ')' | '。' | '，'));
+            let url_end = rest
+                .find(|c: char| c.is_whitespace() || c == '<' || c == '>')
+                .unwrap_or(rest.len());
+            let url = rest[..url_end]
+                .trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ')' | '。' | '，'));
             if url.len() > 8 {
-                flush(&mut buf, &mut spans);
+                flush!();
                 spans.push(Span {
                     text: url.to_string(),
                     link: Some(url.to_string()),
                     external: true,
                     ..Default::default()
                 });
-                i += url.chars().count();
+                i += url.len();
                 continue;
             }
         }
-        if chars[i] == '#'
-            && (i == 0 || chars[i - 1].is_whitespace())
-            && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric())
+        if ch == '#'
+            && prev_char(text, i).is_none_or(|c| c.is_whitespace())
+            && rest[1..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric())
         {
-            let tag: String = chars[i + 1..]
-                .iter()
-                .take_while(|c| c.is_alphanumeric() || **c == '-' || **c == '_' || **c == '/')
-                .collect();
+            let tag_end = rest[1..]
+                .find(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_' || c == '/'))
+                .map(|p| p + 1)
+                .unwrap_or(rest.len());
+            let tag = &rest[1..tag_end];
             if !tag.is_empty() {
-                flush(&mut buf, &mut spans);
+                flush!();
                 spans.push(Span {
                     text: format!("#{tag}"),
                     tag: true,
                     ..Default::default()
                 });
-                i += 1 + tag.chars().count();
+                i += tag_end;
                 continue;
             }
         }
-        buf.push(chars[i]);
-        i += 1;
+        buf.push(ch);
+        i += ch.len_utf8();
     }
-    flush(&mut buf, &mut spans);
+    flush!();
     spans
 }
 
@@ -767,6 +792,38 @@ pub fn highlight_code(lang: &str, text: &str) -> Vec<(std::ops::Range<usize>, Co
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_inline_long_paragraph_is_linear_and_correct() {
+        // Regression: parse_inline used to rebuild `rest` per char
+        // (O(n^2)); a 10k-line blank-line-free note froze reading.
+        let line = "正文 **粗体** 与 [[双链]] 和 `代码` 及 #标签 混合。";
+        let text = line.repeat(5000);
+        let spans = parse_inline(&text);
+        assert_eq!(spans.iter().filter(|s| s.bold).count(), 5000);
+        assert_eq!(
+            spans
+                .iter()
+                .filter(|s| s.link.as_deref() == Some("双链"))
+                .count(),
+            5000
+        );
+        assert_eq!(spans.iter().filter(|s| s.code).count(), 5000);
+        // Unmatched markers stay plain and terminate.
+        let spans = parse_inline(&"*未闭合 ".repeat(2000));
+        assert!(!spans.is_empty());
+    }
+
+    #[test]
+    fn long_paragraph_chunks_into_blocks() {
+        let md = (0..250)
+            .map(|i| format!("第 {i} 行正文"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let blocks = parse(&md);
+        assert_eq!(blocks.len(), 3);
+        assert!(blocks.iter().all(|b| matches!(b, Block::Paragraph(_))));
+    }
 
     #[test]
     fn parses_blocks_and_inline() {

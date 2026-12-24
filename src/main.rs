@@ -41,6 +41,7 @@ mod plugin_host;
 mod properties;
 mod reading;
 mod release;
+mod rendering;
 mod schema_ui;
 mod scrollbar;
 mod settings;
@@ -59,17 +60,18 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
     canvas, div, point, prelude::*, px, rgb, size, AnyElement, App, Bounds, ClickEvent,
-    ClipboardItem, Context, CursorStyle, Div, ElementInputHandler, EntityInputHandler, FocusHandle,
-    Font, FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveText, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle, SharedString, Stateful,
-    StyledText, TextRun, UTF16Selection, UnderlineStyle, Window, WindowBounds, WindowControlArea,
-    WindowOptions, WrappedLine,
+    ClipboardItem, Context, CursorStyle, Div, ElementInputHandler, Entity, EntityInputHandler,
+    FocusHandle, Font, FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveText, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle, SharedString,
+    Stateful, StyledText, TextRun, UTF16Selection, UnderlineStyle, Window, WindowBounds,
+    WindowControlArea, WindowOptions, WrappedLine,
 };
 use gpui_platform::application;
 
@@ -743,20 +745,115 @@ enum SliderKind {
 
 /// Shaped-line cache for one leaf's editor, rebuilt each render and used
 /// for mouse hit-testing and IME candidate-window bounds.
+#[derive(Clone)]
 struct LineLayoutInfo {
+    /// Source line index (hidden folded lines have no info entry).
+    line_idx: usize,
     src_start: usize,
     src_end: usize,
-    map: Vec<usize>,
+    map: Arc<[usize]>,
     wrapped: Arc<WrappedLine>,
     y: f32,
     rows: usize,
     lh: f32,
+    /// True once the line has been shaped exactly (visible or
+    /// caret line). Offscreen lines carry estimated rows and an
+    /// empty map/wrapped until they enter the window.
+    exact: bool,
 }
 
 struct EditorLayout {
     content_x: f32,
     content_y: f32,
-    lines: Vec<LineLayoutInfo>,
+    lines: Rc<RefCell<Vec<LineLayoutInfo>>>,
+}
+
+/// Cached editor geometry for one leaf (P0 virtualization): line
+/// positions/heights for the whole document, rebuilt only when the
+/// key (text hash + width + font + mode + caret lines + folds)
+/// changes. Scroll/blink frames reuse it and build elements only
+/// for the visible window (see docs/rendering.md).
+struct EditorGeom {
+    key: u64,
+    infos: Rc<RefCell<Vec<LineLayoutInfo>>>,
+    /// (y, height) per info entry, for visible_range binary search.
+    items: Rc<RefCell<Vec<(f32, f32)>>>,
+    total_h: f32,
+    /// Active LP widgets by start line (caret outside them).
+    widgets: HashMap<usize, markdown::LpWidget>,
+    fold_ranges: Vec<fold::FoldRange>,
+    folded: HashSet<usize>,
+}
+
+/// Cached reading-mode geometry: parsed blocks with estimated
+/// heights (estimates documented in docs/rendering.md), so only
+/// visible blocks build elements.
+struct ReadingGeom {
+    key: u64,
+    /// (item, estimated height) in render order.
+    blocks: Vec<(ReadingItem, f32)>,
+    items: Vec<(f32, f32)>,
+    total_h: f32,
+    is_empty: bool,
+}
+
+enum ReadingItem {
+    /// Properties panel (frontmatter or add-property entry).
+    Panel,
+    /// (original block index, block, fold_info)
+    Block(usize, Block, Option<(bool, usize)>),
+}
+
+/// Per-line layout cache entry: shaping result for one source line
+/// at one width/font/hide state, so geometry rebuilds after an
+/// edit are hash+lookup per unchanged line.
+#[derive(Clone)]
+struct LineLayoutCacheEntry {
+    fs_line: f32,
+    rows: usize,
+    map: Arc<[usize]>,
+    wrapped: Arc<WrappedLine>,
+}
+
+/// Caret layer state shared between AppView (writes positions each
+/// editor render) and the isolated CaretLayer entity (blink
+/// repaints only this entity, never the whole window).
+#[derive(Default)]
+struct CaretState {
+    on: bool,
+    /// (x, y, height) relative to the editor content container.
+    rects: Vec<(f32, f32, f32)>,
+    color: u32,
+}
+
+struct CaretLayer {
+    state: Rc<RefCell<CaretState>>,
+}
+
+impl Render for CaretLayer {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let state = self.state.borrow();
+        let mut layer = div()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .right(px(0.))
+            .bottom(px(0.));
+        if state.on {
+            for (x, y, h) in &state.rects {
+                layer = layer.child(
+                    div()
+                        .absolute()
+                        .left(px(*x))
+                        .top(px(*y))
+                        .w(px(1.5))
+                        .h(px(*h))
+                        .bg(c(state.color)),
+                );
+            }
+        }
+        layer
+    }
 }
 
 struct AppView {
@@ -884,7 +981,13 @@ struct AppView {
     editors: HashMap<(u64, String), EditorState>,
     editor_scrolls: HashMap<u64, ScrollHandle>,
     editor_layouts: RefCell<HashMap<u64, EditorLayout>>,
-    editor_shape_cache: RefCell<HashMap<u64, Arc<WrappedLine>>>,
+    editor_geom_cache: RefCell<HashMap<u64, EditorGeom>>,
+    editor_line_cache: RefCell<HashMap<u64, LineLayoutCacheEntry>>,
+    /// Reading-mode parsed blocks + height estimates, keyed by
+    /// leaf with a content/width/fold hash inside.
+    reading_cache: RefCell<HashMap<u64, ReadingGeom>>,
+    caret_state: Rc<RefCell<CaretState>>,
+    caret_layer: Entity<CaretLayer>,
     editor_drag: Option<u64>,
     /// Per-note folded header lines (heading/list folding, L2),
     /// persisted to `.obnote/folds.json` — never into note text.
@@ -900,7 +1003,8 @@ struct AppView {
     /// (leaf, rel, query, case, regex, text hash) -> matches/error,
     /// so regex compile + scan run once per change, not per frame.
     find_cache: RefCell<Option<FindCacheEntry>>,
-    blink_on: bool,
+    /// (rel, text hash) last filled into the code-block schema cache.
+    code_block_fill: RefCell<Option<(String, u64)>>,
     save_gen: u64,
     goal_x: Option<f32>,
     status_msg: String,
@@ -1358,6 +1462,14 @@ impl AppView {
             .collect();
         let folds = load_folds(&index.root);
         let vault_root = index.root.clone();
+        let caret_state = Rc::new(RefCell::new(CaretState {
+            on: true,
+            rects: Vec::new(),
+            color: 0,
+        }));
+        let caret_layer = cx.new(|_| CaretLayer {
+            state: caret_state.clone(),
+        });
         let mut view = AppView {
             index,
             registry,
@@ -1450,7 +1562,11 @@ impl AppView {
             editors: HashMap::new(),
             editor_scrolls: HashMap::new(),
             editor_layouts: RefCell::new(HashMap::new()),
-            editor_shape_cache: RefCell::new(HashMap::new()),
+            editor_geom_cache: RefCell::new(HashMap::new()),
+            editor_line_cache: RefCell::new(HashMap::new()),
+            reading_cache: RefCell::new(HashMap::new()),
+            caret_state,
+            caret_layer,
             editor_drag: None,
             folds,
             demo_fold_arrows: demo == "folding",
@@ -1459,7 +1575,7 @@ impl AppView {
             right_scroll: ScrollHandle::new(),
             bookmarks_scroll: ScrollHandle::new(),
             find_cache: RefCell::new(None),
-            blink_on: true,
+            code_block_fill: RefCell::new(None),
             save_gen: 0,
             goal_x: None,
             status_msg: String::new(),
@@ -1638,8 +1754,8 @@ impl AppView {
             let rel = "欢迎使用 obnote.md".to_string();
             view.ensure_editor(1, &rel);
             if let Some(ed) = view.editors.get(&(1, rel.clone())) {
-                let text = ed.text.clone();
-                let ranges = fold::foldable_ranges(&text);
+                let text = &ed.text;
+                let ranges = fold::foldable_ranges(text);
                 let mut set = HashSet::new();
                 for (i, line) in text.split('\n').enumerate() {
                     let want = line.starts_with("## 本周计划") || line.contains("双向链接");
@@ -2125,31 +2241,40 @@ impl AppView {
         if !first {
             return view;
         }
-        // Caret blink loop (only repaints; rendering checks focus/mode).
+        // Caret blink loop: toggles the shared caret state and
+        // notifies ONLY the isolated CaretLayer entity — the
+        // AppView element tree (editor included) is not rebuilt
+        // on blink (P0 渲染三件套, docs/rendering.md).
+        let caret_layer = view.caret_layer.clone();
+        let caret_state = view.caret_state.clone();
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(530))
                 .await;
-            if this
-                .update(cx, |this, cx| {
-                    this.blink_on = !this.blink_on;
-                    let editing = this.mode_of(this.focused_leaf) != EditorMode::Reading
+            let editing = this
+                .update(cx, |this, _cx| {
+                    this.mode_of(this.focused_leaf) != EditorMode::Reading
                         && !this.graph_open()
                         && !this.palette_open
                         && !this.settings_open
                         && this.context_menu.is_none()
-                        && this.confirm.is_none();
-                    if editing {
-                        cx.notify();
-                    }
+                        && this.confirm.is_none()
                 })
-                .is_err()
-            {
-                break;
+                .unwrap_or(false);
+            if editing {
+                let on = !caret_state.borrow().on;
+                caret_state.borrow_mut().on = on;
+                caret_layer.update(cx, |_, cx| cx.notify());
             }
         })
         .detach();
         view
+    }
+
+    /// Caret visible again after edit/click; the CaretLayer picks
+    /// it up on its next notify (blink tick or editor render).
+    fn reset_blink(&self) {
+        self.caret_state.borrow_mut().on = true;
     }
 
     fn theme(&self) -> Theme {
@@ -2627,14 +2752,19 @@ impl AppView {
                 self.index_rx = None;
                 self.index_spin_start = None;
                 // Edits/saves that raced the build win over its snapshot.
-                let dirty: Vec<(String, String)> = self
+                let dirty_rels: Vec<String> = self
                     .editors
                     .iter()
                     .filter(|(_, e)| e.dirty)
-                    .map(|((_, r), e)| (r.clone(), e.text.clone()))
+                    .map(|((_, r), _)| r.clone())
                     .collect();
-                for (rel, text) in dirty {
-                    self.index.upsert_content(&rel, &text);
+                for rel in dirty_rels {
+                    if let Some((_, e)) =
+                        self.editors.iter().find(|((_, r), e)| *r == rel && e.dirty)
+                    {
+                        let text = &e.text;
+                        self.index.upsert_content(&rel, text);
+                    }
                 }
                 let saved: Vec<String> = self.self_writes.keys().cloned().collect();
                 for rel in saved {
@@ -2898,16 +3028,26 @@ impl AppView {
 
     /// Restore an externally deleted note from its retained tab content.
     fn restore_deleted(&mut self, rel: &str) {
-        let content = self
-            .editors
-            .iter()
-            .find(|((_, r), _)| r == rel)
-            .map(|(_, e)| e.text.clone())
-            .unwrap_or_default();
-        match vaultfs::atomic_write(&self.index.root, rel, content.as_bytes()) {
+        let root = self.index.root.clone();
+        let result = {
+            let content = self
+                .editors
+                .iter()
+                .find(|((_, r), _)| r == rel)
+                .map(|(_, e)| e.text.as_str())
+                .unwrap_or_default();
+            let result = vaultfs::atomic_write(&root, rel, content.as_bytes());
+            if result.is_ok() {
+                self.self_writes.insert(
+                    rel.to_string(),
+                    (vaultfs::content_hash(content.as_bytes()), Instant::now()),
+                );
+                self.index.upsert_content(rel, content);
+            }
+            result
+        };
+        match result {
             Ok(()) => {
-                self.record_self_write(rel, &content);
-                self.index.upsert_content(rel, &content);
                 self.deleted_open.remove(rel);
                 for ((_, r), e) in self.editors.iter_mut() {
                     if r == rel {
@@ -3463,11 +3603,11 @@ impl AppView {
             ed.set_caret(at, false);
         }
         self.caret_follow.insert(leaf_id);
-        self.blink_on = true;
+        self.reset_blink();
         if self.mode_of(leaf_id) == EditorMode::Reading {
             // Reading: scroll to the block containing this offset.
-            if let Some(text) = self.index.note(rel).and_then(|n| n.content.clone()) {
-                let blocks = markdown::parse(&text);
+            if let Some(text) = self.index.note(rel).and_then(|n| n.content.as_deref()) {
+                let blocks = markdown::parse(text);
                 let line = text[..offset.min(text.len())].matches('\n').count();
                 let mut block_idx = 0usize;
                 for (i, block) in blocks.iter().enumerate() {
@@ -3482,10 +3622,27 @@ impl AppView {
                         }
                     }
                 }
-                let has_props = blocks.iter().any(|b| matches!(b, Block::Properties(_)));
-                let item = block_idx + if has_props { 0 } else { 1 };
+                // Virtualized reading: scroll by estimated y, not
+                // element index (spacers replaced offscreen blocks).
+                let inner_w = if self.settings.readable_line_length {
+                    self.settings.line_width
+                } else {
+                    720.
+                };
+                let mut y = if blocks.iter().any(|b| matches!(b, Block::Properties(_))) {
+                    0.
+                } else {
+                    48.
+                };
+                for block in blocks.iter().take(block_idx) {
+                    y += if matches!(block, Block::Properties(_)) {
+                        120.
+                    } else {
+                        self.estimate_block_height(block, inner_w)
+                    };
+                }
                 if let Some(handle) = self.reading_scrolls.get(&leaf_id) {
-                    handle.scroll_to_item(item);
+                    handle.set_offset(point(px(0.), px(-y)));
                 }
             }
         }
@@ -3509,9 +3666,9 @@ impl AppView {
         let text = self
             .editors
             .get(&(leaf_id, rel.clone()))
-            .map(|e| e.text.clone())
-            .or_else(|| self.index.note(&rel).and_then(|n| n.content.clone()))?;
-        let (line_no, _col_chars) = line_col_of(&text, offset);
+            .map(|e| e.text.as_str())
+            .or_else(|| self.index.note(&rel).and_then(|n| n.content.as_deref()))?;
+        let (line_no, _col_chars) = line_col_of(text, offset);
         let line_start = text
             .split('\n')
             .take(line_no)
@@ -3552,13 +3709,16 @@ impl AppView {
     fn toggle_task_at_line(&mut self, rel: &str, line: usize, cx: &mut Context<Self>) {
         let leaf_id = self.focused_leaf;
         self.ensure_editor(leaf_id, rel);
-        let text = self
-            .editors
-            .get(&(leaf_id, rel.to_string()))
-            .map(|e| e.text.clone())
-            .or_else(|| self.index.note(rel).and_then(|n| n.content.clone()))
-            .unwrap_or_default();
-        let Some(new_text) = toggle_task_line(&text, line) else {
+        let new_text = {
+            let text = self
+                .editors
+                .get(&(leaf_id, rel.to_string()))
+                .map(|e| e.text.as_str())
+                .or_else(|| self.index.note(rel).and_then(|n| n.content.as_deref()))
+                .unwrap_or_default();
+            toggle_task_line(text, line)
+        };
+        let Some(new_text) = new_text else {
             return;
         };
         for ((_, r), ed) in self.editors.iter_mut() {
@@ -3583,16 +3743,13 @@ impl AppView {
         let text = self
             .index
             .note(&sel.rel)
-            .and_then(|n| n.content.clone())
+            .and_then(|n| n.content.as_deref())
             .or_else(|| {
                 self.editors
                     .get(&(sel.leaf, sel.rel.clone()))
-                    .map(|e| e.text.clone())
+                    .map(|e| e.text.as_str())
             })?;
-        let block_texts: Vec<String> = markdown::parse(&text)
-            .iter()
-            .map(block_plain_text)
-            .collect();
+        let block_texts: Vec<String> = markdown::parse(text).iter().map(block_plain_text).collect();
         let copy = reading::assemble_copy(&block_texts, sel.anchor, sel.head);
         if copy.is_empty() {
             None
@@ -3604,10 +3761,10 @@ impl AppView {
     fn reading_select_all(&mut self) {
         let leaf_id = self.focused_leaf;
         let Some(rel) = self.active_rel() else { return };
-        let Some(text) = self.index.note(&rel).and_then(|n| n.content.clone()) else {
+        let Some(text) = self.index.note(&rel).and_then(|n| n.content.as_deref()) else {
             return;
         };
-        let blocks = markdown::parse(&text);
+        let blocks = markdown::parse(text);
         if blocks.is_empty() {
             return;
         }
@@ -3628,16 +3785,18 @@ impl AppView {
         if q.is_empty() {
             return;
         }
-        if let Some(text) = self.index.note(rel).and_then(|n| n.content.clone()) {
-            if let Some(first) = find_matches(&text, q).first() {
-                let offset = first.start;
-                self.jump_to_offset(rel, offset);
-                // Select the match in the editor for visibility.
-                let leaf_id = self.focused_leaf;
-                if let Some(ed) = self.editors.get_mut(&(leaf_id, rel.to_string())) {
-                    ed.anchor = first.start;
-                    ed.head = first.end;
-                }
+        let first = self
+            .index
+            .note(rel)
+            .and_then(|n| n.content.as_deref())
+            .and_then(|text| find_matches(text, q).into_iter().next());
+        if let Some(first) = first {
+            self.jump_to_offset(rel, first.start);
+            // Select the match in the editor for visibility.
+            let leaf_id = self.focused_leaf;
+            if let Some(ed) = self.editors.get_mut(&(leaf_id, rel.to_string())) {
+                ed.anchor = first.start;
+                ed.head = first.end;
             }
         }
     }
@@ -4001,6 +4160,9 @@ impl AppView {
         let Some(ed) = self.editors.get(&(leaf, rel.clone())) else {
             return;
         };
+        if !self.editors.keys().any(|(l, r)| r == &rel && *l != leaf) {
+            return;
+        }
         let text = ed.text.clone();
         let composing = ed.is_composing();
         for ((l, r), other) in self.editors.iter_mut() {
@@ -4009,7 +4171,7 @@ impl AppView {
                 other.clamp_cursors();
             }
         }
-        self.blink_on = true;
+        self.reset_blink();
         if !composing {
             self.schedule_autosave(cx);
         }
@@ -4069,18 +4231,28 @@ impl AppView {
         if self.conflicts.contains_key(rel) || self.deleted_open.contains(rel) {
             return;
         }
-        let Some(text) = self
-            .editors
-            .iter()
-            .find(|((_, r), e)| r == rel && e.dirty)
-            .map(|(_, e)| e.text.clone())
-        else {
-            return;
+        let root = self.index.root.clone();
+        let result = {
+            let Some(text) = self
+                .editors
+                .iter()
+                .find(|((_, r), e)| r == rel && e.dirty)
+                .map(|(_, e)| e.text.as_str())
+            else {
+                return;
+            };
+            let result = vaultfs::atomic_write(&root, rel, text.as_bytes());
+            if result.is_ok() {
+                self.self_writes.insert(
+                    rel.to_string(),
+                    (vaultfs::content_hash(text.as_bytes()), Instant::now()),
+                );
+                self.index.upsert_content(rel, text);
+            }
+            result
         };
-        match vaultfs::atomic_write(&self.index.root, rel, text.as_bytes()) {
+        match result {
             Ok(()) => {
-                self.record_self_write(rel, &text);
-                self.index.upsert_content(rel, &text);
                 self.deleted_open.remove(rel);
                 for ((_, r), e) in self.editors.iter_mut() {
                     if r == rel {
@@ -4105,7 +4277,12 @@ impl AppView {
             .get(&leaf_id)
             .map(|h| f32::from(h.offset().y))
             .unwrap_or(0.);
-        for line in &layout.lines {
+        // Binary search: last line whose src_start <= offset.
+        let lines = layout.lines.borrow();
+        let idx = lines
+            .partition_point(|line| line.src_start <= offset)
+            .saturating_sub(1);
+        if let Some(line) = lines.get(idx) {
             if offset >= line.src_start && offset <= line.src_end {
                 let rel = offset - line.src_start;
                 let display = line
@@ -4135,14 +4312,12 @@ impl AppView {
             .unwrap_or(0.);
         let local_y = y - layout.content_y - scroll_y;
         let local_x = x - layout.content_x;
-        let mut chosen = layout.lines.last()?;
-        for line in &layout.lines {
-            let h = line.rows as f32 * line.lh;
-            if local_y < line.y + h {
-                chosen = line;
-                break;
-            }
-        }
+        // Binary search: first line whose bottom is below local_y
+        // (bottoms are non-decreasing; widget-covered rows=0 lines
+        // share the widget top).
+        let lines = layout.lines.borrow();
+        let idx = lines.partition_point(|line| line.y + line.rows as f32 * line.lh <= local_y);
+        let chosen = lines.get(idx).or_else(|| lines.last())?;
         let within_y = (local_y - chosen.y).max(0.);
         let idx = match chosen
             .wrapped
@@ -5726,12 +5901,12 @@ impl AppView {
         let src_text = self
             .index
             .note(source)
-            .and_then(|e| e.content.clone())
+            .and_then(|e| e.content.as_deref())
             .unwrap_or_default();
         let tgt_text = self
             .index
             .note(target)
-            .and_then(|e| e.content.clone())
+            .and_then(|e| e.content.as_deref())
             .unwrap_or_default();
         let merged = format!("{}\n\n{}", tgt_text.trim_end(), src_text.trim_start());
         match vaultfs::atomic_write(&self.index.root, target, merged.as_bytes()) {
@@ -5764,9 +5939,13 @@ impl AppView {
             self.set_mode(leaf_id, EditorMode::LivePreview);
         }
         self.ensure_editor(leaf_id, &rel);
-        if let Some(ed) = self.editors.get_mut(&(leaf_id, rel.clone())) {
-            let text = ed.text.clone();
-            let (new_text, caret) = insert_property(&text);
+        let computed = self
+            .editors
+            .get(&(leaf_id, rel.clone()))
+            .map(|ed| insert_property(&ed.text));
+        if let (Some((new_text, caret)), Some(ed)) =
+            (computed, self.editors.get_mut(&(leaf_id, rel.clone())))
+        {
             ed.text = new_text;
             ed.anchor = caret;
             ed.head = caret;
@@ -6170,14 +6349,15 @@ impl AppView {
         };
         let _ = query;
         self.ensure_editor(leaf, &rel);
-        let text = self
-            .editors
-            .get(&(leaf, rel.clone()))
-            .map(|ed| ed.text.clone())
-            .unwrap_or_default();
-        let matches = self
-            .find_matches_cached(leaf, &rel, &text)
-            .unwrap_or_default();
+        let matches = {
+            let text = self
+                .editors
+                .get(&(leaf, rel.clone()))
+                .map(|ed| ed.text.as_str())
+                .unwrap_or_default();
+            self.find_matches_cached(leaf, &rel, text)
+                .unwrap_or_default()
+        };
         if matches.is_empty() {
             return;
         }
@@ -6192,7 +6372,7 @@ impl AppView {
             ed.head = range.end;
         }
         self.caret_follow.insert(leaf);
-        self.blink_on = true;
+        self.reset_blink();
     }
 
     // ---- folding (L2) ---------------------------------------------------
@@ -6234,15 +6414,18 @@ impl AppView {
         };
         if now_folded {
             // Move any caret that just got hidden to the header end.
-            let texts: Vec<((u64, String), String)> = self
+            let keys: Vec<(u64, String)> = self
                 .editors
-                .iter()
-                .filter(|((_, r), _)| r == rel)
-                .map(|(k, e)| (k.clone(), e.text.clone()))
+                .keys()
+                .filter(|(_, r)| r == rel)
+                .cloned()
                 .collect();
-            for (key, text) in texts {
+            for key in keys {
                 let folded = self.folds.get(rel).cloned().unwrap_or_default();
-                let hidden = fold::hidden_lines(&text, &folded);
+                let hidden = match self.editors.get(&key) {
+                    Some(ed) => fold::hidden_lines(&ed.text, &folded),
+                    None => continue,
+                };
                 if let Some(ed) = self.editors.get_mut(&key) {
                     let head_line = ed.text[..ed.head.min(ed.text.len())].matches('\n').count();
                     if hidden.contains(&head_line) {
@@ -6270,15 +6453,17 @@ impl AppView {
         if set.is_empty() {
             return;
         }
-        let text = self
-            .editors
-            .iter()
-            .find(|((_, r), _)| r == rel)
-            .map(|(_, e)| e.text.clone())
-            .or_else(|| self.index.note(rel).and_then(|n| n.content.clone()))
-            .unwrap_or_default();
-        let line = text[..offset.min(text.len())].matches('\n').count();
-        let hiding = fold::folds_hiding(&text, &set, line);
+        let hiding = {
+            let text = self
+                .editors
+                .iter()
+                .find(|((_, r), _)| r == rel)
+                .map(|(_, e)| e.text.as_str())
+                .or_else(|| self.index.note(rel).and_then(|n| n.content.as_deref()))
+                .unwrap_or_default();
+            let line = text[..offset.min(text.len())].matches('\n').count();
+            fold::folds_hiding(text, &set, line)
+        };
         if !hiding.is_empty() {
             if let Some(set) = self.folds.get_mut(rel) {
                 for h in hiding {
@@ -6382,12 +6567,14 @@ impl AppView {
         }
         self.set_focus(leaf);
         self.ensure_editor(leaf, &rel);
-        let text = self
-            .editors
-            .get(&(leaf, rel.clone()))
-            .map(|e| e.text.clone())
-            .unwrap_or_default();
-        let matches = match self.find_matches_cached(leaf, &rel, &text) {
+        let matches = match {
+            let text = self
+                .editors
+                .get(&(leaf, rel.clone()))
+                .map(|e| e.text.as_str())
+                .unwrap_or_default();
+            self.find_matches_cached(leaf, &rel, text)
+        } {
             Ok(m) => m,
             Err(e) => {
                 if let Some(find) = &mut self.find {
@@ -6433,12 +6620,14 @@ impl AppView {
         }
         self.set_focus(leaf);
         self.ensure_editor(leaf, &rel);
-        let text = self
-            .editors
-            .get(&(leaf, rel.clone()))
-            .map(|e| e.text.clone())
-            .unwrap_or_default();
-        let matches = match self.find_matches_cached(leaf, &rel, &text) {
+        let matches = match {
+            let text = self
+                .editors
+                .get(&(leaf, rel.clone()))
+                .map(|e| e.text.as_str())
+                .unwrap_or_default();
+            self.find_matches_cached(leaf, &rel, text)
+        } {
             Ok(m) => m,
             Err(e) => {
                 if let Some(find) = &mut self.find {
@@ -7129,13 +7318,15 @@ impl AppView {
             .layout
             .leaf(leaf_id)
             .and_then(|l| l.active_tab().map(|s| s.to_string()))?;
-        let text = self
-            .editors
-            .get(&(leaf_id, rel.clone()))
-            .map(|e| e.text.clone())
-            .or_else(|| self.index.note(&rel).and_then(|e| e.content.clone()))
-            .unwrap_or_default();
-        let (total, error) = match self.find_matches_cached(leaf_id, &rel, &text) {
+        let (total, error) = match {
+            let text = self
+                .editors
+                .get(&(leaf_id, rel.clone()))
+                .map(|e| e.text.as_str())
+                .or_else(|| self.index.note(&rel).and_then(|e| e.content.as_deref()))
+                .unwrap_or_default();
+            self.find_matches_cached(leaf_id, &rel, text)
+        } {
             Ok(m) => (m.len(), None),
             Err(e) => (0, Some(e)),
         };
@@ -8486,7 +8677,7 @@ impl AppView {
                 self.after_edit(cx);
             } else {
                 if moved {
-                    self.blink_on = true;
+                    self.reset_blink();
                     self.caret_follow.insert(self.focused_leaf);
                 }
                 cx.notify();
@@ -11268,6 +11459,443 @@ impl AppView {
     /// lines are cached by content hash so typing only reshapes the
     /// edited line. The layout cache feeds mouse hit-testing and IME
     /// candidate-window bounds.
+    /// Shape one line exactly (through the per-line cache).
+    #[allow(clippy::too_many_arguments)]
+    fn shape_line_entry(
+        &self,
+        line: &str,
+        hide: bool,
+        fold_suffix: &str,
+        mode: EditorMode,
+        inner_w: f32,
+        fs: f32,
+        window: &mut Window,
+    ) -> LineLayoutCacheEntry {
+        let line_key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            line.hash(&mut h);
+            (inner_w as u32).hash(&mut h);
+            ((fs * 10.) as u32).hash(&mut h);
+            (mode as u8).hash(&mut h);
+            hide.hash(&mut h);
+            fold_suffix.hash(&mut h);
+            h.finish()
+        };
+        if let Some(entry) = self.editor_line_cache.borrow().get(&line_key).cloned() {
+            return entry;
+        }
+        let t = self.theme();
+        let editor_font = if mode == EditorMode::Source {
+            mono_font()
+        } else {
+            ui_font()
+        };
+        let display = display_line(line, hide);
+        let heading_level = display.spans.iter().find_map(|(_, k)| match k {
+            SpanKind::Heading(l) => Some(*l),
+            _ => None,
+        });
+        let fs_line = if mode == EditorMode::LivePreview {
+            match heading_level {
+                Some(1) => fs * 1.75,
+                Some(2) => fs * 1.45,
+                Some(3) => fs * 1.25,
+                Some(_) => fs * 1.1,
+                None => fs,
+            }
+        } else {
+            fs
+        };
+        let mut runs: Vec<TextRun> = Vec::new();
+        if display.text.is_empty() {
+            runs.push(TextRun {
+                len: 1,
+                font: editor_font.clone(),
+                color: c(t.text),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+        }
+        for (range, kind) in &display.spans {
+            let mut font: Font = editor_font.clone();
+            if matches!(kind, SpanKind::Heading(_) | SpanKind::Bold) {
+                font = font.bold();
+            }
+            if matches!(kind, SpanKind::Italic) {
+                font = font.italic();
+            }
+            runs.push(TextRun {
+                len: range.len(),
+                font,
+                color: c(t.text),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+        }
+        if !fold_suffix.is_empty() {
+            runs.push(TextRun {
+                len: fold_suffix.len(),
+                font: editor_font.clone(),
+                color: c(t.text_faint),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+        }
+        let shape_text = if display.text.is_empty() && fold_suffix.is_empty() {
+            " ".to_string()
+        } else {
+            format!("{}{}", display.text, fold_suffix)
+        };
+        let shaped = window
+            .text_system()
+            .shape_text(
+                shape_text.into(),
+                px(fs_line),
+                &runs,
+                Some(px(inner_w)),
+                None,
+            )
+            .unwrap_or_default();
+        let wrapped = Arc::new(shaped.into_iter().next().unwrap_or_default());
+        let entry = LineLayoutCacheEntry {
+            fs_line,
+            rows: wrapped.wrap_boundaries.len() + 1,
+            map: display.map.into(),
+            wrapped,
+        };
+        let mut cache = self.editor_line_cache.borrow_mut();
+        if cache.len() > 20000 {
+            cache.clear();
+        }
+        cache.insert(line_key, entry.clone());
+        entry
+    }
+
+    /// Build (or reuse) cached geometry for one editor leaf.
+    /// Geometry covers the whole document with *estimated* line
+    /// heights (char-width model, no shaping offscreen); visible
+    /// and caret lines are shaped exactly and patched in by
+    /// `ensure_exact_lines`. Rebuilt only when the key (text hash
+    /// + width + font + mode + caret lines + folds) changes.
+    #[allow(clippy::too_many_arguments)]
+    fn editor_geom(
+        &self,
+        leaf_id: u64,
+        rel: &str,
+        text: &str,
+        mode: EditorMode,
+        inner_w: f32,
+        fs: f32,
+        caret_lines: &HashSet<usize>,
+    ) -> (
+        Rc<RefCell<Vec<LineLayoutInfo>>>,
+        Rc<RefCell<Vec<(f32, f32)>>>,
+        f32,
+        bool,
+    ) {
+        let folded_set: HashSet<usize> = if mode == EditorMode::LivePreview {
+            self.folds.get(rel).cloned().unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            rel.hash(&mut h);
+            rendering::fast_hash(text.as_bytes()).hash(&mut h);
+            (inner_w as u32).hash(&mut h);
+            ((fs * 10.) as u32).hash(&mut h);
+            (mode as u8).hash(&mut h);
+            let mut caret_sorted: Vec<usize> = caret_lines.iter().copied().collect();
+            caret_sorted.sort_unstable();
+            caret_sorted.hash(&mut h);
+            let mut folded_sorted: Vec<usize> = folded_set.iter().copied().collect();
+            folded_sorted.sort_unstable();
+            folded_sorted.hash(&mut h);
+            h.finish()
+        };
+        if let Some(geom) = self.editor_geom_cache.borrow().get(&leaf_id) {
+            if geom.key == key {
+                return (geom.infos.clone(), geom.items.clone(), geom.total_h, true);
+            }
+        }
+        let fold_ranges = if mode == EditorMode::LivePreview {
+            fold::foldable_ranges(text)
+        } else {
+            Vec::new()
+        };
+        let hidden_lines: HashSet<usize> = fold_ranges
+            .iter()
+            .filter(|r| folded_set.contains(&r.header))
+            .flat_map(|r| (r.header + 1)..r.end)
+            .collect();
+        let lines: Vec<&str> = text.split('\n').collect();
+        let mut widgets: HashMap<usize, markdown::LpWidget> = HashMap::new();
+        if mode == EditorMode::LivePreview {
+            for widget in markdown::lp_widgets(&lines) {
+                if !caret_lines
+                    .iter()
+                    .any(|l| *l >= widget.start && *l <= widget.end)
+                {
+                    widgets.insert(widget.start, widget);
+                }
+            }
+        }
+        let mut infos: Vec<LineLayoutInfo> = Vec::with_capacity(lines.len());
+        let mut y = 0f32;
+        let mut src_start = 0usize;
+        let mut idx = 0usize;
+        while idx < lines.len() {
+            let line = lines[idx];
+            if hidden_lines.contains(&idx) {
+                src_start += line.len() + 1;
+                idx += 1;
+                continue;
+            }
+            if let Some(widget) = widgets.get(&idx) {
+                let end_idx = widget.end;
+                let lh = fs * 1.45;
+                // Estimated widget height in editor rows; the
+                // element is clipped to it so geometry and pixels
+                // agree (estimate, see docs/rendering.md).
+                let est_px = match &widget.block {
+                    Block::Table { rows, .. } => (rows.len() as f32 + 1.) * 34. + 18.,
+                    Block::Callout { body, .. } => 52. + body.len() as f32 * 26.,
+                    Block::Code { text, .. } => {
+                        44. + (text.matches('\n').count() as f32 + 1.) * 20.
+                    }
+                    Block::Embed { target, width } => {
+                        if target.ends_with(".base") {
+                            340.
+                        } else if let Some(w) = width {
+                            (*w * 0.62).clamp(120., 460.)
+                        } else {
+                            300.
+                        }
+                    }
+                    Block::Image { .. } => 300.,
+                    _ => 8. * lh,
+                };
+                let widget_rows = ((est_px / lh).ceil() as usize).max(2);
+                let mut covered_start = src_start;
+                for covered in idx..=end_idx {
+                    let covered_len = lines[covered].len();
+                    infos.push(LineLayoutInfo {
+                        line_idx: covered,
+                        src_start: covered_start,
+                        src_end: covered_start + covered_len,
+                        map: if covered_len < 4096 {
+                            (0..=covered_len).collect::<Vec<_>>().into()
+                        } else {
+                            Arc::from([])
+                        },
+                        wrapped: Arc::new(WrappedLine::default()),
+                        y,
+                        rows: if covered == idx { widget_rows } else { 0 },
+                        lh,
+                        exact: true,
+                    });
+                    covered_start += covered_len + 1;
+                }
+                y += widget_rows as f32 * lh;
+                src_start = covered_start;
+                idx = end_idx + 1;
+                continue;
+            }
+            // Estimated height: heading size by prefix, wrapped
+            // rows by a char-width model (CJK = 1em, latin ~0.52em).
+            // Exact shaping patches visible lines later.
+            let fs_line = if mode == EditorMode::LivePreview {
+                let hashes = line.chars().take_while(|ch| *ch == '#').count();
+                if (1..=6).contains(&hashes) && line[hashes..].starts_with(' ') {
+                    match hashes {
+                        1 => fs * 1.75,
+                        2 => fs * 1.45,
+                        3 => fs * 1.25,
+                        _ => fs * 1.1,
+                    }
+                } else {
+                    fs
+                }
+            } else {
+                fs
+            };
+            let lh_line = fs_line * 1.45;
+            let fold_range = fold::range_at(&fold_ranges, idx).copied();
+            let is_folded = fold_range
+                .map(|r| folded_set.contains(&r.header))
+                .unwrap_or(false);
+            let mut est_w = 0f32;
+            for ch in line.chars() {
+                est_w += if (ch as u32) >= 0x2e80 {
+                    fs_line
+                } else if ch == '\t' {
+                    fs_line * 2.
+                } else if ch == ' ' {
+                    fs_line * 0.28
+                } else {
+                    fs_line * 0.52
+                };
+            }
+            if is_folded {
+                est_w += fs_line * 6.;
+            }
+            let rows = ((est_w / inner_w).ceil() as usize).max(1);
+            infos.push(LineLayoutInfo {
+                line_idx: idx,
+                src_start,
+                src_end: src_start + line.len(),
+                map: Arc::from([]),
+                wrapped: Arc::new(WrappedLine::default()),
+                y,
+                rows,
+                lh: lh_line,
+                exact: false,
+            });
+            y += rows as f32 * lh_line;
+            src_start += line.len() + 1;
+            idx += 1;
+        }
+        // Covered widget lines (rows=0) inherit the widget height
+        // in items so bottoms stay non-decreasing for binary search.
+        let mut last_h = 0f32;
+        let items: Vec<(f32, f32)> = infos
+            .iter()
+            .map(|info| {
+                if info.rows > 0 {
+                    last_h = info.rows as f32 * info.lh;
+                }
+                (info.y, last_h)
+            })
+            .collect();
+        let infos_rc = Rc::new(RefCell::new(infos));
+        let items_rc = Rc::new(RefCell::new(items));
+        let geom = EditorGeom {
+            key,
+            infos: infos_rc.clone(),
+            items: items_rc.clone(),
+            total_h: y,
+            widgets,
+            fold_ranges,
+            folded: folded_set,
+        };
+        self.editor_geom_cache.borrow_mut().insert(leaf_id, geom);
+        (infos_rc, items_rc, y, false)
+    }
+
+    /// Shape the given info entries exactly and patch geometry
+    /// (row-count deltas shift subsequent y). Visible + caret
+    /// lines only; offscreen lines stay estimated.
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_exact_lines(
+        &self,
+        leaf_id: u64,
+        info_indices: &[usize],
+        text: &str,
+        mode: EditorMode,
+        inner_w: f32,
+        fs: f32,
+        caret_lines: &HashSet<usize>,
+        window: &mut Window,
+    ) {
+        // Collect work first (geom cache borrow released while shaping).
+        struct Work {
+            info_idx: usize,
+            line: String,
+            hide: bool,
+            fold_suffix: String,
+        }
+        let work: Vec<Work> = {
+            let cache = self.editor_geom_cache.borrow();
+            let Some(geom) = cache.get(&leaf_id) else {
+                return;
+            };
+            let infos = geom.infos.borrow();
+            info_indices
+                .iter()
+                .filter_map(|&info_idx| {
+                    let info = infos.get(info_idx)?;
+                    if info.exact || info.rows == 0 || geom.widgets.contains_key(&info.line_idx) {
+                        return None;
+                    }
+                    let fold_range = fold::range_at(&geom.fold_ranges, info.line_idx).copied();
+                    let is_folded = fold_range
+                        .map(|r| geom.folded.contains(&r.header))
+                        .unwrap_or(false);
+                    Some(Work {
+                        info_idx,
+                        line: text
+                            .get(info.src_start..info.src_end)
+                            .unwrap_or("")
+                            .to_string(),
+                        hide: mode == EditorMode::LivePreview
+                            && !caret_lines.contains(&info.line_idx),
+                        fold_suffix: if is_folded {
+                            format!(
+                                "  \u{2026} {} 行",
+                                fold_range.map(|r| r.hidden_count()).unwrap_or(0)
+                            )
+                        } else {
+                            String::new()
+                        },
+                    })
+                })
+                .collect()
+        };
+        if work.is_empty() {
+            return;
+        }
+        let entries: Vec<(usize, LineLayoutCacheEntry)> = work
+            .iter()
+            .map(|w| {
+                (
+                    w.info_idx,
+                    self.shape_line_entry(
+                        &w.line,
+                        w.hide,
+                        &w.fold_suffix,
+                        mode,
+                        inner_w,
+                        fs,
+                        window,
+                    ),
+                )
+            })
+            .collect();
+        let mut cache = self.editor_geom_cache.borrow_mut();
+        let Some(geom) = cache.get_mut(&leaf_id) else {
+            return;
+        };
+        let mut infos = geom.infos.borrow_mut();
+        let mut items = geom.items.borrow_mut();
+        for (info_idx, entry) in entries {
+            if info_idx >= infos.len() || infos[info_idx].exact {
+                continue;
+            }
+            let lh = entry.fs_line * 1.45;
+            let delta = entry.rows as f32 * lh - infos[info_idx].rows as f32 * infos[info_idx].lh;
+            infos[info_idx].rows = entry.rows;
+            infos[info_idx].lh = lh;
+            infos[info_idx].map = entry.map;
+            infos[info_idx].wrapped = entry.wrapped;
+            infos[info_idx].exact = true;
+            items[info_idx].1 = entry.rows as f32 * lh;
+            if delta != 0. {
+                geom.total_h += delta;
+                for later in infos.iter_mut().skip(info_idx + 1) {
+                    later.y += delta;
+                }
+                for later in items.iter_mut().skip(info_idx + 1) {
+                    later.0 += delta;
+                }
+            }
+        }
+    }
+
     fn render_editor(
         &mut self,
         leaf: &Leaf,
@@ -11276,16 +11904,16 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let perf = rendering::perf_start();
         let t = self.theme();
         let leaf_id = leaf.id;
         let focused = leaf_id == self.focused_leaf;
         let mode = self.mode_of(leaf_id);
         let rel = leaf.active_tab().unwrap_or_default().to_string();
         self.ensure_editor(leaf_id, &rel);
-        let (text, head, marked, selections, heads) = {
+        let (head, marked, selections, heads) = {
             let ed = &self.editors[&(leaf_id, rel.clone())];
             (
-                ed.text.clone(),
                 ed.head,
                 ed.marked.clone(),
                 ed.selections(),
@@ -11310,550 +11938,274 @@ impl AppView {
         let content_x = rect.0 + (rect.2 - inner_w) / 2.;
         let content_y = rect.1 + if top { 0. } else { 32. } + 40. + 16.;
 
-        let caret_lines: HashSet<usize> = heads
-            .iter()
-            .map(|h| text[..(*h).min(text.len())].matches('\n').count())
-            .collect();
-        let find_ranges: Vec<Range<usize>> = match &self.find {
-            Some(find) if find.leaf == leaf_id && !find.query.is_empty() => self
-                .find_matches_cached(leaf_id, &rel, &text)
-                .map(|ms| ms.into_iter().map(|m| m.range).collect())
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        };
-        // Folding (LP only; source mode shows everything): foldable
-        // ranges, the folded set for this note, and hidden lines.
-        let fold_ranges = if mode == EditorMode::LivePreview {
-            fold::foldable_ranges(&text)
-        } else {
-            Vec::new()
-        };
-        let folded_set: HashSet<usize> = if mode == EditorMode::LivePreview {
-            self.folds.get(&rel).cloned().unwrap_or_default()
-        } else {
-            HashSet::new()
-        };
-        let hidden_lines: HashSet<usize> = fold_ranges
-            .iter()
-            .filter(|r| folded_set.contains(&r.header))
-            .flat_map(|r| (r.header + 1)..r.end)
-            .collect();
-        let find_current = self.find.as_ref().map(|f| f.current).unwrap_or(usize::MAX);
-        // Live Preview widgets: tables, callouts, fenced code and
-        // embeds/images render as blocks while the caret is
-        // outside them, as source while inside (Obsidian LP).
-        // Plugin-handled code languages render their Schema.
-        let lines: Vec<&str> = text.split('\n').collect();
-        let mut lp_widget_map: HashMap<usize, markdown::LpWidget> = HashMap::new();
-        if mode == EditorMode::LivePreview {
-            self.fill_code_block_cache(&text);
-            for widget in markdown::lp_widgets(&lines) {
-                lp_widget_map.insert(widget.start, widget);
-            }
-        }
-        let mut line_els: Vec<AnyElement> = Vec::new();
-        let mut infos: Vec<LineLayoutInfo> = Vec::new();
-        let mut y = 0f32;
-        let mut src_start = 0usize;
-        let mut idx = 0usize;
-        while idx < lines.len() {
-            let line = lines[idx];
-            if hidden_lines.contains(&idx) {
-                // Folded away: no element, no layout info (mouse /
-                // visual movement only ever land on visible lines).
-                src_start += line.len() + 1;
-                idx += 1;
-                continue;
-            }
-            if let Some(widget) = lp_widget_map.get(&idx).cloned() {
-                let end_idx = widget.end;
-                if !caret_lines.iter().any(|l| *l >= idx && *l <= end_idx) {
-                    let lh = fs * 1.45;
-                    // Estimated widget height in editor rows; the
-                    // element is clipped to it so layout infos and
-                    // pixels agree (see README limits).
-                    let est_px = match &widget.block {
-                        Block::Table { rows, .. } => (rows.len() as f32 + 1.) * 34. + 18.,
-                        Block::Callout { body, .. } => 52. + body.len() as f32 * 26.,
-                        Block::Code { text, .. } => {
-                            44. + (text.matches('\n').count() as f32 + 1.) * 20.
-                        }
-                        Block::Embed { target, width } => {
-                            if target.ends_with(".base") {
-                                340.
-                            } else if let Some(w) = width {
-                                (*w * 0.62).clamp(120., 460.)
-                            } else {
-                                300.
-                            }
-                        }
-                        Block::Image { .. } => 300.,
-                        _ => 8. * lh,
-                    };
-                    let widget_rows = ((est_px / lh).ceil() as usize).max(2);
-                    let inner: AnyElement = match &widget.block {
-                        Block::Code { lang, text: code } => {
-                            if let Some((pid, schema)) = self.code_block_schema(lang, code) {
-                                let handler = self.plugin_event_handler(
-                                    &pid,
-                                    &format!("__codeblock:{lang}"),
-                                    cx,
-                                );
-                                schema_ui::render_schema(
-                                    &schema,
-                                    &self.schema_theme(),
-                                    &self.plugin_input,
-                                    &handler,
-                                )
-                                .into_any_element()
-                            } else {
-                                self.render_block(&widget.block, leaf_id, &rel, idx, None, cx)
-                                    .into_any_element()
-                            }
-                        }
-                        Block::Embed { target, width } => self
-                            .render_embed(target, *width, Some(&rel), cx)
-                            .into_any_element(),
-                        Block::Image { src, .. } => self
-                            .render_embed(src, None, Some(&rel), cx)
-                            .into_any_element(),
-                        _ => self
-                            .render_block(&widget.block, leaf_id, &rel, idx, None, cx)
-                            .into_any_element(),
-                    };
-                    let caret_at = src_start;
-                    let rel_click = rel.clone();
-                    line_els.push(
-                        div()
-                            .id(SharedString::from(format!("lp-widget-{leaf_id}-{idx}")))
-                            .w(px(inner_w))
-                            .h(px(widget_rows as f32 * lh))
-                            .overflow_hidden()
-                            .child(inner)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                // Clicking a widget puts the caret
-                                // into its source (Obsidian LP).
-                                this.set_focus(leaf_id);
-                                if let Some(ed) =
-                                    this.editors.get_mut(&(leaf_id, rel_click.clone()))
-                                {
-                                    ed.set_caret(caret_at, false);
-                                }
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                    );
-                    // Layout infos for every covered source line so
-                    // caret/mouse mapping below the widget stays sane
-                    // (height is an estimate; see README limits).
-                    let mut covered_start = src_start;
-                    for covered in idx..=end_idx {
-                        let covered_len = lines[covered].len();
-                        infos.push(LineLayoutInfo {
-                            src_start: covered_start,
-                            src_end: covered_start + covered_len,
-                            map: (0..=covered_len).collect(),
-                            wrapped: Arc::new(WrappedLine::default()),
-                            y,
-                            rows: if covered == idx { widget_rows } else { 0 },
-                            lh,
-                        });
-                        covered_start += covered_len + 1;
-                    }
-                    y += widget_rows as f32 * lh;
-                    src_start = covered_start;
-                    idx = end_idx + 1;
-                    continue;
-                }
-            }
-            let src_end = src_start + line.len();
-            let hide = mode == EditorMode::LivePreview && !caret_lines.contains(&idx);
-            let display = display_line(line, hide);
-            // Selection / marked ranges in display coordinates.
-            let to_display = |src: usize| -> usize {
-                let rel_off = src.saturating_sub(src_start).min(line.len());
-                display.source_to_display(rel_off)
-            };
-            let sel_disps: Vec<Range<usize>> = selections
-                .iter()
-                .filter(|sel| sel.start < src_end + 1 && sel.end > src_start)
-                .map(|sel| to_display(sel.start.max(src_start))..to_display(sel.end.min(src_end)))
-                .collect();
-            let marked_disp = marked.as_ref().and_then(|m| {
-                if m.start < src_end + 1 && m.end > src_start {
-                    Some(to_display(m.start.max(src_start))..to_display(m.end.min(src_end)))
-                } else {
-                    None
-                }
-            });
-
-            // Live Preview headings render larger (Obsidian behaviour).
-            let heading_level = display.spans.iter().find_map(|(_, k)| match k {
-                SpanKind::Heading(l) => Some(*l),
-                _ => None,
-            });
-            let fs_line = if mode == EditorMode::LivePreview {
-                match heading_level {
-                    Some(1) => fs * 1.75,
-                    Some(2) => fs * 1.45,
-                    Some(3) => fs * 1.25,
-                    Some(_) => fs * 1.1,
-                    None => fs,
-                }
-            } else {
-                fs
-            };
-            let lh_line = fs_line * 1.45;
-            // Highlights for StyledText + runs for shaping (same spans).
-            let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-            let mut runs: Vec<TextRun> = Vec::new();
-            let span_style = |kind: SpanKind| -> (Hsla, bool, bool) {
-                match kind {
-                    SpanKind::Heading(_) => (c(t.text), true, false),
-                    SpanKind::Bold => (c(t.text), true, false),
-                    SpanKind::Italic => (c(t.text), false, true),
-                    SpanKind::Code => (c(t.inline_code_fg), false, false),
-                    SpanKind::Link | SpanKind::Tag => (c(t.accent), false, false),
-                    SpanKind::Quote => (c(t.text_muted), false, false),
-                    SpanKind::Marker => (c(t.text_faint), false, false),
-                    SpanKind::Highlight => (c(t.text), false, false),
-                    SpanKind::Strike => (c(t.text_muted), false, false),
-                    SpanKind::Text => (c(t.text), false, false),
-                }
-            };
-            if display.text.is_empty() {
-                runs.push(TextRun {
-                    len: 1,
-                    font: editor_font.clone(),
-                    color: c(t.text),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                });
-            }
-            for (range, kind) in &display.spans {
-                let (color, bold, italic) = span_style(*kind);
-                let mut style = HighlightStyle::default();
-                style.color = Some(color);
-                if bold {
-                    style.font_weight = Some(FontWeight::BOLD);
-                }
-                if italic {
-                    style.font_style = Some(FontStyle::Italic);
-                }
-                if *kind == SpanKind::Code {
-                    style.background_color = Some(c(t.inline_code_bg));
-                }
-                if *kind == SpanKind::Highlight {
-                    style.background_color = Some(rgb(0x8a6d00).opacity(0.45).into());
-                }
-                if *kind == SpanKind::Strike {
-                    style.strikethrough = Some(gpui::StrikethroughStyle {
-                        thickness: px(1.),
-                        color: Some(color),
-                    });
-                }
-                highlights.push((range.clone(), style));
-                let mut font: Font = editor_font.clone();
-                if bold {
-                    font = font.bold();
-                }
-                if italic {
-                    font = font.italic();
-                }
-                runs.push(TextRun {
-                    len: range.len(),
-                    font,
-                    color,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                });
-            }
-            // Merge selection background / marked underline into the
-            // span highlights by segmenting at every boundary (GPUI
-            // highlights must not overlap).
-            {
-                let mut bounds: Vec<usize> = vec![0, display.text.len()];
-                for (range, _) in &display.spans {
-                    bounds.push(range.start);
-                    bounds.push(range.end);
-                }
-                for sd in &sel_disps {
-                    bounds.push(sd.start);
-                    bounds.push(sd.end);
-                }
-                if let Some(md) = &marked_disp {
-                    bounds.push(md.start);
-                    bounds.push(md.end);
-                }
-                let find_disp: Vec<(Range<usize>, bool)> = find_ranges
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| r.start < src_end + 1 && r.end > src_start)
-                    .map(|(i, r)| {
-                        (
-                            to_display(r.start.max(src_start))..to_display(r.end.min(src_end)),
-                            i == find_current,
-                        )
-                    })
-                    .collect();
-                for (fd, _) in &find_disp {
-                    bounds.push(fd.start);
-                    bounds.push(fd.end);
-                }
-                let hover_disp = self
-                    .editor_hover_link
-                    .as_ref()
-                    .and_then(|(leaf, line, range)| {
-                        if *leaf == leaf_id && *line == idx {
-                            Some(
-                                to_display(range.start.max(src_start))
-                                    ..to_display(range.end.min(src_end)),
-                            )
-                        } else {
-                            None
-                        }
-                    });
-                if let Some(hd) = &hover_disp {
-                    bounds.push(hd.start);
-                    bounds.push(hd.end);
-                }
-                bounds.sort_unstable();
-                bounds.dedup();
-                let base_highlights = std::mem::take(&mut highlights);
-                for w in bounds.windows(2) {
-                    let (a, b) = (w[0], w[1]);
-                    if a >= b || b > display.text.len() {
-                        continue;
-                    }
-                    let mut style = base_highlights
-                        .iter()
-                        .find(|(r, _)| r.start <= a && a < r.end)
-                        .map(|(_, st)| *st)
-                        .unwrap_or_default();
-                    let mut styled = style.color.is_some()
-                        || style.font_weight.is_some()
-                        || style.background_color.is_some();
-                    if sel_disps
-                        .iter()
-                        .any(|sd| a >= sd.start && b <= sd.end && sd.start < sd.end)
-                    {
-                        style.background_color = Some(rgb(t.accent_deep).opacity(0.45).into());
-                        styled = true;
-                    }
-                    for (fd, is_current) in &find_disp {
-                        if a >= fd.start && b <= fd.end && fd.start < fd.end {
-                            style.background_color = Some(
-                                rgb(if *is_current { 0xd97706 } else { 0x8a6d00 })
-                                    .opacity(if *is_current { 0.65 } else { 0.40 })
-                                    .into(),
-                            );
-                            styled = true;
-                        }
-                    }
-                    if let Some(hd) = &hover_disp {
-                        if a >= hd.start && b <= hd.end && hd.start < hd.end {
-                            style.underline = Some(UnderlineStyle {
-                                color: Some(c(t.accent)),
-                                thickness: px(1.),
-                                wavy: false,
-                            });
-                            styled = true;
-                        }
-                    }
-                    if let Some(md) = &marked_disp {
-                        if a >= md.start && b <= md.end && md.start < md.end {
-                            style.underline = Some(UnderlineStyle {
-                                color: Some(c(t.accent)),
-                                thickness: px(1.5),
-                                wavy: false,
-                            });
-                            styled = true;
-                        }
-                    }
-                    if styled {
-                        highlights.push((a..b, style));
-                    }
-                }
-            }
-
-            // Folded header: append an ellipsis + hidden-line count
-            // after the display text (source mapping unaffected —
-            // the suffix sits past the last mapped offset).
-            let fold_range = fold::range_at(&fold_ranges, idx).copied();
-            let is_folded = fold_range
-                .map(|r| folded_set.contains(&r.header))
-                .unwrap_or(false);
-            let fold_suffix = if is_folded {
-                format!("  \u{2026} {} 行", fold_range.unwrap().hidden_count())
-            } else {
-                String::new()
-            };
-            if !fold_suffix.is_empty() {
-                let mut style = HighlightStyle::default();
-                style.color = Some(c(t.text_faint));
-                highlights.push((
-                    display.text.len()..display.text.len() + fold_suffix.len(),
-                    style,
-                ));
-                runs.push(TextRun {
-                    len: fold_suffix.len(),
-                    font: editor_font.clone(),
-                    color: c(t.text_faint),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                });
-            }
-            // Shape (cached by content + width + font size).
-            let shape_text = if display.text.is_empty() && fold_suffix.is_empty() {
-                " ".to_string()
-            } else {
-                format!("{}{}", display.text, fold_suffix)
-            };
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            std::hash::Hasher::write(&mut hasher, shape_text.as_bytes());
-            std::hash::Hasher::write_u32(&mut hasher, inner_w as u32);
-            std::hash::Hasher::write_u32(&mut hasher, (fs_line * 10.) as u32);
-            std::hash::Hasher::write_u8(&mut hasher, hide as u8);
-            let key = std::hash::Hasher::finish(&hasher);
-            let wrapped = {
-                let mut cache = self.editor_shape_cache.borrow_mut();
-                if cache.len() > 4000 {
-                    cache.clear();
-                }
-                cache
-                    .entry(key)
-                    .or_insert_with(|| {
-                        let lines = window
-                            .text_system()
-                            .shape_text(
-                                shape_text.into(),
-                                px(fs_line),
-                                &runs,
-                                Some(px(inner_w)),
-                                None,
-                            )
-                            .unwrap_or_default();
-                        Arc::new(lines.into_iter().next().unwrap_or_default())
-                    })
-                    .clone()
-            };
-            let rows = wrapped.wrap_boundaries.len() + 1;
-
-            let mut line_el = div()
-                .relative()
-                .w(px(inner_w))
-                .h(px(rows as f32 * lh_line))
-                .text_size(px(fs_line))
-                .line_height(px(lh_line))
-                .font(editor_font.clone())
-                .text_color(c(t.text));
-            // Obsidian default: no current-line highlight.
-            if !display.text.is_empty() || !fold_suffix.is_empty() {
-                line_el = line_el.child(
-                    StyledText::new(format!("{}{}", display.text, fold_suffix))
-                        .with_highlights(highlights),
-                );
-            }
-            // Fold arrow in the left gutter: hover reveals it on
-            // foldable headings/list items; a folded header keeps it
-            // visible (Obsidian). Click toggles the fold.
-            if let Some(range) = fold_range {
-                let group_name = format!("fold-line-{leaf_id}-{idx}");
-                line_el = line_el.group(group_name.clone());
-                let indent_px = match range.kind {
-                    fold::FoldKind::Heading(_) => 0.,
-                    fold::FoldKind::List(indent) => indent as f32 * fs * 0.28,
-                };
-                let rel_fold = rel.clone();
-                let show = is_folded || self.demo_fold_arrows;
-                line_el = line_el.child(
-                    div()
-                        .id(SharedString::from(format!("fold-arrow-{leaf_id}-{idx}")))
-                        .absolute()
-                        .left(px(indent_px - 22.))
-                        .top(px(((lh_line - 18.) / 2.).max(0.)))
-                        .w(px(18.))
-                        .h(px(18.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .hover(|s| s.bg(c(t.bg_hover)))
-                        .opacity(if show { 1. } else { 0. })
-                        .group_hover(group_name, |s| s.opacity(1.))
-                        .child(icon(
-                            if is_folded {
-                                "chevron-right"
-                            } else {
-                                "chevron-down"
-                            },
-                            14.,
-                            c(t.text_faint),
-                        ))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.set_focus(leaf_id);
-                                this.toggle_fold(&rel_fold, idx);
-                                cx.notify();
-                            }),
-                        ),
-                );
-            }
-            // Carets (primary + extra multi-cursors)
-            if focused && self.blink_on {
-                for h in &heads {
-                    if *h >= src_start && *h <= src_end {
-                        let disp = to_display(*h);
-                        if let Some(pos) = wrapped.position_for_index(disp, px(lh_line)) {
-                            line_el = line_el.child(
-                                div()
-                                    .absolute()
-                                    .left(px(f32::from(pos.x)))
-                                    .top(px(f32::from(pos.y) + 2.))
-                                    .w(px(1.5))
-                                    .h(px(lh_line - 4.))
-                                    .bg(c(t.text)),
-                            );
-                        }
-                    }
-                }
-            }
-            line_els.push(line_el.into_any_element());
-            infos.push(LineLayoutInfo {
-                src_start,
-                src_end,
-                map: display.map.clone(),
-                wrapped,
-                y,
-                rows,
-                lh: lh_line,
-            });
-            y += rows as f32 * lh_line;
-            src_start = src_end + 1;
-            idx += 1;
-        }
-        self.editor_layouts.borrow_mut().insert(
-            leaf_id,
-            EditorLayout {
-                content_x,
-                content_y,
-                lines: infos,
-            },
-        );
-
-        // Keep the caret in view only after caret movement / edits.
-        // Plain re-renders (blink, wheel scroll) must not yank the
-        // viewport back to the caret.
         let handle = self
             .editor_scrolls
             .entry(leaf_id)
             .or_insert_with(ScrollHandle::new)
             .clone();
+        // Screenshot staging: OBNOTE_DEMO_SCROLL=<px> pre-scrolls
+        // the focused editor once (long-document shots).
+        if focused {
+            if let Ok(px_str) = std::env::var("OBNOTE_DEMO_SCROLL") {
+                static APPLIED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !APPLIED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    if let Ok(scroll_px) = px_str.parse::<f32>() {
+                        handle.set_offset(point(px(0.), px(-scroll_px)));
+                    }
+                }
+            }
+        }
+        let scroll_top = -f32::from(handle.offset().y);
+
+        // Phase A (borrowed text, no full clone): geometry +
+        // visible window + owned data for visible lines only.
+        struct VisibleLine {
+            info: LineLayoutInfo,
+            line: String,
+            widget: Option<markdown::LpWidget>,
+            fold_range: Option<fold::FoldRange>,
+            is_folded: bool,
+        }
+        let (
+            infos_rc,
+            visible,
+            top_spacer,
+            bottom_spacer,
+            find_ranges,
+            line_count,
+            geom_hit,
+            caret_rects,
+            caret_line_set,
+        ) = {
+            let text = &self.editors[&(leaf_id, rel.clone())].text;
+            let caret_lines: HashSet<usize> = heads
+                .iter()
+                .map(|h| text[..(*h).min(text.len())].matches('\n').count())
+                .collect();
+            let find_ranges: Vec<Range<usize>> = match &self.find {
+                Some(find) if find.leaf == leaf_id && !find.query.is_empty() => self
+                    .find_matches_cached(leaf_id, &rel, text)
+                    .map(|ms| ms.into_iter().map(|m| m.range).collect())
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let (infos_rc, items_rc, _total_h, geom_hit) =
+                self.editor_geom(leaf_id, &rel, text, mode, inner_w, fs, &caret_lines);
+            let line_count = infos_rc.borrow().len();
+            // Visible window: viewport + 800px buffer each side.
+            // scroll_top includes the 16px top padding.
+            let range =
+                rendering::visible_range(&items_rc.borrow(), scroll_top - 16., rect.3, 800.);
+            // Shape visible + caret lines exactly, patch geometry,
+            // then recompute the window once (row deltas shift y).
+            let mut exact_indices: Vec<usize> = range.clone().collect();
+            {
+                let infos = infos_rc.borrow();
+                for h in &heads {
+                    let idx = infos
+                        .partition_point(|info| info.src_start <= *h)
+                        .saturating_sub(1);
+                    if idx < infos.len() {
+                        exact_indices.push(idx);
+                    }
+                }
+            }
+            self.ensure_exact_lines(
+                leaf_id,
+                &exact_indices,
+                text,
+                mode,
+                inner_w,
+                fs,
+                &caret_lines,
+                window,
+            );
+            let range =
+                rendering::visible_range(&items_rc.borrow(), scroll_top - 16., rect.3, 800.);
+            let total_h = self
+                .editor_geom_cache
+                .borrow()
+                .get(&leaf_id)
+                .map(|g| g.total_h)
+                .unwrap_or(0.);
+            let infos = infos_rc.borrow();
+            let geom_cache = self.editor_geom_cache.borrow();
+            let geom = geom_cache.get(&leaf_id);
+            let mut visible: Vec<VisibleLine> = Vec::new();
+            for info_idx in range.clone() {
+                let info = &infos[info_idx];
+                if info.rows == 0 {
+                    continue; // widget-covered source line
+                }
+                let widget = geom.and_then(|g| g.widgets.get(&info.line_idx)).cloned();
+                let fold_range =
+                    geom.and_then(|g| fold::range_at(&g.fold_ranges, info.line_idx).copied());
+                let is_folded = fold_range
+                    .map(|r| geom.map(|g| g.folded.contains(&r.header)).unwrap_or(false))
+                    .unwrap_or(false);
+                visible.push(VisibleLine {
+                    info: info.clone(),
+                    line: text
+                        .get(info.src_start..info.src_end)
+                        .unwrap_or("")
+                        .to_string(),
+                    widget,
+                    fold_range,
+                    is_folded,
+                });
+            }
+            let top_spacer = range
+                .clone()
+                .find(|i| infos[*i].rows > 0)
+                .map(|i| infos[i].y)
+                .unwrap_or(total_h);
+            let bottom_spacer = range
+                .rev()
+                .find(|i| infos[*i].rows > 0)
+                .map(|i| total_h - (infos[i].y + infos[i].rows as f32 * infos[i].lh))
+                .unwrap_or(0.)
+                .max(0.);
+            // Caret rects (exact-shaped caret lines) + caret line set.
+            let mut caret_rects: Vec<(f32, f32, f32)> = Vec::new();
+            let mut caret_line_set: HashSet<usize> = HashSet::new();
+            for h in &heads {
+                let idx = infos
+                    .partition_point(|info| info.src_start <= *h)
+                    .saturating_sub(1);
+                if let Some(info) = infos.get(idx) {
+                    if *h >= info.src_start && *h <= info.src_end {
+                        caret_line_set.insert(info.line_idx);
+                        if focused {
+                            let rel_off = h - info.src_start;
+                            let disp = info
+                                .map
+                                .iter()
+                                .position(|&s| s >= rel_off)
+                                .unwrap_or_else(|| info.wrapped.text.len());
+                            if let Some(pos) = info.wrapped.position_for_index(disp, px(info.lh)) {
+                                caret_rects.push((
+                                    f32::from(pos.x),
+                                    16. + info.y + f32::from(pos.y) + 2.,
+                                    info.lh - 4.,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            drop(infos);
+            drop(geom_cache);
+            (
+                infos_rc,
+                visible,
+                top_spacer,
+                bottom_spacer,
+                find_ranges,
+                line_count,
+                geom_hit,
+                caret_rects,
+                caret_line_set,
+            )
+        };
+        self.editor_layouts.borrow_mut().insert(
+            leaf_id,
+            EditorLayout {
+                content_x,
+                content_y,
+                lines: infos_rc,
+            },
+        );
+        // Code-block plugin schemas for visible widgets (fill only
+        // when the note content changed; registry usually empty).
+        if mode == EditorMode::LivePreview && !self.registry.code_blocks.is_empty() {
+            let needs_fill = visible
+                .iter()
+                .any(|v| matches!(&v.widget, Some(w) if matches!(w.block, Block::Code { .. })));
+            if needs_fill {
+                let hash = {
+                    let text = &self.editors[&(leaf_id, rel.clone())].text;
+                    vaultfs::content_hash(text.as_bytes())
+                };
+                let filled = self
+                    .code_block_fill
+                    .borrow()
+                    .as_ref()
+                    .map(|(r, h)| r == &rel && *h == hash)
+                    .unwrap_or(false);
+                if !filled {
+                    let blocks = {
+                        let text = &self.editors[&(leaf_id, rel.clone())].text;
+                        self.code_blocks_to_fill(text)
+                    };
+                    self.fill_code_block_cache(blocks);
+                    *self.code_block_fill.borrow_mut() = Some((rel.clone(), hash));
+                }
+            }
+        }
+
+        // Caret rects -> isolated caret layer (focused leaf).
+        if focused {
+            let mut state = self.caret_state.borrow_mut();
+            if state.rects != caret_rects || state.color != t.text {
+                state.rects = caret_rects;
+                state.color = t.text;
+                drop(state);
+                self.caret_layer.update(cx, |_, cx| cx.notify());
+            }
+        }
+
+        let perf_phase_a = perf.map(|t| t.elapsed().as_micros()).unwrap_or(0);
+        // Phase B: build elements for visible lines only.
+        let find_current = self.find.as_ref().map(|f| f.current).unwrap_or(usize::MAX);
+        let mut line_els: Vec<AnyElement> = Vec::with_capacity(visible.len() + 2);
+        if top_spacer > 0. {
+            line_els.push(
+                div()
+                    .w(px(inner_w))
+                    .h(px(top_spacer))
+                    .flex_none()
+                    .into_any_element(),
+            );
+        }
+        for v in &visible {
+            let info = &v.info;
+            if let Some(widget) = &v.widget {
+                line_els
+                    .push(self.build_lp_widget_element(widget, leaf_id, &rel, info, inner_w, cx));
+            } else {
+                line_els.push(self.build_editor_line_element(
+                    v.line.as_str(),
+                    info,
+                    mode,
+                    &caret_line_set,
+                    &selections,
+                    &marked,
+                    &find_ranges,
+                    find_current,
+                    v.fold_range,
+                    v.is_folded,
+                    leaf_id,
+                    &rel,
+                    inner_w,
+                    &editor_font,
+                    &t,
+                    cx,
+                ));
+            }
+        }
+        if bottom_spacer > 0. {
+            line_els.push(
+                div()
+                    .w(px(inner_w))
+                    .h(px(bottom_spacer))
+                    .flex_none()
+                    .into_any_element(),
+            );
+        }
+        let line_els_len = line_els.len();
+
+        // Keep the caret in view only after caret movement / edits.
         if focused && self.caret_follow.remove(&leaf_id) {
             if let Some((_, cy, lh)) = self.caret_point(leaf_id, head) {
                 let view_top = content_y;
@@ -11861,8 +12213,10 @@ impl AppView {
                 let offset_y = f32::from(handle.offset().y);
                 if cy < view_top {
                     handle.set_offset(point(px(0.), px(offset_y + (view_top - cy))));
+                    cx.notify();
                 } else if cy + lh > view_bottom {
                     handle.set_offset(point(px(0.), px(offset_y - (cy + lh - view_bottom))));
+                    cx.notify();
                 }
             }
         }
@@ -11874,6 +12228,7 @@ impl AppView {
             .as_ref()
             .map(|(leaf, _, _)| *leaf == leaf_id)
             .unwrap_or(false);
+        let caret_layer = self.caret_layer.clone();
         let scroll_el = div()
             .id(SharedString::from(format!("editor-{leaf_id}")))
             .relative()
@@ -11923,17 +12278,9 @@ impl AppView {
                     let x = f32::from(event.position.x);
                     let y = f32::from(event.position.y);
                     if let Some(offset) = this.offset_for_point(leaf_id, x, y) {
-                        // Link / task / tag clicks (single click only;
-                        // double/triple still select word/line).
                         if event.click_count == 1 && !event.modifiers.shift {
                             let mode = this.mode_of(leaf_id);
                             let secondary = event.modifiers.control || event.modifiers.platform;
-                            // LP cursor-line semantics (L3): a plain
-                            // click on a link/tag on the caret's own
-                            // line places the caret (edit the link
-                            // text); Cmd/Ctrl+click follows (new
-                            // tab). Links on other lines follow on
-                            // plain click, like reading mode.
                             let caret_line = this.caret_line(leaf_id);
                             match this.editor_hit(leaf_id, offset) {
                                 Some(EditorHit::Task { rel, line })
@@ -11963,9 +12310,6 @@ impl AppView {
                                     cx.notify();
                                     return;
                                 }
-                                // Cmd/Ctrl+click on plain text adds a
-                                // cursor (multi-cursor); on a link it
-                                // still follows in a new tab (above).
                                 _ if secondary => {
                                     let rel = this.active_rel().unwrap_or_default();
                                     this.ensure_editor(leaf_id, &rel);
@@ -11973,7 +12317,7 @@ impl AppView {
                                         ed.add_cursor(offset);
                                     }
                                     this.editor_drag = None;
-                                    this.blink_on = true;
+                                    this.reset_blink();
                                     this.goal_x = None;
                                     cx.notify();
                                     return;
@@ -11991,7 +12335,7 @@ impl AppView {
                             }
                         }
                         this.editor_drag = Some(leaf_id);
-                        this.blink_on = true;
+                        this.reset_blink();
                         this.goal_x = None;
                     }
                     cx.notify();
@@ -11999,15 +12343,12 @@ impl AppView {
             )
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
                 if event.pressed_button.is_none() {
-                    // Hover: hand cursor + underline over links (LP).
                     let x = f32::from(event.position.x);
                     let y = f32::from(event.position.y);
                     let new_hover = if this.mode_of(leaf_id) == EditorMode::LivePreview {
                         let caret_line = this.caret_line(leaf_id);
                         this.offset_for_point(leaf_id, x, y).and_then(|offset| {
                             match this.editor_hit(leaf_id, offset) {
-                                // Caret-line links are editable text:
-                                // IBeam, no underline (L3).
                                 Some(EditorHit::Link { range, line, .. })
                                     if caret_line != Some(line) =>
                                 {
@@ -12040,12 +12381,14 @@ impl AppView {
             }))
             .child(
                 div()
+                    .relative()
                     .w(px(inner_w))
                     .mx_auto()
                     .py(px(16.))
                     .flex()
                     .flex_col()
-                    .children(line_els),
+                    .children(line_els)
+                    .when(focused, |d| d.child(caret_layer)),
             )
             .when(focused, |d| {
                 d.child(
@@ -12063,6 +12406,13 @@ impl AppView {
                     .inset_0(),
                 )
             });
+        rendering::perf_log(
+            "editor",
+            &format!(
+                "leaf={leaf_id} mode={mode:?} lines={line_count} els={line_els_len} geom_hit={geom_hit} phase_a_us={perf_phase_a}"
+            ),
+            perf,
+        );
         let group = format!("editor-scroll-{leaf_id}");
         div()
             .relative()
@@ -12074,6 +12424,337 @@ impl AppView {
             .child(scroll_el)
             .children(self.render_scrollbar(&format!("editor-{leaf_id}"), &group, &handle, cx))
             .into_any_element()
+    }
+
+    /// One LP widget element (table/callout/code/embed/image),
+    /// clipped to its estimated geometry height.
+    fn build_lp_widget_element(
+        &mut self,
+        widget: &markdown::LpWidget,
+        leaf_id: u64,
+        rel: &str,
+        info: &LineLayoutInfo,
+        inner_w: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let idx = info.line_idx;
+        let inner: AnyElement = match &widget.block {
+            Block::Code { lang, text: code } => {
+                if let Some((pid, schema)) = self.code_block_schema(lang, code) {
+                    let handler =
+                        self.plugin_event_handler(&pid, &format!("__codeblock:{lang}"), cx);
+                    schema_ui::render_schema(
+                        &schema,
+                        &self.schema_theme(),
+                        &self.plugin_input,
+                        &handler,
+                    )
+                    .into_any_element()
+                } else {
+                    self.render_block(&widget.block, leaf_id, rel, idx, None, cx)
+                        .into_any_element()
+                }
+            }
+            Block::Embed { target, width } => self
+                .render_embed(target, *width, Some(rel), cx)
+                .into_any_element(),
+            Block::Image { src, .. } => self
+                .render_embed(src, None, Some(rel), cx)
+                .into_any_element(),
+            _ => self
+                .render_block(&widget.block, leaf_id, rel, idx, None, cx)
+                .into_any_element(),
+        };
+        let caret_at = info.src_start;
+        let rel_click = rel.to_string();
+        div()
+            .id(SharedString::from(format!("lp-widget-{leaf_id}-{idx}")))
+            .w(px(inner_w))
+            .h(px(info.rows as f32 * info.lh))
+            .flex_none()
+            .overflow_hidden()
+            .child(inner)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // Clicking a widget puts the caret into its source.
+                this.set_focus(leaf_id);
+                if let Some(ed) = this.editors.get_mut(&(leaf_id, rel_click.clone())) {
+                    ed.set_caret(caret_at, false);
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// One editor line element (visible window only). Highlights
+    /// merge span styles with selection / marked / find / hover by
+    /// segmenting at every boundary (GPUI highlights must not
+    /// overlap). Carets render in the isolated CaretLayer.
+    #[allow(clippy::too_many_arguments)]
+    fn build_editor_line_element(
+        &mut self,
+        line: &str,
+        info: &LineLayoutInfo,
+        mode: EditorMode,
+        caret_lines: &HashSet<usize>,
+        selections: &[Range<usize>],
+        marked: &Option<Range<usize>>,
+        find_ranges: &[Range<usize>],
+        find_current: usize,
+        fold_range: Option<fold::FoldRange>,
+        is_folded: bool,
+        leaf_id: u64,
+        rel: &str,
+        inner_w: f32,
+        editor_font: &Font,
+        t: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = *t;
+        let idx = info.line_idx;
+        let src_start = info.src_start;
+        let src_end = info.src_end;
+        let hide = mode == EditorMode::LivePreview && !caret_lines.contains(&idx);
+        let display = display_line(line, hide);
+        let to_display = |src: usize| -> usize {
+            let rel_off = src.saturating_sub(src_start).min(line.len());
+            display.source_to_display(rel_off)
+        };
+        let sel_disps: Vec<Range<usize>> = selections
+            .iter()
+            .filter(|sel| sel.start < src_end + 1 && sel.end > src_start)
+            .map(|sel| to_display(sel.start.max(src_start))..to_display(sel.end.min(src_end)))
+            .collect();
+        let marked_disp = marked.as_ref().and_then(|m| {
+            if m.start < src_end + 1 && m.end > src_start {
+                Some(to_display(m.start.max(src_start))..to_display(m.end.min(src_end)))
+            } else {
+                None
+            }
+        });
+        let fs_line = info.lh / 1.45;
+        let lh_line = info.lh;
+        let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+        let span_style = |kind: SpanKind| -> (Hsla, bool, bool) {
+            match kind {
+                SpanKind::Heading(_) => (c(t.text), true, false),
+                SpanKind::Bold => (c(t.text), true, false),
+                SpanKind::Italic => (c(t.text), false, true),
+                SpanKind::Code => (c(t.inline_code_fg), false, false),
+                SpanKind::Link | SpanKind::Tag => (c(t.accent), false, false),
+                SpanKind::Quote => (c(t.text_muted), false, false),
+                SpanKind::Marker => (c(t.text_faint), false, false),
+                SpanKind::Highlight => (c(t.text), false, false),
+                SpanKind::Strike => (c(t.text_muted), false, false),
+                SpanKind::Text => (c(t.text), false, false),
+            }
+        };
+        for (range, kind) in &display.spans {
+            let (color, bold, italic) = span_style(*kind);
+            let mut style = HighlightStyle::default();
+            style.color = Some(color);
+            if bold {
+                style.font_weight = Some(FontWeight::BOLD);
+            }
+            if italic {
+                style.font_style = Some(FontStyle::Italic);
+            }
+            if *kind == SpanKind::Code {
+                style.background_color = Some(c(t.inline_code_bg));
+            }
+            if *kind == SpanKind::Highlight {
+                style.background_color = Some(rgb(0x8a6d00).opacity(0.45).into());
+            }
+            if *kind == SpanKind::Strike {
+                style.strikethrough = Some(gpui::StrikethroughStyle {
+                    thickness: px(1.),
+                    color: Some(color),
+                });
+            }
+            highlights.push((range.clone(), style));
+        }
+        {
+            let mut bounds: Vec<usize> = vec![0, display.text.len()];
+            for (range, _) in &display.spans {
+                bounds.push(range.start);
+                bounds.push(range.end);
+            }
+            for sd in &sel_disps {
+                bounds.push(sd.start);
+                bounds.push(sd.end);
+            }
+            if let Some(md) = &marked_disp {
+                bounds.push(md.start);
+                bounds.push(md.end);
+            }
+            let find_disp: Vec<(Range<usize>, bool)> = find_ranges
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.start < src_end + 1 && r.end > src_start)
+                .map(|(i, r)| {
+                    (
+                        to_display(r.start.max(src_start))..to_display(r.end.min(src_end)),
+                        i == find_current,
+                    )
+                })
+                .collect();
+            for (fd, _) in &find_disp {
+                bounds.push(fd.start);
+                bounds.push(fd.end);
+            }
+            let hover_disp = self
+                .editor_hover_link
+                .as_ref()
+                .and_then(|(leaf, line_no, range)| {
+                    if *leaf == leaf_id && *line_no == idx {
+                        Some(
+                            to_display(range.start.max(src_start))
+                                ..to_display(range.end.min(src_end)),
+                        )
+                    } else {
+                        None
+                    }
+                });
+            if let Some(hd) = &hover_disp {
+                bounds.push(hd.start);
+                bounds.push(hd.end);
+            }
+            bounds.sort_unstable();
+            bounds.dedup();
+            let base_highlights = std::mem::take(&mut highlights);
+            for w in bounds.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                if a >= b || b > display.text.len() {
+                    continue;
+                }
+                let mut style = base_highlights
+                    .iter()
+                    .find(|(r, _)| r.start <= a && a < r.end)
+                    .map(|(_, st)| *st)
+                    .unwrap_or_default();
+                let mut styled = style.color.is_some()
+                    || style.font_weight.is_some()
+                    || style.background_color.is_some();
+                if sel_disps
+                    .iter()
+                    .any(|sd| a >= sd.start && b <= sd.end && sd.start < sd.end)
+                {
+                    style.background_color = Some(rgb(t.accent_deep).opacity(0.45).into());
+                    styled = true;
+                }
+                for (fd, is_current) in &find_disp {
+                    if a >= fd.start && b <= fd.end && fd.start < fd.end {
+                        style.background_color = Some(
+                            rgb(if *is_current { 0xd97706 } else { 0x8a6d00 })
+                                .opacity(if *is_current { 0.65 } else { 0.40 })
+                                .into(),
+                        );
+                        styled = true;
+                    }
+                }
+                if let Some(hd) = &hover_disp {
+                    if a >= hd.start && b <= hd.end && hd.start < hd.end {
+                        style.underline = Some(UnderlineStyle {
+                            color: Some(c(t.accent)),
+                            thickness: px(1.),
+                            wavy: false,
+                        });
+                        styled = true;
+                    }
+                }
+                if let Some(md) = &marked_disp {
+                    if a >= md.start && b <= md.end && md.start < md.end {
+                        style.underline = Some(UnderlineStyle {
+                            color: Some(c(t.accent)),
+                            thickness: px(1.5),
+                            wavy: false,
+                        });
+                        styled = true;
+                    }
+                }
+                if styled {
+                    highlights.push((a..b, style));
+                }
+            }
+        }
+        let fold_suffix = if is_folded {
+            format!(
+                "  \u{2026} {} 行",
+                fold_range.map(|r| r.hidden_count()).unwrap_or(0)
+            )
+        } else {
+            String::new()
+        };
+        if !fold_suffix.is_empty() {
+            let mut style = HighlightStyle::default();
+            style.color = Some(c(t.text_faint));
+            highlights.push((
+                display.text.len()..display.text.len() + fold_suffix.len(),
+                style,
+            ));
+        }
+        let mut line_el = div()
+            .relative()
+            .w(px(inner_w))
+            .h(px(info.rows as f32 * lh_line))
+            .flex_none()
+            .text_size(px(fs_line))
+            .line_height(px(lh_line))
+            .font(editor_font.clone())
+            .text_color(c(t.text));
+        if !display.text.is_empty() || !fold_suffix.is_empty() {
+            line_el = line_el.child(
+                StyledText::new(format!("{}{}", display.text, fold_suffix))
+                    .with_highlights(highlights),
+            );
+        }
+        // Fold arrow in the left gutter (hover reveals; folded
+        // header keeps it visible). Click toggles the fold.
+        if let Some(range) = fold_range {
+            let group_name = format!("fold-line-{leaf_id}-{idx}");
+            line_el = line_el.group(group_name.clone());
+            let fs = fs_line;
+            let indent_px = match range.kind {
+                fold::FoldKind::Heading(_) => 0.,
+                fold::FoldKind::List(indent) => indent as f32 * fs * 0.28,
+            };
+            let rel_fold = rel.to_string();
+            let show = is_folded || self.demo_fold_arrows;
+            line_el = line_el.child(
+                div()
+                    .id(SharedString::from(format!("fold-arrow-{leaf_id}-{idx}")))
+                    .absolute()
+                    .left(px(indent_px - 22.))
+                    .top(px(((lh_line - 18.) / 2.).max(0.)))
+                    .w(px(18.))
+                    .h(px(18.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .hover(|s| s.bg(c(t.bg_hover)))
+                    .opacity(if show { 1. } else { 0. })
+                    .group_hover(group_name, |s| s.opacity(1.))
+                    .child(icon(
+                        if is_folded {
+                            "chevron-right"
+                        } else {
+                            "chevron-down"
+                        },
+                        14.,
+                        c(t.text_faint),
+                    ))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.set_focus(leaf_id);
+                            this.toggle_fold(&rel_fold, idx);
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+        line_el.into_any_element()
     }
 
     /// Empty leaf / new-tab page: Obsidian-style actions with hints.
@@ -12158,6 +12839,379 @@ impl AppView {
                 |this, _cx| this.open_palette(PaletteMode::Commands),
             ))
             .into_any_element()
+    }
+
+    /// Estimated reading-mode block height (char-width model +
+    /// render_block margins). Estimates only drive the visible
+    /// window and spacer heights; visible blocks lay out for real,
+    /// so a wrong estimate shifts scroll position slightly when a
+    /// block enters the window (buffer absorbs most of it).
+    fn estimate_block_height(&self, block: &Block, inner_w: f32) -> f32 {
+        let fs = self.settings.editor_font_size;
+        let span_rows = |spans: &[Span], font: f32, width: f32| -> f32 {
+            let mut w = 0f32;
+            for span in spans {
+                for ch in span.text.chars() {
+                    w += if (ch as u32) >= 0x2e80 {
+                        font
+                    } else if ch == ' ' {
+                        font * 0.28
+                    } else {
+                        font * 0.52
+                    };
+                }
+            }
+            ((w / width.max(80.)).ceil()).max(1.)
+        };
+        match block {
+            Block::Properties(props) => {
+                if self.settings.show_properties {
+                    34. + (props.len() as f32 + 1.) * 26.
+                } else {
+                    0.
+                }
+            }
+            Block::Heading { level, spans, .. } => {
+                let scale = fs / 16.;
+                let (size, mt, mb) = match level {
+                    1 => (28. * scale, 6., 14.),
+                    2 => (22. * scale, 26., 10.),
+                    3 => (18. * scale, 20., 8.),
+                    _ => (15. * scale, 16., 6.),
+                };
+                mt + mb + size * 1.35 * span_rows(spans, size, inner_w)
+            }
+            Block::Paragraph(spans) => 14. + fs * 1.625 * span_rows(spans, fs, inner_w),
+            Block::ListItem { indent, spans, .. } => {
+                5. + fs * 1.56 * span_rows(spans, fs, inner_w - *indent as f32 * 22. - 28.)
+            }
+            Block::Quote(spans) => 14. + fs * 1.56 * span_rows(spans, fs - 1., inner_w - 17.),
+            Block::Callout { body, .. } => {
+                16. + 24.
+                    + 25.
+                    + body
+                        .iter()
+                        .map(|line| 24. * span_rows(line, 15., inner_w - 32.) + 5.)
+                        .sum::<f32>()
+            }
+            Block::Code { text, .. } => 16. + 44. + (text.matches('\n').count() as f32 + 1.) * 20.,
+            Block::Table { rows, .. } => 16. + (rows.len() as f32 + 1.) * 34. + 18.,
+            Block::Rule => 28.,
+            Block::Embed { target, width } => {
+                16. + if target.ends_with(".base") {
+                    340.
+                } else if let Some(w) = width {
+                    (*w * 0.62).clamp(120., 460.)
+                } else {
+                    300.
+                }
+            }
+            Block::Image { .. } => 316.,
+        }
+    }
+
+    /// Reading mode with visible-block virtualization: parsed
+    /// blocks + estimated heights are cached per leaf; only blocks
+    /// intersecting the viewport (+1200px buffer) build elements,
+    /// spacers preserve total scroll height.
+    fn render_reading(
+        &mut self,
+        leaf_id: u64,
+        rel: &str,
+        rect: (f32, f32, f32, f32),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let perf = rendering::perf_start();
+        let inner_w = if self.settings.readable_line_length {
+            self.settings.line_width.min((rect.2 - 48.).max(200.))
+        } else {
+            (rect.2 - 48.).max(200.)
+        };
+        let reading_handle = self
+            .reading_scrolls
+            .entry(leaf_id)
+            .or_insert_with(ScrollHandle::new)
+            .clone();
+        if leaf_id == self.focused_leaf {
+            if let Ok(px_str) = std::env::var("OBNOTE_DEMO_SCROLL") {
+                static APPLIED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !APPLIED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    if let Ok(scroll_px) = px_str.parse::<f32>() {
+                        reading_handle.set_offset(point(px(0.), px(-scroll_px)));
+                    }
+                }
+            }
+        }
+        let scroll_top = -f32::from(reading_handle.offset().y);
+
+        // Phase A: borrowed text -> cached geometry -> visible items.
+        enum VisibleItem {
+            Panel,
+            Block(usize, Block, Option<(bool, usize)>),
+        }
+        let (visible, top_spacer, bottom_spacer, block_count, is_empty, geom_hit) = {
+            let owned: String;
+            let text: &str =
+                if let Some(content) = self.index.note(rel).and_then(|n| n.content.as_deref()) {
+                    content
+                } else if let Some(ed) = self.editors.get(&(leaf_id, rel.to_string())) {
+                    &ed.text
+                } else {
+                    owned = std::fs::read_to_string(self.index.root.join(rel)).unwrap_or_default();
+                    &owned
+                };
+            let folded_set: HashSet<usize> = self.folds.get(rel).cloned().unwrap_or_default();
+            let key = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                rel.hash(&mut h);
+                rendering::fast_hash(text.as_bytes()).hash(&mut h);
+                (inner_w as u32).hash(&mut h);
+                ((self.settings.editor_font_size * 10.) as u32).hash(&mut h);
+                self.settings.show_properties.hash(&mut h);
+                let mut folded_sorted: Vec<usize> = folded_set.iter().copied().collect();
+                folded_sorted.sort_unstable();
+                folded_sorted.hash(&mut h);
+                h.finish()
+            };
+            let hit = self
+                .reading_cache
+                .borrow()
+                .get(&leaf_id)
+                .map(|g| g.key == key)
+                .unwrap_or(false);
+            if !hit {
+                let blocks = markdown::parse(text);
+                let fold_ranges = fold::foldable_ranges(text);
+                let mut items: Vec<(ReadingItem, f32)> = Vec::new();
+                let mut skip_heading: Option<usize> = None;
+                let mut skip_list: Option<usize> = None;
+                let mut has_properties = false;
+                for (block_idx, block) in blocks.into_iter().enumerate() {
+                    let fold_info = match &block {
+                        Block::Heading { line, .. } | Block::ListItem { line, .. } => {
+                            fold::range_at(&fold_ranges, *line)
+                                .map(|r| (folded_set.contains(&r.header), r.hidden_count()))
+                        }
+                        _ => None,
+                    };
+                    match &block {
+                        Block::Heading { level, line, .. } => {
+                            if let Some(skip) = skip_heading {
+                                if *level > skip {
+                                    continue;
+                                }
+                                skip_heading = None;
+                            }
+                            skip_list = None;
+                            if folded_set.contains(line) {
+                                skip_heading = Some(*level);
+                            }
+                        }
+                        Block::ListItem { indent, line, .. } => {
+                            if skip_heading.is_some() {
+                                continue;
+                            }
+                            if let Some(skip) = skip_list {
+                                if *indent > skip {
+                                    continue;
+                                }
+                                skip_list = None;
+                            }
+                            if folded_set.contains(line) {
+                                skip_list = Some(*indent);
+                            }
+                        }
+                        _ => {
+                            if skip_heading.is_some() {
+                                continue;
+                            }
+                            skip_list = None;
+                        }
+                    }
+                    if matches!(block, Block::Properties(_)) {
+                        has_properties = true;
+                        // Panel height estimate: header + prop rows.
+                        let est = if self.settings.show_properties {
+                            120.
+                        } else {
+                            0.
+                        };
+                        items.push((ReadingItem::Panel, est));
+                    } else {
+                        let est = self.estimate_block_height(&block, inner_w);
+                        items.push((ReadingItem::Block(block_idx, block, fold_info), est));
+                    }
+                }
+                if !has_properties {
+                    items.insert(0, (ReadingItem::Panel, 48.));
+                }
+                let mut y = 0f32;
+                let mut geom_items: Vec<(f32, f32)> = Vec::with_capacity(items.len());
+                for (_, h) in &items {
+                    geom_items.push((y, *h));
+                    y += h;
+                }
+                let geom = ReadingGeom {
+                    key,
+                    blocks: items,
+                    items: geom_items,
+                    total_h: y,
+                    is_empty: text.trim().is_empty(),
+                };
+                self.reading_cache.borrow_mut().insert(leaf_id, geom);
+            }
+            let cache = self.reading_cache.borrow();
+            let geom = cache.get(&leaf_id).unwrap();
+            let range = rendering::visible_range(&geom.items, scroll_top - 16., rect.3, 1200.);
+            let mut visible: Vec<VisibleItem> = Vec::new();
+            for i in range.clone() {
+                match &geom.blocks[i].0 {
+                    ReadingItem::Panel => visible.push(VisibleItem::Panel),
+                    ReadingItem::Block(idx, block, fold_info) => {
+                        visible.push(VisibleItem::Block(*idx, block.clone(), *fold_info))
+                    }
+                }
+            }
+            let top_spacer = range
+                .clone()
+                .next()
+                .map(|i| geom.items[i].0)
+                .unwrap_or(geom.total_h);
+            let bottom_spacer = range
+                .rev()
+                .next()
+                .map(|i| geom.total_h - (geom.items[i].0 + geom.items[i].1))
+                .unwrap_or(0.)
+                .max(0.);
+            (
+                visible,
+                top_spacer,
+                bottom_spacer,
+                geom.blocks.len(),
+                geom.is_empty,
+                hit,
+            )
+        };
+
+        // Code-block plugin schemas for visible code blocks.
+        if !self.registry.code_blocks.is_empty()
+            && visible
+                .iter()
+                .any(|v| matches!(v, VisibleItem::Block(_, Block::Code { .. }, _)))
+        {
+            let hash = self
+                .index
+                .note(rel)
+                .and_then(|n| n.content.as_deref())
+                .map(|t| vaultfs::content_hash(t.as_bytes()))
+                .unwrap_or(0);
+            let filled = self
+                .code_block_fill
+                .borrow()
+                .as_ref()
+                .map(|(r, h)| r == rel && *h == hash)
+                .unwrap_or(false);
+            if !filled {
+                let blocks = self
+                    .index
+                    .note(rel)
+                    .and_then(|n| n.content.as_deref())
+                    .map(|text| self.code_blocks_to_fill(text))
+                    .unwrap_or_default();
+                self.fill_code_block_cache(blocks);
+                *self.code_block_fill.borrow_mut() = Some((rel.to_string(), hash));
+            }
+        }
+
+        let mut rendered: Vec<AnyElement> = Vec::with_capacity(visible.len() + 2);
+        if top_spacer > 0. {
+            rendered.push(div().h(px(top_spacer)).flex_none().into_any_element());
+        }
+        for item in &visible {
+            match item {
+                VisibleItem::Panel => {
+                    rendered.push(self.render_properties_panel(rel, cx).into_any_element());
+                }
+                VisibleItem::Block(block_idx, Block::Embed { target, width }, _) => {
+                    rendered.push(
+                        self.render_embed(target, *width, Some(rel), cx)
+                            .into_any_element(),
+                    );
+                    let _ = block_idx;
+                }
+                VisibleItem::Block(_, Block::Image { src, .. }, _) => {
+                    rendered.push(
+                        self.render_embed(src, None, Some(rel), cx)
+                            .into_any_element(),
+                    );
+                }
+                VisibleItem::Block(block_idx, block, fold_info) => {
+                    rendered.push(
+                        self.render_block(block, leaf_id, rel, *block_idx, *fold_info, cx)
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+        if bottom_spacer > 0. {
+            rendered.push(div().h(px(bottom_spacer)).flex_none().into_any_element());
+        }
+        if is_empty {
+            rendered.push(
+                div()
+                    .py(px(24.))
+                    .text_size(px(14.))
+                    .text_color(c(self.theme().text_faint))
+                    .child(format!(
+                        "空笔记。按 {} 切换到编辑，或直接开始输入。",
+                        self.hotkey_label("toggle-edit")
+                    ))
+                    .into_any_element(),
+            );
+        }
+        let els = rendered.len();
+        let reading_el = div()
+            .id(SharedString::from(format!("editor-reading-{leaf_id}")))
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .track_scroll(&reading_handle)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.set_focus(leaf_id);
+                    this.reading_context_menu(
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                    );
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .when(self.settings.readable_line_length, |d| {
+                        d.max_w(px(self.settings.line_width + 48.)).mx_auto()
+                    })
+                    .px(px(24.))
+                    .py(px(16.))
+                    .flex()
+                    .flex_col()
+                    .children(rendered),
+            );
+        rendering::perf_log(
+            "reading",
+            &format!("leaf={leaf_id} blocks={block_count} els={els} geom_hit={geom_hit}"),
+            perf,
+        );
+        self.scroll_wrap(
+            &format!("reading-{leaf_id}"),
+            &reading_handle,
+            reading_el.into_any_element(),
+            cx,
+        )
     }
 
     /// Render one leaf (tab group + content). `rect` is its window-space
@@ -12269,162 +13323,8 @@ impl AppView {
             } else {
                 editor
             }
-        } else if let Some(text) = leaf.active_tab().and_then(|rel| {
-            self.index
-                .note(rel)
-                .and_then(|n| n.content.clone())
-                .or_else(|| {
-                    self.editors
-                        .get(&(leaf_id, rel.to_string()))
-                        .map(|e| e.text.clone())
-                })
-                .or_else(|| std::fs::read_to_string(self.index.root.join(rel)).ok())
-        }) {
-            self.fill_code_block_cache(&text);
-            let blocks = markdown::parse(&text);
-            let active_rel = leaf.active_tab().map(|r| r.to_string());
-            // Reading-mode folding: same ranges/state as LP. A
-            // folded heading skips blocks until a same/higher
-            // heading; a folded list item skips deeper list items
-            // (a following non-list block ends the list fold).
-            let fold_ranges = fold::foldable_ranges(&text);
-            let folded_set: HashSet<usize> = active_rel
-                .as_ref()
-                .and_then(|rel| self.folds.get(rel).cloned())
-                .unwrap_or_default();
-            let mut skip_heading: Option<usize> = None;
-            let mut skip_list: Option<usize> = None;
-            let mut rendered: Vec<AnyElement> = Vec::new();
-            for (block_idx, block) in blocks.iter().enumerate() {
-                let fold_info = match block {
-                    Block::Heading { line, .. } | Block::ListItem { line, .. } => {
-                        fold::range_at(&fold_ranges, *line)
-                            .map(|r| (folded_set.contains(&r.header), r.hidden_count()))
-                    }
-                    _ => None,
-                };
-                match block {
-                    Block::Heading { level, line, .. } => {
-                        if let Some(skip) = skip_heading {
-                            if *level > skip {
-                                continue;
-                            }
-                            skip_heading = None;
-                        }
-                        skip_list = None;
-                        if folded_set.contains(line) {
-                            skip_heading = Some(*level);
-                        }
-                    }
-                    Block::ListItem { indent, line, .. } => {
-                        if skip_heading.is_some() {
-                            continue;
-                        }
-                        if let Some(skip) = skip_list {
-                            if *indent > skip {
-                                continue;
-                            }
-                            skip_list = None;
-                        }
-                        if folded_set.contains(line) {
-                            skip_list = Some(*indent);
-                        }
-                    }
-                    _ => {
-                        if skip_heading.is_some() {
-                            continue;
-                        }
-                        skip_list = None;
-                    }
-                }
-                match block {
-                    Block::Properties(_) => {
-                        if let Some(rel) = &active_rel {
-                            rendered.push(self.render_properties_panel(rel, cx).into_any_element());
-                        }
-                    }
-                    Block::Embed { target, width } => {
-                        rendered.push(
-                            self.render_embed(target, *width, active_rel.as_deref(), cx)
-                                .into_any_element(),
-                        );
-                    }
-                    Block::Image { alt: _, src } => {
-                        rendered.push(
-                            self.render_embed(src, None, active_rel.as_deref(), cx)
-                                .into_any_element(),
-                        );
-                    }
-                    other => rendered.push(
-                        self.render_block(
-                            other,
-                            leaf_id,
-                            active_rel.as_deref().unwrap_or(""),
-                            block_idx,
-                            fold_info,
-                            cx,
-                        )
-                        .into_any_element(),
-                    ),
-                }
-            }
-            // Notes without frontmatter still get the add-property entry.
-            if !blocks.iter().any(|b| matches!(b, Block::Properties(_))) {
-                if let Some(rel) = &active_rel {
-                    rendered.insert(0, self.render_properties_panel(rel, cx).into_any_element());
-                }
-            }
-            if text.trim().is_empty() {
-                rendered.push(
-                    div()
-                        .py(px(24.))
-                        .text_size(px(14.))
-                        .text_color(c(self.theme().text_faint))
-                        .child(format!(
-                            "空笔记。按 {} 切换到编辑，或直接开始输入。",
-                            self.hotkey_label("toggle-edit")
-                        ))
-                        .into_any_element(),
-                );
-            }
-            let reading_handle = self
-                .reading_scrolls
-                .entry(leaf_id)
-                .or_insert_with(ScrollHandle::new)
-                .clone();
-            let reading_el = div()
-                .id(SharedString::from(format!("editor-reading-{leaf_id}")))
-                .flex_1()
-                .min_h(px(0.))
-                .overflow_y_scroll()
-                .track_scroll(&reading_handle)
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                        this.set_focus(leaf_id);
-                        this.reading_context_menu(
-                            f32::from(event.position.x),
-                            f32::from(event.position.y),
-                        );
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .when(self.settings.readable_line_length, |d| {
-                            d.max_w(px(self.settings.line_width + 48.)).mx_auto()
-                        })
-                        .px(px(24.))
-                        .py(px(16.))
-                        .children(rendered),
-                );
-            self.scroll_wrap(
-                &format!("reading-{leaf_id}"),
-                &reading_handle,
-                reading_el.into_any_element(),
-                cx,
-            )
+        } else if let Some(rel) = leaf.active_tab().map(|r| r.to_string()) {
+            self.render_reading(leaf_id, &rel, rect, cx)
         } else {
             self.render_empty_state(leaf_id, cx)
         };
@@ -17269,34 +18169,47 @@ impl AppView {
     /// Fill the code-block schema cache for registered languages in
     /// `text` (reading + Live Preview render from cache; disabling a
     /// plugin clears it via reload).
-    fn fill_code_block_cache(&mut self, text: &str) {
+    /// Code blocks in `text` handled by plugins and not yet
+    /// cached: (plugin_id, lang, source). Extracted under a
+    /// borrowed text so callers never clone the whole note.
+    fn code_blocks_to_fill(&self, text: &str) -> Vec<(String, String, String)> {
         if self.registry.code_blocks.is_empty() {
-            return;
+            return Vec::new();
         }
-        for block in markdown::parse(text) {
-            if let Block::Code { lang, text: source } = block {
-                let Some(plugin_id) = self
-                    .registry
-                    .code_block_plugin(&lang)
-                    .map(|s| s.to_string())
-                else {
-                    continue;
-                };
-                let key = (
-                    plugin_id.clone(),
-                    lang.clone(),
-                    vaultfs::content_hash(source.as_bytes()),
-                );
-                if self.code_block_cache.borrow().contains_key(&key) {
-                    continue;
+        markdown::parse(text)
+            .into_iter()
+            .filter_map(|block| match block {
+                Block::Code { lang, text: source } => {
+                    let plugin_id = self.registry.code_block_plugin(&lang)?.to_string();
+                    let key = (
+                        plugin_id.clone(),
+                        lang.clone(),
+                        vaultfs::content_hash(source.as_bytes()),
+                    );
+                    if self.code_block_cache.borrow().contains_key(&key) {
+                        None
+                    } else {
+                        Some((plugin_id, lang, source))
+                    }
                 }
-                if let Some(schema) = self.call_plugin_no_cx(
-                    &plugin_id,
-                    "obnote_on_code_block",
-                    serde_json::json!({"language": lang, "source": source}),
-                ) {
-                    self.code_block_cache.borrow_mut().insert(key, schema);
-                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn fill_code_block_cache(&mut self, blocks: Vec<(String, String, String)>) {
+        for (plugin_id, lang, source) in blocks {
+            let key = (
+                plugin_id.clone(),
+                lang.clone(),
+                vaultfs::content_hash(source.as_bytes()),
+            );
+            if let Some(schema) = self.call_plugin_no_cx(
+                &plugin_id,
+                "obnote_on_code_block",
+                serde_json::json!({"language": lang, "source": source}),
+            ) {
+                self.code_block_cache.borrow_mut().insert(key, schema);
             }
         }
     }
@@ -17325,6 +18238,11 @@ fn parse_plugin_tab(tab: &str) -> Option<(String, String)> {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if rendering::perf_enabled() {
+            static RENDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            eprintln!("[perf] app_render #{n}");
+        }
         if self.activation_sub.is_none() {
             self.activation_sub = Some(cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
