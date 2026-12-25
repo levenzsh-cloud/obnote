@@ -845,6 +845,33 @@ impl Doc {
         up: bool,
         mode: crate::qbase::table_model::fill::Fill,
     ) -> bool {
+        self.fill_series_impl(tid, src, dst, fields, up, mode, false)
+    }
+
+    /// `fill_series` joined to the previous undo step, so a fill
+    /// that first created its destination rows undoes in one step.
+    pub fn fill_series_joined(
+        &mut self,
+        tid: TableId,
+        src: &[RecId],
+        dst: &[RecId],
+        fields: &[FieldId],
+        up: bool,
+        mode: crate::qbase::table_model::fill::Fill,
+    ) -> bool {
+        self.fill_series_impl(tid, src, dst, fields, up, mode, true)
+    }
+
+    fn fill_series_impl(
+        &mut self,
+        tid: TableId,
+        src: &[RecId],
+        dst: &[RecId],
+        fields: &[FieldId],
+        up: bool,
+        mode: crate::qbase::table_model::fill::Fill,
+        joined: bool,
+    ) -> bool {
         let Some(t) = self.base.table(tid) else {
             return false;
         };
@@ -872,7 +899,11 @@ impl Doc {
                 cells.push((*rid, f.id, v));
             }
         }
-        self.set_cells(tid, cells)
+        if joined {
+            self.set_cells_joined(tid, cells)
+        } else {
+            self.set_cells(tid, cells)
+        }
     }
 
     /// 填充柄: repeat the `src` rows' cells of `fields` down (or up) over `dst`.

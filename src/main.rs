@@ -47,6 +47,7 @@ mod properties;
 // Ported engine: keep upstream API surface for later slices/sync.
 #[allow(dead_code)]
 mod qbase;
+mod qbase_field_panel;
 mod qbase_ui;
 mod qdoc;
 mod qdoc_blocks;
@@ -538,10 +539,6 @@ enum MenuAction {
         rec: u64,
         fid: u64,
     },
-    QBaseAddField {
-        rel: String,
-        ty: qbase::table_model::FieldType,
-    },
     QBaseDeleteField {
         rel: String,
         fid: u64,
@@ -576,6 +573,13 @@ enum MenuAction {
     QBaseFieldRename {
         rel: String,
         fid: u64,
+    },
+    /// 打开飞书式字段编辑面板（锚点为菜单位置）。
+    QBaseFieldEdit {
+        rel: String,
+        fid: u64,
+        x: f32,
+        y: f32,
     },
     QBaseFieldType {
         rel: String,
@@ -2616,6 +2620,27 @@ impl AppView {
                             qbase::table_model::ViewKind::Calendar
                         },
                     );
+                }
+                "p2-qbase-fill"
+                | "p2-qbase-field"
+                | "p2-qbase-field-type"
+                | "p2-qbase-field-light" => {
+                    view.ensure_sample_qbase();
+                    view.layout =
+                        Node::Leaf(Leaf::new(1, vec!["项目/项目管理.sqlite".to_string()]));
+                    view.focused_leaf = 1;
+                    view.next_id = 2;
+                    if demo.ends_with("-light") {
+                        view.settings.theme = ThemeKind::Light;
+                        view.settings.theme_id = "light".into();
+                    }
+                    match demo.as_str() {
+                        "p2-qbase-fill" => view.qbase_demo_fill("项目/项目管理.sqlite"),
+                        "p2-qbase-field-type" => {
+                            view.qbase_demo_field("项目/项目管理.sqlite", true)
+                        }
+                        _ => view.qbase_demo_field("项目/项目管理.sqlite", false),
+                    }
                 }
                 "p2-qbase-toolbar" | "p2-qbase-toolbar-light" | "p2-qbase-filter" => {
                     view.ensure_sample_qbase();
@@ -7320,7 +7345,6 @@ impl AppView {
             // QBase* handled by qbase_menu_action above.
             MenuAction::QBaseSelect { .. }
             | MenuAction::QBaseSelectNew { .. }
-            | MenuAction::QBaseAddField { .. }
             | MenuAction::QBaseDeleteField { .. }
             | MenuAction::QBaseDeleteRow { .. }
             | MenuAction::QBaseAddView { .. }
@@ -7329,6 +7353,7 @@ impl AppView {
             | MenuAction::QBaseDeleteView { .. }
             | MenuAction::QBaseViewField { .. }
             | MenuAction::QBaseFieldRename { .. }
+            | MenuAction::QBaseFieldEdit { .. }
             | MenuAction::QBaseFieldType { .. }
             | MenuAction::QBaseFieldHide { .. }
             | MenuAction::QBaseFieldInsert { .. }
@@ -21224,6 +21249,7 @@ impl Render for AppView {
             .children(self.render_toast(cx))
             .children(self.render_vault_switcher(win_w, win_h, cx))
             .children(self.render_menus(win_w, win_h, cx))
+            .children(self.render_qbase_field_editor(win_w, win_h, cx))
             .children(self.render_plugin_popover(win_w, win_h, cx))
             .children(self.render_relation_editor(win_w, win_h, cx))
             .when(self.demo_tooltip, |d| {

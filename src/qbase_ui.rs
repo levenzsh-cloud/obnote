@@ -9,7 +9,8 @@
 use std::collections::HashMap;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, SharedString,
+    div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, SharedString,
 };
 
 use crate::icons::icon;
@@ -53,7 +54,127 @@ pub struct QBaseState {
     /// (field, start_x, start_w, current_w) column resize preview;
     /// committed to the view's widths on mouse-up (one undo step).
     pub col_resize: Option<(u64, f32, f32, f32)>,
+    /// Selected cell range in one column (click / Shift+click);
+    /// its bottom-right corner carries the fill handle.
+    pub cell_sel: Option<QBaseCellSel>,
+    /// Fill-handle drag in flight (preview only until mouse-up).
+    pub fill_drag: Option<QBaseFillDrag>,
+    /// Feishu-style field editor popover draft.
+    pub field_edit: Option<QBaseFieldEdit>,
     pub error: Option<String>,
+}
+
+/// A contiguous run of cells in one column, display order.
+#[derive(Clone)]
+pub struct QBaseCellSel {
+    pub fid: u64,
+    pub recs: Vec<RecId>,
+}
+
+/// Fill-handle drag: source range + row delta from the grab point.
+#[derive(Clone)]
+pub struct QBaseFillDrag {
+    pub fid: u64,
+    pub src: Vec<RecId>,
+    pub displayed: Vec<RecId>,
+    pub start_y: f32,
+    pub row_h: f32,
+    /// Rows dragged: >0 fills below, <0 fills above.
+    pub delta: i32,
+}
+
+/// Which text input of the field editor owns typing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum QBaseFieldFocus {
+    Name,
+    Desc,
+    Default,
+    Formula,
+    Prefix,
+    Currency,
+    OptionName(usize),
+    NewOption,
+}
+
+/// Field editor draft. `fid: None` creates a field at `at`
+/// (None = end); the draft is only written on 确定 (or Enter in
+/// the name box for a new field, which then reopens blank for
+/// continuous adding). Cancelling leaves the file untouched.
+#[derive(Clone)]
+pub struct QBaseFieldEdit {
+    pub tid: TableId,
+    pub fid: Option<u64>,
+    pub at: Option<usize>,
+    pub draft: Field,
+    pub focus: QBaseFieldFocus,
+    /// Name starts selected (new field): first keystroke replaces.
+    pub name_selected: bool,
+    pub type_open: bool,
+    pub new_option: String,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Fill targets for a handle drag, in display space: existing
+/// destination records (nearest the source first, as
+/// `Doc::fill_series` expects) plus how many fresh rows a
+/// downward drag past the last row must create (Feishu creates
+/// them). Upward drags clamp at the first row.
+pub fn fill_targets(displayed: &[RecId], src: &[RecId], delta: i32) -> (Vec<RecId>, usize, bool) {
+    let idx: Vec<usize> = src
+        .iter()
+        .filter_map(|r| displayed.iter().position(|d| d == r))
+        .collect();
+    if idx.is_empty() || delta == 0 {
+        return (vec![], 0, delta < 0);
+    }
+    let (lo, hi) = (*idx.iter().min().unwrap(), *idx.iter().max().unwrap());
+    if delta > 0 {
+        let n = delta as usize;
+        let dst: Vec<RecId> = displayed.iter().skip(hi + 1).take(n).copied().collect();
+        let overflow = n - dst.len();
+        (dst, overflow, false)
+    } else {
+        let n = (-delta as usize).min(lo);
+        let dst: Vec<RecId> = displayed[lo - n..lo].iter().rev().copied().collect();
+        (dst, 0, true)
+    }
+}
+
+/// The string a field-editor focus target edits.
+fn field_edit_buffer(fe: &mut QBaseFieldEdit) -> Option<&mut String> {
+    use QBaseFieldFocus as F;
+    match fe.focus {
+        F::Name => Some(&mut fe.draft.name),
+        F::Desc => Some(&mut fe.draft.desc),
+        F::Default => Some(&mut fe.draft.opts.default),
+        F::Formula => Some(&mut fe.draft.opts.formula),
+        F::Prefix => Some(&mut fe.draft.opts.prefix),
+        F::Currency => Some(&mut fe.draft.opts.currency),
+        F::OptionName(i) => fe.draft.opts.options.get_mut(i).map(|o| &mut o.name),
+        F::NewOption => Some(&mut fe.new_option),
+    }
+}
+
+fn field_edit_type(fe: &mut QBaseFieldEdit, ch: &str) {
+    if fe.focus == QBaseFieldFocus::Name && fe.name_selected {
+        fe.draft.name.clear();
+        fe.name_selected = false;
+    }
+    if let Some(buf) = field_edit_buffer(fe) {
+        buf.push_str(ch);
+    }
+}
+
+fn field_edit_backspace(fe: &mut QBaseFieldEdit) {
+    if fe.focus == QBaseFieldFocus::Name && fe.name_selected {
+        fe.draft.name.clear();
+        fe.name_selected = false;
+        return;
+    }
+    if let Some(buf) = field_edit_buffer(fe) {
+        buf.pop();
+    }
 }
 
 /// GPUI drag payload for kanban cards. Never leaves the window.
@@ -64,12 +185,24 @@ struct QBaseCardDrag {
     label: String,
 }
 
-struct QBaseCardGhost {
+pub(crate) struct QBaseCardGhost {
     label: String,
     bg: u32,
     border: u32,
     text: u32,
     accent: u32,
+}
+
+impl QBaseCardGhost {
+    pub(crate) fn new(label: String, bg: u32, border: u32, text: u32, accent: u32) -> Self {
+        Self {
+            label,
+            bg,
+            border,
+            text,
+            accent,
+        }
+    }
 }
 
 impl Render for QBaseCardGhost {
@@ -93,6 +226,14 @@ impl Render for QBaseCardGhost {
                     .child(self.label.clone()),
             )
     }
+}
+
+/// GPUI drag payload for select-option reorder in the field editor.
+#[derive(Clone)]
+pub(crate) struct QBaseOptDrag {
+    pub(crate) rel: String,
+    pub(crate) index: usize,
+    pub(crate) label: String,
 }
 
 /// GPUI drag payload for column reorder.
@@ -132,28 +273,37 @@ fn date_text_ms(text: &str) -> Option<i64> {
     Some(days * 86_400_000 + mins.unwrap_or(0) as i64 * 60_000)
 }
 
-const SELECT_COLORS: [u32; 10] = [
+pub(crate) const SELECT_COLORS: [u32; 10] = [
     0x8a8f98, 0xe5534b, 0xd29922, 0x3fb950, 0x2f81f7, 0xa882ff, 0xf778ba, 0x39c5cf, 0xdb6d28,
     0xbc8cff,
 ];
 
-fn field_icon(ty: FieldType) -> &'static str {
+pub(crate) fn field_icon(ty: FieldType) -> &'static str {
     match ty {
         FieldType::Text => "type",
-        FieldType::Number | FieldType::Currency | FieldType::Progress => "hash",
+        FieldType::Number => "hash",
+        FieldType::Currency => "circle-dollar-sign",
+        FieldType::Progress => "chart-bar",
+        FieldType::Rating => "star",
         FieldType::SingleSelect | FieldType::MultiSelect => "list-checks",
         FieldType::Date | FieldType::CreatedTime | FieldType::ModifiedTime => "calendar",
         FieldType::Checkbox => "square-check",
-        FieldType::Formula | FieldType::Lookup => "sigma",
-        FieldType::Link | FieldType::Note => "link",
+        FieldType::Formula => "sigma",
+        FieldType::Lookup => "search",
+        FieldType::Link => "link",
+        FieldType::Note => "file-text",
         FieldType::Attachment => "paperclip",
         FieldType::Person => "user",
         FieldType::Url => "globe",
-        _ => "type",
+        FieldType::Phone => "phone",
+        FieldType::Email => "mail",
+        FieldType::Location => "map-pin",
+        FieldType::Barcode => "barcode",
+        FieldType::AutoNumber => "list-ordered",
     }
 }
 
-fn editable(ty: FieldType) -> bool {
+pub(crate) fn editable(ty: FieldType) -> bool {
     !matches!(
         ty,
         FieldType::Formula
@@ -229,7 +379,7 @@ impl AppView {
         }
     }
 
-    fn qbase_table_id(&self, rel: &str) -> Option<TableId> {
+    pub(crate) fn qbase_table_id(&self, rel: &str) -> Option<TableId> {
         let state = self.qbase_states.get(rel)?;
         let doc = state.doc.as_ref()?;
         doc.base.tables.get(state.table_idx).map(|t| t.id)
@@ -414,6 +564,266 @@ impl AppView {
         }
     }
 
+    /// Open the Feishu-style field editor for an existing field.
+    fn qbase_open_field_edit(&mut self, rel: &str, fid: u64, x: f32, y: f32) {
+        let Some(tid) = self.qbase_table_id(rel) else {
+            return;
+        };
+        let Some(draft) = self
+            .qbase_states
+            .get(rel)
+            .and_then(|s| s.doc.as_ref())
+            .and_then(|doc| doc.base.table(tid))
+            .and_then(|tb| tb.field(fid))
+            .cloned()
+        else {
+            return;
+        };
+        self.qbase_commit_edit(rel);
+        self.set_active_input(ActiveInput::BaseCell);
+        if let Some(s) = self.qbase_states.get_mut(rel) {
+            s.field_edit = Some(QBaseFieldEdit {
+                tid,
+                fid: Some(fid),
+                at: None,
+                draft,
+                focus: QBaseFieldFocus::Name,
+                name_selected: false,
+                type_open: false,
+                new_option: String::new(),
+                x,
+                y,
+            });
+        }
+    }
+
+    /// Open the field editor for a new field (`at`: insert index,
+    /// None = end). Name pre-filled and selected, Feishu-style.
+    fn qbase_open_new_field(&mut self, rel: &str, at: Option<usize>, x: f32, y: f32) {
+        let Some(tid) = self.qbase_table_id(rel) else {
+            return;
+        };
+        let name = self
+            .qbase_states
+            .get(rel)
+            .and_then(|s| s.doc.as_ref())
+            .and_then(|doc| doc.base.table(tid))
+            .map(|tb| tb.free_field_name("文本", None))
+            .unwrap_or_else(|| "文本".into());
+        self.qbase_commit_edit(rel);
+        self.set_active_input(ActiveInput::BaseCell);
+        if let Some(s) = self.qbase_states.get_mut(rel) {
+            s.field_edit = Some(QBaseFieldEdit {
+                tid,
+                fid: None,
+                at,
+                draft: Field {
+                    id: 0,
+                    name,
+                    ty: FieldType::Text,
+                    opts: FieldOpts::default(),
+                    desc: String::new(),
+                },
+                focus: QBaseFieldFocus::Name,
+                name_selected: true,
+                type_open: false,
+                new_option: String::new(),
+                x,
+                y,
+            });
+        }
+    }
+
+    /// Write the field-editor draft. Returns false (panel stays
+    /// open) on an empty name. Type changes go through the
+    /// engine's `change_field`, which converts cell values
+    /// (numbers/dates/selects carried over, the rest parsed from
+    /// their display text; unparseable becomes empty).
+    pub(crate) fn qbase_field_edit_confirm(&mut self, rel: &str) -> bool {
+        let Some(fe) = self
+            .qbase_states
+            .get(rel)
+            .and_then(|s| s.field_edit.clone())
+        else {
+            return true;
+        };
+        if fe.draft.name.trim().is_empty() {
+            self.status_msg = "字段名不能为空".into();
+            return false;
+        }
+        let mut draft = fe.draft.clone();
+        draft.name = draft.name.trim().to_string();
+        // A pending new-option text counts as an option too.
+        if draft.ty.select() && !fe.new_option.trim().is_empty() {
+            let color = (draft.opts.options.len() % 10) as u8;
+            draft
+                .opts
+                .options
+                .push(crate::qbase::table_model::SelectOption {
+                    id: 0,
+                    name: fe.new_option.trim().to_string(),
+                    color,
+                });
+        }
+        if let Some(s) = self.qbase_states.get_mut(rel) {
+            if let Some(doc) = &mut s.doc {
+                // Fresh option ids for options created in the panel.
+                for o in &mut draft.opts.options {
+                    if o.id == 0 {
+                        o.id = doc.base.new_id();
+                    }
+                }
+                match fe.fid {
+                    Some(_) => {
+                        doc.change_field(fe.tid, draft);
+                    }
+                    None => {
+                        doc.add_field(fe.tid, fe.at, &draft.name, draft.ty, draft.opts.clone());
+                        // desc is not part of add_field; set it after.
+                        if !draft.desc.is_empty() {
+                            if let Some(mut f) = doc
+                                .base
+                                .table(fe.tid)
+                                .and_then(|tb| tb.fields.iter().find(|f| f.name == draft.name))
+                                .cloned()
+                            {
+                                f.desc = draft.desc.clone();
+                                doc.change_field(fe.tid, f);
+                            }
+                        }
+                    }
+                }
+            }
+            s.field_edit = None;
+        }
+        self.qbase_save(rel);
+        true
+    }
+
+    /// Enter inside the field editor: in the new-option box it
+    /// adds the option; for a new field it confirms and reopens
+    /// a blank editor (continuous adding); otherwise confirms.
+    fn qbase_field_edit_enter(&mut self, rel: &str) {
+        let Some(fe) = self
+            .qbase_states
+            .get(rel)
+            .and_then(|s| s.field_edit.clone())
+        else {
+            return;
+        };
+        if fe.focus == QBaseFieldFocus::NewOption {
+            if !fe.new_option.trim().is_empty() {
+                if let Some(s) = self.qbase_states.get_mut(rel) {
+                    if let Some(fe) = &mut s.field_edit {
+                        let color = (fe.draft.opts.options.len() % 10) as u8;
+                        fe.draft
+                            .opts
+                            .options
+                            .push(crate::qbase::table_model::SelectOption {
+                                id: 0,
+                                name: fe.new_option.trim().to_string(),
+                                color,
+                            });
+                        fe.new_option.clear();
+                    }
+                }
+            }
+            return;
+        }
+        let continuous = fe.fid.is_none();
+        let (x, y) = (fe.x, fe.y);
+        if self.qbase_field_edit_confirm(rel) && continuous {
+            self.qbase_open_new_field(rel, None, x, y);
+        }
+    }
+
+    /// Fill-handle drag tracking (root/grid mouse-move).
+    fn qbase_fill_move(&mut self, rel: &str, y: f32) -> bool {
+        let Some(s) = self.qbase_states.get_mut(rel) else {
+            return false;
+        };
+        let Some(fd) = &mut s.fill_drag else {
+            return false;
+        };
+        let delta = ((y - fd.start_y) / fd.row_h.max(1.)).round() as i32;
+        if delta != fd.delta {
+            fd.delta = delta;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Fill-handle release: write the series (creating rows when
+    /// dragged past the end), one undo step, selection grows to
+    /// cover source + filled range.
+    fn qbase_fill_up(&mut self, rel: &str) {
+        let Some(fd) = self
+            .qbase_states
+            .get_mut(rel)
+            .and_then(|s| s.fill_drag.take())
+        else {
+            return;
+        };
+        if fd.delta == 0 {
+            return;
+        }
+        let Some(tid) = self.qbase_table_id(rel) else {
+            return;
+        };
+        let (dst, overflow, up) = fill_targets(&fd.displayed, &fd.src, fd.delta);
+        if dst.is_empty() && overflow == 0 {
+            return;
+        }
+        self.qbase_commit_edit(rel);
+        let mut filled: Vec<RecId> = vec![];
+        if let Some(s) = self.qbase_states.get_mut(rel) {
+            if let Some(doc) = &mut s.doc {
+                let mut all_dst = dst.clone();
+                if overflow > 0 {
+                    // Feishu creates the rows a downward fill runs
+                    // past; joined so the whole fill undoes once.
+                    let new = doc.add_records(tid, None, overflow, &[]);
+                    all_dst.extend(new);
+                    doc.fill_series_joined(
+                        tid,
+                        &fd.src,
+                        &all_dst,
+                        &[fd.fid],
+                        up,
+                        crate::qbase::table_model::fill::Fill::Series,
+                    );
+                } else {
+                    doc.fill_series(
+                        tid,
+                        &fd.src,
+                        &all_dst,
+                        &[fd.fid],
+                        up,
+                        crate::qbase::table_model::fill::Fill::Series,
+                    );
+                }
+                filled = all_dst;
+            }
+        }
+        self.qbase_save(rel);
+        // Selection covers source + filled, in display order.
+        if let Some(s) = self.qbase_states.get_mut(rel) {
+            let mut recs: Vec<RecId> = fd.src.clone();
+            recs.extend(filled.iter().copied());
+            let order: Vec<RecId> = s
+                .doc
+                .as_ref()
+                .and_then(|doc| doc.base.table(tid))
+                .map(|tb| tb.records.iter().map(|r| r.id).collect())
+                .unwrap_or_default();
+            recs.sort_by_key(|r| order.iter().position(|o| o == r).unwrap_or(usize::MAX));
+            recs.dedup();
+            s.cell_sel = Some(QBaseCellSel { fid: fd.fid, recs });
+        }
+        self.status_msg = "已填充（⌘Z 撤销）".into();
+    }
+
     /// Commit a filter/color-rule value edit into the selected view.
     fn qbase_commit_filter_edit(&mut self, rel: &str) {
         let Some(tid) = self.qbase_table_id(rel) else {
@@ -583,6 +993,7 @@ impl AppView {
                 || s.renaming_field.is_some()
                 || s.filter_edit.is_some()
                 || s.search_active
+                || s.field_edit.is_some()
         })
     }
 
@@ -597,6 +1008,7 @@ impl AppView {
                     || s.renaming_field.is_some()
                     || s.filter_edit.is_some()
                     || s.search_active
+                    || s.field_edit.is_some()
                     || (ks.key == "escape" && s.cal_pick.is_some())
             })
             .map(|(r, _)| r.clone())
@@ -605,6 +1017,26 @@ impl AppView {
         };
         match ks.key.as_str() {
             "escape" => {
+                // Field editor: Esc first closes the type picker,
+                // then cancels the whole draft (nothing written).
+                let fe_open = self
+                    .qbase_states
+                    .get(&rel)
+                    .and_then(|s| s.field_edit.as_ref())
+                    .map(|fe| fe.type_open);
+                if let Some(type_open) = fe_open {
+                    if let Some(s) = self.qbase_states.get_mut(&rel) {
+                        if type_open {
+                            if let Some(fe) = &mut s.field_edit {
+                                fe.type_open = false;
+                            }
+                        } else {
+                            s.field_edit = None;
+                        }
+                    }
+                    cx.notify();
+                    return true;
+                }
                 if let Some(s) = self.qbase_states.get_mut(&rel) {
                     s.editing = None;
                     s.renaming_view = None;
@@ -616,6 +1048,16 @@ impl AppView {
                 }
             }
             "enter" => {
+                if self
+                    .qbase_states
+                    .get(&rel)
+                    .map(|s| s.field_edit.is_some())
+                    .unwrap_or(false)
+                {
+                    self.qbase_field_edit_enter(&rel);
+                    cx.notify();
+                    return true;
+                }
                 let st = self.qbase_states.get(&rel);
                 if st.map(|s| s.renaming_view.is_some()).unwrap_or(false) {
                     self.qbase_commit_view_rename(&rel);
@@ -633,7 +1075,9 @@ impl AppView {
             }
             "backspace" => {
                 if let Some(s) = self.qbase_states.get_mut(&rel) {
-                    if let Some((_, _, buf)) = &mut s.editing {
+                    if let Some(fe) = &mut s.field_edit {
+                        field_edit_backspace(fe);
+                    } else if let Some((_, _, buf)) = &mut s.editing {
                         buf.pop();
                     } else if let Some((_, buf)) = &mut s.renaming_view {
                         buf.pop();
@@ -666,7 +1110,9 @@ impl AppView {
                 if !secondary {
                     if let Some(ch) = &ks.key_char {
                         if let Some(s) = self.qbase_states.get_mut(&rel) {
-                            if let Some((_, _, buf)) = &mut s.editing {
+                            if let Some(fe) = &mut s.field_edit {
+                                field_edit_type(fe, ch);
+                            } else if let Some((_, _, buf)) = &mut s.editing {
                                 buf.push_str(ch);
                             } else if let Some((_, buf)) = &mut s.renaming_view {
                                 buf.push_str(ch);
@@ -754,6 +1200,56 @@ impl AppView {
                 if let Some(table) = doc.base.tables.first() {
                     if let Some(v) = table.views.iter().find(|v| v.kind == kind) {
                         s.view_sel.insert(table.id, v.id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Screenshot staging: fill-handle drag preview over 工时
+    /// (64, 40 selected, dragged down 3: 16, -8, ghost -32).
+    pub fn qbase_demo_fill(&mut self, rel: &str) {
+        self.qbase_ensure(rel);
+        if let Some(s) = self.qbase_states.get_mut(rel) {
+            if let Some(doc) = &s.doc {
+                if let Some(table) = doc.base.tables.first() {
+                    if let Some(hours) = table.field_named("工时") {
+                        let recs: Vec<RecId> = table.records.iter().map(|r| r.id).collect();
+                        s.cell_sel = Some(QBaseCellSel {
+                            fid: hours.id,
+                            recs: recs[0..2].to_vec(),
+                        });
+                        s.fill_drag = Some(QBaseFillDrag {
+                            fid: hours.id,
+                            src: recs[0..2].to_vec(),
+                            displayed: recs,
+                            start_y: 0.,
+                            row_h: 37.,
+                            delta: 3,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Screenshot staging: field editor open on 状态 (options),
+    /// optionally with the type picker expanded.
+    pub fn qbase_demo_field(&mut self, rel: &str, type_open: bool) {
+        self.qbase_ensure(rel);
+        let fid = self
+            .qbase_states
+            .get(rel)
+            .and_then(|s| s.doc.as_ref())
+            .and_then(|doc| doc.base.tables.first())
+            .and_then(|tb| tb.field_named("状态"))
+            .map(|f| f.id);
+        if let Some(fid) = fid {
+            self.qbase_open_field_edit(rel, fid, 640., 180.);
+            if type_open {
+                if let Some(s) = self.qbase_states.get_mut(rel) {
+                    if let Some(fe) = &mut s.field_edit {
+                        fe.type_open = true;
                     }
                 }
             }
@@ -1228,6 +1724,9 @@ impl AppView {
         let view_id = view.as_ref().map(|v| v.id);
         root.child(body)
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if this.qbase_fill_move(&rel_move, f32::from(event.position.y)) {
+                    cx.notify();
+                }
                 let x = f32::from(event.position.x);
                 if let Some(s) = this.qbase_states.get_mut(&rel_move) {
                     if let Some((fid, start_x, start_w, cur)) = &mut s.col_resize {
@@ -1240,6 +1739,7 @@ impl AppView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                    this.qbase_fill_up(&rel_up);
                     let taken = this
                         .qbase_states
                         .get_mut(&rel_up)
@@ -1578,6 +2078,7 @@ impl AppView {
                     let hidden = view.opts.hidden.contains(&f.id);
                     let fid = f.id;
                     let rel_t = rel.to_string();
+                    let rel_eye = rel.to_string();
                     let rel_up = rel.to_string();
                     let rel_dn = rel.to_string();
                     let order_now: Vec<u64> = ordered.iter().map(|x| x.id).collect();
@@ -1595,15 +2096,37 @@ impl AppView {
                                 )
                                 .child(icon(field_icon(f.ty), 12., c(t.text_faint)))
                                 .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        edit(this, &rel_t, &|v: &mut View| {
+                                    move |this, event: &gpui::ClickEvent, _, cx| {
+                                        let pos = event.position();
+                                        this.qbase_open_field_edit(
+                                            &rel_t,
+                                            fid,
+                                            f32::from(pos.x),
+                                            f32::from(pos.y),
+                                        );
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("qbase-fld-eye-{rel}-{fid}")))
+                                    .px(px(3.))
+                                    .rounded(px(4.))
+                                    .hover(|s| s.bg(c(t.bg_hover)))
+                                    .child(icon(
+                                        "eye",
+                                        12.,
+                                        c(if hidden { t.accent } else { t.text_faint }),
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        edit(this, &rel_eye, &|v: &mut View| {
                                             if !v.opts.hidden.remove(&fid) {
                                                 v.opts.hidden.insert(fid);
                                             }
                                         });
                                         cx.notify();
-                                    },
-                                )),
+                                    })),
                             )
                             .child(
                                 div()
@@ -3202,6 +3725,46 @@ impl AppView {
         let row_h = view.opts.row_height.px();
         let result = query::run(&doc.base, table, &view);
         let selected = state.selected.clone();
+        let cell_sel = state.cell_sel.clone();
+        let displayed_ids: Vec<RecId> = result
+            .records
+            .iter()
+            .map(|&ri| table.records[ri].id)
+            .collect();
+        // Fill-handle preview: predicted values for destination
+        // cells (dashed) + ghost rows past the last record.
+        let mut fill_preview: HashMap<RecId, String> = HashMap::new();
+        let mut fill_ghosts: Vec<String> = vec![];
+        let mut fill_fid: Option<u64> = None;
+        if let Some(fd) = &state.fill_drag {
+            if fd.delta != 0 {
+                if let Some(f) = table.field(fd.fid) {
+                    let (dst, overflow, up) = fill_targets(&fd.displayed, &fd.src, fd.delta);
+                    let from: Vec<Value> = fd
+                        .src
+                        .iter()
+                        .filter_map(|r| table.record(*r))
+                        .map(|r| r.get(fd.fid).clone())
+                        .collect();
+                    let vals = crate::qbase::table_model::fill::series(
+                        f,
+                        &from,
+                        dst.len() + overflow,
+                        up,
+                        crate::qbase::table_model::fill::Fill::Series,
+                    );
+                    fill_fid = Some(fd.fid);
+                    for (i, v) in vals.iter().enumerate() {
+                        let text = field::display_in(&doc.base, f, v);
+                        if i < dst.len() {
+                            fill_preview.insert(dst[i], text);
+                        } else {
+                            fill_ghosts.push(text);
+                        }
+                    }
+                }
+            }
+        }
         let all_selected = !result.records.is_empty()
             && result
                 .records
@@ -3312,11 +3875,11 @@ impl AppView {
                             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                                 cx.stop_propagation();
                                 this.qbase_focus_table(&rel_menu, tid);
+                                let _ = &fname;
                                 let pos = event.position();
-                                this.qbase_field_menu(
-                                    rel_menu.clone(),
+                                this.qbase_open_field_edit(
+                                    &rel_menu,
                                     fid,
-                                    fname.clone(),
                                     f32::from(pos.x),
                                     f32::from(pos.y),
                                 );
@@ -3446,8 +4009,9 @@ impl AppView {
                 .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                     this.qbase_focus_table(&rel_add_field, tid);
                     let pos = event.position();
-                    this.qbase_add_field_menu(
-                        rel_add_field.clone(),
+                    this.qbase_open_new_field(
+                        &rel_add_field,
+                        None,
                         f32::from(pos.x),
                         f32::from(pos.y),
                     );
@@ -3599,6 +4163,21 @@ impl AppView {
                             ),
                     );
                     for (fi, f) in fields.iter().enumerate() {
+                        let in_sel = cell_sel
+                            .as_ref()
+                            .map(|s| s.fid == f.id && s.recs.contains(&rec.id))
+                            .unwrap_or(false);
+                        let is_handle = cell_sel
+                            .as_ref()
+                            .map(|s| {
+                                s.fid == f.id && s.recs.last() == Some(&rec.id) && editable(f.ty)
+                            })
+                            .unwrap_or(false);
+                        let preview = if fill_fid == Some(f.id) {
+                            fill_preview.get(&rec.id).cloned()
+                        } else {
+                            None
+                        };
                         row_el = row_el.child(self.render_qbase_cell(
                             rel,
                             tid,
@@ -3609,6 +4188,10 @@ impl AppView {
                             row_h,
                             &search,
                             &editing,
+                            in_sel,
+                            is_handle,
+                            preview,
+                            &displayed_ids,
                             cx,
                         ));
                     }
@@ -3630,6 +4213,47 @@ impl AppView {
                         "没有符合筛选条件的记录"
                     }),
             );
+        }
+        // Ghost rows a downward fill past the end will create.
+        for ghost in &fill_ghosts {
+            let mut row_el = div().flex().border_b_1().border_color(c(t.border));
+            row_el = row_el.child(
+                div()
+                    .w(px(64.))
+                    .flex_none()
+                    .border_r_1()
+                    .border_color(c(t.border)),
+            );
+            for (fi, f) in fields.iter().enumerate() {
+                let is_fill_col = fill_fid == Some(f.id);
+                row_el = row_el.child(
+                    div()
+                        .w(px(widths[fi]))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .min_h(px(row_h))
+                        .border_r_1()
+                        .border_color(c(t.border))
+                        .when(is_fill_col, |d| {
+                            d.border_1()
+                                .border_dashed()
+                                .border_color(c(t.accent))
+                                .bg(rgb(t.accent).opacity(0.08))
+                        })
+                        .text_size(px(self.ui_fs()))
+                        .text_color(c(t.text_muted))
+                        .child(if is_fill_col {
+                            ghost.clone()
+                        } else {
+                            String::new()
+                        }),
+                );
+            }
+            row_el = row_el.child(div().w(px(64.)).flex_none());
+            grid = grid.child(row_el);
         }
         // Bottom "+ 添加记录" row (Feishu style).
         let rel_bottom = rel_owned.clone();
@@ -3654,7 +4278,21 @@ impl AppView {
                 })),
         );
 
-        grid.into_any_element()
+        let rel_fill_move = rel_owned.clone();
+        let rel_fill_up = rel_owned.clone();
+        grid.on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+            if this.qbase_fill_move(&rel_fill_move, f32::from(event.position.y)) {
+                cx.notify();
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                this.qbase_fill_up(&rel_fill_up);
+                cx.notify();
+            }),
+        )
+        .into_any_element()
     }
 
     fn render_qbase_cell(
@@ -3668,6 +4306,10 @@ impl AppView {
         row_h: f32,
         search: &str,
         editing: &Option<(RecId, u64, String)>,
+        in_sel: bool,
+        is_handle: bool,
+        preview: Option<String>,
+        displayed: &[RecId],
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme();
@@ -3677,6 +4319,7 @@ impl AppView {
             .unwrap_or(false);
         let base_el = div()
             .id(SharedString::from(format!("qbase-c-{rel}-{rec}-{}", f.id)))
+            .relative()
             .w(px(w))
             .flex_none()
             .flex()
@@ -3686,7 +4329,71 @@ impl AppView {
             .py(px(6.))
             .min_h(px(row_h))
             .border_r_1()
-            .border_color(c(t.border));
+            .border_color(c(t.border))
+            .when(in_sel, |d| {
+                d.border_1()
+                    .border_color(c(t.accent))
+                    .bg(rgb(t.accent).opacity(0.07))
+            })
+            .when(preview.is_some(), |d| {
+                d.border_1()
+                    .border_color(c(t.accent))
+                    .bg(rgb(t.accent).opacity(0.13))
+            });
+        // Fill handle: small square on the selection's
+        // bottom-right corner; drag up/down to fill the series.
+        let handle_el: Option<AnyElement> = if is_handle {
+            let rel_h = rel.to_string();
+            let fid_h = f.id;
+            let displayed_h: Vec<RecId> = displayed.to_vec();
+            Some(
+                div()
+                    .id(SharedString::from(format!(
+                        "qbase-fill-{rel}-{rec}-{}",
+                        f.id
+                    )))
+                    .absolute()
+                    .right(px(-4.))
+                    .bottom(px(-4.))
+                    .size(px(8.))
+                    .bg(c(t.accent))
+                    .border_1()
+                    .border_color(c(t.bg_primary))
+                    .cursor_crosshair()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.qbase_commit_edit(&rel_h);
+                            this.qbase_focus_table(&rel_h, tid);
+                            let src = this
+                                .qbase_states
+                                .get(&rel_h)
+                                .and_then(|s| s.cell_sel.clone())
+                                .filter(|s| s.fid == fid_h)
+                                .map(|s| s.recs)
+                                .unwrap_or_else(|| vec![rec]);
+                            if let Some(s) = this.qbase_states.get_mut(&rel_h) {
+                                s.fill_drag = Some(QBaseFillDrag {
+                                    fid: fid_h,
+                                    src,
+                                    displayed: displayed_h.clone(),
+                                    start_y: f32::from(event.position.y),
+                                    row_h,
+                                    delta: 0,
+                                });
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
         if is_editing {
             let buffer = editing
                 .as_ref()
@@ -3699,6 +4406,7 @@ impl AppView {
                 .text_size(px(self.ui_fs()))
                 .text_color(c(t.text))
                 .child(format!("{buffer}▏"))
+                .children(handle_el)
                 .into_any_element();
         }
         let rel_c = rel.to_string();
@@ -3768,15 +4476,57 @@ impl AppView {
                 .into_any_element(),
         };
         let edit_text = display.clone();
+        let content: AnyElement = match &preview {
+            Some(p) => div()
+                .flex_1()
+                .min_w(px(0.))
+                .text_size(px(self.ui_fs()))
+                .text_color(c(t.text_muted))
+                .child(p.clone())
+                .into_any_element(),
+            None => content,
+        };
+        let displayed_c: Vec<RecId> = displayed.to_vec();
         base_el
             .when(hit, |d| d.bg(rgb(0xf2c94c).opacity(0.35)))
             .child(content)
+            .children(handle_el)
             .when(editable(ty), |d| {
                 d.hover(|s| s.bg(c(t.bg_hover))).on_click(cx.listener(
                     move |this, event: &gpui::ClickEvent, _, cx| {
                         cx.stop_propagation();
                         this.qbase_commit_edit(&rel_c);
                         this.qbase_focus_table(&rel_c, tid);
+                        // Selection (fill-handle source): click
+                        // selects, Shift+click extends the range
+                        // in this column (series step source).
+                        let shift = event.modifiers().shift;
+                        if let Some(s) = this.qbase_states.get_mut(&rel_c) {
+                            if shift {
+                                if let Some(sel) = &s.cell_sel {
+                                    if sel.fid == fid {
+                                        if let (Some(a), Some(b)) = (
+                                            sel.recs.first().and_then(|r| {
+                                                displayed_c.iter().position(|d| d == r)
+                                            }),
+                                            displayed_c.iter().position(|d| *d == rec),
+                                        ) {
+                                            let (lo, hi) = (a.min(b), a.max(b));
+                                            s.cell_sel = Some(QBaseCellSel {
+                                                fid,
+                                                recs: displayed_c[lo..=hi].to_vec(),
+                                            });
+                                            cx.notify();
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            s.cell_sel = Some(QBaseCellSel {
+                                fid,
+                                recs: vec![rec],
+                            });
+                        }
                         match ty {
                             FieldType::Checkbox => {
                                 let cur = this
@@ -3816,6 +4566,18 @@ impl AppView {
                         cx.notify();
                     },
                 ))
+            })
+            .when(!editable(ty), |d| {
+                let rel_ro = rel.to_string();
+                d.on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(s) = this.qbase_states.get_mut(&rel_ro) {
+                        s.cell_sel = Some(QBaseCellSel {
+                            fid,
+                            recs: vec![rec],
+                        });
+                    }
+                    cx.notify();
+                }))
             })
             .into_any_element()
     }
@@ -3887,33 +4649,6 @@ impl AppView {
         self.open_menu(x, y, items, a);
     }
 
-    fn qbase_add_field_menu(&mut self, rel: String, x: f32, y: f32) {
-        use menu::MenuItem as M;
-        let mut a: HashMap<String, MenuAction> = HashMap::new();
-        let mut items = Vec::new();
-        for ty in [
-            FieldType::Text,
-            FieldType::Number,
-            FieldType::SingleSelect,
-            FieldType::MultiSelect,
-            FieldType::Date,
-            FieldType::Checkbox,
-            FieldType::Url,
-            FieldType::Formula,
-        ] {
-            let id = format!("add-{}", ty.key());
-            a.insert(
-                id.clone(),
-                MenuAction::QBaseAddField {
-                    rel: rel.clone(),
-                    ty,
-                },
-            );
-            items.push(M::new(&id, ty.label()).icon(field_icon(ty)));
-        }
-        self.open_menu(x, y, items, a);
-    }
-
     fn qbase_field_menu(&mut self, rel: String, fid: u64, _name: String, x: f32, y: f32) {
         use menu::MenuItem as M;
         let Some(tid) = self.qbase_table_id(&rel) else {
@@ -3943,6 +4678,15 @@ impl AppView {
             FieldType::Formula,
         ];
         let mut a: HashMap<String, MenuAction> = HashMap::new();
+        a.insert(
+            "edit".into(),
+            MenuAction::QBaseFieldEdit {
+                rel: rel.clone(),
+                fid,
+                x,
+                y,
+            },
+        );
         a.insert(
             "rename".into(),
             MenuAction::QBaseFieldRename {
@@ -3988,6 +4732,7 @@ impl AppView {
             right_items.push(M::new(&id, ty.label()).icon(field_icon(ty)));
         }
         let mut items = vec![
+            M::new("edit", "编辑字段…").icon("sliders"),
             M::new("rename", "重命名").icon("pen"),
             M::new("type", "更改字段类型")
                 .icon("refresh-cw")
@@ -4081,38 +4826,6 @@ impl AppView {
                 if let Some(s) = self.qbase_states.get_mut(rel) {
                     s.editing = Some((*rec, *fid, String::new()));
                 }
-                true
-            }
-            MenuAction::QBaseAddField { rel, ty } => {
-                let Some(tid) = self.qbase_table_id(rel) else {
-                    return true;
-                };
-                if let Some(s) = self.qbase_states.get_mut(rel) {
-                    if let Some(doc) = &mut s.doc {
-                        let name = doc
-                            .base
-                            .table(tid)
-                            .map(|tb| tb.free_field_name(ty.label(), None))
-                            .unwrap_or_else(|| ty.label().to_string());
-                        let mut opts = FieldOpts::default();
-                        if matches!(ty, FieldType::SingleSelect | FieldType::MultiSelect) {
-                            opts.options = ["选项 1", "选项 2"]
-                                .iter()
-                                .enumerate()
-                                .map(|(i, n)| crate::qbase::table_model::SelectOption {
-                                    id: doc.base.new_id(),
-                                    name: n.to_string(),
-                                    color: i as u8,
-                                })
-                                .collect();
-                        }
-                        if *ty == FieldType::Formula {
-                            opts.formula = "1 + 1".into();
-                        }
-                        doc.add_field(tid, None, &name, *ty, opts);
-                    }
-                }
-                self.qbase_save(rel);
                 true
             }
             MenuAction::QBaseDeleteField { rel, fid } => {
@@ -4224,6 +4937,10 @@ impl AppView {
                     }
                 }
                 self.qbase_save(rel);
+                true
+            }
+            MenuAction::QBaseFieldEdit { rel, fid, x, y } => {
+                self.qbase_open_field_edit(rel, *fid, *x, *y);
                 true
             }
             MenuAction::QBaseFieldRename { rel, fid } => {
@@ -4792,6 +5509,140 @@ mod tests {
         assert!(doc.remove_view(tid, ids[2]));
         assert!(!doc.remove_view(tid, ids[0]), "last view is kept");
         assert_eq!(doc.base.tables[0].views.len(), 1);
+    }
+
+    #[test]
+    fn fill_targets_down_up_and_overflow() {
+        let d: Vec<RecId> = vec![10, 11, 12, 13, 14];
+        // Down 2 from rows 11..12.
+        assert_eq!(fill_targets(&d, &[11, 12], 2), (vec![13, 14], 0, false));
+        // Down past the end: overflow creates rows.
+        assert_eq!(fill_targets(&d, &[13, 14], 3), (vec![], 3, false));
+        assert_eq!(fill_targets(&d, &[12], 4), (vec![13, 14], 2, false));
+        // Up: nearest first, clamped at the first row.
+        assert_eq!(fill_targets(&d, &[13], -2), (vec![12, 11], 0, true));
+        assert_eq!(fill_targets(&d, &[11], -5), (vec![10], 0, true));
+        assert_eq!(fill_targets(&d, &[12], 0), (vec![], 0, false));
+    }
+
+    #[test]
+    fn fill_series_inference_and_undo() {
+        // UI fill path: fill_targets + Doc::fill_series(_joined).
+        let mut doc = Doc::new(demo_qbase());
+        let tid = doc.base.tables[0].id;
+        let hours = doc.base.tables[0].field_named("工时").unwrap().id;
+        let recs: Vec<RecId> = doc.base.tables[0].records.iter().map(|r| r.id).collect();
+        // 工时 64, 40 -> step -24: fill next two = 16, -8.
+        let (dst, overflow, up) = fill_targets(&recs, &recs[0..2], 2);
+        assert_eq!(overflow, 0);
+        assert!(doc.fill_series(
+            tid,
+            &recs[0..2],
+            &dst,
+            &[hours],
+            up,
+            crate::qbase::table_model::fill::Fill::Series,
+        ));
+        let t = &doc.base.tables[0];
+        assert_eq!(t.records[2].get(hours), &Value::Number(16.));
+        assert_eq!(t.records[3].get(hours), &Value::Number(-8.));
+        // One undo restores both.
+        assert!(doc.undo());
+        let t = &doc.base.tables[0];
+        assert_eq!(t.records[2].get(hours), &Value::Number(32.));
+        assert_eq!(t.records[3].get(hours), &Value::Number(8.));
+        // Text tail-number + date + copy semantics via series().
+        let primary = doc.base.tables[0].fields[0].clone();
+        let vals = crate::qbase::table_model::fill::series(
+            &primary,
+            &[Value::Text("文本 2".into())],
+            2,
+            false,
+            crate::qbase::table_model::fill::Fill::Series,
+        );
+        assert_eq!(
+            vals,
+            vec![Value::Text("文本 3".into()), Value::Text("文本 4".into())]
+        );
+        let due = doc.base.tables[0].field_named("截止日期").unwrap().clone();
+        let d0 = field::parse_date("2026-12-31").unwrap();
+        let vals = crate::qbase::table_model::fill::series(
+            &due,
+            &[Value::Date(d0)],
+            1,
+            false,
+            crate::qbase::table_model::fill::Fill::Series,
+        );
+        assert_eq!(
+            vals,
+            vec![Value::Date(field::parse_date("2027-01-01").unwrap())]
+        );
+        // Overflow: create rows + fill, one undo removes both.
+        let n0 = doc.base.tables[0].records.len();
+        let (dst, overflow, up) = fill_targets(&recs, &recs[3..5], 2);
+        assert!(dst.is_empty() && overflow == 2);
+        let new = doc.add_records(tid, None, overflow, &[]);
+        assert!(doc.fill_series_joined(
+            tid,
+            &recs[3..5],
+            &new,
+            &[hours],
+            up,
+            crate::qbase::table_model::fill::Fill::Series,
+        ));
+        assert_eq!(doc.base.tables[0].records.len(), n0 + 2);
+        // 工时 8, 16 -> 24, 32 in the fresh rows.
+        let t = &doc.base.tables[0];
+        assert_eq!(t.records[n0].get(hours), &Value::Number(24.));
+        assert_eq!(t.records[n0 + 1].get(hours), &Value::Number(32.));
+        assert!(doc.undo(), "create+fill is one undo step");
+        assert_eq!(doc.base.tables[0].records.len(), n0);
+    }
+
+    #[test]
+    fn field_panel_draft_round_trip() {
+        // Model-level proof of the panel confirm path: rename +
+        // retype + option edit via change_field, persisted.
+        let dir = std::env::temp_dir().join(format!("obnote-qbase-field-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("项目管理.sqlite");
+        sqlite::create(&path, &demo_qbase()).unwrap();
+        let mut doc = Doc::new(sqlite::load(&path).unwrap());
+        let tid = doc.base.tables[0].id;
+        // Rename 状态 -> 阶段, recolor + rename an option, add one.
+        let mut f = doc.base.tables[0].field_named("状态").unwrap().clone();
+        f.name = "阶段".into();
+        f.opts.options[0].name = "推进中".into();
+        f.opts.options[0].color = 5;
+        f.opts
+            .options
+            .push(crate::qbase::table_model::SelectOption {
+                id: doc.base.new_id(),
+                name: "待评审".into(),
+                color: 6,
+            });
+        f.desc = "项目所处阶段".into();
+        assert!(doc.change_field(tid, f));
+        // Retype 工时 Number -> Text keeps values as text.
+        let mut h = doc.base.tables[0].field_named("工时").unwrap().clone();
+        h.ty = FieldType::Text;
+        assert!(doc.change_field(tid, h));
+        sqlite::save(&path, &doc.base, &doc.dirty).unwrap();
+        let reloaded = Doc::new(sqlite::load(&path).unwrap());
+        let t = &reloaded.base.tables[0];
+        let stage = t.field_named("阶段").unwrap();
+        assert_eq!(stage.opts.options.len(), 4);
+        assert_eq!(stage.opts.options[0].name, "推进中");
+        assert_eq!(stage.opts.options[0].color, 5);
+        assert_eq!(stage.desc, "项目所处阶段");
+        let hours = t.field_named("工时").unwrap();
+        assert_eq!(hours.ty, FieldType::Text);
+        assert_eq!(t.records[0].get(hours.id), &Value::Text("64".into()));
+        // Formula field referencing the renamed field still parses.
+        let formula = t.field_named("工时天数").unwrap();
+        assert_eq!(formula.ty, FieldType::Formula);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

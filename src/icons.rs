@@ -143,10 +143,46 @@ pub const ICON_NAMES: &[&str] = &[
     "square",
     "user",
     "grip-vertical",
+    "star",
+    "phone",
+    "mail",
+    "map-pin",
+    "barcode",
+    "list-ordered",
+    "file-text",
+    "circle-dollar-sign",
+    "chart-bar",
 ];
 
 pub fn icon_paths(name: &str) -> Option<&'static str> {
     Some(match name {
+        "star" => {
+            r#"<path d="M11.5 2.3a.5.5 0 0 1 1 0l2.1 4.6 5 .6a.5.5 0 0 1 .3.9l-3.7 3.4 1 4.9a.5.5 0 0 1-.8.5L12 14.8l-4.4 2.4a.5.5 0 0 1-.8-.5l1-4.9L4.1 8.4a.5.5 0 0 1 .3-.9l5-.6Z"/>"#
+        }
+        "phone" => {
+            r#"<path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 2 .7 2.9a2 2 0 0 1-.5 2.1L8.1 10a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.9.5 2.9.7a2 2 0 0 1 1.6 1.9Z"/>"#
+        }
+        "mail" => {
+            r#"<rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>"#
+        }
+        "map-pin" => {
+            r#"<path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/>"#
+        }
+        "barcode" => {
+            r#"<path d="M3 5v14"/><path d="M7 5v14"/><path d="M11 5v14"/><path d="M15 5v14"/><path d="M19 5v14"/><path d="M22 5v14"/>"#
+        }
+        "list-ordered" => {
+            r#"<path d="M10 6h11"/><path d="M10 12h11"/><path d="M10 18h11"/><path d="M4 6h1v4"/><path d="M4 10h2"/><path d="M6 18H4c0-1 2-2 2-3s-1-1.5-2-1"/>"#
+        }
+        "file-text" => {
+            r#"<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/>"#
+        }
+        "circle-dollar-sign" => {
+            r#"<circle cx="12" cy="12" r="10"/><path d="M16 8h-6a2 2 0 1 0 0 4h4a2 2 0 1 1 0 4H8"/><path d="M12 18V6"/>"#
+        }
+        "chart-bar" => {
+            r#"<path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M7 16v-5"/><path d="M12 16V8"/><path d="M17 16v-8"/>"#
+        }
         "minus" => r#"<path d="M5 12h14"/>"#,
         "grip-vertical" => {
             r##"<circle cx="9" cy="5" r="1" fill="#ffffff"/><circle cx="9" cy="12" r="1" fill="#ffffff"/><circle cx="9" cy="19" r="1" fill="#ffffff"/><circle cx="15" cy="5" r="1" fill="#ffffff"/><circle cx="15" cy="12" r="1" fill="#ffffff"/><circle cx="15" cy="19" r="1" fill="#ffffff"/>"##
