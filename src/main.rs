@@ -549,6 +549,51 @@ enum MenuAction {
         rel: String,
         rec: u64,
     },
+    QBaseAddView {
+        rel: String,
+        kind: qbase::table_model::ViewKind,
+    },
+    QBaseRenameView {
+        rel: String,
+        vid: u64,
+    },
+    QBaseDuplicateView {
+        rel: String,
+        vid: u64,
+    },
+    QBaseDeleteView {
+        rel: String,
+        vid: u64,
+    },
+    /// 看板分组字段 / 日历日期字段选择（fid None = 清除结束字段）。
+    QBaseViewField {
+        rel: String,
+        vid: u64,
+        slot: &'static str,
+        fid: Option<u64>,
+    },
+    QBaseFieldRename {
+        rel: String,
+        fid: u64,
+    },
+    QBaseFieldType {
+        rel: String,
+        fid: u64,
+        ty: qbase::table_model::FieldType,
+    },
+    QBaseFieldHide {
+        rel: String,
+        vid: u64,
+        fid: u64,
+    },
+    QBaseFieldInsert {
+        rel: String,
+        at: usize,
+        ty: qbase::table_model::FieldType,
+    },
+    QBaseDeleteSelected {
+        rel: String,
+    },
     TabLinkTo {
         leaf: u64,
         target: Option<u64>,
@@ -2530,6 +2575,44 @@ impl AppView {
                     if demo == "p2-qbase-light" {
                         view.settings.theme = ThemeKind::Light;
                         view.settings.theme_id = "light".into();
+                    }
+                }
+                "p2-qbase-board"
+                | "p2-qbase-board-light"
+                | "p2-qbase-calendar"
+                | "p2-qbase-calendar-light" => {
+                    view.ensure_sample_qbase();
+                    view.layout =
+                        Node::Leaf(Leaf::new(1, vec!["项目/项目管理.sqlite".to_string()]));
+                    view.focused_leaf = 1;
+                    view.next_id = 2;
+                    if demo.ends_with("-light") {
+                        view.settings.theme = ThemeKind::Light;
+                        view.settings.theme_id = "light".into();
+                    }
+                    view.qbase_demo_view(
+                        "项目/项目管理.sqlite",
+                        if demo.contains("board") {
+                            qbase::table_model::ViewKind::Kanban
+                        } else {
+                            qbase::table_model::ViewKind::Calendar
+                        },
+                    );
+                }
+                "p2-qbase-toolbar" | "p2-qbase-toolbar-light" | "p2-qbase-filter" => {
+                    view.ensure_sample_qbase();
+                    view.layout =
+                        Node::Leaf(Leaf::new(1, vec!["项目/项目管理.sqlite".to_string()]));
+                    view.focused_leaf = 1;
+                    view.next_id = 2;
+                    if demo.ends_with("-light") {
+                        view.settings.theme = ThemeKind::Light;
+                        view.settings.theme_id = "light".into();
+                    }
+                    if demo == "p2-qbase-filter" {
+                        view.qbase_demo_panel("项目/项目管理.sqlite", "filter", "");
+                    } else {
+                        view.qbase_demo_panel("项目/项目管理.sqlite", "search", "看板");
                     }
                 }
                 "p2-qdoc" | "p2-qdoc-light" => {
@@ -7211,7 +7294,17 @@ impl AppView {
             | MenuAction::QBaseSelectNew { .. }
             | MenuAction::QBaseAddField { .. }
             | MenuAction::QBaseDeleteField { .. }
-            | MenuAction::QBaseDeleteRow { .. } => {}
+            | MenuAction::QBaseDeleteRow { .. }
+            | MenuAction::QBaseAddView { .. }
+            | MenuAction::QBaseRenameView { .. }
+            | MenuAction::QBaseDuplicateView { .. }
+            | MenuAction::QBaseDeleteView { .. }
+            | MenuAction::QBaseViewField { .. }
+            | MenuAction::QBaseFieldRename { .. }
+            | MenuAction::QBaseFieldType { .. }
+            | MenuAction::QBaseFieldHide { .. }
+            | MenuAction::QBaseFieldInsert { .. }
+            | MenuAction::QBaseDeleteSelected { .. } => {}
             MenuAction::TreeNewQBase => self.new_qbase_in(""),
             MenuAction::FolderNewQBase { dir } => self.new_qbase_in(&dir),
             MenuAction::TreeNewQDoc => self.new_qdoc_in(""),

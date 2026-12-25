@@ -699,6 +699,17 @@ impl Doc {
         self.edit_view(tid, vid, |v| v.name = name)
     }
 
+    /// Delete a view (never the table's last one).
+    pub fn remove_view(&mut self, tid: TableId, vid: ViewId) -> bool {
+        let Some(t) = self.base.table(tid) else {
+            return false;
+        };
+        if t.views.len() <= 1 || t.view(vid).is_none() {
+            return false;
+        }
+        self.run_in(tid, vec![Op::RemoveView(vid)])
+    }
+
     pub fn add_table(&mut self, name: &str) -> TableId {
         let t = self.base.blank_table(
             if name.is_empty() {
