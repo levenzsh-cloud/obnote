@@ -44,6 +44,31 @@
     <td><p>基础渲染，单元格可点选编辑</p></td>
   </tr>
 </table>
+<h2>分栏与合并单元格</h2>
+<grid>
+  <column width-ratio="0.6">
+    <p><b>左栏（60%）</b>：分栏真布局，列内可编辑、斜杠菜单、拖拽进出列；拖中间分隔线调整比例，hover 列顶有增删列按钮。</p>
+    <ul>
+      <li>左栏列表项</li>
+      <li>窄窗口自动堆叠</li>
+    </ul>
+  </column>
+  <column width-ratio="0.4">
+    <p><b>右栏（40%）</b>：比例写回 width-ratio，往返保真。</p>
+    <checkbox done="false">右栏待办</checkbox>
+  </column>
+</grid>
+<table>
+  <colgroup><col width="140"/><col width="140"/><col width="140"/></colgroup>
+  <thead>
+    <tr><th colspan="2"><p>合并表头（跨两列）</p></th><th><p>状态</p></th></tr>
+  </thead>
+  <tbody>
+    <tr><td rowspan="2"><p>跨行单元格</p><p>第二段落</p></td><td><p>分栏布局</p></td><td><p>已完成</p></td></tr>
+    <tr><td><p>合并/拆分</p></td><td><p>已完成</p></td></tr>
+    <tr><td><p>单元格导航</p></td><td><p>Tab / 方向键</p></td><td><p>试一试</p></td></tr>
+  </tbody>
+</table>
 <img path="../附件/架构图.svg" width="420" caption="vault 内图片真渲染（相对文档路径）"/>
 <future-block data-x="1">未知块原样保留</future-block>
 <p>最后一行，点下方空白处会新建段落。</p>

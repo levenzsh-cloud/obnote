@@ -4,9 +4,11 @@
 //! never convert each other. Core blocks render + edit
 //! (typing/enter/backspace/arrows/selection/undo/IME/markdown
 //! shortcuts), slash menu, hover block handles with drag reorder +
-//! block menu, vault-local image rendering. Columns, merged cells,
-//! board blocks and plugin editor block-addressing are later slices
-//! (see docs/qdoc.md).
+//! block menu, vault-local image rendering, grid columns (ratio
+//! layout, divider drag, add/remove) and tables (merged cells via
+//! GPUI grid spans, cell-range selection, row/column bars, toolbar,
+//! column-width drag). Board blocks and plugin editor
+//! block-addressing are later slices (see docs/qdoc.md).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -16,8 +18,9 @@ use std::sync::Arc;
 
 use gpui::{
     canvas, div, img, point, prelude::*, px, AnyElement, Bounds, ClipboardItem, Context,
-    DragMoveEvent, FontWeight, Hsla, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Render,
-    ScrollHandle, SharedString, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine,
+    DragMoveEvent, FontWeight, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Render, ScrollHandle, SharedString, TextAlign, TextRun, UnderlineStyle, Window,
+    WrappedLine,
 };
 
 use crate::icons::icon;
@@ -59,6 +62,31 @@ pub struct QDocState {
     pub scroll: ScrollHandle,
     /// Block to scroll into view on next render (outline click).
     pub pending_jump: Option<BlockId>,
+    /// In-progress divider / column-width drag (mouse capture is
+    /// emulated on the outer surface's move/up handlers).
+    resize_drag: Option<ResizeDrag>,
+    /// Cell where a mouse-down started; dragging into another cell
+    /// turns it into a cell-range selection.
+    cell_anchor: Option<(BlockId, usize, usize)>,
+}
+
+#[derive(Clone)]
+enum ResizeDrag {
+    /// Grid column divider between column `index` and `index + 1`.
+    Columns {
+        grid: BlockId,
+        index: usize,
+        start_x: f32,
+        ratios: Vec<f32>,
+        total_w: f32,
+    },
+    /// Table column right edge.
+    TableCol {
+        table: BlockId,
+        col: usize,
+        start_x: f32,
+        widths: Vec<f32>,
+    },
 }
 
 impl Default for QDocState {
@@ -77,6 +105,8 @@ impl Default for QDocState {
             demo_handle: None,
             scroll: ScrollHandle::new(),
             pending_jump: None,
+            resize_drag: None,
+            cell_anchor: None,
         }
     }
 }
@@ -149,6 +179,7 @@ enum SlashKind {
     Code,
     Divider,
     Table,
+    Columns,
 }
 
 struct SlashItem {
@@ -243,7 +274,14 @@ const SLASH_ITEMS: &[SlashItem] = &[
         label: "表格",
         hint: "3 × 3 表格",
         icon: "table",
-        keys: "bg table grid",
+        keys: "bg table",
+    },
+    SlashItem {
+        kind: SlashKind::Columns,
+        label: "分栏",
+        hint: "两栏并排布局",
+        icon: "columns",
+        keys: "fl fenlan columns grid layout",
     },
 ];
 
@@ -258,6 +296,21 @@ fn filter_slash(query: &str) -> Vec<&'static SlashItem> {
         .iter()
         .filter(|item| item.label.contains(&q) || item.keys.split(' ').any(|k| k.contains(&q)))
         .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableAction {
+    Merge,
+    Unmerge,
+    InsertRowAbove,
+    InsertRowBelow,
+    InsertColLeft,
+    InsertColRight,
+    DeleteRows,
+    DeleteCols,
+    ToggleHeaderRow,
+    ToggleHeaderCol,
+    Distribute,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -289,7 +342,7 @@ fn slash_block_kind(kind: SlashKind) -> Option<BlockKind> {
             md: None,
         },
         SlashKind::Code => BlockKind::code(""),
-        SlashKind::Divider | SlashKind::Table => return None,
+        SlashKind::Divider | SlashKind::Table | SlashKind::Columns => return None,
     })
 }
 
@@ -308,6 +361,38 @@ fn new_table_block() -> Block {
         }),
         RichText::plain(""),
     )
+}
+
+/// A two-column grid, each column holding one empty paragraph
+/// (an empty column would be dropped by normalize).
+fn new_columns_block() -> Block {
+    let mut grid = Block::new(BlockKind::Grid, RichText::plain(""));
+    grid.children = (0..2)
+        .map(|_| {
+            let mut col = Block::new(BlockKind::Column { ratio: 0.5 }, RichText::plain(""));
+            col.children = vec![Block::text("")];
+            col
+        })
+        .collect();
+    grid
+}
+
+/// Normalized column ratios (sum 1); degenerate input (all zero /
+/// negative) falls back to equal shares.
+fn normalized_ratios(ratios: &[f32]) -> Vec<f32> {
+    let clean: Vec<f32> = ratios.iter().map(|r| r.max(0.)).collect();
+    let total: f32 = clean.iter().sum();
+    if total <= 0. || clean.is_empty() {
+        let n = clean.len().max(1) as f32;
+        return vec![1. / n; clean.len()];
+    }
+    clean.iter().map(|r| r / total).collect()
+}
+
+/// Columns stack vertically when the page is narrow or any column
+/// would be too cramped to edit.
+fn columns_stacked(width: f32, ratios: &[f32]) -> bool {
+    width < 520. || ratios.iter().any(|r| r * width < 150.)
 }
 
 /// Resolve a qdoc image `src` to a vault file. Candidates: relative
@@ -468,6 +553,8 @@ struct Row<'a> {
     depth: usize,
     quote: bool,
     callout: bool,
+    /// Hover +/grip handles (off inside table cells).
+    handles: bool,
 }
 
 fn collect_rows<'a>(
@@ -487,19 +574,21 @@ fn collect_rows<'a>(
                     collect_rows(&b.children, depth, quote, true, out);
                 }
             }
-            BlockKind::Grid | BlockKind::Column { .. } => {
-                // Columns are a later slice; children render stacked
-                // so nothing is hidden or lost.
+            BlockKind::Column { .. } => {
+                // Orphan column (outside a grid): children stacked.
                 collect_rows(&b.children, depth, quote, callout, out);
             }
             _ => {
+                // Grid is its own row; qdoc_grid renders the columns
+                // (children are not flattened into rows here).
                 out.push(Row {
                     block: b,
                     depth,
                     quote,
                     callout,
+                    handles: true,
                 });
-                if !b.folded {
+                if !b.folded && !matches!(b.kind, BlockKind::Grid) {
                     collect_rows(&b.children, depth + 1, quote, callout, out);
                 }
             }
@@ -709,6 +798,13 @@ impl AppView {
                 core.ensure_paragraph_after(id);
                 core.sel = Selection::caret(Pos::new(first_cell, 0));
             }
+            SlashKind::Columns => {
+                let grid = new_columns_block();
+                let first_para = grid.children[0].children[0].id;
+                let id = core.insert_block(grid);
+                core.ensure_paragraph_after(id);
+                core.sel = Selection::caret(Pos::new(first_para, 0));
+            }
             other => {
                 if let Some(block_kind) = slash_block_kind(other) {
                     core.turn_into(&[slash.block], block_kind);
@@ -816,6 +912,28 @@ impl AppView {
                     state.drop_target = Some((top[4], true));
                     state.demo_handle = Some(top[3]);
                 }
+            }
+            "grid" => {
+                // Caret in the merged table (toolbar + cell range
+                // selected), grid controls shown, scrolled to grid.
+                use crate::qdoc::editor::table_ops::{CellSel, CellSelKind};
+                let mut grid_id = None;
+                let mut table_id = None;
+                crate::qdoc::model::each_block(&core.doc.blocks, &mut |b| match &b.kind {
+                    BlockKind::Grid => grid_id = Some(b.id),
+                    BlockKind::Table(_) => table_id = Some(b.id),
+                    _ => {}
+                });
+                if let Some(tid) = table_id {
+                    core.select_cells(CellSel {
+                        table: tid,
+                        anchor: (1, 1),
+                        head: (2, 2),
+                        kind: CellSelKind::Range,
+                    });
+                }
+                state.demo_handle = grid_id;
+                state.scroll.set_offset(point(px(0.), px(-1050.)));
             }
             _ => {}
         }
@@ -1006,6 +1124,87 @@ impl AppView {
         let secondary = ks.modifiers.control || ks.modifiers.platform;
         let shift = ks.modifiers.shift;
         let alt = ks.modifiers.alt;
+        // Table cell navigation: Tab/Shift+Tab move between cells
+        // (Tab in the last cell adds a row); arrows cross cell
+        // edges, moving within multi-paragraph cells first.
+        if !secondary && !alt && matches!(ks.key.as_str(), "tab" | "up" | "down" | "left" | "right")
+        {
+            let nav = self
+                .qdoc_states
+                .get_mut(&rel)
+                .and_then(|s| s.core.as_mut())
+                .and_then(|core| {
+                    let (table, r, c) = core.cell_of(core.sel.head.block)?;
+                    let t = core.table(table)?.clone();
+                    let cells: Vec<(usize, usize)> = t.cells().map(|(r, c, _)| (r, c)).collect();
+                    let idx = cells.iter().position(|&x| x == (r, c))?;
+                    match ks.key.as_str() {
+                        "tab" if shift => {
+                            let (nr, nc) = cells[idx.saturating_sub(1)];
+                            core.cell_sel = None;
+                            core.caret_in_cell(table, nr, nc);
+                            Some(())
+                        }
+                        "tab" => {
+                            core.cell_sel = None;
+                            if idx + 1 < cells.len() {
+                                let (nr, nc) = cells[idx + 1];
+                                core.caret_in_cell(table, nr, nc);
+                            } else {
+                                core.table_insert(table, false, t.rows.len());
+                            }
+                            Some(())
+                        }
+                        "up" | "down" => {
+                            let down = ks.key == "down";
+                            // Within-cell first: only cross when at
+                            // the cell's first/last text block.
+                            if core.cell_edge_sel(core.sel.head.block, down).is_none() {
+                                return None;
+                            }
+                            let nr = if down {
+                                r + t.rows[r][c].rowspan.max(1) as usize
+                            } else {
+                                r.checked_sub(1)?
+                            };
+                            if nr >= t.rows.len() {
+                                return None;
+                            }
+                            core.cell_sel = None;
+                            core.caret_in_cell(table, nr, c);
+                            Some(())
+                        }
+                        "left" | "right" => {
+                            let head = core.sel.head;
+                            let len = core.len_of(head.block);
+                            let at_edge = if ks.key == "left" {
+                                head.offset == 0
+                            } else {
+                                head.offset >= len
+                            };
+                            if !at_edge || !core.sel.is_collapsed() {
+                                return None;
+                            }
+                            let next = if ks.key == "left" {
+                                idx.checked_sub(1)?
+                            } else {
+                                idx + 1
+                            };
+                            let (nr, nc) = *cells.get(next)?;
+                            core.cell_sel = None;
+                            core.caret_in_cell(table, nr, nc);
+                            Some(())
+                        }
+                        _ => None,
+                    }
+                });
+            if nav.is_some() {
+                self.qdoc_save(&rel);
+                self.reset_blink();
+                cx.notify();
+                return true;
+            }
+        }
         let mut handled = true;
         {
             let Some(state) = self.qdoc_states.get_mut(&rel) else {
@@ -1346,6 +1545,8 @@ impl AppView {
         // Outer relative wrapper: slash/block menus overlay here,
         // anchored in window coords minus the leaf rect origin.
         let rel_close = rel_owned.clone();
+        let rel_move_outer = rel_owned.clone();
+        let rel_up_outer = rel_owned.clone();
         let mut outer = div()
             .id(SharedString::from(format!("qdoc-outer-{rel}")))
             .relative()
@@ -1373,6 +1574,52 @@ impl AppView {
                     }
                 }),
             )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                // Divider / column-width drags: live-update ratios
+                // or widths (checkpoint taken at drag start).
+                if event.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
+                let drag = this
+                    .qdoc_states
+                    .get(&rel_move_outer)
+                    .and_then(|s| s.resize_drag.clone());
+                let Some(drag) = drag else { return };
+                let x = f32::from(event.position.x);
+                if let Some(s) = this.qdoc_states.get_mut(&rel_move_outer) {
+                    if let Some(core) = &mut s.core {
+                        match &drag {
+                            ResizeDrag::Columns {
+                                grid,
+                                index,
+                                start_x,
+                                ratios,
+                                total_w,
+                            } => {
+                                let delta = (x - start_x) / total_w.max(1.);
+                                let mut next = ratios.clone();
+                                let pair = ratios[*index] + ratios[index + 1];
+                                let left = (ratios[*index] + delta).clamp(0.08, pair - 0.08);
+                                next[*index] = left;
+                                next[index + 1] = pair - left;
+                                core.grid_set_ratios_live(*grid, &next);
+                            }
+                            ResizeDrag::TableCol {
+                                table,
+                                col,
+                                start_x,
+                                widths,
+                            } => {
+                                let mut next = widths.clone();
+                                next[*col] =
+                                    (widths[*col] + (x - start_x)).max(model::Table::MIN_WIDTH);
+                                core.table_set_width_live(*table, next);
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseUpEvent, _, cx| {
@@ -1380,6 +1627,18 @@ impl AppView {
                     // transient drag state. on_drop commits first.
                     if this.qdoc_drag_active() {
                         this.qdoc_cancel_drag();
+                        cx.notify();
+                    }
+                    let resized = this
+                        .qdoc_states
+                        .get_mut(&rel_up_outer)
+                        .map(|s| {
+                            s.cell_anchor = None;
+                            s.resize_drag.take().is_some()
+                        })
+                        .unwrap_or(false);
+                    if resized {
+                        this.qdoc_save(&rel_up_outer);
                         cx.notify();
                     }
                 }),
@@ -1826,10 +2085,12 @@ impl AppView {
             BlockKind::File(f) => qdoc_placeholder(&t, "paperclip", &format!("文件 · {}", f.name)),
             BlockKind::Countdown(_) => qdoc_placeholder(&t, "calendar-clock", "倒计时块"),
             BlockKind::SubPageList => qdoc_placeholder(&t, "list", "子页面列表"),
-            BlockKind::Quote
-            | BlockKind::Callout { .. }
-            | BlockKind::Grid
-            | BlockKind::Column { .. } => div().flex_1().into_any_element(),
+            BlockKind::Grid => self.qdoc_grid(
+                rel, b, marked, sel_lo, sel_hi, unit_idx, inner_w, drop_line, window, cx,
+            ),
+            BlockKind::Quote | BlockKind::Callout { .. } | BlockKind::Column { .. } => {
+                div().flex_1().into_any_element()
+            }
             _ => self.qdoc_text_row(
                 rel, bid, &b.text, fs, lh, bold, marked, sel_lo, sel_hi, unit_idx, inner_w, window,
                 cx,
@@ -1930,7 +2191,9 @@ impl AppView {
                 }
                 cx.notify();
             }));
-        wrap = wrap.child(plus).child(grip);
+        if row.handles {
+            wrap = wrap.child(plus).child(grip);
+        }
 
         // Drop line + drop target wiring.
         if let Some((target, after)) = drop_line {
@@ -2009,6 +2272,299 @@ impl AppView {
         wrap.into_any_element()
     }
 
+    /// Render a block list as rows at `width` (column / cell content).
+    #[allow(clippy::too_many_arguments)]
+    fn qdoc_rows(
+        &mut self,
+        rel: &str,
+        blocks: &[Block],
+        handles: bool,
+        marked: &Option<String>,
+        sel_lo: Pos,
+        sel_hi: Pos,
+        unit_idx: &HashMap<BlockId, usize>,
+        width: f32,
+        drop_line: Option<(BlockId, bool)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        collect_rows(blocks, 0, false, false, &mut rows);
+        if !handles {
+            for r in &mut rows {
+                r.handles = false;
+            }
+        }
+        let mut ordered_n = 0usize;
+        rows.iter()
+            .map(|row| {
+                if matches!(row.block.kind, BlockKind::Ordered { .. }) {
+                    ordered_n += 1;
+                } else {
+                    ordered_n = 0;
+                }
+                self.qdoc_block_row(
+                    rel, row, ordered_n, marked, sel_lo, sel_hi, unit_idx, width, drop_line,
+                    window, cx,
+                )
+            })
+            .collect()
+    }
+
+    /// Grid columns: ratio layout with draggable dividers, per-column
+    /// controls (add/remove), stacking on narrow pages. Column
+    /// children are ordinary rows, so editing/slash/drag work inside
+    /// and blocks drag in/out through the usual drop targets.
+    #[allow(clippy::too_many_arguments)]
+    fn qdoc_grid(
+        &mut self,
+        rel: &str,
+        block: &Block,
+        marked: &Option<String>,
+        sel_lo: Pos,
+        sel_hi: Pos,
+        unit_idx: &HashMap<BlockId, usize>,
+        width: f32,
+        drop_line: Option<(BlockId, bool)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme();
+        let columns: Vec<&Block> = block
+            .children
+            .iter()
+            .filter(|c| matches!(c.kind, BlockKind::Column { .. }))
+            .collect();
+        if columns.is_empty() {
+            return qdoc_placeholder(&t, "columns", "分栏（空）");
+        }
+        let ratios = normalized_ratios(
+            &columns
+                .iter()
+                .map(|c| match c.kind {
+                    BlockKind::Column { ratio } => ratio,
+                    _ => 0.,
+                })
+                .collect::<Vec<_>>(),
+        );
+        let stacked = columns_stacked(width, &ratios);
+        let gap = 20.;
+        let avail = (width - gap * (columns.len() - 1) as f32).max(120.);
+        let caret_inside = {
+            let head = sel_hi.block;
+            let mut found = sel_lo.block == block.id;
+            for c in &columns {
+                crate::qdoc::model::each_block(&c.children, &mut |b| {
+                    if b.id == head {
+                        found = true;
+                    }
+                });
+            }
+            found
+        };
+        let show_controls = caret_inside
+            || self
+                .qdoc_states
+                .get(rel)
+                .map(|s| s.demo_handle == Some(block.id))
+                .unwrap_or(false);
+        let group = format!("qdoc-grid-{}-{}", rel, block.id.0);
+        let mut wrap = div()
+            .id(SharedString::from(format!(
+                "qdoc-gridwrap-{}-{}",
+                rel, block.id.0
+            )))
+            .flex_1()
+            .min_w(px(0.))
+            .group(group.clone())
+            .flex()
+            .when(stacked, |d| d.flex_col().gap(px(12.)))
+            .when(!stacked, |d| d.flex_row());
+        for (i, col) in columns.iter().enumerate() {
+            let col_w = if stacked { width } else { ratios[i] * avail };
+            let mut col_div = div()
+                .id(SharedString::from(format!("qdoc-col-{}-{}", rel, col.id.0)))
+                .flex_none()
+                .w(px(col_w))
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(2.));
+            // Column controls strip.
+            let rel_add = rel.to_string();
+            let rel_del = rel.to_string();
+            let grid_id = block.id;
+            let col_id = col.id;
+            let controls = div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .h(px(20.))
+                .opacity(if show_controls { 1. } else { 0. })
+                .group_hover(group.clone(), |s| s.opacity(1.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(c(t.text_faint))
+                        .child(format!("列 {} · {:.0}%", i + 1, ratios[i] * 100.)),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "qdoc-col-add-{}-{}",
+                            rel, col.id.0
+                        )))
+                        .w(px(18.))
+                        .h(px(18.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c(t.bg_hover)))
+                        .child(icon("plus", 12., c(t.text_faint)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(core) = this
+                                .qdoc_states
+                                .get_mut(&rel_add)
+                                .and_then(|s| s.core.as_mut())
+                            {
+                                if let Some(para) = core.grid_add_column(grid_id, i + 1) {
+                                    core.sel = Selection::caret(Pos::new(para, 0));
+                                }
+                            }
+                            this.qdoc_save(&rel_add);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "qdoc-col-del-{}-{}",
+                            rel, col.id.0
+                        )))
+                        .w(px(18.))
+                        .h(px(18.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c(t.bg_hover)))
+                        .child(icon("x", 12., c(t.text_faint)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(core) = this
+                                .qdoc_states
+                                .get_mut(&rel_del)
+                                .and_then(|s| s.core.as_mut())
+                            {
+                                core.grid_remove_column(grid_id, col_id);
+                            }
+                            this.qdoc_save(&rel_del);
+                            cx.notify();
+                        })),
+                );
+            col_div = col_div.child(controls);
+            if col.children.is_empty() {
+                let rel_empty = rel.to_string();
+                col_div = col_div.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "qdoc-col-empty-{}-{}",
+                            rel, col.id.0
+                        )))
+                        .py(px(8.))
+                        .text_size(px(13.))
+                        .text_color(c(t.text_faint))
+                        .cursor_pointer()
+                        .child("空列，点击添加段落")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(core) = this
+                                .qdoc_states
+                                .get_mut(&rel_empty)
+                                .and_then(|s| s.core.as_mut())
+                            {
+                                if let Some(c) = core.block_mut(col_id) {
+                                    let para = Block::text("");
+                                    let pid = para.id;
+                                    c.children.push(para);
+                                    core.sel = Selection::caret(Pos::new(pid, 0));
+                                    core.dirty = true;
+                                }
+                            }
+                            this.qdoc_save(&rel_empty);
+                            cx.notify();
+                        })),
+                );
+            } else {
+                for el in self.qdoc_rows(
+                    rel,
+                    &col.children,
+                    true,
+                    marked,
+                    sel_lo,
+                    sel_hi,
+                    unit_idx,
+                    col_w,
+                    drop_line,
+                    window,
+                    cx,
+                ) {
+                    col_div = col_div.child(el);
+                }
+            }
+            wrap = wrap.child(col_div);
+            // Divider with drag-to-resize (not when stacked).
+            if !stacked && i + 1 < columns.len() {
+                let rel_div = rel.to_string();
+                let ratios0 = ratios.clone();
+                wrap = wrap.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "qdoc-col-divider-{}-{}-{}",
+                            rel, block.id.0, i
+                        )))
+                        .flex_none()
+                        .w(px(gap))
+                        .flex()
+                        .justify_center()
+                        .cursor_col_resize()
+                        .group_hover(group.clone(), |s| s.opacity(1.))
+                        .opacity(if show_controls { 1. } else { 0.35 })
+                        .child(div().w(px(2.)).rounded_full().bg(c(t.border)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(s) = this.qdoc_states.get_mut(&rel_div) {
+                                    if let Some(core) = &mut s.core {
+                                        core.begin_structural_edit();
+                                    }
+                                    s.resize_drag = Some(ResizeDrag::Columns {
+                                        grid: grid_id,
+                                        index: i,
+                                        start_x: f32::from(event.position.x),
+                                        ratios: ratios0.clone(),
+                                        total_w: avail,
+                                    });
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
+        }
+        wrap.into_any_element()
+    }
+
+    /// Table with merged cells (GPUI grid spans), cell-range
+    /// selection (drag across cells / row & column bars), a toolbar
+    /// when the caret or a cell selection is inside, and column
+    /// width drag on the column bar. Cell content is ordinary rows
+    /// (multi-paragraph, lists), handles off.
     #[allow(clippy::too_many_arguments)]
     fn qdoc_table(
         &mut self,
@@ -2023,83 +2579,492 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        use crate::qdoc::editor::table_ops::{CellSel, CellSelKind};
         let t = self.theme();
-        let ncols = table.col_widths.len().max(1);
-        let cell_w = width / ncols as f32;
-        let mut grid = div()
+        let table_id = block.id;
+        let ncols = table.ncols().max(1);
+        let nrows = table.rows.len().max(1);
+        let widths = table.widths_in(width);
+        let total_w: f32 = widths.iter().sum();
+        let (cell_range, caret_cell, merged) = self
+            .qdoc_states
+            .get(rel)
+            .and_then(|s| s.core.as_ref())
+            .map(|core| {
+                (
+                    core.cell_range().filter(|(id, _)| *id == table_id),
+                    core.cell_of(sel_hi.block)
+                        .filter(|(id, _, _)| *id == table_id),
+                    core.merged_selected().filter(|(id, _, _)| *id == table_id),
+                )
+            })
+            .unwrap_or((None, None, None));
+        let active = cell_range.is_some() || caret_cell.is_some();
+        let group = format!("qdoc-table-{}-{}", rel, table_id.0);
+
+        let mut wrap = div()
+            .id(SharedString::from(format!(
+                "qdoc-tablewrap-{}-{}",
+                rel, table_id.0
+            )))
             .flex_1()
             .min_w(px(0.))
+            .group(group.clone())
             .flex()
             .flex_col()
-            .border_1()
-            .border_color(c(t.border))
-            .rounded(px(6.))
-            .overflow_hidden();
+            .gap(px(4.));
         if let Some(caption) = &table.caption {
-            grid = grid.child(
+            wrap = wrap.child(
                 div()
-                    .px(px(10.))
-                    .py(px(4.))
                     .text_size(px(12.))
                     .text_color(c(t.text_muted))
                     .child(caption.clone()),
             );
         }
-        for (ri, row) in table.rows.iter().enumerate() {
-            let mut line = div().flex().flex_row();
-            for (ci, cell) in row.iter().enumerate() {
-                let header = ri < table.header_rows || (table.header_col && ci == 0);
-                let mut cell_div = div()
-                    .w(px(cell_w))
-                    .flex_none()
-                    .px(px(8.))
-                    .py(px(5.))
-                    .border_r_1()
-                    .border_b_1()
-                    .border_color(c(t.border))
-                    .when(header, |d| d.bg(c(t.bg_secondary)));
-                if cell.is_covered() {
-                    cell_div = cell_div.bg(c(t.bg_secondary));
-                } else if let Some(first) = cell.blocks.first() {
-                    cell_div = cell_div.child(self.qdoc_text_row(
-                        rel,
-                        first.id,
-                        &first.text,
-                        13.5,
-                        20.,
-                        header,
-                        marked,
-                        sel_lo,
-                        sel_hi,
-                        unit_idx,
-                        cell_w - 16.,
-                        window,
-                        cx,
-                    ));
-                    for extra in cell.blocks.iter().skip(1) {
-                        cell_div = cell_div.child(self.qdoc_text_row(
-                            rel,
-                            extra.id,
-                            &extra.text,
-                            13.5,
-                            20.,
-                            false,
-                            marked,
-                            sel_lo,
-                            sel_hi,
-                            unit_idx,
-                            cell_w - 16.,
-                            window,
-                            cx,
-                        ));
-                    }
-                }
-                line = line.child(cell_div);
-            }
-            let _ = block;
-            grid = grid.child(line);
+        if active {
+            wrap = wrap.child(self.qdoc_table_toolbar(
+                rel,
+                table_id,
+                table,
+                cell_range.map(|(_, r)| r),
+                caret_cell.map(|(_, r, c)| (r, c)),
+                merged.is_some(),
+                cx,
+            ));
         }
-        grid.into_any_element()
+
+        // Column bar (click selects the column; right edge drags width).
+        let mut col_bar = div().flex().flex_row().ml(px(14.)).h(px(14.));
+        for ci in 0..ncols {
+            let rel_bar = rel.to_string();
+            let rel_w = rel.to_string();
+            let widths0 = widths.clone();
+            let selected = cell_range
+                .map(|(_, r)| ci >= r.left && ci <= r.right)
+                .unwrap_or(false);
+            col_bar = col_bar.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "qdoc-colbar-{}-{}-{}",
+                        rel, table_id.0, ci
+                    )))
+                    .relative()
+                    .flex_none()
+                    .w(px(widths[ci]))
+                    .h(px(14.))
+                    .cursor_pointer()
+                    .opacity(if active { 1. } else { 0. })
+                    .group_hover(group.clone(), |s| s.opacity(1.))
+                    .when(selected, |d| d.bg(rgb(t.accent_deep).opacity(0.25)))
+                    .hover(|s| s.bg(c(t.bg_hover)))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(4.))
+                            .right(px(4.))
+                            .top(px(6.))
+                            .h(px(2.))
+                            .rounded_full()
+                            .bg(c(t.border)),
+                    )
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(core) = this
+                            .qdoc_states
+                            .get_mut(&rel_bar)
+                            .and_then(|s| s.core.as_mut())
+                        {
+                            let anchor = if event.modifiers().shift {
+                                core.cell_sel
+                                    .filter(|s| s.table == table_id)
+                                    .map(|s| s.anchor)
+                                    .unwrap_or((0, ci))
+                            } else {
+                                (0, ci)
+                            };
+                            core.select_cells(CellSel {
+                                table: table_id,
+                                anchor,
+                                head: (0, ci),
+                                kind: CellSelKind::Cols,
+                            });
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "qdoc-colwidth-{}-{}-{}",
+                                rel, table_id.0, ci
+                            )))
+                            .absolute()
+                            .right(px(-4.))
+                            .top(px(0.))
+                            .w(px(8.))
+                            .h(px(14.))
+                            .cursor_col_resize()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(s) = this.qdoc_states.get_mut(&rel_w) {
+                                        if let Some(core) = &mut s.core {
+                                            core.begin_structural_edit();
+                                        }
+                                        s.resize_drag = Some(ResizeDrag::TableCol {
+                                            table: table_id,
+                                            col: ci,
+                                            start_x: f32::from(event.position.x),
+                                            widths: widths0.clone(),
+                                        });
+                                    }
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
+            );
+        }
+
+        // Row bars + grid.
+        let mut body = div().flex().flex_row();
+        let mut row_bar = div().flex_none().w(px(14.)).flex().flex_col();
+        for ri in 0..nrows {
+            let rel_bar = rel.to_string();
+            let selected = cell_range
+                .map(|(_, r)| ri >= r.top && ri <= r.bottom)
+                .unwrap_or(false);
+            row_bar = row_bar.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "qdoc-rowbar-{}-{}-{}",
+                        rel, table_id.0, ri
+                    )))
+                    .flex_1()
+                    .min_h(px(28.))
+                    .cursor_pointer()
+                    .opacity(if active { 1. } else { 0. })
+                    .group_hover(group.clone(), |s| s.opacity(1.))
+                    .when(selected, |d| d.bg(rgb(t.accent_deep).opacity(0.25)))
+                    .hover(|s| s.bg(c(t.bg_hover)))
+                    .flex()
+                    .justify_center()
+                    .child(div().w(px(2.)).rounded_full().bg(c(t.border)))
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(core) = this
+                            .qdoc_states
+                            .get_mut(&rel_bar)
+                            .and_then(|s| s.core.as_mut())
+                        {
+                            let anchor = if event.modifiers().shift {
+                                core.cell_sel
+                                    .filter(|s| s.table == table_id)
+                                    .map(|s| s.anchor)
+                                    .unwrap_or((ri, 0))
+                            } else {
+                                (ri, 0)
+                            };
+                            core.select_cells(CellSel {
+                                table: table_id,
+                                anchor,
+                                head: (ri, 0),
+                                kind: CellSelKind::Rows,
+                            });
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        body = body.child(row_bar);
+
+        let mut grid = div()
+            .id(SharedString::from(format!(
+                "qdoc-tablegrid-{}-{}",
+                rel, table_id.0
+            )))
+            .flex_none()
+            .w(px(total_w.max(80.)))
+            .grid()
+            .grid_cols(ncols as u16)
+            .border_1()
+            .border_color(c(t.border))
+            .rounded(px(6.))
+            .overflow_hidden();
+        for (ri, ci, cell) in table.cells() {
+            let header = ri < table.header_rows || (table.header_col && ci == 0);
+            let span_w: f32 = widths[ci..(ci + cell.colspan.max(1) as usize).min(ncols)]
+                .iter()
+                .sum();
+            let in_range = cell_range.map(|(_, r)| r.contains(ri, ci)).unwrap_or(false);
+            let is_caret = caret_cell
+                .map(|(_, r, c)| (r, c) == (ri, ci))
+                .unwrap_or(false);
+            let rel_down = rel.to_string();
+            let rel_move = rel.to_string();
+            let mut cell_div = div()
+                .id(SharedString::from(format!(
+                    "qdoc-cell-{}-{}-{}-{}",
+                    rel, table_id.0, ri, ci
+                )))
+                .col_start(ci as i16 + 1)
+                .row_start(ri as i16 + 1)
+                .col_span(cell.colspan.max(1) as u16)
+                .row_span(cell.rowspan.max(1) as u16)
+                .w(px(span_w))
+                .min_h(px(30.))
+                .px(px(8.))
+                .py(px(4.))
+                .border_r_1()
+                .border_b_1()
+                .border_color(c(t.border))
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .when(header, |d| d.bg(c(t.bg_secondary)))
+                .when(in_range, |d| d.bg(rgb(t.accent_deep).opacity(0.16)))
+                .when(is_caret && cell_range.is_none(), |d| {
+                    d.border_color(c(t.accent))
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        if let Some(s) = this.qdoc_states.get_mut(&rel_down) {
+                            s.cell_anchor = Some((table_id, ri, ci));
+                            if let Some(core) = &mut s.core {
+                                core.cell_sel = None;
+                            }
+                        }
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        return;
+                    }
+                    let anchor = this.qdoc_states.get(&rel_move).and_then(|s| s.cell_anchor);
+                    if let Some((tid, ar, ac)) = anchor {
+                        if tid == table_id && (ar, ac) != (ri, ci) {
+                            if let Some(core) = this
+                                .qdoc_states
+                                .get_mut(&rel_move)
+                                .and_then(|s| s.core.as_mut())
+                            {
+                                core.select_cells(CellSel {
+                                    table: table_id,
+                                    anchor: (ar, ac),
+                                    head: (ri, ci),
+                                    kind: CellSelKind::Range,
+                                });
+                            }
+                            cx.notify();
+                        }
+                    }
+                }));
+            if let Some(bg) = &cell.bg {
+                let name = bg.0.strip_prefix("light-").unwrap_or(&bg.0);
+                if let Some(color) = named_color(name, &t) {
+                    cell_div = cell_div.bg(rgb(color).opacity(0.18));
+                }
+            }
+            for el in self.qdoc_rows(
+                rel,
+                &cell.blocks,
+                false,
+                marked,
+                sel_lo,
+                sel_hi,
+                unit_idx,
+                span_w - 16.,
+                None,
+                window,
+                cx,
+            ) {
+                cell_div = cell_div.child(el);
+            }
+            grid = grid.child(cell_div);
+        }
+        body = body.child(
+            div()
+                .id(SharedString::from(format!(
+                    "qdoc-tablescroll-{}-{}",
+                    rel, table_id.0
+                )))
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_x_scroll()
+                .child(grid),
+        );
+        wrap = wrap.child(col_bar).child(body);
+        wrap.into_any_element()
+    }
+
+    /// Table toolbar: merge/split, insert/delete row/column, header
+    /// toggles, distribute widths. Acts on the cell selection, or
+    /// the caret's cell when nothing is selected.
+    #[allow(clippy::too_many_arguments)]
+    fn qdoc_table_toolbar(
+        &mut self,
+        rel: &str,
+        table_id: BlockId,
+        table: &model::Table,
+        range: Option<model::CellRange>,
+        caret: Option<(usize, usize)>,
+        merged: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::qdoc::editor::table_ops::{CellSel, CellSelKind};
+        let t = self.theme();
+        let (row0, col0) = range.map(|r| (r.top, r.left)).or(caret).unwrap_or((0, 0));
+        let can_merge = range
+            .map(|r| (r.bottom - r.top + 1) * (r.right - r.left + 1) > 1)
+            .unwrap_or(false);
+        let mut bar = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(2.))
+            .ml(px(14.));
+        let btn = |bar: gpui::Div,
+                   label: &'static str,
+                   enabled: bool,
+                   action: TableAction,
+                   cx: &mut Context<Self>| {
+            let rel_btn = rel.to_string();
+            bar.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "qdoc-tbtn-{}-{}-{label}",
+                        rel, table_id.0
+                    )))
+                    .px(px(7.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .text_size(px(12.))
+                    .text_color(c(if enabled { t.text } else { t.text_faint }))
+                    .when(enabled, |d| {
+                        d.cursor_pointer().hover(|s| s.bg(c(t.bg_hover)))
+                    })
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !enabled {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        this.qdoc_table_action(&rel_btn, table_id, action, row0, col0);
+                        cx.notify();
+                    })),
+            )
+        };
+        bar = btn(bar, "合并单元格", can_merge, TableAction::Merge, cx);
+        bar = btn(bar, "拆分", merged, TableAction::Unmerge, cx);
+        bar = btn(bar, "上方加行", true, TableAction::InsertRowAbove, cx);
+        bar = btn(bar, "下方加行", true, TableAction::InsertRowBelow, cx);
+        bar = btn(bar, "左侧加列", true, TableAction::InsertColLeft, cx);
+        bar = btn(bar, "右侧加列", true, TableAction::InsertColRight, cx);
+        bar = btn(
+            bar,
+            "删行",
+            table.rows.len() > 1,
+            TableAction::DeleteRows,
+            cx,
+        );
+        bar = btn(bar, "删列", table.ncols() > 1, TableAction::DeleteCols, cx);
+        bar = btn(
+            bar,
+            if table.header_rows > 0 {
+                "取消表头行"
+            } else {
+                "表头行"
+            },
+            true,
+            TableAction::ToggleHeaderRow,
+            cx,
+        );
+        bar = btn(
+            bar,
+            if table.header_col {
+                "取消表头列"
+            } else {
+                "表头列"
+            },
+            true,
+            TableAction::ToggleHeaderCol,
+            cx,
+        );
+        bar = btn(bar, "均分列宽", true, TableAction::Distribute, cx);
+        let _ = (CellSelKind::Range, std::marker::PhantomData::<CellSel>);
+        bar.into_any_element()
+    }
+
+    fn qdoc_table_action(
+        &mut self,
+        rel: &str,
+        table_id: BlockId,
+        action: TableAction,
+        r: usize,
+        c: usize,
+    ) {
+        use crate::qdoc::editor::table_ops::{CellSel, CellSelKind};
+        let Some(core) = self.qdoc_states.get_mut(rel).and_then(|s| s.core.as_mut()) else {
+            return;
+        };
+        match action {
+            TableAction::Merge => core.table_merge(),
+            TableAction::Unmerge => core.table_unmerge(),
+            TableAction::InsertRowAbove => core.table_insert(table_id, false, r),
+            TableAction::InsertRowBelow => {
+                let at = core
+                    .cell_range()
+                    .filter(|(id, _)| *id == table_id)
+                    .map(|(_, range)| range.bottom + 1)
+                    .unwrap_or(r + 1);
+                core.table_insert(table_id, false, at)
+            }
+            TableAction::InsertColLeft => core.table_insert(table_id, true, c),
+            TableAction::InsertColRight => {
+                let at = core
+                    .cell_range()
+                    .filter(|(id, _)| *id == table_id)
+                    .map(|(_, range)| range.right + 1)
+                    .unwrap_or(c + 1);
+                core.table_insert(table_id, true, at)
+            }
+            TableAction::DeleteRows | TableAction::DeleteCols => {
+                // Delete the selected rows/cols; a plain range or
+                // caret deletes its rows/cols.
+                let (kind, anchor, head) = match core.cell_sel.filter(|s| s.table == table_id) {
+                    Some(s) if s.kind != CellSelKind::Range => (s.kind, s.anchor, s.head),
+                    _ => {
+                        let range = core
+                            .cell_range()
+                            .filter(|(id, _)| *id == table_id)
+                            .map(|(_, range)| range);
+                        match (action, range) {
+                            (TableAction::DeleteRows, Some(range)) => {
+                                (CellSelKind::Rows, (range.top, 0), (range.bottom, 0))
+                            }
+                            (TableAction::DeleteCols, Some(range)) => {
+                                (CellSelKind::Cols, (0, range.left), (0, range.right))
+                            }
+                            (TableAction::DeleteRows, None) => (CellSelKind::Rows, (r, 0), (r, 0)),
+                            _ => (CellSelKind::Cols, (0, c), (0, c)),
+                        }
+                    }
+                };
+                core.select_cells(CellSel {
+                    table: table_id,
+                    anchor,
+                    head,
+                    kind,
+                });
+                core.table_delete_selected();
+            }
+            TableAction::ToggleHeaderRow => core.table_toggle_header_row(table_id),
+            TableAction::ToggleHeaderCol => core.table_toggle_header_col(table_id),
+            TableAction::Distribute => core.table_distribute(table_id),
+        }
+        self.qdoc_save(rel);
     }
 
     /// One editable text block: shaped canvas with marks, selection,
@@ -2682,6 +3647,73 @@ mod tests {
     }
 
     #[test]
+    fn columns_and_merged_table_round_trip() {
+        // New columns block: two 0.5 columns, each with a paragraph,
+        // serializes to <grid><column width-ratio> and parses back.
+        let grid = new_columns_block();
+        assert_eq!(grid.children.len(), 2);
+        let mut doc = Document::default();
+        doc.blocks = vec![grid];
+        let xml = crate::qdoc::docxml::serialize(&doc);
+        assert!(xml.contains("<grid>"), "{xml}");
+        assert!(xml.contains("width-ratio=\"0.5\""), "{xml}");
+        let back = crate::qdoc::docxml::parse(&xml).unwrap();
+        match &back.blocks[0].kind {
+            BlockKind::Grid => {
+                assert_eq!(back.blocks[0].children.len(), 2);
+            }
+            k => panic!("grid expected, got {k:?}"),
+        }
+        // Ratio normalization + stacking thresholds.
+        assert_eq!(normalized_ratios(&[0.6, 0.4]), vec![0.6, 0.4]);
+        assert_eq!(normalized_ratios(&[2., 1.]), vec![2. / 3., 1. / 3.]);
+        assert_eq!(normalized_ratios(&[0., 0.]), vec![0.5, 0.5]);
+        assert!(columns_stacked(480., &[0.5, 0.5]));
+        assert!(!columns_stacked(720., &[0.6, 0.4]));
+        assert!(columns_stacked(720., &[0.9, 0.1]));
+        // Sample doc carries a merged table + grid; spans survive.
+        let xml = include_str!("../sample-vault/项目/富文档演示.xml");
+        let doc = crate::qdoc::docxml::parse(xml).unwrap();
+        let out = crate::qdoc::docxml::serialize(&doc);
+        assert!(out.contains("colspan=\"2\""), "merged header kept");
+        assert!(out.contains("rowspan=\"2\""), "merged cell kept");
+        assert!(out.contains("width-ratio=\"0.6\""), "column ratio kept");
+        let doc2 = crate::qdoc::docxml::parse(&out).unwrap();
+        assert_eq!(
+            crate::qdoc::docxml::serialize(&doc2),
+            out,
+            "serialize is a fixed point"
+        );
+    }
+
+    #[test]
+    fn grid_column_ops_preserve_content() {
+        let xml = "<title>t</title><grid><column width-ratio=\"0.6\"><p>左</p></column>\
+                   <column width-ratio=\"0.4\"><p>右</p></column></grid>";
+        let doc = crate::qdoc::docxml::parse(xml).unwrap();
+        let mut core = Core::new(doc);
+        let grid = core.doc.blocks[0].id;
+        // Ratio write-back.
+        core.begin_structural_edit();
+        core.grid_set_ratios_live(grid, &[0.7, 0.3]);
+        let out = crate::qdoc::docxml::serialize(&core.doc);
+        assert!(out.contains("width-ratio=\"0.7\""), "{out}");
+        // Add a column: ratios rebalance, caret paragraph returned.
+        let para = core.grid_add_column(grid, 1).unwrap();
+        assert_eq!(core.doc.blocks[0].children.len(), 3);
+        assert!(core.block(para).is_some());
+        // Remove the right column: its content moves, not lost.
+        let right = core.doc.blocks[0].children[2].id;
+        assert!(core.grid_remove_column(grid, right));
+        let out = crate::qdoc::docxml::serialize(&core.doc);
+        assert!(out.contains("左") && out.contains("右"), "{out}");
+        assert_eq!(core.doc.blocks[0].children.len(), 2);
+        // Undo restores the removed column.
+        core.undo();
+        assert_eq!(core.doc.blocks[0].children.len(), 3);
+    }
+
+    #[test]
     fn slash_filter_chinese_pinyin_english() {
         assert_eq!(filter_slash("").len(), SLASH_ITEMS.len());
         let labels = |q: &str| filter_slash(q).iter().map(|i| i.label).collect::<Vec<_>>();
@@ -2690,6 +3722,8 @@ mod tests {
         assert_eq!(labels("db"), vec!["待办事项"]);
         assert_eq!(labels("table"), vec!["表格"]);
         assert_eq!(labels("fgx"), vec!["分割线"]);
+        assert_eq!(labels("分栏"), vec!["分栏"]);
+        assert_eq!(labels("fl"), vec!["分栏"]);
         assert!(labels("不存在的东西").is_empty());
         // Divider/table insert as blocks; the rest convert in place.
         assert!(slash_block_kind(SlashKind::Divider).is_none());

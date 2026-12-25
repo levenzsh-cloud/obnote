@@ -438,6 +438,112 @@ impl Core {
         });
     }
 
+    /// Checkpoint before a UI-driven structural drag (column ratio /
+    /// table width); live updates during the drag mutate without
+    /// checkpointing, so the whole drag is one undo step.
+    pub fn begin_structural_edit(&mut self) {
+        self.checkpoint(EditKind::Other);
+    }
+
+    /// Live column-ratio update during a divider drag (no checkpoint;
+    /// see `begin_structural_edit`). Ratios are stored as given —
+    /// the caller keeps them summing to 1.
+    pub fn grid_set_ratios_live(&mut self, grid: BlockId, ratios: &[f32]) {
+        let Some(b) = self.block_mut(grid) else {
+            return;
+        };
+        if !matches!(b.kind, BlockKind::Grid) {
+            return;
+        }
+        for (col, ratio) in b.children.iter_mut().zip(ratios) {
+            if let BlockKind::Column { ratio: r } = &mut col.kind {
+                *r = ratio.clamp(0.05, 0.95);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Insert a new empty column into a grid after index `at`
+    /// (ratios rebalanced equally). Returns the new column's first
+    /// paragraph, for the caret.
+    pub fn grid_add_column(&mut self, grid: BlockId, at: usize) -> Option<BlockId> {
+        self.checkpoint(EditKind::Other);
+        let b = self.block_mut(grid)?;
+        if !matches!(b.kind, BlockKind::Grid) {
+            return None;
+        }
+        let para = Block::text("");
+        let para_id = para.id;
+        let mut col = Block::new(BlockKind::Column { ratio: 0. }, RichText::plain(""));
+        col.children = vec![para];
+        let at = at.min(b.children.len());
+        b.children.insert(at, col);
+        let n = b.children.len() as f32;
+        for c in &mut b.children {
+            if let BlockKind::Column { ratio } = &mut c.kind {
+                *ratio = 1. / n;
+            }
+        }
+        self.dirty = true;
+        Some(para_id)
+    }
+
+    /// Remove a grid column; its content moves to the end of the
+    /// previous column (or the next, for the first) so nothing is
+    /// lost. A grid left with one column dissolves on normalize.
+    pub fn grid_remove_column(&mut self, grid: BlockId, col: BlockId) -> bool {
+        self.checkpoint(EditKind::Other);
+        let Some(b) = self.block_mut(grid) else {
+            return false;
+        };
+        if !matches!(b.kind, BlockKind::Grid) || b.children.len() <= 1 {
+            return false;
+        }
+        let Some(i) = b.children.iter().position(|c| c.id == col) else {
+            return false;
+        };
+        let removed = b.children.remove(i);
+        let content: Vec<Block> = removed
+            .children
+            .into_iter()
+            .filter(|c| !(matches!(c.kind, BlockKind::Text) && c.text.is_empty()))
+            .collect();
+        if !content.is_empty() {
+            let target = if i == 0 { 0 } else { i - 1 };
+            b.children[target].children.extend(content);
+        }
+        let total: f32 = b
+            .children
+            .iter()
+            .map(|c| match c.kind {
+                BlockKind::Column { ratio } => ratio,
+                _ => 0.,
+            })
+            .sum();
+        if total > 0. {
+            for c in &mut b.children {
+                if let BlockKind::Column { ratio } = &mut c.kind {
+                    *ratio /= total;
+                }
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Live table column-width update during a drag (no checkpoint).
+    pub fn table_set_width_live(&mut self, table: BlockId, widths: Vec<f32>) {
+        if let Some(t) = self.table_mut(table) {
+            if t.col_widths.len() == widths.len() {
+                t.col_widths = widths
+                    .into_iter()
+                    .map(|w| w.max(Table::MIN_WIDTH).round())
+                    .collect();
+                self.dirty = true;
+            }
+        }
+    }
+
     fn edit_cells(&mut self, f: impl Fn(&mut TableCell)) {
         let Some((id, _)) = self.cell_range() else {
             return;
