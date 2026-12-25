@@ -1,5 +1,5 @@
 <title>富文档演示</title>
-<p>这是 <b>ObNote 富文档</b>（.xml 块编辑器试点）：块树为真相，文件是飞书 DocxXML 格式，与 .md 笔记并存、互不转换。点任意位置即可编辑，试试输入 <code># </code>、<code>- </code>、<code>[] </code> 等 Markdown 快捷输入。</p>
+<p>这是 <b>ObNote 富文档</b>（.xml 块编辑器试点）：块树为真相，文件是飞书 DocxXML 格式，与 .md 笔记并存、互不转换。点任意位置即可编辑，试试输入 <code># </code> 等 Markdown 快捷输入，或在空块输入 <code>/</code> 打开斜杠菜单；hover 块左侧有 + 与拖拽手柄，可拖拽重排。</p>
 <h1>一级标题</h1>
 <p>普通段落，含 <em>斜体</em>、<u>下划线</u>、<del>删除线</del> 与 <a href="https://example.com">链接</a>。</p>
 <h2>列表与待办</h2>
@@ -37,5 +37,6 @@
     <td><p>基础渲染，单元格可点选编辑</p></td>
   </tr>
 </table>
+<img path="../附件/架构图.svg" width="420" caption="vault 内图片真渲染（相对文档路径）"/>
 <future-block data-x="1">未知块原样保留</future-block>
 <p>最后一行，点下方空白处会新建段落。</p>

@@ -1,10 +1,11 @@
 //! 富文档 (.xml) UI: block editor over the ported Quiet core
 //! (`crate::qdoc`). Second document form beside `.md` — the block tree
 //! is the truth here, DocxXML on disk; the two editors coexist and
-//! never convert each other. Pilot slice: core blocks render + edit
+//! never convert each other. Core blocks render + edit
 //! (typing/enter/backspace/arrows/selection/undo/IME/markdown
-//! shortcuts); columns, merged cells, board blocks, slash menu, drag
-//! handles and plugin editor block-addressing are later slices
+//! shortcuts), slash menu, hover block handles with drag reorder +
+//! block menu, vault-local image rendering. Columns, merged cells,
+//! board blocks and plugin editor block-addressing are later slices
 //! (see docs/qdoc.md).
 
 use std::cell::RefCell;
@@ -14,14 +15,18 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    canvas, div, point, prelude::*, px, AnyElement, Bounds, ClipboardItem, Context, FontWeight,
-    Hsla, MouseButton, MouseDownEvent, Pixels, SharedString, TextAlign, TextRun, UnderlineStyle,
-    Window, WrappedLine,
+    canvas, div, img, point, prelude::*, px, AnyElement, Bounds, ClipboardItem, Context,
+    DragMoveEvent, FontWeight, Hsla, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Render,
+    SharedString, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine,
 };
 
 use crate::icons::icon;
-use crate::qdoc::editor::core::{next_grapheme, prev_grapheme, Core, Pos, Selection, TITLE};
-use crate::qdoc::model::{Align, Block, BlockId, BlockKind, Document, Marks, RichText};
+use crate::qdoc::editor::core::{
+    next_grapheme, prev_grapheme, siblings_at, Core, DropPlace, Pos, Selection, TITLE,
+};
+use crate::qdoc::model::{
+    Align, Block, BlockId, BlockKind, Document, Marks, RichText, Table, TableCell,
+};
 use crate::qdoc::{docxml, model};
 use crate::*;
 
@@ -40,6 +45,297 @@ pub struct QDocState {
     layouts: HashMap<BlockId, BlockLayout>,
     /// Caret rect (x, y, line height) in window coords, IME anchor.
     caret_rect: Option<(f32, f32, f32)>,
+    /// Open slash menu (the `/` itself is in the document; the query
+    /// is not — it is restored into the text if the menu is dismissed).
+    slash: Option<SlashState>,
+    /// Open block menu from a handle click (window coords anchor).
+    block_menu: Option<BlockMenuState>,
+    /// Block being dragged by its handle + current drop line target
+    /// (block, insert-after).
+    dragging: Option<BlockId>,
+    drop_target: Option<(BlockId, bool)>,
+    /// Screenshot staging: force handles visible for this block.
+    demo_handle: Option<BlockId>,
+}
+
+#[derive(Clone)]
+struct SlashState {
+    block: BlockId,
+    query: String,
+    selected: usize,
+}
+
+#[derive(Clone)]
+struct BlockMenuState {
+    block: BlockId,
+    x: f32,
+    y: f32,
+}
+
+/// GPUI drag payload for handle drags. Never leaves the window (no
+/// external payload registered), same discipline as schema_drag.
+#[derive(Clone)]
+struct QDocDrag {
+    rel: String,
+    block: BlockId,
+    label: String,
+}
+
+struct QDocDragGhost {
+    label: String,
+    bg: u32,
+    border: u32,
+    text: u32,
+    accent: u32,
+}
+
+impl Render for QDocDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .bg(rgb(self.bg).opacity(0.92))
+            .border_1()
+            .border_color(c(self.border))
+            .shadow_lg()
+            .child(div().size(px(7.)).rounded_full().bg(c(self.accent)))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(c(self.text))
+                    .child(self.label.clone()),
+            )
+    }
+}
+
+// --- slash menu model -------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SlashKind {
+    Text,
+    Heading(u8),
+    Bullet,
+    Ordered,
+    Todo,
+    Quote,
+    Callout,
+    Code,
+    Divider,
+    Table,
+}
+
+struct SlashItem {
+    kind: SlashKind,
+    label: &'static str,
+    hint: &'static str,
+    icon: &'static str,
+    /// Search keys: pinyin initials + english, space separated.
+    keys: &'static str,
+}
+
+const SLASH_ITEMS: &[SlashItem] = &[
+    SlashItem {
+        kind: SlashKind::Text,
+        label: "文本",
+        hint: "普通段落",
+        icon: "type",
+        keys: "wb wenben text paragraph",
+    },
+    SlashItem {
+        kind: SlashKind::Heading(1),
+        label: "一级标题",
+        hint: "大标题",
+        icon: "hash",
+        keys: "yjbt bt1 h1 heading1 biaoti",
+    },
+    SlashItem {
+        kind: SlashKind::Heading(2),
+        label: "二级标题",
+        hint: "中标题",
+        icon: "hash",
+        keys: "ejbt bt2 h2 heading2 biaoti",
+    },
+    SlashItem {
+        kind: SlashKind::Heading(3),
+        label: "三级标题",
+        hint: "小标题",
+        icon: "hash",
+        keys: "sjbt bt3 h3 heading3 biaoti",
+    },
+    SlashItem {
+        kind: SlashKind::Bullet,
+        label: "无序列表",
+        hint: "• 项目符号",
+        icon: "list",
+        keys: "wxlb lb bullet ul list",
+    },
+    SlashItem {
+        kind: SlashKind::Ordered,
+        label: "有序列表",
+        hint: "1. 编号",
+        icon: "list-checks",
+        keys: "yxlb lb ordered ol number",
+    },
+    SlashItem {
+        kind: SlashKind::Todo,
+        label: "待办事项",
+        hint: "可勾选任务",
+        icon: "square-check",
+        keys: "db dbsx todo task checkbox",
+    },
+    SlashItem {
+        kind: SlashKind::Quote,
+        label: "引用",
+        hint: "引用块",
+        icon: "quote",
+        keys: "yy quote blockquote",
+    },
+    SlashItem {
+        kind: SlashKind::Callout,
+        label: "高亮块",
+        hint: "提示 / callout",
+        icon: "lightbulb",
+        keys: "glk ts callout highlight",
+    },
+    SlashItem {
+        kind: SlashKind::Code,
+        label: "代码块",
+        hint: "等宽代码",
+        icon: "terminal",
+        keys: "dmk dm code pre",
+    },
+    SlashItem {
+        kind: SlashKind::Divider,
+        label: "分割线",
+        hint: "水平分隔",
+        icon: "minus",
+        keys: "fgx fenge divider hr",
+    },
+    SlashItem {
+        kind: SlashKind::Table,
+        label: "表格",
+        hint: "3 × 3 表格",
+        icon: "table",
+        keys: "bg table grid",
+    },
+];
+
+/// Filter slash items by query: substring over label + keys
+/// (case-insensitive). Empty query keeps menu order.
+fn filter_slash(query: &str) -> Vec<&'static SlashItem> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return SLASH_ITEMS.iter().collect();
+    }
+    SLASH_ITEMS
+        .iter()
+        .filter(|item| item.label.contains(&q) || item.keys.split(' ').any(|k| k.contains(&q)))
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockAction {
+    Duplicate,
+    Delete,
+    MoveUp,
+    MoveDown,
+    Convert(SlashKind),
+    InsertBelow,
+}
+
+fn slash_block_kind(kind: SlashKind) -> Option<BlockKind> {
+    Some(match kind {
+        SlashKind::Text => BlockKind::Text,
+        SlashKind::Heading(level) => BlockKind::Heading {
+            level,
+            seq_auto: false,
+        },
+        SlashKind::Bullet => BlockKind::Bullet,
+        SlashKind::Ordered => BlockKind::Ordered { seq: None },
+        SlashKind::Todo => BlockKind::Todo { done: false },
+        SlashKind::Quote => BlockKind::Quote,
+        SlashKind::Callout => BlockKind::Callout {
+            emoji: "💡".into(),
+            bg: None,
+            border: None,
+            text_color: None,
+            md: None,
+        },
+        SlashKind::Code => BlockKind::code(""),
+        SlashKind::Divider | SlashKind::Table => return None,
+    })
+}
+
+fn new_table_block() -> Block {
+    let rows = (0..3)
+        .map(|_| (0..3).map(|_| TableCell::empty()).collect())
+        .collect();
+    Block::new(
+        BlockKind::Table(Table {
+            col_widths: vec![Table::DEFAULT_WIDTH; 3],
+            header_rows: 1,
+            header_col: false,
+            caption: None,
+            rows,
+            nowrap: vec![],
+        }),
+        RichText::plain(""),
+    )
+}
+
+/// Resolve a qdoc image `src` to a vault file. Candidates: relative
+/// to the document's folder, then vault-root relative; the result
+/// must stay inside the vault (lexical `..` normalization, then the
+/// shared symlink-rejecting resolver). Remote/absolute/data srcs
+/// return None — the caller renders a placeholder, never fetches.
+fn resolve_qdoc_image(
+    root: &std::path::Path,
+    doc_rel: &str,
+    src: &str,
+) -> Option<std::path::PathBuf> {
+    let src = src.trim();
+    if src.is_empty()
+        || crate::schema_ui::is_remote_src(src)
+        || src.starts_with("data:")
+        || src.starts_with('/')
+        || src.contains("://")
+    {
+        return None;
+    }
+    let doc_dir = doc_rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    for base in [doc_dir, ""] {
+        let joined = if base.is_empty() {
+            src.to_string()
+        } else {
+            format!("{base}/{src}")
+        };
+        // Lexical normalization; escaping the vault root rejects.
+        let mut parts: Vec<&str> = Vec::new();
+        let mut ok = true;
+        for part in joined.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    if parts.pop().is_none() {
+                        ok = false;
+                        break;
+                    }
+                }
+                p => parts.push(p),
+            }
+        }
+        if ok && !parts.is_empty() {
+            if let Some(path) = crate::schema_ui::resolve_vault_image(Some(root), &parts.join("/"))
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 struct BlockLayout {
@@ -272,10 +568,225 @@ impl AppView {
         }
     }
 
+    // --- slash menu -------------------------------------------------
+
+    /// Whether typing `/` here opens the slash menu: caret collapsed
+    /// at the very start of a text-bearing block (not title/code/
+    /// table cell).
+    fn qdoc_slash_trigger(core: &Core) -> bool {
+        let head = core.sel.head;
+        head.block != TITLE
+            && head.offset == 0
+            && core.sel.is_collapsed()
+            && !core.is_code(head.block)
+            && !core.is_in_table(head.block)
+            && core
+                .kind_of(head.block)
+                .map(|k| k.has_text())
+                .unwrap_or(false)
+    }
+
+    /// Dismiss the slash menu, restoring the typed query into the
+    /// document after the `/` (nothing the user typed is lost).
+    fn qdoc_slash_dismiss(&mut self, rel: &str) {
+        let slash = self.qdoc_states.get_mut(rel).and_then(|s| s.slash.take());
+        if let Some(slash) = slash {
+            if !slash.query.is_empty() {
+                if let Some(core) = self.qdoc_states.get_mut(rel).and_then(|s| s.core.as_mut()) {
+                    core.replace_in_block(slash.block, 1..1, &slash.query);
+                }
+                self.qdoc_save(rel);
+            }
+        }
+    }
+
+    /// Apply a slash item: drop the `/`, convert the block (or insert
+    /// divider/table), caret into the result.
+    fn qdoc_slash_apply(&mut self, rel: &str, kind: SlashKind) {
+        let Some(slash) = self.qdoc_states.get_mut(rel).and_then(|s| s.slash.take()) else {
+            return;
+        };
+        let Some(core) = self.qdoc_states.get_mut(rel).and_then(|s| s.core.as_mut()) else {
+            return;
+        };
+        // Remove the trigger slash (query was never inserted).
+        if core
+            .text_of(slash.block)
+            .map(|t| t.text.starts_with('/'))
+            .unwrap_or(false)
+        {
+            core.replace_in_block(slash.block, 0..1, "");
+        }
+        core.sel = Selection::caret(Pos::new(slash.block, 0));
+        match kind {
+            SlashKind::Divider => {
+                let id = core.insert_block(Block::new(BlockKind::Divider, RichText::plain("")));
+                let para = core.ensure_paragraph_after(id);
+                core.sel = Selection::caret(Pos::new(para, 0));
+            }
+            SlashKind::Table => {
+                let table = new_table_block();
+                let first_cell = match &table.kind {
+                    BlockKind::Table(t) => t.rows[0][0].blocks[0].id,
+                    _ => unreachable!(),
+                };
+                let id = core.insert_block(table);
+                core.ensure_paragraph_after(id);
+                core.sel = Selection::caret(Pos::new(first_cell, 0));
+            }
+            other => {
+                if let Some(block_kind) = slash_block_kind(other) {
+                    core.turn_into(&[slash.block], block_kind);
+                    // Quote/callout wrap: caret stays in the wrapped
+                    // block; plain conversions keep the block id.
+                    core.sel = Selection::caret(Pos::new(slash.block, 0));
+                }
+            }
+        }
+        self.qdoc_save(rel);
+    }
+
+    /// Block-menu actions (handle click menu).
+    fn qdoc_block_action(&mut self, rel: &str, block: BlockId, action: BlockAction) {
+        if let Some(s) = self.qdoc_states.get_mut(rel) {
+            s.block_menu = None;
+        }
+        let Some(core) = self.qdoc_states.get_mut(rel).and_then(|s| s.core.as_mut()) else {
+            return;
+        };
+        match action {
+            BlockAction::Duplicate => {
+                if let Some(orig) = core.block(block).cloned() {
+                    let copy = orig.fresh_ids();
+                    let new_id = copy.id;
+                    core.insert_after(block, copy);
+                    core.sel = Selection::caret(Pos::new(new_id, 0));
+                }
+            }
+            BlockAction::Delete => core.delete_block(block),
+            BlockAction::MoveUp | BlockAction::MoveDown => {
+                let up = action == BlockAction::MoveUp;
+                let sibling = core.path(block).and_then(|p| {
+                    let (siblings, i) = siblings_at(&core.doc.blocks, &p)?;
+                    if up {
+                        i.checked_sub(1).map(|j| siblings[j].id)
+                    } else {
+                        siblings.get(i + 1).map(|b| b.id)
+                    }
+                });
+                if let Some(target) = sibling {
+                    core.move_blocks(
+                        &[block],
+                        target,
+                        if up {
+                            DropPlace::Before
+                        } else {
+                            DropPlace::After
+                        },
+                    );
+                }
+            }
+            BlockAction::Convert(kind) => {
+                if let Some(block_kind) = slash_block_kind(kind) {
+                    core.turn_into(&[block], block_kind);
+                }
+            }
+            BlockAction::InsertBelow => {
+                let para = core.insert_paragraph_after(block);
+                core.sel = Selection::caret(Pos::new(para, 0));
+            }
+        }
+        self.qdoc_save(rel);
+    }
+
+    pub(crate) fn qdoc_drag_active(&self) -> bool {
+        self.qdoc_states.values().any(|s| s.dragging.is_some())
+    }
+
+    pub(crate) fn qdoc_cancel_drag(&mut self) {
+        for s in self.qdoc_states.values_mut() {
+            s.dragging = None;
+            s.drop_target = None;
+        }
+    }
+
+    /// Screenshot staging for slash/drag states (OBNOTE_DEMO).
+    pub fn qdoc_demo_stage(&mut self, rel: &str, stage: &str) {
+        self.qdoc_ensure(rel);
+        let Some(state) = self.qdoc_states.get_mut(rel) else {
+            return;
+        };
+        let Some(core) = &mut state.core else { return };
+        let top: Vec<BlockId> = core.doc.blocks.iter().map(|b| b.id).collect();
+        match stage {
+            "slash" => {
+                // Empty paragraph after the intro, slash menu open.
+                let anchor = top.get(1).copied().unwrap_or(TITLE);
+                let para = core.insert_paragraph_after(anchor);
+                if let Some(t) = core.text_mut(para) {
+                    *t = RichText::plain("/");
+                }
+                core.sel = Selection::caret(Pos::new(para, 1));
+                state.slash = Some(SlashState {
+                    block: para,
+                    query: String::new(),
+                    selected: 1,
+                });
+                state.demo_handle = Some(para);
+                state.caret_rect = Some((560., 300., 24.));
+            }
+            "drag" => {
+                if top.len() > 4 {
+                    state.dragging = Some(top[3]);
+                    state.drop_target = Some((top[4], true));
+                    state.demo_handle = Some(top[3]);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Type text through the core's typing pipeline (pairing, smart
     /// punctuation, markdown block/inline shortcuts), as the upstream
     /// view does per character.
     fn qdoc_type(&mut self, rel: &str, text: &str) {
+        // Slash menu open: typed text filters instead of inserting.
+        // (IME composition never reaches here — marked text is held
+        // out of the document until commit, so the menu cannot open
+        // or filter mid-composition.)
+        if self
+            .qdoc_states
+            .get(rel)
+            .map(|s| s.slash.is_some())
+            .unwrap_or(false)
+        {
+            for ch in text.chars() {
+                if ch == ' ' || ch == '\n' {
+                    self.qdoc_slash_dismiss(rel);
+                    self.qdoc_type(rel, &ch.to_string());
+                    return;
+                }
+                if let Some(slash) = self.qdoc_states.get_mut(rel).and_then(|s| s.slash.as_mut()) {
+                    slash.query.push(ch);
+                    slash.selected = 0;
+                }
+            }
+            return;
+        }
+        // `/` at a block start opens the menu (the slash itself is
+        // inserted normally first).
+        let opens_slash = text == "/"
+            && self
+                .qdoc_states
+                .get(rel)
+                .and_then(|s| s.core.as_ref())
+                .map(Self::qdoc_slash_trigger)
+                .unwrap_or(false);
+        let slash_block = self
+            .qdoc_states
+            .get(rel)
+            .and_then(|s| s.core.as_ref())
+            .map(|c| c.sel.head.block);
         let Some(state) = self.qdoc_states.get_mut(rel) else {
             return;
         };
@@ -301,6 +812,15 @@ impl AppView {
             }
             core.markdown_inline_shortcut();
         }
+        if opens_slash {
+            if let (Some(state), Some(block)) = (self.qdoc_states.get_mut(rel), slash_block) {
+                state.slash = Some(SlashState {
+                    block,
+                    query: String::new(),
+                    selected: 0,
+                });
+            }
+        }
         self.qdoc_save(rel);
     }
 
@@ -318,6 +838,96 @@ impl AppView {
             return false; // IME composition owns the keyboard
         }
         self.qdoc_ensure(&rel);
+        // Slash menu owns navigation keys while open.
+        if self
+            .qdoc_states
+            .get(&rel)
+            .map(|s| s.slash.is_some())
+            .unwrap_or(false)
+        {
+            match ks.key.as_str() {
+                "up" | "down" => {
+                    if let Some(slash) = self
+                        .qdoc_states
+                        .get_mut(&rel)
+                        .and_then(|s| s.slash.as_mut())
+                    {
+                        let n = filter_slash(&slash.query).len();
+                        if n > 0 {
+                            slash.selected = if ks.key == "down" {
+                                (slash.selected + 1) % n
+                            } else {
+                                (slash.selected + n - 1) % n
+                            };
+                        }
+                    }
+                    cx.notify();
+                    return true;
+                }
+                "enter" | "tab" => {
+                    let picked = self
+                        .qdoc_states
+                        .get(&rel)
+                        .and_then(|s| s.slash.as_ref())
+                        .and_then(|slash| {
+                            filter_slash(&slash.query)
+                                .get(slash.selected)
+                                .map(|item| item.kind)
+                        });
+                    match picked {
+                        Some(kind) => self.qdoc_slash_apply(&rel, kind),
+                        None => self.qdoc_slash_dismiss(&rel),
+                    }
+                    self.reset_blink();
+                    cx.notify();
+                    return true;
+                }
+                "escape" => {
+                    self.qdoc_slash_dismiss(&rel);
+                    cx.notify();
+                    return true;
+                }
+                "backspace" => {
+                    let mut delete_slash = false;
+                    if let Some(slash) = self
+                        .qdoc_states
+                        .get_mut(&rel)
+                        .and_then(|s| s.slash.as_mut())
+                    {
+                        if slash.query.pop().is_some() {
+                            slash.selected = 0;
+                        } else {
+                            delete_slash = true;
+                        }
+                    }
+                    if delete_slash {
+                        if let Some(s) = self.qdoc_states.get_mut(&rel) {
+                            s.slash = None;
+                            if let Some(core) = &mut s.core {
+                                core.backspace();
+                            }
+                        }
+                        self.qdoc_save(&rel);
+                    }
+                    cx.notify();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if ks.key == "escape"
+            && self
+                .qdoc_states
+                .get(&rel)
+                .map(|s| s.block_menu.is_some())
+                .unwrap_or(false)
+        {
+            if let Some(s) = self.qdoc_states.get_mut(&rel) {
+                s.block_menu = None;
+            }
+            cx.notify();
+            return true;
+        }
         let secondary = ks.modifiers.control || ks.modifiers.platform;
         let shift = ks.modifiers.shift;
         let alt = ks.modifiers.alt;
@@ -541,7 +1151,10 @@ impl AppView {
         let core = state.core.as_ref().unwrap();
         let doc = core.doc.clone();
         let marked = state.marked.clone();
-        let width = (rect.2 - 96.).clamp(320., 760.);
+        let slash = state.slash.clone();
+        let block_menu = state.block_menu.clone();
+        let caret_rect = state.caret_rect;
+        let width = (rect.2 - 144.).clamp(320., 760.);
         let (sel_lo, sel_hi) = core.ordered();
         let units = core.units();
         let unit_idx: HashMap<BlockId, usize> =
@@ -559,7 +1172,13 @@ impl AppView {
             .flex_col()
             .items_center()
             .py(px(28.));
-        let mut page = div().w(px(width)).flex().flex_col().gap(px(2.));
+        // Left gutter (48px) hosts the hover +/grip handles.
+        let mut page = div()
+            .w(px(width + 48.))
+            .pl(px(48.))
+            .flex()
+            .flex_col()
+            .gap(px(2.));
 
         // Title (editable, TITLE unit).
         page = page.child(self.qdoc_text_row(
@@ -568,6 +1187,31 @@ impl AppView {
         ));
         page = page.child(div().h(px(14.)));
 
+        // Drop line placement: "after" a block with visible children
+        // means after its whole subtree, so the line goes under the
+        // subtree's last row, not under the parent row.
+        let drop_line: Option<(BlockId, bool)> = self
+            .qdoc_states
+            .get(rel)
+            .and_then(|s| s.drop_target.map(|t| (s.dragging, t)))
+            .and_then(|(dragging, (target, after))| {
+                if dragging == Some(target) {
+                    return None;
+                }
+                if !after {
+                    return Some((target, false));
+                }
+                let idx = rows.iter().position(|r| r.block.id == target)?;
+                let depth = rows[idx].depth;
+                let mut last = target;
+                for r in &rows[idx + 1..] {
+                    if r.depth <= depth {
+                        break;
+                    }
+                    last = r.block.id;
+                }
+                Some((last, true))
+            });
         let mut ordered_n = 0usize;
         for row in &rows {
             let b = row.block;
@@ -577,7 +1221,8 @@ impl AppView {
                 ordered_n = 0;
             }
             page = page.child(self.qdoc_block_row(
-                &rel_owned, row, ordered_n, &marked, sel_lo, sel_hi, &unit_idx, width, window, cx,
+                &rel_owned, row, ordered_n, &marked, sel_lo, sel_hi, &unit_idx, width, drop_line,
+                window, cx,
             ));
         }
         // Click below the last block: caret to a trailing paragraph.
@@ -600,7 +1245,276 @@ impl AppView {
                 ),
         );
         col = col.child(page);
-        col.into_any_element()
+        // Outer relative wrapper: slash/block menus overlay here,
+        // anchored in window coords minus the leaf rect origin.
+        let rel_close = rel_owned.clone();
+        let mut outer = div()
+            .id(SharedString::from(format!("qdoc-outer-{rel}")))
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    // Click outside menus closes them (menu panels
+                    // occlude + stop propagation). Slash dismissal
+                    // restores the typed query.
+                    let had_menu = this
+                        .qdoc_states
+                        .get(&rel_close)
+                        .map(|s| s.block_menu.is_some() || s.slash.is_some())
+                        .unwrap_or(false);
+                    if had_menu {
+                        this.qdoc_slash_dismiss(&rel_close);
+                        if let Some(s) = this.qdoc_states.get_mut(&rel_close) {
+                            s.block_menu = None;
+                        }
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                    // Drag ended (dropped or released outside): clear
+                    // transient drag state. on_drop commits first.
+                    if this.qdoc_drag_active() {
+                        this.qdoc_cancel_drag();
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(col);
+        if let Some(slash) = &slash {
+            let (cx0, cy0) = caret_rect
+                .map(|(x, y, h)| (x - rect.0, y - rect.1 + h + 4.))
+                .unwrap_or((80., 120.));
+            outer = outer.child(self.qdoc_slash_menu(&rel_owned, slash, cx0, cy0, cx));
+        }
+        if let Some(menu) = &block_menu {
+            outer = outer.child(self.qdoc_block_menu(
+                &rel_owned,
+                menu,
+                menu.x - rect.0,
+                menu.y - rect.1,
+                cx,
+            ));
+        }
+        outer.into_any_element()
+    }
+
+    fn qdoc_slash_menu(
+        &mut self,
+        rel: &str,
+        slash: &SlashState,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme();
+        let items = filter_slash(&slash.query);
+        let mut menu = div()
+            .id(SharedString::from(format!("qdoc-slash-{rel}")))
+            .absolute()
+            .left(px(x.max(8.)))
+            .top(px(y.max(8.)))
+            .w(px(264.))
+            .max_h(px(472.))
+            .overflow_y_scroll()
+            .occlude()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(c(t.modal_border))
+            .bg(c(t.modal_bg))
+            .shadow_lg()
+            .p(px(4.))
+            .flex()
+            .flex_col()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
+            );
+        if items.is_empty() {
+            menu = menu.child(
+                div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .text_size(px(13.))
+                    .text_color(c(t.text_muted))
+                    .child("无匹配块类型"),
+            );
+        }
+        for (i, item) in items.iter().enumerate() {
+            let rel_item = rel.to_string();
+            let kind = item.kind;
+            let selected = i == slash.selected;
+            menu = menu.child(
+                div()
+                    .id(SharedString::from(format!("qdoc-slash-item-{i}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(c(t.bg_hover)))
+                    .hover(|s| s.bg(c(t.bg_hover)))
+                    .child(
+                        div()
+                            .w(px(30.))
+                            .h(px(30.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(c(t.border))
+                            .bg(c(t.bg_secondary))
+                            .child(icon(item.icon, 15., c(t.text_muted))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .text_color(c(t.text))
+                                    .child(item.label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(c(t.text_faint))
+                                    .child(item.hint),
+                            ),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.qdoc_slash_apply(&rel_item, kind);
+                        this.reset_blink();
+                        cx.notify();
+                    })),
+            );
+        }
+        menu.into_any_element()
+    }
+
+    fn qdoc_block_menu(
+        &mut self,
+        rel: &str,
+        menu: &BlockMenuState,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme();
+        let block = menu.block;
+        let mut panel = div()
+            .id(SharedString::from(format!("qdoc-block-menu-{rel}")))
+            .absolute()
+            .left(px(x.max(8.)))
+            .top(px(y.max(8.)))
+            .w(px(208.))
+            .max_h(px(430.))
+            .overflow_y_scroll()
+            .occlude()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(c(t.modal_border))
+            .bg(c(t.modal_bg))
+            .shadow_lg()
+            .p(px(4.))
+            .flex()
+            .flex_col()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
+            );
+        let add = |panel: gpui::Stateful<gpui::Div>,
+                   label: &str,
+                   ic: &str,
+                   danger: bool,
+                   action: BlockAction,
+                   cx: &mut Context<Self>| {
+            let rel_item = rel.to_string();
+            panel.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "qdoc-block-menu-{}-{label}",
+                        block.0
+                    )))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_size(px(13.))
+                    .text_color(c(if danger { 0xe5534b } else { t.text }))
+                    .hover(|s| s.bg(c(t.bg_hover)))
+                    .child(icon(
+                        ic,
+                        14.,
+                        c(if danger { 0xe5534b } else { t.text_muted }),
+                    ))
+                    .child(label.to_string())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.qdoc_block_action(&rel_item, block, action);
+                        this.reset_blink();
+                        cx.notify();
+                    })),
+            )
+        };
+        panel = add(
+            panel,
+            "在下方插入",
+            "plus",
+            false,
+            BlockAction::InsertBelow,
+            cx,
+        );
+        panel = add(panel, "复制块", "copy", false, BlockAction::Duplicate, cx);
+        panel = add(panel, "上移", "arrow-up", false, BlockAction::MoveUp, cx);
+        panel = add(
+            panel,
+            "下移",
+            "arrow-down",
+            false,
+            BlockAction::MoveDown,
+            cx,
+        );
+        panel = panel.child(div().h(px(1.)).my(px(4.)).bg(c(t.border)));
+        panel = panel.child(
+            div()
+                .px(px(8.))
+                .py(px(2.))
+                .text_size(px(11.))
+                .text_color(c(t.text_faint))
+                .child("转换为"),
+        );
+        for item in SLASH_ITEMS
+            .iter()
+            .filter(|i| slash_block_kind(i.kind).is_some())
+        {
+            panel = add(
+                panel,
+                item.label,
+                item.icon,
+                false,
+                BlockAction::Convert(item.kind),
+                cx,
+            );
+        }
+        panel = panel.child(div().h(px(1.)).my(px(4.)).bg(c(t.border)));
+        panel = add(panel, "删除块", "trash", true, BlockAction::Delete, cx);
+        panel.into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -614,6 +1528,7 @@ impl AppView {
         sel_hi: Pos,
         unit_idx: &HashMap<BlockId, usize>,
         width: f32,
+        drop_line: Option<(BlockId, bool)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -621,10 +1536,24 @@ impl AppView {
         let b = row.block;
         let indent = row.depth as f32 * 24.;
         let inner_w = width - indent - 28.;
+        let (dragging, demo_handle) = self
+            .qdoc_states
+            .get(rel)
+            .map(|s| (s.dragging, s.demo_handle))
+            .unwrap_or((None, None));
+        let is_dragging = dragging == Some(b.id);
+        let group = format!("qdoc-row-{}-{}", rel, b.id.0);
         let mut wrap = div()
+            .id(SharedString::from(format!(
+                "qdoc-rowwrap-{}-{}",
+                rel, b.id.0
+            )))
+            .relative()
+            .group(group.clone())
             .flex()
             .flex_row()
             .ml(px(indent))
+            .when(is_dragging, |d| d.opacity(0.45))
             .when(row.quote, |d| {
                 d.border_l_2().border_color(c(t.border)).pl(px(12.))
             })
@@ -747,9 +1676,45 @@ impl AppView {
             BlockKind::Table(table) => self.qdoc_table(
                 rel, b, table, marked, sel_lo, sel_hi, unit_idx, inner_w, window, cx,
             ),
-            BlockKind::Image { src, caption, .. } => {
-                let label = caption.clone().unwrap_or_else(|| src.clone());
-                qdoc_placeholder(&t, "image", &format!("图片 · {label}"))
+            BlockKind::Image {
+                src,
+                caption,
+                width: img_w,
+                ..
+            } => {
+                // Vault-local images render for real (doc-relative or
+                // vault-relative, fenced inside the vault); remote or
+                // unresolvable srcs stay placeholders — never fetched.
+                match resolve_qdoc_image(&self.index.root, rel, src) {
+                    Some(path) => {
+                        let mut col = div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(4.));
+                        let mut image = img(path).max_w_full().rounded(px(8.));
+                        if let Some(w) = img_w {
+                            image = image.w(px(w.clamp(40., inner_w.max(40.))));
+                        }
+                        col = col.child(image);
+                        if let Some(caption) = caption {
+                            if !caption.is_empty() {
+                                col = col.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(c(t.text_muted))
+                                        .child(caption.clone()),
+                                );
+                            }
+                        }
+                        col.into_any_element()
+                    }
+                    None => {
+                        let label = caption.clone().unwrap_or_else(|| src.clone());
+                        let detail = if crate::schema_ui::is_remote_src(src) {
+                            format!("图片（远程，未加载）· {label}")
+                        } else {
+                            format!("图片 · {label}")
+                        };
+                        qdoc_placeholder(&t, "image", &detail)
+                    }
+                }
             }
             BlockKind::Raw { tag, .. } => {
                 qdoc_placeholder(&t, "code", &format!("未支持的块 <{tag}>（原样保留）"))
@@ -772,7 +1737,178 @@ impl AppView {
                 cx,
             ),
         };
-        wrap.child(body).into_any_element()
+        wrap = wrap.child(body);
+
+        // Hover handles in the left gutter: + inserts below, grip
+        // drags to reorder (click opens the block menu). GPUI on_drag
+        // has a 2px threshold, so a plain click never starts a drag.
+        let force_handle = demo_handle == Some(bid) || is_dragging;
+        let label = {
+            let text = b.text.text.trim();
+            if text.is_empty() {
+                "块".to_string()
+            } else {
+                text.chars().take(24).collect()
+            }
+        };
+        let rel_plus = rel.to_string();
+        let plus = div()
+            .id(SharedString::from(format!("qdoc-plus-{}-{}", rel, bid.0)))
+            .absolute()
+            .left(px(-46.))
+            .top(px(2.))
+            .w(px(20.))
+            .h(px(20.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .cursor_pointer()
+            .opacity(if force_handle { 1. } else { 0. })
+            .group_hover(group.clone(), |s| s.opacity(1.))
+            .hover(|s| s.bg(c(t.bg_hover)))
+            .child(icon("plus", 14., c(t.text_faint)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.qdoc_block_action(&rel_plus, bid, BlockAction::InsertBelow);
+                this.reset_blink();
+                cx.notify();
+            }));
+        let rel_grip = rel.to_string();
+        let rel_menu = rel.to_string();
+        let entity = cx.entity();
+        let (ghost_bg, ghost_border, ghost_text, ghost_accent) =
+            (t.modal_bg, t.modal_border, t.text, t.accent_deep);
+        let grip = div()
+            .id(SharedString::from(format!("qdoc-grip-{}-{}", rel, bid.0)))
+            .absolute()
+            .left(px(-24.))
+            .top(px(2.))
+            .w(px(20.))
+            .h(px(20.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .cursor_grab()
+            .opacity(if force_handle { 1. } else { 0. })
+            .group_hover(group.clone(), |s| s.opacity(1.))
+            .hover(|s| s.bg(c(t.bg_hover)))
+            .child(icon("grip-vertical", 14., c(t.text_faint)))
+            .on_drag(
+                QDocDrag {
+                    rel: rel_grip.clone(),
+                    block: bid,
+                    label,
+                },
+                move |drag, _offset, _window, cx| {
+                    let rel_drag = drag.rel.clone();
+                    let block = drag.block;
+                    entity.update(cx, |this, cx| {
+                        if let Some(s) = this.qdoc_states.get_mut(&rel_drag) {
+                            s.dragging = Some(block);
+                            s.block_menu = None;
+                        }
+                        cx.notify();
+                    });
+                    cx.new(|_| QDocDragGhost {
+                        label: drag.label.clone(),
+                        bg: ghost_bg,
+                        border: ghost_border,
+                        text: ghost_text,
+                        accent: ghost_accent,
+                    })
+                },
+            )
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                cx.stop_propagation();
+                let pos = event.position();
+                if let Some(s) = this.qdoc_states.get_mut(&rel_menu) {
+                    s.block_menu = Some(BlockMenuState {
+                        block: bid,
+                        x: f32::from(pos.x),
+                        y: f32::from(pos.y) + 6.,
+                    });
+                }
+                cx.notify();
+            }));
+        wrap = wrap.child(plus).child(grip);
+
+        // Drop line + drop target wiring.
+        if let Some((target, after)) = drop_line {
+            if target == bid && dragging != Some(bid) {
+                wrap = wrap.child(
+                    div()
+                        .absolute()
+                        .left(px(0.))
+                        .right(px(0.))
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(c(t.accent))
+                        .when(after, |d| d.bottom(px(-2.)))
+                        .when(!after, |d| d.top(px(-2.))),
+                );
+            }
+        }
+        let rel_move = rel.to_string();
+        let rel_drop = rel.to_string();
+        wrap = wrap
+            .on_drag_move::<QDocDrag>(cx.listener(
+                move |this, event: &DragMoveEvent<QDocDrag>, _, cx| {
+                    if event.drag(cx).rel != rel_move {
+                        return;
+                    }
+                    let pos = event.event.position;
+                    let bounds = event.bounds;
+                    let inside = pos.x >= bounds.origin.x
+                        && pos.x < bounds.origin.x + bounds.size.width
+                        && pos.y >= bounds.origin.y
+                        && pos.y < bounds.origin.y + bounds.size.height;
+                    if !inside {
+                        return;
+                    }
+                    let after = pos.y > bounds.origin.y + bounds.size.height / 2.;
+                    if let Some(s) = this.qdoc_states.get_mut(&rel_move) {
+                        if s.drop_target != Some((bid, after)) {
+                            s.drop_target = Some((bid, after));
+                            cx.notify();
+                        }
+                    }
+                },
+            ))
+            .on_drop::<QDocDrag>(cx.listener(move |this, drag: &QDocDrag, _, cx| {
+                if drag.rel != rel_drop || drag.block == bid {
+                    return;
+                }
+                let after = this
+                    .qdoc_states
+                    .get(&rel_drop)
+                    .and_then(|s| s.drop_target)
+                    .map(|(_, after)| after)
+                    .unwrap_or(true);
+                if let Some(core) = this
+                    .qdoc_states
+                    .get_mut(&rel_drop)
+                    .and_then(|s| s.core.as_mut())
+                {
+                    // move_blocks refuses dropping into own subtree;
+                    // nested targets insert as siblings there, the
+                    // dragged subtree (list hierarchy) stays intact.
+                    core.move_blocks(
+                        &[drag.block],
+                        bid,
+                        if after {
+                            DropPlace::After
+                        } else {
+                            DropPlace::Before
+                        },
+                    );
+                }
+                this.qdoc_cancel_drag();
+                this.qdoc_save(&rel_drop);
+                cx.notify();
+            }));
+        wrap.into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1434,6 +2570,8 @@ fn _weight(_: FontWeight) {}
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn sample_qdoc_round_trips() {
         let xml = include_str!("../sample-vault/项目/富文档演示.xml");
@@ -1443,6 +2581,110 @@ mod tests {
         assert_eq!(doc.blocks.len(), doc2.blocks.len());
         assert!(out.contains("<future-block"));
         assert!(out.contains("富文档演示"));
+    }
+
+    #[test]
+    fn slash_filter_chinese_pinyin_english() {
+        assert_eq!(filter_slash("").len(), SLASH_ITEMS.len());
+        let labels = |q: &str| filter_slash(q).iter().map(|i| i.label).collect::<Vec<_>>();
+        assert_eq!(labels("标题"), vec!["一级标题", "二级标题", "三级标题"]);
+        assert_eq!(labels("bt2"), vec!["二级标题"]);
+        assert_eq!(labels("db"), vec!["待办事项"]);
+        assert_eq!(labels("table"), vec!["表格"]);
+        assert_eq!(labels("fgx"), vec!["分割线"]);
+        assert!(labels("不存在的东西").is_empty());
+        // Divider/table insert as blocks; the rest convert in place.
+        assert!(slash_block_kind(SlashKind::Divider).is_none());
+        assert!(slash_block_kind(SlashKind::Table).is_none());
+        assert!(matches!(
+            slash_block_kind(SlashKind::Todo),
+            Some(BlockKind::Todo { done: false })
+        ));
+        match &new_table_block().kind {
+            BlockKind::Table(t) => {
+                assert_eq!(t.rows.len(), 3);
+                assert!(t.rows.iter().all(|r| r.len() == 3));
+            }
+            _ => panic!("table block expected"),
+        }
+    }
+
+    #[test]
+    fn qdoc_image_resolution_fenced_to_vault() {
+        let root = std::env::temp_dir().join(format!("obnote-qdoc-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("附件")).unwrap();
+        std::fs::create_dir_all(root.join("项目")).unwrap();
+        std::fs::write(root.join("附件/a.png"), b"x").unwrap();
+        // Doc-relative with .. staying inside the vault.
+        assert_eq!(
+            resolve_qdoc_image(&root, "项目/doc.xml", "../附件/a.png"),
+            Some(root.join("附件/a.png"))
+        );
+        // Vault-root relative fallback.
+        assert_eq!(
+            resolve_qdoc_image(&root, "项目/doc.xml", "附件/a.png"),
+            Some(root.join("附件/a.png"))
+        );
+        // Escapes / remote / absolute / missing all reject.
+        assert_eq!(
+            resolve_qdoc_image(&root, "项目/doc.xml", "../../etc/passwd"),
+            None
+        );
+        assert_eq!(resolve_qdoc_image(&root, "doc.xml", "../outside.png"), None);
+        assert_eq!(
+            resolve_qdoc_image(&root, "doc.xml", "https://example.com/a.png"),
+            None
+        );
+        assert_eq!(resolve_qdoc_image(&root, "doc.xml", "/etc/passwd"), None);
+        assert_eq!(
+            resolve_qdoc_image(&root, "doc.xml", "附件/missing.png"),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn drag_reorder_keeps_nested_subtree_and_refuses_own_descendant() {
+        // Model-level drag: move a bullet with a nested child after a
+        // later sibling; hierarchy inside the subtree is preserved,
+        // and dropping onto its own descendant is refused.
+        let xml = "<title>t</title><ul><li>父<ul><li>子</li></ul></li><li>乙</li></ul><p>尾</p>";
+        let doc = crate::qdoc::docxml::parse(xml).unwrap();
+        let mut core = Core::new(doc);
+        let parent = core.doc.blocks[0].id;
+        let child = core.doc.blocks[0].children[0].id;
+        let tail = core.doc.blocks[2].id;
+        assert!(!core.move_blocks(&[parent], child, DropPlace::After));
+        assert!(core.move_blocks(&[parent], tail, DropPlace::After));
+        let texts: Vec<&str> = core
+            .doc
+            .blocks
+            .iter()
+            .map(|b| b.text.text.as_str())
+            .collect();
+        assert_eq!(texts, vec!["乙", "尾", "父"]);
+        let moved = core.block(parent).unwrap();
+        assert_eq!(moved.children.len(), 1);
+        assert_eq!(moved.children[0].text.text, "子");
+    }
+
+    #[test]
+    fn slash_and_block_menus_occlude_and_drag_uses_gpui_threshold() {
+        // Structural guard (menu-click-dead lesson): overlay panels
+        // must occlude + stop propagation, and block drag must go
+        // through GPUI on_drag (2px threshold), never hand-rolled.
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/qdoc_ui.rs"),
+        )
+        .unwrap();
+        let src = src.split("#[cfg(test)]").next().unwrap();
+        assert!(src.matches(".occlude()").count() >= 2, "menus must occlude");
+        assert!(src.contains(".on_drag("), "grip must use GPUI on_drag");
+        assert!(
+            !src.contains("external_drag_payload("),
+            "drag payload must not leave the window"
+        );
     }
 
     #[test]

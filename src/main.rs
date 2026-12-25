@@ -2539,6 +2539,21 @@ impl AppView {
                         view.settings.theme_id = "light".into();
                     }
                 }
+                "p2-qdoc-slash" | "p2-qdoc-slash-light" | "p2-qdoc-drag" | "p2-qdoc-drag-light" => {
+                    view.layout = Node::Leaf(Leaf::new(1, vec!["项目/富文档演示.xml".to_string()]));
+                    view.focused_leaf = 1;
+                    view.next_id = 2;
+                    if demo.ends_with("-light") {
+                        view.settings.theme = ThemeKind::Light;
+                        view.settings.theme_id = "light".into();
+                    }
+                    let stage = if demo.contains("slash") {
+                        "slash"
+                    } else {
+                        "drag"
+                    };
+                    view.qdoc_demo_stage("项目/富文档演示.xml", stage);
+                }
                 "p2-assets" => {
                     view.left_view = LeftView::Assets;
                     view.asset_selected = Some("附件/架构图.svg".to_string());
@@ -20513,6 +20528,13 @@ impl Render for AppView {
                 // other Esc handling (menus, palette, …).
                 if event.keystroke.key == "escape" && schema_drag::is_active() {
                     schema_drag::mark_cancelled();
+                    cx.stop_active_drag(window);
+                    cx.notify();
+                    return;
+                }
+                // Esc likewise cancels a qdoc block drag.
+                if event.keystroke.key == "escape" && this.qdoc_drag_active() {
+                    this.qdoc_cancel_drag();
                     cx.stop_active_drag(window);
                     cx.notify();
                     return;

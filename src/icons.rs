@@ -135,11 +135,15 @@ pub const ICON_NAMES: &[&str] = &[
     "sticky-note",
     "square",
     "user",
+    "grip-vertical",
 ];
 
 pub fn icon_paths(name: &str) -> Option<&'static str> {
     Some(match name {
         "minus" => r#"<path d="M5 12h14"/>"#,
+        "grip-vertical" => {
+            r##"<circle cx="9" cy="5" r="1" fill="#ffffff"/><circle cx="9" cy="12" r="1" fill="#ffffff"/><circle cx="9" cy="19" r="1" fill="#ffffff"/><circle cx="15" cy="5" r="1" fill="#ffffff"/><circle cx="15" cy="12" r="1" fill="#ffffff"/><circle cx="15" cy="19" r="1" fill="#ffffff"/>"##
+        }
         "square" => r#"<rect x="3" y="3" width="18" height="18" rx="2"/>"#,
         "user" => {
             r#"<path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>"#
