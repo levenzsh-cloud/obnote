@@ -104,6 +104,13 @@ pub const ICON_NAMES: &[&str] = &[
     "clipboard-paste",
     "bold",
     "italic",
+    "underline",
+    "strikethrough",
+    "eraser",
+    "message-square",
+    "align-left",
+    "align-center",
+    "align-right",
     "merge",
     "history",
     "external-link",
@@ -371,6 +378,17 @@ pub fn icon_paths(name: &str) -> Option<&'static str> {
         }
         "bold" => r#"<path d="M6 4h7a4 4 0 0 1 0 8H6zM6 12h8a4 4 0 0 1 0 8H6z"/>"#,
         "italic" => r#"<path d="M19 4h-9M14 20H5M15 4 9 20"/>"#,
+        "underline" => r#"<path d="M6 4v6a6 6 0 0 0 12 0V4M5 20h14"/>"#,
+        "strikethrough" => r#"<path d="M16 5H9a3 3 0 0 0-2.8 4M14 12a4 4 0 0 1 0 8H6M4 12h16"/>"#,
+        "eraser" => {
+            r#"<path d="m7 21-4.3-4.3a2.4 2.4 0 0 1 0-3.4l9.6-9.6a2.4 2.4 0 0 1 3.4 0l5.6 5.6a2.4 2.4 0 0 1 0 3.4L13 21"/><path d="M22 21H7M5 11l9 9"/>"#
+        }
+        "message-square" => {
+            r#"<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>"#
+        }
+        "align-left" => r#"<path d="M15 12H3M17 18H3M21 6H3"/>"#,
+        "align-center" => r#"<path d="M17 12H7M19 18H5M21 6H3"/>"#,
+        "align-right" => r#"<path d="M21 12H9M21 18H7M21 6H3"/>"#,
         "merge" => {
             r#"<path d="m8 6 4-4 4 4M12 2v10.3a4 4 0 0 1-1.17 2.83L4 22M20 22l-4.83-4.83"/>"#
         }

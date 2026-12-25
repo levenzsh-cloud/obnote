@@ -2629,7 +2629,9 @@ impl AppView {
                 | "p2-qdoc-drag"
                 | "p2-qdoc-drag-light"
                 | "p2-qdoc-grid"
-                | "p2-qdoc-grid-light" => {
+                | "p2-qdoc-grid-light"
+                | "p2-qdoc-selection"
+                | "p2-qdoc-selection-light" => {
                     view.layout = Node::Leaf(Leaf::new(1, vec!["项目/富文档演示.xml".to_string()]));
                     view.focused_leaf = 1;
                     view.next_id = 2;
@@ -2637,7 +2639,9 @@ impl AppView {
                         view.settings.theme = ThemeKind::Light;
                         view.settings.theme_id = "light".into();
                     }
-                    let stage = if demo.contains("slash") {
+                    let stage = if demo.contains("selection") {
+                        "selection"
+                    } else if demo.contains("slash") {
                         "slash"
                     } else if demo.contains("grid") {
                         "grid"

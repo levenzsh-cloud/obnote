@@ -28,10 +28,44 @@ use crate::qdoc::editor::core::{
     next_grapheme, prev_grapheme, siblings_at, Core, DropPlace, Pos, Selection, TITLE,
 };
 use crate::qdoc::model::{
-    Align, Block, BlockId, BlockKind, Document, Marks, RichText, Table, TableCell,
+    Align, Block, BlockId, BlockKind, ColorName, Document, Marks, RichText, Table, TableCell,
 };
 use crate::qdoc::{docxml, model};
 use crate::*;
+
+// --- Quiet typography (extracted parameters, MIT) --------------------
+// Source: quiet-md src/theme.rs heading_metrics/BODY_SIZE/BLOCK_GAP/
+// TITLE and src/themes.rs page.width/pre.size/quote/list/callout
+// defaults (feishu base). Values adopted as design tokens; rendering
+// code is ObNote's own.
+const QDOC_PAGE_W: f32 = 820.;
+const QDOC_BODY_SIZE: f32 = 15.;
+const QDOC_BODY_LH: f32 = 22.;
+const QDOC_BLOCK_GAP: f32 = 13.;
+const QDOC_LIST_INDENT: f32 = 25.;
+const QDOC_TITLE_SIZE: f32 = 34.;
+const QDOC_TITLE_LH: f32 = 48.;
+/// (size, line_height, margin_top, margin_bottom) per heading level.
+fn qdoc_heading_metrics(level: u8) -> (f32, f32, f32, f32) {
+    match level {
+        1 => (21., 27., 48., 16.),
+        2 => (19., 25., 36., 16.),
+        3 => (18., 24., 28., 12.),
+        4 => (16., 25., 16., 16.),
+        _ => (15., 22., 13., 13.),
+    }
+}
+fn qdoc_block_margins(kind: &BlockKind) -> (f32, f32) {
+    match kind {
+        BlockKind::Heading { level, .. } => {
+            let (_, _, mt, mb) = qdoc_heading_metrics(*level);
+            (mt, mb)
+        }
+        BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. } => (0., 6.),
+        BlockKind::Divider => (8., 8.),
+        _ => (0., QDOC_BLOCK_GAP),
+    }
+}
 
 /// Per-file UI state for one open 富文档.
 pub struct QDocState {
@@ -71,6 +105,13 @@ pub struct QDocState {
     /// Cell where a mouse-down started; dragging into another cell
     /// turns it into a cell-range selection.
     cell_anchor: Option<(BlockId, usize, usize)>,
+    /// Selection floating toolbar dismissed with Esc (until the
+    /// selection changes / collapses).
+    sel_toolbar_dismissed: bool,
+    /// Link URL being typed in the selection toolbar.
+    link_input: Option<String>,
+    /// Image block whose caption is being edited inline.
+    caption_edit: Option<(BlockId, String)>,
 }
 
 #[derive(Clone)]
@@ -89,6 +130,13 @@ enum ResizeDrag {
         col: usize,
         start_x: f32,
         widths: Vec<f32>,
+    },
+    /// Image right-edge drag: live width, checkpoint at start.
+    Image {
+        block: BlockId,
+        start_x: f32,
+        start_w: f32,
+        max_w: f32,
     },
 }
 
@@ -111,6 +159,9 @@ impl Default for QDocState {
             pending_jump: None,
             resize_drag: None,
             cell_anchor: None,
+            sel_toolbar_dismissed: false,
+            link_input: None,
+            caption_edit: None,
         }
     }
 }
@@ -325,7 +376,7 @@ enum TableAction {
     Distribute,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 enum BlockAction {
     Duplicate,
     Delete,
@@ -339,6 +390,13 @@ enum BlockAction {
     DataTableSetTable(String),
     /// DataTable block: show this view of the current table.
     DataTableSetView(String),
+    /// Set block background color (None clears).
+    SetBg(Option<String>),
+    /// Comment placeholder (UI not built yet; explains itself).
+    Comment,
+    /// Image alignment / width share.
+    ImageAlign(Align),
+    ImageShare(Option<f32>),
 }
 
 fn slash_block_kind(kind: SlashKind) -> Option<BlockKind> {
@@ -955,6 +1013,28 @@ impl AppView {
                     core.set_table_ref(block, t);
                 }
             }
+            BlockAction::SetBg(name) => {
+                core.set_block_bg(&[block], name.map(ColorName));
+            }
+            BlockAction::Comment => {
+                self.status_msg = "评论功能还没做（锚点数据已保留）".into();
+                return;
+            }
+            BlockAction::ImageAlign(align) => core.set_align(&[block], align),
+            BlockAction::ImageShare(share) => {
+                core.checkpoint(crate::qdoc::editor::core::EditKind::Other);
+                if let Some(b) = core.block_mut(block) {
+                    if let BlockKind::Image {
+                        share: sh, width, ..
+                    } = &mut b.kind
+                    {
+                        *sh = share;
+                        if share.is_some() {
+                            *width = None;
+                        }
+                    }
+                }
+            }
         }
         self.qdoc_save(rel);
     }
@@ -1024,6 +1104,24 @@ impl AppView {
                 state.demo_handle = grid_id;
                 state.scroll.set_offset(point(px(0.), px(-1050.)));
             }
+            "selection" => {
+                // Select text in the first long paragraph so the
+                // floating toolbar shows for screenshots.
+                if let Some(b) = core
+                    .doc
+                    .blocks
+                    .iter()
+                    .find(|b| b.text.text.chars().count() > 12)
+                {
+                    let id = b.id;
+                    let len = b.text.text.len();
+                    core.sel = Selection {
+                        anchor: Pos::new(id, 0),
+                        head: Pos::new(id, len.min(30)),
+                    };
+                    state.demo_handle = Some(id);
+                }
+            }
             "datatable" => {
                 state.scroll.set_offset(point(px(0.), px(-1500.)));
             }
@@ -1035,6 +1133,17 @@ impl AppView {
     /// punctuation, markdown block/inline shortcuts), as the upstream
     /// view does per character.
     fn qdoc_type(&mut self, rel: &str, text: &str) {
+        // Link URL / caption inline inputs own typing.
+        if let Some(st) = self.qdoc_states.get_mut(rel) {
+            if let Some(input) = &mut st.link_input {
+                input.push_str(text);
+                return;
+            }
+            if let Some((_, cap)) = &mut st.caption_edit {
+                cap.push_str(text);
+                return;
+            }
+        }
         // Slash menu open: typed text filters instead of inserting.
         // (IME composition never reaches here — marked text is held
         // out of the document until commit, so the menu cannot open
@@ -1123,6 +1232,52 @@ impl AppView {
             return false; // IME composition owns the keyboard
         }
         self.qdoc_ensure(&rel);
+        // Link/caption inline inputs own Enter/Backspace.
+        let inline_input = self
+            .qdoc_states
+            .get(&rel)
+            .map(|s| s.link_input.is_some() || s.caption_edit.is_some())
+            .unwrap_or(false);
+        if inline_input && matches!(ks.key.as_str(), "enter" | "backspace") {
+            if ks.key == "backspace" {
+                if let Some(st) = self.qdoc_states.get_mut(&rel) {
+                    if let Some(input) = &mut st.link_input {
+                        input.pop();
+                    } else if let Some((_, cap)) = &mut st.caption_edit {
+                        cap.pop();
+                    }
+                }
+            } else if let Some(st) = self.qdoc_states.get_mut(&rel) {
+                if let Some(url) = st.link_input.take() {
+                    if let Some(core) = &mut st.core {
+                        let url = url.trim().to_string();
+                        core.apply_marks(|m| {
+                            m.link = if url.is_empty() {
+                                None
+                            } else {
+                                Some(url.clone())
+                            }
+                        });
+                    }
+                } else if let Some((bid, cap)) = st.caption_edit.take() {
+                    if let Some(core) = &mut st.core {
+                        core.checkpoint(crate::qdoc::editor::core::EditKind::Other);
+                        if let Some(b) = core.block_mut(bid) {
+                            if let BlockKind::Image { caption, .. } = &mut b.kind {
+                                *caption = if cap.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(cap)
+                                };
+                            }
+                        }
+                    }
+                }
+                self.qdoc_save(&rel);
+            }
+            cx.notify();
+            return true;
+        }
         // Slash menu owns navigation keys while open.
         if self
             .qdoc_states
@@ -1199,6 +1354,30 @@ impl AppView {
                 }
                 _ => {}
             }
+        }
+        if ks.key == "escape"
+            && self
+                .qdoc_states
+                .get(&rel)
+                .map(|s| {
+                    s.link_input.is_some()
+                        || s.caption_edit.is_some()
+                        || (s
+                            .core
+                            .as_ref()
+                            .map(|c| !c.sel.is_collapsed())
+                            .unwrap_or(false)
+                            && !s.sel_toolbar_dismissed)
+                })
+                .unwrap_or(false)
+        {
+            if let Some(s) = self.qdoc_states.get_mut(&rel) {
+                s.link_input = None;
+                s.caption_edit = None;
+                s.sel_toolbar_dismissed = true;
+            }
+            cx.notify();
+            return true;
         }
         if ks.key == "escape"
             && self
@@ -1521,7 +1700,7 @@ impl AppView {
         let slash = state.slash.clone();
         let block_menu = state.block_menu.clone();
         let caret_rect = state.caret_rect;
-        let width = (rect.2 - 144.).clamp(320., 760.);
+        let width = (rect.2 - 144.).clamp(320., QDOC_PAGE_W);
         let (sel_lo, sel_hi) = core.ordered();
         let units = core.units();
         let unit_idx: HashMap<BlockId, usize> =
@@ -1558,24 +1737,30 @@ impl AppView {
             .flex()
             .flex_col()
             .items_center()
-            .py(px(28.));
+            .py(px(40.));
         // Left gutter (48px) hosts the hover +/grip handles.
-        let mut page = div()
-            .w(px(width + 48.))
-            .pl(px(48.))
-            .flex()
-            .flex_col()
-            .gap(px(2.));
+        let mut page = div().w(px(width + 48.)).pl(px(48.)).flex().flex_col();
 
         // Properties panel (same component as .md; writes go to
         // <properties> via write_qdoc_property).
         page = page.child(self.render_properties_panel(rel, cx));
         // Title (editable, TITLE unit).
         page = page.child(self.qdoc_text_row(
-            &rel_owned, TITLE, &doc.title, 30., 40., true, &marked, sel_lo, sel_hi, &unit_idx,
-            width, window, cx,
+            &rel_owned,
+            TITLE,
+            &doc.title,
+            QDOC_TITLE_SIZE,
+            QDOC_TITLE_LH,
+            true,
+            &marked,
+            sel_lo,
+            sel_hi,
+            &unit_idx,
+            width,
+            window,
+            cx,
         ));
-        page = page.child(div().h(px(14.)));
+        page = page.child(div().h(px(24.)));
 
         // Drop line placement: "after" a block with visible children
         // means after its whole subtree, so the line goes under the
@@ -1713,6 +1898,20 @@ impl AppView {
                                     (widths[*col] + (x - start_x)).max(model::Table::MIN_WIDTH);
                                 core.table_set_width_live(*table, next);
                             }
+                            ResizeDrag::Image {
+                                block,
+                                start_x,
+                                start_w,
+                                max_w,
+                            } => {
+                                let w = (start_w + (x - start_x)).clamp(40., *max_w);
+                                if let Some(b) = core.block_mut(*block) {
+                                    if let BlockKind::Image { width, share, .. } = &mut b.kind {
+                                        *width = Some(w);
+                                        *share = None;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1771,6 +1970,167 @@ impl AppView {
         outer.into_any_element()
     }
 
+    /// Floating selection toolbar (Quiet-style): marks, link,
+    /// text/background colors. Shows while a non-empty selection
+    /// exists and wasn't Esc-dismissed.
+    fn qdoc_selection_toolbar(
+        &mut self,
+        rel: &str,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme();
+        let link_input = self.qdoc_states.get(rel).and_then(|s| s.link_input.clone());
+        let mut bar = div()
+            .id(SharedString::from(format!("qdoc-sel-toolbar-{rel}")))
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .occlude()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .px(px(6.))
+            .py(px(4.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(c(t.modal_border))
+            .bg(c(t.modal_bg))
+            .shadow_lg()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
+            );
+        if let Some(url) = link_input {
+            return bar
+                .child(icon("link", 14., c(t.text_muted)))
+                .child(
+                    div()
+                        .min_w(px(220.))
+                        .text_size(px(13.))
+                        .text_color(c(t.text))
+                        .child(if url.is_empty() {
+                            "粘贴或输入链接，Enter 确认".to_string()
+                        } else {
+                            format!("{url}▏")
+                        }),
+                )
+                .into_any_element();
+        }
+        // (label, icon, action id)
+        let buttons: [(&str, &str); 7] = [
+            ("加粗", "bold"),
+            ("斜体", "italic"),
+            ("下划线", "underline"),
+            ("删除线", "strikethrough"),
+            ("行内代码", "code"),
+            ("链接", "link"),
+            ("清除格式", "eraser"),
+        ];
+        for (i, (label, ic)) in buttons.iter().enumerate() {
+            let rel_b = rel.to_string();
+            bar = bar.child(
+                div()
+                    .id(SharedString::from(format!("qdoc-sel-btn-{i}")))
+                    .w(px(28.))
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|st| st.bg(c(t.bg_hover)))
+                    .child(icon(ic, 15., c(t.text)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if i == 5 {
+                            if let Some(st) = this.qdoc_states.get_mut(&rel_b) {
+                                st.link_input = Some(String::new());
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(core) = this
+                            .qdoc_states
+                            .get_mut(&rel_b)
+                            .and_then(|st| st.core.as_mut())
+                        {
+                            match i {
+                                0 => core.toggle_mark(|m| m.bold, |m, v| m.bold = v),
+                                1 => core.toggle_mark(|m| m.italic, |m, v| m.italic = v),
+                                2 => core.toggle_mark(|m| m.underline, |m, v| m.underline = v),
+                                3 => core.toggle_mark(|m| m.strike, |m, v| m.strike = v),
+                                4 => core.toggle_mark(|m| m.code, |m, v| m.code = v),
+                                _ => core.apply_marks(|m| {
+                                    m.bold = false;
+                                    m.italic = false;
+                                    m.underline = false;
+                                    m.strike = false;
+                                    m.code = false;
+                                    m.link = None;
+                                    m.text_color = None;
+                                    m.bg_color = None;
+                                }),
+                            }
+                        }
+                        this.qdoc_save(&rel_b);
+                        cx.notify();
+                    })),
+            );
+            let _ = label;
+        }
+        bar = bar.child(div().w(px(1.)).h(px(18.)).mx(px(3.)).bg(c(t.border)));
+        // Text color + background color swatches.
+        for (name, hex) in [
+            ("red", 0xe5534bu32),
+            ("orange", 0xdb6d28),
+            ("green", 0x3fb950),
+            ("blue", 0x2f81f7),
+            ("purple", 0xa882ff),
+        ] {
+            let rel_c = rel.to_string();
+            bar = bar.child(
+                div()
+                    .id(SharedString::from(format!("qdoc-sel-color-{name}")))
+                    .w(px(18.))
+                    .h(px(18.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(rgb(hex))
+                    .border_1()
+                    .border_color(c(t.border))
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        let background = event.modifiers().shift;
+                        if let Some(core) = this
+                            .qdoc_states
+                            .get_mut(&rel_c)
+                            .and_then(|st| st.core.as_mut())
+                        {
+                            let name = name.to_string();
+                            core.apply_marks(|m| {
+                                if background {
+                                    m.bg_color = Some(ColorName(format!("light-{name}")));
+                                } else {
+                                    m.text_color = Some(ColorName(name.clone()));
+                                }
+                            });
+                        }
+                        this.qdoc_save(&rel_c);
+                        cx.notify();
+                    })),
+            );
+        }
+        bar = bar.child(
+            div()
+                .text_size(px(10.5))
+                .text_color(c(t.text_faint))
+                .child("Shift+色=底色"),
+        );
+        bar.into_any_element()
+    }
+
     fn qdoc_slash_menu(
         &mut self,
         rel: &str,
@@ -1786,7 +2146,7 @@ impl AppView {
             .absolute()
             .left(px(x.max(8.)))
             .top(px(y.max(8.)))
-            .w(px(264.))
+            .w(px(300.))
             .max_h(px(472.))
             .overflow_y_scroll()
             .occlude()
@@ -1812,7 +2172,28 @@ impl AppView {
                     .child("无匹配块类型"),
             );
         }
+        let mut last_group = "";
         for (i, item) in items.iter().enumerate() {
+            // Quiet-style group headers (only unfiltered).
+            if slash.query.is_empty() {
+                let group = match item.kind {
+                    SlashKind::Table | SlashKind::DataTable | SlashKind::Columns => "数据与布局",
+                    SlashKind::Code | SlashKind::Divider => "高级",
+                    _ => "基本",
+                };
+                if group != last_group {
+                    last_group = group;
+                    menu = menu.child(
+                        div()
+                            .px(px(10.))
+                            .pt(px(8.))
+                            .pb(px(3.))
+                            .text_size(px(11.))
+                            .text_color(c(t.text_faint))
+                            .child(group),
+                    );
+                }
+            }
             let rel_item = rel.to_string();
             let kind = item.kind;
             let selected = i == slash.selected;
@@ -1830,8 +2211,8 @@ impl AppView {
                     .hover(|s| s.bg(c(t.bg_hover)))
                     .child(
                         div()
-                            .w(px(30.))
-                            .h(px(30.))
+                            .w(px(36.))
+                            .h(px(36.))
                             .flex_none()
                             .flex()
                             .items_center()
@@ -2174,7 +2555,132 @@ impl AppView {
                 cx,
             );
         }
+        // Block background color swatches.
         panel = panel.child(div().h(px(1.)).my(px(4.)).bg(c(t.border)));
+        panel = panel.child(
+            div()
+                .px(px(8.))
+                .py(px(2.))
+                .text_size(px(11.))
+                .text_color(c(t.text_faint))
+                .child("块背景色"),
+        );
+        let mut swatches = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(8.))
+            .py(px(4.));
+        for (name, hex) in [
+            (None, 0x000000u32),
+            (Some("light-red"), 0xe5534b),
+            (Some("light-yellow"), 0xd29922),
+            (Some("light-green"), 0x3fb950),
+            (Some("light-blue"), 0x2f81f7),
+            (Some("light-purple"), 0xa882ff),
+            (Some("light-gray"), 0x8b949e),
+        ] {
+            let rel_c = rel.to_string();
+            swatches = swatches.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "qdoc-block-bg-{}-{}",
+                        block.0,
+                        name.unwrap_or("none")
+                    )))
+                    .w(px(20.))
+                    .h(px(20.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(c(t.border))
+                    .when(name.is_some(), |d| d.bg(rgb(hex).opacity(0.35)))
+                    .when(name.is_none(), |d| {
+                        d.flex().items_center().justify_center().child(icon(
+                            "x",
+                            11.,
+                            c(t.text_faint),
+                        ))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.qdoc_block_action(
+                            &rel_c,
+                            block,
+                            BlockAction::SetBg(name.map(|n| n.to_string())),
+                        );
+                        cx.notify();
+                    })),
+            );
+        }
+        panel = panel.child(swatches);
+        // Image alignment / width share.
+        let is_image = matches!(
+            self.qdoc_states
+                .get(rel)
+                .and_then(|s| s.core.as_ref())
+                .and_then(|core| core.kind_of(block)),
+            Some(BlockKind::Image { .. })
+        );
+        if is_image {
+            panel = panel.child(div().h(px(1.)).my(px(4.)).bg(c(t.border)));
+            panel = panel.child(
+                div()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .text_size(px(11.))
+                    .text_color(c(t.text_faint))
+                    .child("图片对齐 / 宽度"),
+            );
+            panel = add(
+                panel,
+                "左对齐",
+                "align-left",
+                false,
+                BlockAction::ImageAlign(Align::Left),
+                cx,
+            );
+            panel = add(
+                panel,
+                "居中",
+                "align-center",
+                false,
+                BlockAction::ImageAlign(Align::Center),
+                cx,
+            );
+            panel = add(
+                panel,
+                "右对齐",
+                "align-right",
+                false,
+                BlockAction::ImageAlign(Align::Right),
+                cx,
+            );
+            for (label, share) in [
+                ("宽度 25%", 0.25f32),
+                ("宽度 50%", 0.5),
+                ("宽度 75%", 0.75),
+                ("满宽", 1.0),
+            ] {
+                panel = add(
+                    panel,
+                    label,
+                    "image",
+                    false,
+                    BlockAction::ImageShare(Some(share)),
+                    cx,
+                );
+            }
+        }
+        panel = panel.child(div().h(px(1.)).my(px(4.)).bg(c(t.border)));
+        panel = add(
+            panel,
+            "评论（还没做）",
+            "message-square",
+            false,
+            BlockAction::Comment,
+            cx,
+        );
         panel = add(panel, "删除块", "trash", true, BlockAction::Delete, cx);
         panel.into_any_element()
     }
@@ -2196,8 +2702,8 @@ impl AppView {
     ) -> AnyElement {
         let t = self.theme();
         let b = row.block;
-        let indent = row.depth as f32 * 24.;
-        let inner_w = width - indent - 28.;
+        let indent = row.depth as f32 * QDOC_LIST_INDENT;
+        let inner_w = width - indent - QDOC_LIST_INDENT;
         let (dragging, demo_handle) = self
             .qdoc_states
             .get(rel)
@@ -2215,23 +2721,30 @@ impl AppView {
             .flex()
             .flex_row()
             .ml(px(indent))
+            .mt(px(qdoc_block_margins(&b.kind).0))
+            .mb(px(qdoc_block_margins(&b.kind).1))
             .when(is_dragging, |d| d.opacity(0.45))
             .when(row.quote, |d| {
-                d.border_l_2().border_color(c(t.border)).pl(px(12.))
+                d.border_l_2().border_color(c(t.border)).pl(px(14.))
             })
             .when(row.callout, |d| {
-                d.bg(rgb(t.accent_deep).opacity(0.08)).rounded(px(6.))
-            });
+                d.bg(rgb(t.accent_deep).opacity(0.08))
+                    .rounded(px(8.))
+                    .px(px(16.))
+                    .py(px(16.))
+            })
+            .when_some(
+                b.bg.as_ref().and_then(|bg| named_color(&bg.0, &t)),
+                |d, bg| d.bg(rgb(bg).opacity(0.16)).rounded(px(4.)),
+            );
 
         let (fs, lh, bold) = match &b.kind {
-            BlockKind::Heading { level, .. } => match level {
-                1 => (26., 34., true),
-                2 => (21., 28., true),
-                3 => (17., 24., true),
-                _ => (15., 22., true),
-            },
-            BlockKind::Code { .. } => (13., 19., false),
-            _ => (15., 24., false),
+            BlockKind::Heading { level, .. } => {
+                let (size, lh, _, _) = qdoc_heading_metrics(*level);
+                (size, lh, true)
+            }
+            BlockKind::Code { .. } => (13., 20., false),
+            _ => (QDOC_BODY_SIZE, QDOC_BODY_LH, false),
         };
 
         // Prefix column (bullet / number / checkbox / callout emoji).
@@ -2239,7 +2752,7 @@ impl AppView {
         let bid = b.id;
         let prefix: AnyElement = match &b.kind {
             BlockKind::Bullet => div()
-                .w(px(28.))
+                .w(px(QDOC_LIST_INDENT))
                 .flex_none()
                 .text_size(px(15.))
                 .line_height(px(lh))
@@ -2247,7 +2760,7 @@ impl AppView {
                 .child("•")
                 .into_any_element(),
             BlockKind::Ordered { seq } => div()
-                .w(px(28.))
+                .w(px(QDOC_LIST_INDENT))
                 .flex_none()
                 .text_size(px(15.))
                 .line_height(px(lh))
@@ -2258,7 +2771,7 @@ impl AppView {
                 let done = *done;
                 div()
                     .id(SharedString::from(format!("qdoc-todo-{}", bid.0)))
-                    .w(px(28.))
+                    .w(px(QDOC_LIST_INDENT))
                     .flex_none()
                     .pt(px(3.))
                     .cursor_pointer()
@@ -2282,7 +2795,7 @@ impl AppView {
                     .into_any_element()
             }
             BlockKind::Callout { emoji, .. } => div()
-                .w(px(28.))
+                .w(px(QDOC_LIST_INDENT))
                 .flex_none()
                 .text_size(px(15.))
                 .line_height(px(lh))
@@ -2292,7 +2805,7 @@ impl AppView {
                     emoji.clone()
                 })
                 .into_any_element(),
-            _ => div().w(px(28.)).flex_none().into_any_element(),
+            _ => div().w(px(QDOC_LIST_INDENT)).flex_none().into_any_element(),
         };
         wrap = wrap.child(prefix);
 
@@ -2305,10 +2818,10 @@ impl AppView {
             BlockKind::Code { lang, .. } => div()
                 .flex_1()
                 .min_w(px(0.))
-                .rounded(px(6.))
+                .rounded(px(8.))
                 .bg(c(t.code_bg))
-                .px(px(12.))
-                .py(px(8.))
+                .px(px(16.))
+                .py(px(12.))
                 .flex()
                 .flex_col()
                 .when(!lang.is_empty(), |d| {
@@ -2330,7 +2843,7 @@ impl AppView {
                     sel_lo,
                     sel_hi,
                     unit_idx,
-                    inner_w - 24.,
+                    inner_w - 32.,
                     window,
                     cx,
                 ))
@@ -2342,28 +2855,124 @@ impl AppView {
                 src,
                 caption,
                 width: img_w,
+                share,
                 ..
             } => {
-                // Vault-local images render for real (doc-relative or
-                // vault-relative, fenced inside the vault); remote or
+                // Vault-local images render for real; remote or
                 // unresolvable srcs stay placeholders — never fetched.
+                // Quiet-style: alignment (block align), width share
+                // or px width with right-edge drag resize, caption
+                // click-to-edit below.
                 match resolve_qdoc_image(&self.index.root, rel, src) {
                     Some(path) => {
-                        let mut col = div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(4.));
-                        let mut image = img(path).max_w_full().rounded(px(8.));
-                        if let Some(w) = img_w {
-                            image = image.w(px(w.clamp(40., inner_w.max(40.))));
+                        let display_w = share
+                            .map(|sh| (inner_w * sh.clamp(0.05, 1.)).max(40.))
+                            .or_else(|| img_w.map(|w| w.clamp(40., inner_w.max(40.))));
+                        let align = b.align;
+                        let mut col = div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .when(align == Align::Center, |d| d.items_center())
+                            .when(align == Align::Right, |d| d.items_end());
+                        let rel_img = rel.to_string();
+                        let mut holder = div()
+                            .id(SharedString::from(format!("qdoc-img-{}-{}", rel, bid.0)))
+                            .relative()
+                            .group(group.clone())
+                            .when_some(display_w, |d, w| d.w(px(w)))
+                            .when(display_w.is_none(), |d| d.max_w_full());
+                        let mut image = img(path).rounded(px(8.)).max_w_full();
+                        if let Some(w) = display_w {
+                            image = image.w(px(w));
                         }
-                        col = col.child(image);
-                        if let Some(caption) = caption {
-                            if !caption.is_empty() {
-                                col = col.child(
+                        holder = holder.child(image);
+                        // Right-edge resize handle (hover).
+                        let start_w = display_w.unwrap_or(inner_w);
+                        holder = holder.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "qdoc-img-resize-{}-{}",
+                                    rel, bid.0
+                                )))
+                                .absolute()
+                                .right(px(-4.))
+                                .top(px(0.))
+                                .bottom(px(0.))
+                                .w(px(8.))
+                                .cursor_col_resize()
+                                .opacity(0.)
+                                .group_hover(group.clone(), |st| st.opacity(1.))
+                                .child(
                                     div()
-                                        .text_size(px(12.))
-                                        .text_color(c(t.text_muted))
-                                        .child(caption.clone()),
-                                );
-                            }
+                                        .absolute()
+                                        .right(px(3.))
+                                        .top(px(0.))
+                                        .bottom(px(0.))
+                                        .w(px(2.))
+                                        .rounded_full()
+                                        .bg(c(t.accent)),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(st) = this.qdoc_states.get_mut(&rel_img) {
+                                            if let Some(core) = &mut st.core {
+                                                core.checkpoint(
+                                                    crate::qdoc::editor::core::EditKind::Other,
+                                                );
+                                            }
+                                            st.resize_drag = Some(ResizeDrag::Image {
+                                                block: bid,
+                                                start_x: f32::from(event.position.x),
+                                                start_w,
+                                                max_w: inner_w.max(40.),
+                                            });
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                        );
+                        col = col.child(holder);
+                        // Caption: click to edit inline, Enter/blur
+                        // commits through the core checkpoint.
+                        let editing = self
+                            .qdoc_states
+                            .get(rel)
+                            .and_then(|st| st.caption_edit.clone())
+                            .filter(|(id, _)| *id == bid);
+                        if let Some((_, text)) = editing {
+                            col = col.child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(c(t.text_muted))
+                                    .child(format!("{text}▏（Enter 确认，Esc 取消）")),
+                            );
+                        } else {
+                            let rel_cap = rel.to_string();
+                            let cap_text = caption.clone().unwrap_or_default();
+                            col = col.child(
+                                div()
+                                    .id(SharedString::from(format!("qdoc-cap-{}-{}", rel, bid.0)))
+                                    .text_size(px(13.))
+                                    .text_color(c(t.text_faint))
+                                    .cursor_text()
+                                    .child(if cap_text.is_empty() {
+                                        "添加说明…".to_string()
+                                    } else {
+                                        cap_text.clone()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(st) = this.qdoc_states.get_mut(&rel_cap) {
+                                            st.caption_edit = Some((bid, cap_text.clone()));
+                                        }
+                                        cx.notify();
+                                    })),
+                            );
                         }
                         col.into_any_element()
                     }
@@ -2440,7 +3049,7 @@ impl AppView {
         let plus = div()
             .id(SharedString::from(format!("qdoc-plus-{}-{}", rel, bid.0)))
             .absolute()
-            .left(px(-46.))
+            .left(px(-50.))
             .top(px(2.))
             .w(px(20.))
             .h(px(20.))
@@ -2467,7 +3076,7 @@ impl AppView {
         let grip = div()
             .id(SharedString::from(format!("qdoc-grip-{}-{}", rel, bid.0)))
             .absolute()
-            .left(px(-24.))
+            .left(px(-26.))
             .top(px(2.))
             .w(px(20.))
             .h(px(20.))
@@ -2519,6 +3128,18 @@ impl AppView {
             }));
         if row.handles {
             wrap = wrap.child(plus).child(grip);
+        }
+        // Floating selection toolbar anchored to this row (head
+        // block), so it follows scroll/layout exactly.
+        let show_toolbar = sel_lo != sel_hi
+            && sel_hi.block == bid
+            && !self
+                .qdoc_states
+                .get(rel)
+                .map(|st| st.sel_toolbar_dismissed || st.slash.is_some() || st.block_menu.is_some())
+                .unwrap_or(false);
+        if show_toolbar {
+            wrap = wrap.child(self.qdoc_selection_toolbar(rel, QDOC_LIST_INDENT, -44., cx));
         }
 
         // Drop line + drop target wiring.
@@ -3555,6 +4176,21 @@ impl AppView {
                     }),
                     strikethrough: None,
                 });
+            } else if caret_doc.is_some() {
+                // Empty focused block: Quiet-style placeholder hint.
+                display = if bid == TITLE {
+                    "无标题".to_string()
+                } else {
+                    "输入 / 插入块，或直接开始输入".to_string()
+                };
+                runs.push(TextRun {
+                    len: display.len(),
+                    font: ui_font(),
+                    color: c(t.text_faint),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
             } else {
                 display = " ".to_string();
                 runs.push(TextRun {
@@ -3654,7 +4290,12 @@ impl AppView {
             entry.lines = lines.clone();
             entry.line_h = lh;
             entry.map = map.clone();
-            if let Some(caret) = caret_disp {
+            let anchor_disp = caret_disp.or_else(|| {
+                // Selection head anchors the floating toolbar.
+                (sel_hi.block == bid && sel_lo != sel_hi)
+                    .then(|| doc_to_display(&map, sel_hi.offset))
+            });
+            if let Some(caret) = anchor_disp {
                 if let Some((x, y)) = pos_in_lines(&lines, caret, lh) {
                     let b = *entry.bounds.borrow();
                     state.caret_rect =
@@ -3780,6 +4421,8 @@ impl AppView {
             } else {
                 core.sel = Selection::caret(pos);
                 core.clear_block_sel();
+                state.sel_toolbar_dismissed = false;
+                state.link_input = None;
             }
         }
         self.reset_blink();
