@@ -775,6 +775,7 @@ impl AppView {
                     display_names: Default::default(),
                     relations: Default::default(),
                     views: Vec::new(),
+                    ..Default::default()
                 };
                 let matched: Vec<String> = notes
                     .iter()

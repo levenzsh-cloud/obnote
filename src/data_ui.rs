@@ -47,6 +47,14 @@ pub struct RelationEdit {
     pub anchor_y: f32,
 }
 
+/// 日历改期/排期的撤销记录（写回前的逆写计划）。
+#[derive(Clone)]
+pub struct CalUndo {
+    pub note_rel: String,
+    pub label: String,
+    pub writes: Vec<(String, Option<String>)>,
+}
+
 #[derive(Default)]
 pub struct BaseUiState {
     pub view_idx: usize,
@@ -68,6 +76,13 @@ pub struct BaseUiState {
     /// 增量失效 API 见 base::CellCache::invalidate）
     pub cell_cache: std::cell::RefCell<base::CellCache>,
     pub cache_generation: std::cell::Cell<u64>,
+    /// 日历视图：锚点日 / 显示模式 / 选中日（YYYY-MM-DD 文本）。
+    pub cal_anchor: Option<String>,
+    pub cal_mode: Option<String>,
+    pub cal_selected: Option<String>,
+    pub cal_undo: Option<CalUndo>,
+    /// 无日期行点选排期：等待点选目标日的笔记 rel。
+    pub cal_schedule_pick: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -800,6 +815,8 @@ impl AppView {
                         match v.kind {
                             ViewKind::Table => "table",
                             ViewKind::Board => "square-kanban",
+                            ViewKind::Cards => "layout-grid",
+                            ViewKind::Calendar => "calendar",
                         },
                         14.,
                         c(if active { t.text } else { t.text_muted }),
@@ -895,6 +912,10 @@ impl AppView {
         let body = match view.kind {
             ViewKind::Table => self.render_base_table(rel, &def, &view, &notes, &rows, false, cx),
             ViewKind::Board => self.render_base_board(rel, &def, &view, &notes, &rows, cx),
+            ViewKind::Cards => self.render_base_cards(rel, &def, &view, &notes, &rows, cx),
+            ViewKind::Calendar => {
+                self.render_base_calendar(rel, view_idx, &def, &view, &notes, &rows, false, cx)
+            }
         };
         let rel_move = rel_owned.clone();
         let rel_up = rel_owned.clone();
@@ -1151,8 +1172,7 @@ impl AppView {
                                                     columns: Vec::new(),
                                                     sort: Vec::new(),
                                                     group_by: None,
-                                                    column_widths: BTreeMap::new(),
-                                                    summaries: BTreeMap::new(),
+                                                    ..BaseView::default()
                                                 })
                                             })
                                             .unwrap_or(BaseView {
@@ -1161,8 +1181,7 @@ impl AppView {
                                                 columns: Vec::new(),
                                                 sort: Vec::new(),
                                                 group_by: None,
-                                                column_widths: BTreeMap::new(),
-                                                summaries: BTreeMap::new(),
+                                                ..BaseView::default()
                                             }),
                                         &col_drag,
                                     );
@@ -1751,6 +1770,603 @@ impl AppView {
         }))
     }
 
+    /// 卡片视图：网格卡片（复用看板卡片渲染，无分组/拖拽分组）。
+    pub fn render_base_cards(
+        &self,
+        rel: &str,
+        def: &BaseDef,
+        view: &BaseView,
+        notes: &[NoteData],
+        rows: &[usize],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme();
+        let mut grid = div()
+            .id(SharedString::from(format!("base-cards-{rel}")))
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_wrap()
+            .items_start()
+            .gap(px(12.))
+            .p(px(14.))
+            .bg(c(t.bg_primary_alt));
+        for &i in rows {
+            grid = grid.child(
+                div()
+                    .w(px(264.))
+                    .flex_none()
+                    .child(self.render_board_card(rel, def, view, &notes[i], notes, cx)),
+            );
+        }
+        if rows.is_empty() {
+            grid = grid.child(
+                div()
+                    .text_size(px(self.ui_fs()))
+                    .text_color(c(t.text_faint))
+                    .child("没有符合条件的笔记"),
+            );
+        }
+        grid.into_any_element()
+    }
+
+    fn base_calendar_handler(
+        &self,
+        rel: &str,
+        view_idx: usize,
+        cx: &mut Context<Self>,
+    ) -> crate::schema_ui::EventHandler {
+        let weak = cx.weak_entity();
+        let rel = rel.to_string();
+        std::rc::Rc::new(move |event, payload, _window, cx| {
+            let rel = rel.clone();
+            let _ = weak.update(cx, |this, cx| {
+                this.base_calendar_event(&rel, view_idx, &event, &payload);
+                cx.notify();
+            });
+        })
+    }
+
+    /// 日历视图：复用宿主 Calendar 组件（月/周/日、多日条、
+    /// 拖拽改期），条目来自筛选行集；无日期行进侧栏可拖入排期。
+    pub fn render_base_calendar(
+        &mut self,
+        rel: &str,
+        view_idx: usize,
+        def: &BaseDef,
+        view: &BaseView,
+        notes: &[NoteData],
+        rows: &[usize],
+        embedded: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme();
+        let Some(fields) = base::calendar_fields(def, view, notes, rows) else {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(32.))
+                .text_size(px(13.5))
+                .text_color(c(t.text_muted))
+                .child(
+                    "日历视图未找到日期字段：在 .base 视图里配置 dateField（属性名或 formula.<名>），\
+                     或给笔记加 due/date 属性",
+                )
+                .into_any_element();
+        };
+        let (entries, undated) = base::calendar_entries(def, &fields, notes, rows);
+        let state = self.base_states.get(rel);
+        let today = {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            crate::schema_calendar::format_day(secs.div_euclid(86400))
+        };
+        let anchor = state
+            .and_then(|s| s.cal_anchor.clone())
+            .unwrap_or_else(|| today.clone());
+        let mode = state
+            .and_then(|s| s.cal_mode.clone())
+            .or_else(|| view.calendar_mode.clone())
+            .unwrap_or_else(|| "month".to_string());
+        let selected = state.and_then(|s| s.cal_selected.clone());
+        let undo = state.and_then(|s| s.cal_undo.clone());
+        let pick = state.and_then(|s| s.cal_schedule_pick.clone());
+        let owner = format!("base:{rel}");
+        let handler = self.base_calendar_handler(rel, view_idx, cx);
+        let node = serde_json::json!({
+            "type": "calendar",
+            "view": mode,
+            "anchor": anchor,
+            "today": today,
+            "selected": selected,
+            "weekStart": 1,
+            "entries": entries.iter().map(|e| {
+                let mut item = serde_json::json!({
+                    "id": notes[e.note_idx].rel_path,
+                    "title": e.title,
+                    "start": e.start,
+                    "draggable": e.draggable,
+                });
+                if let Some(end) = &e.end {
+                    item["end"] = serde_json::json!(end);
+                }
+                if let Some(color) = &e.color {
+                    item["color"] = serde_json::json!(color);
+                }
+                item
+            }).collect::<Vec<_>>(),
+            "eventOpen": "open",
+            "eventNavigate": "navigate",
+            "eventView": "view",
+            "eventSelect": "select",
+            "eventDouble": "double",
+            "eventDrop": "drop",
+        });
+        let schema_theme = self.schema_theme();
+        let calendar = crate::schema_calendar::render_calendar(
+            &node,
+            &schema_theme,
+            &handler,
+            crate::schema_ui::SchemaScope {
+                plugin: &owner,
+                view: "base-calendar",
+            },
+            &format!("base-{rel}"),
+        );
+
+        let mut main_col = div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(8.));
+        if fields.date.starts_with("formula.") {
+            main_col = main_col.child(div().text_size(px(12.)).text_color(c(t.text_faint)).child(
+                format!(
+                    "dateField「{}」是公式列：只读展示，不能拖拽改期/双击新建",
+                    fields.date
+                ),
+            ));
+        }
+        if let Some(undo) = undo {
+            let rel_undo = rel.to_string();
+            main_col = main_col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .bg(c(t.bg_secondary))
+                    .border_1()
+                    .border_color(c(t.border))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.5))
+                            .text_color(c(t.text_muted))
+                            .child(undo.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("base-cal-undo-{rel}")))
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .text_size(px(12.5))
+                            .text_color(c(t.accent))
+                            .hover(|s| s.bg(c(t.bg_hover)))
+                            .child("撤销")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.base_calendar_undo(&rel_undo);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        main_col = main_col.child(calendar);
+
+        let mut root = div()
+            .id(SharedString::from(format!("base-calendar-{rel}")))
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .flex()
+            .items_start()
+            .gap(px(12.))
+            .p(px(14.))
+            .child(main_col);
+
+        if !undated.is_empty() {
+            let mut side = div()
+                .w(px(if embedded { 180. } else { 220. }))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .p(px(10.))
+                .rounded(px(10.))
+                .bg(c(t.bg_secondary))
+                .border_1()
+                .border_color(c(t.border))
+                .child(
+                    div()
+                        .text_size(px(self.ui_fs()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(t.text))
+                        .child(format!("无日期（{}）", undated.len())),
+                )
+                .child(div().text_size(px(11.5)).text_color(c(t.text_faint)).child(
+                    if pick.is_some() {
+                        "已选中，点日历上的日期排期（Esc 取消）"
+                    } else {
+                        "拖到日历排期，或点选后再点日期"
+                    },
+                ));
+            for &i in &undated {
+                let note = &notes[i];
+                let is_pick = pick.as_deref() == Some(note.rel_path.as_str());
+                let rel_pick = rel.to_string();
+                let note_pick = note.rel_path.clone();
+                let chip = div()
+                    .id(SharedString::from(format!(
+                        "base-cal-undated-{rel}-{}",
+                        note.rel_path
+                    )))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .bg(c(if is_pick { t.bg_active } else { t.bg_primary }))
+                    .border_1()
+                    .border_color(c(if is_pick { t.accent } else { t.border }))
+                    .text_size(px(12.5))
+                    .text_color(c(t.text))
+                    .hover(|s| s.border_color(c(t.accent)))
+                    .child(note.title.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(s) = this.base_states.get_mut(&rel_pick) {
+                            s.cal_schedule_pick = if is_pick {
+                                None
+                            } else {
+                                Some(note_pick.clone())
+                            };
+                        }
+                        cx.notify();
+                    }));
+                let chip = if fields.date.starts_with("formula.") {
+                    chip
+                } else {
+                    crate::schema_drag::make_draggable(
+                        chip,
+                        crate::schema_drag::SchemaDrag::generic(
+                            &owner,
+                            serde_json::json!({"__baseUndated": note.rel_path}),
+                            note.title.clone(),
+                        ),
+                        crate::schema_drag::DragEvents {
+                            view_id: "base-calendar".to_string(),
+                            start_event: String::new(),
+                            end_event: String::new(),
+                            handler: handler.clone(),
+                        },
+                        &schema_theme,
+                    )
+                };
+                side = side.child(chip);
+            }
+            root = root.child(side);
+        }
+        root.into_any_element()
+    }
+
+    /// 应用一组属性写计划（Some 写值 / None 删除属性）。
+    fn apply_cal_writes(
+        &mut self,
+        note_rel: &str,
+        writes: &[(String, Option<String>)],
+    ) -> Result<(), String> {
+        for (field, value) in writes {
+            match value {
+                Some(v) => {
+                    let ty = if v.contains('T') {
+                        PropType::Datetime
+                    } else {
+                        PropType::Date
+                    };
+                    self.write_property(note_rel, field, ty, v)?;
+                }
+                None => self.delete_property(note_rel, field)?,
+            }
+        }
+        Ok(())
+    }
+
+    pub fn base_calendar_undo(&mut self, rel: &str) {
+        let undo = self
+            .base_states
+            .get_mut(rel)
+            .and_then(|s| s.cal_undo.take());
+        if let Some(undo) = undo {
+            match self.apply_cal_writes(&undo.note_rel, &undo.writes) {
+                Ok(()) => {
+                    self.status_msg = format!("已撤销：{}", undo.label);
+                }
+                Err(e) => self.status_msg = format!("撤销失败：{e}"),
+            }
+        }
+    }
+
+    /// 日历组件事件：open/navigate/view/select/double/drop。
+    pub fn base_calendar_event(
+        &mut self,
+        rel: &str,
+        view_idx: usize,
+        event: &str,
+        payload: &serde_json::Value,
+    ) {
+        let get_str = |key: &str| {
+            payload
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        };
+        match event {
+            "open" => {
+                if let Some(entry) = get_str("entryId") {
+                    let new_tab = payload
+                        .get("modifiers")
+                        .map(|m| {
+                            m.get("control").and_then(|v| v.as_bool()).unwrap_or(false)
+                                || m.get("platform").and_then(|v| v.as_bool()).unwrap_or(false)
+                        })
+                        .unwrap_or(false);
+                    self.open_note_click(&entry, new_tab);
+                }
+            }
+            "navigate" => {
+                if let Some(anchor) = get_str("anchor") {
+                    if let Some(s) = self.base_states.get_mut(rel) {
+                        s.cal_anchor = Some(anchor);
+                    }
+                }
+            }
+            "view" => {
+                if let Some(mode) = get_str("view") {
+                    if let Some(s) = self.base_states.get_mut(rel) {
+                        s.cal_mode = Some(mode.clone());
+                    }
+                    self.persist_base_view_mode(rel, view_idx, &mode);
+                }
+            }
+            "select" => {
+                let Some(date) = get_str("date") else { return };
+                let pick = self.base_states.get_mut(rel).and_then(|s| {
+                    s.cal_selected = Some(date.clone());
+                    s.cal_schedule_pick.take()
+                });
+                if let Some(note_rel) = pick {
+                    self.base_calendar_schedule(rel, view_idx, &note_rel, &date);
+                }
+            }
+            "double" => {
+                if let Some(date) = get_str("date") {
+                    self.base_calendar_new_note(rel, view_idx, &date);
+                }
+            }
+            "drop" => {
+                let (Some(entry), Some(to)) = (get_str("entryId"), payload.get("to")) else {
+                    return;
+                };
+                let to_start = to.get("start").and_then(|v| v.as_str()).unwrap_or("");
+                let to_end = to.get("end").and_then(|v| v.as_str()).unwrap_or(to_start);
+                match payload.get("from") {
+                    Some(from) if !from.is_null() => {
+                        let from_start = from.get("start").and_then(|v| v.as_str()).unwrap_or("");
+                        let had_end = from
+                            .get("hadEnd")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let from_end = if had_end {
+                            from.get("end").and_then(|v| v.as_str())
+                        } else {
+                            None
+                        };
+                        self.base_calendar_reschedule(
+                            rel, view_idx, &entry, from_start, from_end, to_start, to_end,
+                        );
+                    }
+                    _ => self.base_calendar_schedule(rel, view_idx, &entry, to_start),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn base_calendar_fields_for(
+        &self,
+        rel: &str,
+        view_idx: usize,
+    ) -> Option<(BaseDef, base::CalendarFields)> {
+        let def = self.load_base_def(rel).ok()?;
+        let view = def.views.get(view_idx)?.clone();
+        let notes = self.note_data_all();
+        let state = BaseUiState::default();
+        let rows = self.base_rows(&def, &view, &state, &notes);
+        let fields = base::calendar_fields(&def, &view, &notes, &rows)?;
+        Some((def, fields))
+    }
+
+    fn base_calendar_reschedule(
+        &mut self,
+        rel: &str,
+        view_idx: usize,
+        note_rel: &str,
+        from_start: &str,
+        from_end: Option<&str>,
+        to_start: &str,
+        to_end: &str,
+    ) {
+        let Some((_, fields)) = self.base_calendar_fields_for(rel, view_idx) else {
+            return;
+        };
+        let writes = match base::plan_reschedule(&fields, from_start, from_end, to_start, to_end) {
+            Ok(w) => w,
+            Err(e) => {
+                self.status_msg = e;
+                return;
+            }
+        };
+        // 逆写：date 回原值；end 原有回原值、原无则删除拖拽新建的。
+        let undo_writes: Vec<(String, Option<String>)> = writes
+            .iter()
+            .map(|(field, _)| {
+                if *field == fields.date {
+                    (field.clone(), Some(from_start.to_string()))
+                } else {
+                    (field.clone(), from_end.map(|e| e.to_string()))
+                }
+            })
+            .collect();
+        match self.apply_cal_writes(note_rel, &writes) {
+            Ok(()) => {
+                let label = format!("已将「{}」改期到 {}", index::title_of(note_rel), to_start);
+                self.status_msg = label.clone();
+                if let Some(s) = self.base_states.get_mut(rel) {
+                    s.cal_undo = Some(CalUndo {
+                        note_rel: note_rel.to_string(),
+                        label,
+                        writes: undo_writes,
+                    });
+                }
+            }
+            Err(e) => self.status_msg = format!("改期写回失败：{e}"),
+        }
+    }
+
+    fn base_calendar_schedule(&mut self, rel: &str, view_idx: usize, note_rel: &str, day: &str) {
+        let Some((_, fields)) = self.base_calendar_fields_for(rel, view_idx) else {
+            return;
+        };
+        let writes = match base::plan_schedule(&fields, day) {
+            Ok(w) => w,
+            Err(e) => {
+                self.status_msg = e;
+                return;
+            }
+        };
+        // 逆写：恢复原原始值（无日期行可能有非法文本），无则删除。
+        let old_raw = self
+            .index
+            .note(note_rel)
+            .and_then(|n| n.props.get(&fields.date).cloned())
+            .map(|v| v.display())
+            .filter(|v| !v.trim().is_empty());
+        let undo_writes = vec![(fields.date.clone(), old_raw)];
+        match self.apply_cal_writes(note_rel, &writes) {
+            Ok(()) => {
+                let label = format!("已将「{}」排期到 {}", index::title_of(note_rel), day);
+                self.status_msg = label.clone();
+                if let Some(s) = self.base_states.get_mut(rel) {
+                    s.cal_undo = Some(CalUndo {
+                        note_rel: note_rel.to_string(),
+                        label,
+                        writes: undo_writes,
+                    });
+                    s.cal_schedule_pick = None;
+                }
+            }
+            Err(e) => self.status_msg = format!("排期写回失败：{e}"),
+        }
+    }
+
+    /// 双击空白日新建笔记：落点 = filters 的 inFolder 文件夹
+    /// （无则 .base 所在文件夹），带 dateField 日期属性。
+    fn base_calendar_new_note(&mut self, rel: &str, view_idx: usize, date: &str) {
+        let Some((def, fields)) = self.base_calendar_fields_for(rel, view_idx) else {
+            return;
+        };
+        if fields.date.starts_with("formula.") {
+            self.status_msg = format!(
+                "dateField「{}」是公式列，不能双击新建带日期的笔记",
+                fields.date
+            );
+            return;
+        }
+        let dir = base::filter_folder(&def).unwrap_or_else(|| {
+            rel.rsplit_once('/')
+                .map(|(d, _)| d.to_string())
+                .unwrap_or_default()
+        });
+        let prefix = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
+        let mut n = 1;
+        let mut note_rel = format!("{prefix}未命名.md");
+        while self.index.entries.contains_key(&note_rel) || self.index.root.join(&note_rel).exists()
+        {
+            n += 1;
+            note_rel = format!("{prefix}未命名 {n}.md");
+        }
+        let content = self.new_note_content(&index::title_of(&note_rel));
+        if let Err(e) = vaultfs::atomic_write(&self.index.root, &note_rel, content.as_bytes()) {
+            self.status_msg = e;
+            return;
+        }
+        self.record_self_write(&note_rel, &content);
+        self.index.upsert_content(&note_rel, &content);
+        let ty = if date.contains('T') {
+            PropType::Datetime
+        } else {
+            PropType::Date
+        };
+        if let Err(e) = self.write_property(&note_rel, &fields.date, ty, date) {
+            self.status_msg = format!("新建笔记日期写回失败：{e}");
+            return;
+        }
+        self.emit_plugin_event("noteCreated", serde_json::json!({"path": note_rel}));
+        self.open_note(&note_rel);
+        self.start_tree_rename(note_rel.clone(), false);
+        self.status_msg = format!(
+            "已新建 {note_rel}（{}: {date}），输入名称后回车",
+            fields.date
+        );
+    }
+
+    /// 视图模式保守写回 .base（只改该视图 mode 行，未知键/注释保留；
+    /// 文件中视图条目数与解析数不一致时跳过，避免写错视图）。
+    fn persist_base_view_mode(&mut self, rel: &str, view_idx: usize, mode: &str) {
+        let Ok(text) = std::fs::read_to_string(self.index.root.join(rel)) else {
+            return;
+        };
+        let Ok(def) = self.load_base_def(rel) else {
+            return;
+        };
+        let entries = text
+            .lines()
+            .skip_while(|l| !l.starts_with("views:"))
+            .skip(1)
+            .take_while(|l| l.trim().is_empty() || l.starts_with(char::is_whitespace))
+            .filter(|l| {
+                let t = l.trim_start();
+                t.starts_with("- ") || t == "-"
+            })
+            .count();
+        if entries != def.views.len() {
+            return;
+        }
+        if let Some(updated) = base::update_view_scalar(&text, view_idx, "mode", mode) {
+            if updated != text
+                && vaultfs::atomic_write(&self.index.root, rel, updated.as_bytes()).is_ok()
+            {
+                self.record_self_write(rel, &updated);
+                self.index.upsert_other_file(rel);
+            }
+        }
+    }
+
     /// Relation 编辑器候选（已按声明约束 + 查询过滤，排除自身）。
     fn relation_candidate_paths(&self, base_rel: &str) -> Vec<String> {
         let Some(edit) = self
@@ -2048,6 +2664,8 @@ impl AppView {
         };
         let view = def.views[0].clone();
         let notes = self.note_data_all();
+        // 嵌入日历需要锚点/模式状态，与主视图共用 base_states。
+        self.base_states.entry(rel.to_string()).or_default();
         let state = BaseUiState::default();
         let rows = self.base_rows(&def, &view, &state, &notes);
         let rel_open = rel.to_string();
@@ -2087,7 +2705,16 @@ impl AppView {
                             .child(format!("{} 条", rows.len())),
                     ),
             )
-            .child(self.render_base_table(rel, &def, &view, &notes, &rows, true, cx))
+            .child(match view.kind {
+                ViewKind::Calendar => {
+                    self.render_base_calendar(rel, 0, &def, &view, &notes, &rows, true, cx)
+                }
+                ViewKind::Cards => self.render_base_cards(rel, &def, &view, &notes, &rows, cx),
+                ViewKind::Board => self.render_base_board(rel, &def, &view, &notes, &rows, cx),
+                ViewKind::Table => {
+                    self.render_base_table(rel, &def, &view, &notes, &rows, true, cx)
+                }
+            })
     }
 }
 
@@ -3212,6 +3839,19 @@ impl AppView {
 
     pub fn data_key(&mut self, ks: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
         let secondary = ks.modifiers.control || ks.modifiers.platform;
+        // 日历无日期点选排期：Esc 取消
+        if ks.key == "escape"
+            && self
+                .base_states
+                .values()
+                .any(|s| s.cal_schedule_pick.is_some())
+        {
+            for s in self.base_states.values_mut() {
+                s.cal_schedule_pick = None;
+            }
+            cx.notify();
+            return true;
+        }
         // CSV dialog inputs
         if self.csv.is_some() {
             match ks.key.as_str() {

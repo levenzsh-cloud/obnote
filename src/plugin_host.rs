@@ -1059,6 +1059,7 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
                 display_names: BTreeMap::new(),
                 relations: BTreeMap::new(),
                 views: Vec::new(),
+                ..Default::default()
             };
             let limit = params
                 .get("limit")

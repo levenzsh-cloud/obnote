@@ -64,6 +64,8 @@ pub struct NoteData {
 pub enum ViewKind {
     Table,
     Board,
+    Cards,
+    Calendar,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -86,6 +88,38 @@ pub struct BaseView {
     /// 列页脚统计：列名 -> 聚合名（count/sum/avg/min/max/checked…，
     /// ObNote 扩展字段 summaries）
     pub summaries: BTreeMap<String, String>,
+    /// 日历视图字段（ObNote 扩展：dateField/endField/titleField/
+    /// colorField）。date_field 缺省自动探测 due/date/start；
+    /// 可为 formula.<名>（只读，不可拖拽改期）。
+    pub date_field: Option<String>,
+    pub end_field: Option<String>,
+    pub title_field: Option<String>,
+    pub color_field: Option<String>,
+    /// 日历显示模式 month/week/day（`mode:`，UI 切换后保守写回）。
+    pub calendar_mode: Option<String>,
+    /// 未知视图键的原始 YAML 行（相对缩进，写回时原样保留，
+    /// 不破坏 Obsidian/未来版本的扩展字段）。
+    pub extra: Vec<String>,
+}
+
+impl Default for BaseView {
+    fn default() -> Self {
+        BaseView {
+            kind: ViewKind::Table,
+            name: String::new(),
+            columns: Vec::new(),
+            sort: Vec::new(),
+            group_by: None,
+            column_widths: BTreeMap::new(),
+            summaries: BTreeMap::new(),
+            date_field: None,
+            end_field: None,
+            title_field: None,
+            color_field: None,
+            calendar_mode: None,
+            extra: Vec::new(),
+        }
+    }
 }
 
 /// Relation 列声明（properties.<名>.relation）：目标候选集。
@@ -106,7 +140,7 @@ pub enum Filter {
     Not(Vec<Filter>),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct BaseDef {
     pub filters: Option<Filter>,
     /// 公式名 -> 表达式，保序
@@ -116,6 +150,8 @@ pub struct BaseDef {
     /// properties.<k>.relation
     pub relations: BTreeMap<String, RelationDef>,
     pub views: Vec<BaseView>,
+    /// 未知顶层键的原始 YAML 行（写回时原样保留）。
+    pub extra: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2288,7 +2324,7 @@ fn scalar_list(y: &Yaml, what: &str) -> Result<Vec<String>, String> {
     }
 }
 
-fn parse_view(y: &Yaml) -> Result<Option<BaseView>, String> {
+fn parse_view(y: &Yaml, lines: &[&str]) -> Result<Option<BaseView>, String> {
     let YamlKind::Map(_) = &y.kind else {
         return Err(format!("第 {} 行：views 条目应为 map", y.line));
     };
@@ -2299,7 +2335,9 @@ fn parse_view(y: &Yaml) -> Result<Option<BaseView>, String> {
         .to_ascii_lowercase();
     let kind = match type_str.as_str() {
         "table" => ViewKind::Table,
-        "board" | "cards" => ViewKind::Board,
+        "board" => ViewKind::Board,
+        "cards" => ViewKind::Cards,
+        "calendar" => ViewKind::Calendar,
         // 未知 view type：跳过该视图（至少保留一个，见 parse_base）
         _ => return Ok(None),
     };
@@ -2310,6 +2348,8 @@ fn parse_view(y: &Yaml) -> Result<Option<BaseView>, String> {
         .unwrap_or_else(|| match kind {
             ViewKind::Table => "表格".to_string(),
             ViewKind::Board => "看板".to_string(),
+            ViewKind::Cards => "卡片".to_string(),
+            ViewKind::Calendar => "日历".to_string(),
         });
     let columns = match y.get("order").or_else(|| y.get("columns")) {
         Some(v) => scalar_list(v, "order")?,
@@ -2406,6 +2446,27 @@ fn parse_view(y: &Yaml) -> Result<Option<BaseView>, String> {
             }
         }
     }
+    let field = |key: &str| {
+        y.get(key)
+            .and_then(|v| v.as_scalar())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let known = [
+        "type",
+        "name",
+        "order",
+        "columns",
+        "sort",
+        "groupBy",
+        "columnWidths",
+        "summaries",
+        "dateField",
+        "endField",
+        "titleField",
+        "colorField",
+        "mode",
+    ];
     Ok(Some(BaseView {
         kind,
         name,
@@ -2414,19 +2475,65 @@ fn parse_view(y: &Yaml) -> Result<Option<BaseView>, String> {
         group_by,
         column_widths,
         summaries,
+        date_field: field("dateField"),
+        end_field: field("endField"),
+        title_field: field("titleField"),
+        color_field: field("colorField"),
+        calendar_mode: field("mode").filter(|m| matches!(m.as_str(), "month" | "week" | "day")),
+        extra: unknown_key_lines(y, lines, &known, 4),
     }))
 }
 
 fn default_view() -> BaseView {
     BaseView {
-        kind: ViewKind::Table,
         name: "表格".to_string(),
         columns: vec!["file.name".to_string()],
-        sort: Vec::new(),
-        group_by: None,
-        column_widths: BTreeMap::new(),
-        summaries: BTreeMap::new(),
+        ..BaseView::default()
     }
+}
+
+/// 捕获 map 中未知键的原始 YAML 行（键行 + 其缩进子行），
+/// 统一重缩进到 `indent`，供 to_yaml 原样写回——未知键不丢。
+fn unknown_key_lines(y: &Yaml, lines: &[&str], known: &[&str], indent: usize) -> Vec<String> {
+    let YamlKind::Map(entries) = &y.kind else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (key, v) in entries {
+        if known.contains(&key.as_str()) {
+            continue;
+        }
+        // v.line 是值所在行；键可能同行（标量）或上一行（嵌套块）。
+        let key_line = (1..=v.line)
+            .rev()
+            .find(|&ln| {
+                lines
+                    .get(ln - 1)
+                    .map(|l| l.trim_start().starts_with(&format!("{key}:")))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(v.line);
+        let Some(first) = lines.get(key_line - 1) else {
+            continue;
+        };
+        let key_indent = first.len() - first.trim_start().len();
+        out.push(format!("{}{}", " ".repeat(indent), first.trim_start()));
+        for line in lines.iter().skip(key_line) {
+            if line.trim().is_empty() {
+                break;
+            }
+            let ind = line.len() - line.trim_start().len();
+            if ind <= key_indent {
+                break;
+            }
+            out.push(format!(
+                "{}{}",
+                " ".repeat(indent + (ind - key_indent)),
+                line.trim_start()
+            ));
+        }
+    }
+    out
 }
 
 /// relation 声明：标量 = 目标文件夹简写；map 可含 folder 与
@@ -2458,6 +2565,7 @@ fn parse_relation(y: &Yaml) -> Result<RelationDef, String> {
 /// 解析 `.base` 文件内容。错误为中文说明并带行号。
 pub fn parse_base(text: &str) -> Result<BaseDef, String> {
     let doc = parse_yaml(text)?;
+    let lines: Vec<&str> = text.lines().collect();
     if doc.kind == YamlKind::Null {
         return Ok(BaseDef {
             filters: None,
@@ -2465,6 +2573,7 @@ pub fn parse_base(text: &str) -> Result<BaseDef, String> {
             display_names: BTreeMap::new(),
             relations: BTreeMap::new(),
             views: vec![default_view()],
+            extra: Vec::new(),
         });
     }
     let YamlKind::Map(_) = &doc.kind else {
@@ -2526,7 +2635,7 @@ pub fn parse_base(text: &str) -> Result<BaseDef, String> {
         match &v.kind {
             YamlKind::List(items) => {
                 for item in items {
-                    if let Some(view) = parse_view(item)? {
+                    if let Some(view) = parse_view(item, &lines)? {
                         views.push(view);
                     }
                 }
@@ -2539,12 +2648,19 @@ pub fn parse_base(text: &str) -> Result<BaseDef, String> {
         views.push(default_view());
     }
 
+    let extra = unknown_key_lines(
+        &doc,
+        &lines,
+        &["filters", "formulas", "properties", "views"],
+        0,
+    );
     Ok(BaseDef {
         filters,
         formulas,
         display_names,
         relations,
         views,
+        extra,
     })
 }
 
@@ -2954,7 +3070,289 @@ views:
     name: 看板
     groupBy: status
     order: [file.name, priority, due, 任务, formula.完成率]
+  - type: cards
+    name: 卡片
+    order: [file.name, status, priority, due, formula.完成率]
+  - type: calendar
+    name: 日历
+    dateField: due
+    endField: end
+    colorField: status
 "#
+}
+
+// ---------------------------------------------------------------------------
+// 日历视图（type: calendar）：行 -> 日历条目、改期写回计划
+// ---------------------------------------------------------------------------
+
+/// 日历视图解析出的字段（dateField 缺省自动探测）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalendarFields {
+    pub date: String,
+    pub end: Option<String>,
+    pub title: Option<String>,
+    pub color: Option<String>,
+}
+
+/// 一行在日历上的条目（日期为 YYYY-MM-DD[THH:mm] 文本，
+/// 直接喂宿主 Calendar 组件）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalendarEntry {
+    pub note_idx: usize,
+    pub title: String,
+    pub start: String,
+    pub end: Option<String>,
+    pub color: Option<String>,
+    /// dateField 为普通属性才可拖拽改期；公式日期只读。
+    pub draggable: bool,
+}
+
+fn field_present(def: &BaseDef, notes: &[NoteData], rows: &[usize], field: &str) -> bool {
+    if let Some(name) = field.strip_prefix("formula.") {
+        return def.formulas.iter().any(|(n, _)| n == name);
+    }
+    rows.iter().any(|&i| {
+        notes
+            .get(i)
+            .map(|n| n.props.contains_key(field))
+            .unwrap_or(false)
+    })
+}
+
+/// 解析日历字段：dateField 显式优先，缺省按 due/date/start/deadline
+/// 探测行集中出现的属性（或同名公式）；endField 缺省探测
+/// end/dueEnd/endDate（仅当行集里真有该属性才启用，避免凭空造字段）。
+pub fn calendar_fields(
+    def: &BaseDef,
+    view: &BaseView,
+    notes: &[NoteData],
+    rows: &[usize],
+) -> Option<CalendarFields> {
+    let date = match &view.date_field {
+        Some(f) => f.clone(),
+        None => ["due", "date", "start", "deadline"]
+            .iter()
+            .find(|f| field_present(def, notes, rows, f))
+            .map(|f| f.to_string())?,
+    };
+    let end = match &view.end_field {
+        Some(f) => Some(f.clone()),
+        None => ["end", "dueEnd", "endDate"]
+            .iter()
+            .find(|f| field_present(def, notes, rows, f))
+            .map(|f| f.to_string()),
+    };
+    Some(CalendarFields {
+        date,
+        end,
+        title: view.title_field.clone(),
+        color: view.color_field.clone(),
+    })
+}
+
+/// 属性/公式值 -> 日历日期文本。接受 Date/Text（YYYY-MM-DD
+/// 可带时间）、List 取首项；非法/空返回 None（进无日期列表）。
+pub fn calendar_date_text(value: &PropValue) -> Option<String> {
+    let text = match value {
+        PropValue::Date(d) | PropValue::DateTime(d) => d.clone(),
+        PropValue::Text(t) => t.trim().to_string(),
+        PropValue::List(items) => items.first()?.trim().to_string(),
+        _ => return None,
+    };
+    let parsed = parse_date_str(&text)?;
+    let (y, m, d) = civil_from_days(parsed.days);
+    Some(match parsed.secs {
+        Some(secs) => format!(
+            "{y:04}-{m:02}-{d:02}T{:02}:{:02}",
+            secs / 3600,
+            (secs % 3600) / 60
+        ),
+        None => format!("{y:04}-{m:02}-{d:02}"),
+    })
+}
+
+const STATUS_COLORS: &[(&str, &str)] = &[
+    ("进行中", "#7c5cff"),
+    ("待开始", "#e8a13a"),
+    ("已完成", "#3aa655"),
+    ("已取消", "#8a8a8a"),
+    ("高", "#d64545"),
+    ("中", "#e8a13a"),
+    ("低", "#4a90d9"),
+];
+const PALETTE: &[&str] = &[
+    "#7c5cff", "#4a90d9", "#3aa655", "#e8a13a", "#d6457a", "#2aa5a0",
+];
+
+/// colorField 值 -> 条目颜色：#rrggbb 原样；常见状态词映射；
+/// 其他文本按哈希进调色板（同值同色、确定性）。
+pub fn calendar_color(value: &PropValue) -> Option<String> {
+    let text = value.display();
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text.len() == 7 && text.starts_with('#') && text[1..].bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Some(text.to_string());
+    }
+    if let Some((_, color)) = STATUS_COLORS.iter().find(|(k, _)| *k == text) {
+        return Some(color.to_string());
+    }
+    let hash = text
+        .bytes()
+        .fold(0usize, |a, b| a.wrapping_mul(31) + b as usize);
+    Some(PALETTE[hash % PALETTE.len()].to_string())
+}
+
+/// 行集 -> (有日期条目, 无日期行下标)。end 早于 start 时忽略 end
+/// （单日条目），不报错。
+pub fn calendar_entries(
+    def: &BaseDef,
+    fields: &CalendarFields,
+    notes: &[NoteData],
+    rows: &[usize],
+) -> (Vec<CalendarEntry>, Vec<usize>) {
+    let draggable = !fields.date.starts_with("formula.");
+    let mut entries = Vec::new();
+    let mut undated = Vec::new();
+    for &i in rows {
+        let note = &notes[i];
+        let start = calendar_date_text(&cell_value_in(def, note, &fields.date, Some(notes)));
+        let Some(start) = start else {
+            undated.push(i);
+            continue;
+        };
+        let end = fields
+            .end
+            .as_ref()
+            .and_then(|f| calendar_date_text(&cell_value_in(def, note, f, Some(notes))))
+            .filter(|e| e.as_str() >= start.as_str());
+        let title = fields
+            .title
+            .as_ref()
+            .map(|f| cell_value_in(def, note, f, Some(notes)).display())
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| note.title.clone());
+        let color = fields
+            .color
+            .as_ref()
+            .and_then(|f| calendar_color(&cell_value_in(def, note, f, Some(notes))));
+        entries.push(CalendarEntry {
+            note_idx: i,
+            title,
+            start,
+            end,
+            color,
+            draggable,
+        });
+    }
+    (entries, undated)
+}
+
+/// 拖拽改期写回计划：返回 (属性名, Some(新值)/None(删除属性)) 列表。
+/// - dateField 为公式 -> Err（只读）；
+/// - 原无 end 且新跨度为单日 -> 不凭空创建 end 属性；
+/// - 原有 end -> 同步写新 end（保时长由宿主 drop 计算保证）；
+/// - undo = 用 from/to 互换再调一次（原无 end 时删掉拖拽新建的 end）。
+pub fn plan_reschedule(
+    fields: &CalendarFields,
+    from_start: &str,
+    from_end: Option<&str>,
+    to_start: &str,
+    to_end: &str,
+) -> Result<Vec<(String, Option<String>)>, String> {
+    if fields.date.starts_with("formula.") {
+        return Err(format!(
+            "dateField「{}」是公式列，只读，不能拖拽改期",
+            fields.date
+        ));
+    }
+    let mut writes = vec![(fields.date.clone(), Some(to_start.to_string()))];
+    if let Some(end_field) = &fields.end {
+        if end_field.starts_with("formula.") {
+            // end 是公式：只写 start。
+        } else if from_end.is_some() {
+            writes.push((end_field.clone(), Some(to_end.to_string())));
+        } else if to_end != to_start {
+            writes.push((end_field.clone(), Some(to_end.to_string())));
+        }
+    }
+    let _ = from_start;
+    Ok(writes)
+}
+
+/// 无日期行拖入/点选排期计划：只写 dateField（公式则 Err）。
+pub fn plan_schedule(
+    fields: &CalendarFields,
+    day: &str,
+) -> Result<Vec<(String, Option<String>)>, String> {
+    plan_reschedule(fields, "", None, day, day)
+}
+
+/// 从 filters 里提取 file.inFolder("x") 的文件夹（双击新建笔记落点）；
+/// 无则 None（调用方回退 .base 所在文件夹）。
+pub fn filter_folder(def: &BaseDef) -> Option<String> {
+    fn scan(f: &Filter) -> Option<String> {
+        match f {
+            Filter::Expr(expr) => {
+                let start = expr.find("inFolder(")? + "inFolder(".len();
+                let rest = expr[start..].trim_start();
+                let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+                let inner = &rest[quote.len_utf8()..];
+                let end = inner.find(quote)?;
+                Some(inner[..end].to_string())
+            }
+            Filter::And(items) | Filter::Or(items) | Filter::Not(items) => {
+                items.iter().find_map(scan)
+            }
+        }
+    }
+    def.filters.as_ref().and_then(scan)
+}
+
+/// 保守写回：只改/加指定视图的单个标量键（如 mode），
+/// 其余行（注释、未知键、格式）原样保留。视图按出现顺序定位
+/// （含未知 type 的视图也计数，与 parse 跳过逻辑对齐需调用方保证
+/// 目标视图在文件中的序号；这里按 `- type:` 条目顺序数）。
+pub fn update_view_scalar(text: &str, view_idx: usize, key: &str, value: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    // 找 views: 顶层键
+    let views_at = lines.iter().position(|l| l.starts_with("views:"))?;
+    // 收集视图条目起始行（缩进 + "- "）
+    let mut starts = Vec::new();
+    for (i, line) in lines.iter().enumerate().skip(views_at + 1) {
+        if !line.trim().is_empty() && !line.starts_with(char::is_whitespace) {
+            break; // 下一个顶层键
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("- ") || trimmed == "-" {
+            starts.push(i);
+        }
+    }
+    let start = *starts.get(view_idx)?;
+    let end = starts.get(view_idx + 1).copied().unwrap_or(lines.len());
+    // 条目内键缩进：首个非条目行的缩进，缺省 4。
+    let key_indent = lines[start + 1..end]
+        .iter()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.len() - l.trim_start().len())
+        .unwrap_or(4);
+    let mut out: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+    for i in start..end {
+        let trimmed = lines[i].trim_start();
+        let body = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+        if body.starts_with(&format!("{key}:")) {
+            let indent = lines[i].len() - trimmed.len() + (trimmed.len() - body.len());
+            out[i] = format!("{}{key}: {}", " ".repeat(indent), yaml_scalar(value));
+            return Some(out.join("\n") + "\n");
+        }
+    }
+    out.insert(
+        end,
+        format!("{}{key}: {}", " ".repeat(key_indent), yaml_scalar(value)),
+    );
+    Some(out.join("\n") + "\n")
 }
 
 // ---------------------------------------------------------------------------
@@ -3074,6 +3472,8 @@ pub fn to_yaml(def: &BaseDef) -> String {
         let kind = match view.kind {
             ViewKind::Table => "table",
             ViewKind::Board => "board",
+            ViewKind::Cards => "cards",
+            ViewKind::Calendar => "calendar",
         };
         out.push_str(&format!("  - type: {kind}\n"));
         out.push_str(&format!("    name: {}\n", yaml_scalar(&view.name)));
@@ -3108,6 +3508,25 @@ pub fn to_yaml(def: &BaseDef) -> String {
                 ));
             }
         }
+        for (key, value) in [
+            ("dateField", &view.date_field),
+            ("endField", &view.end_field),
+            ("titleField", &view.title_field),
+            ("colorField", &view.color_field),
+            ("mode", &view.calendar_mode),
+        ] {
+            if let Some(value) = value {
+                out.push_str(&format!("    {key}: {}\n", yaml_scalar(value)));
+            }
+        }
+        for line in &view.extra {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    for line in &def.extra {
+        out.push_str(line);
+        out.push('\n');
     }
     out
 }
@@ -3152,7 +3571,10 @@ mod tests {
     #[test]
     fn parse_sample_and_roundtrip() {
         let def = parse_base(sample_base_yaml()).unwrap();
-        assert_eq!(def.views.len(), 2);
+        assert_eq!(def.views.len(), 4);
+        assert_eq!(def.views[2].kind, ViewKind::Cards);
+        assert_eq!(def.views[3].kind, ViewKind::Calendar);
+        assert_eq!(def.views[3].date_field.as_deref(), Some("due"));
         assert_eq!(def.views[0].kind, ViewKind::Table);
         assert_eq!(def.views[1].kind, ViewKind::Board);
         assert_eq!(def.views[1].group_by.as_deref(), Some("status"));
@@ -3201,7 +3623,7 @@ views:
 "#,
         )
         .unwrap();
-        assert_eq!(def.views[0].kind, ViewKind::Board); // cards 是 board 别名
+        assert_eq!(def.views[0].kind, ViewKind::Cards);
         assert_eq!(parse_base(&to_yaml(&def)).unwrap(), def);
     }
 
@@ -3476,7 +3898,7 @@ views:
         let def = parse_base("filters: status == \"x\"\n").unwrap();
         assert_eq!(def.views.len(), 1);
         assert_eq!(def.views[0].kind, ViewKind::Table);
-        let def = parse_base("views:\n  - type: calendar\n").unwrap();
+        let def = parse_base("views:\n  - type: map\n").unwrap();
         assert_eq!(def.views.len(), 1);
         assert_eq!(def.views[0].kind, ViewKind::Table);
 
@@ -3754,5 +4176,152 @@ views:
             eval(r#"weekday(date("2026-12-25"))"#),
             PropValue::Number(5.0)
         );
+    }
+
+    #[test]
+    fn calendar_view_parse_roundtrip_unknown_keys() {
+        let def = parse_base(
+            "customTop: keep-me\nviews:\n  - type: calendar\n    name: 日历\n    dateField: due\n    endField: end\n    titleField: name2\n    colorField: status\n    mode: week\n    futureKey: abc\n    nested:\n      a: 1\n",
+        )
+        .unwrap();
+        let view = &def.views[0];
+        assert_eq!(view.kind, ViewKind::Calendar);
+        assert_eq!(view.date_field.as_deref(), Some("due"));
+        assert_eq!(view.end_field.as_deref(), Some("end"));
+        assert_eq!(view.title_field.as_deref(), Some("name2"));
+        assert_eq!(view.color_field.as_deref(), Some("status"));
+        assert_eq!(view.calendar_mode.as_deref(), Some("week"));
+        // 未知键（顶层+视图+嵌套）写回不丢且可再解析等价
+        let yaml = to_yaml(&def);
+        assert!(yaml.contains("customTop: keep-me"), "{yaml}");
+        assert!(yaml.contains("futureKey: abc"), "{yaml}");
+        assert!(yaml.contains("nested:"), "{yaml}");
+        assert_eq!(parse_base(&yaml).unwrap(), def);
+    }
+
+    #[test]
+    fn calendar_fields_autodetect_and_entries() {
+        let def = parse_base("views:\n  - type: calendar\n    colorField: status\n").unwrap();
+        let notes = vec![
+            with_props(
+                note("项目/甲.md"),
+                &[
+                    ("due", PropValue::Date("2026-12-24".into())),
+                    ("end", PropValue::Date("2026-12-26".into())),
+                    ("status", text("进行中")),
+                ],
+            ),
+            with_props(
+                note("项目/乙.md"),
+                &[("due", text("不是日期")), ("status", text("#12ab34"))],
+            ),
+            note("项目/丙.md"),
+            with_props(
+                note("项目/丁.md"),
+                &[
+                    ("due", PropValue::DateTime("2026-12-25T09:30".into())),
+                    ("end", PropValue::Date("2026-12-20".into())), // end<start 忽略
+                ],
+            ),
+        ];
+        let rows: Vec<usize> = (0..notes.len()).collect();
+        let fields = calendar_fields(&def, &def.views[0], &notes, &rows).unwrap();
+        assert_eq!(fields.date, "due"); // 自动探测
+        assert_eq!(fields.end.as_deref(), Some("end")); // 行集有 end 才启用
+        let (entries, undated) = calendar_entries(&def, &fields, &notes, &rows);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].start, "2026-12-24");
+        assert_eq!(entries[0].end.as_deref(), Some("2026-12-26")); // 多日
+        assert_eq!(entries[0].color.as_deref(), Some("#7c5cff")); // 状态映射
+        assert!(entries[0].draggable);
+        assert_eq!(entries[1].start, "2026-12-25T09:30");
+        assert_eq!(entries[1].end, None);
+        assert_eq!(undated, vec![1, 2]); // 非法日期 + 无日期
+        assert_eq!(calendar_color(&text("#12ab34")).as_deref(), Some("#12ab34"));
+        // 无任何日期属性 -> None（UI 给配置提示）
+        let bare = vec![note("x.md")];
+        assert!(calendar_fields(&def, &def.views[0], &bare, &[0]).is_none());
+    }
+
+    #[test]
+    fn calendar_formula_date_field_readonly() {
+        let def = parse_base(
+            "formulas:\n  计划日: dateAdd(date(due), 2, \"day\")\nviews:\n  - type: calendar\n    dateField: formula.计划日\n",
+        )
+        .unwrap();
+        let notes = vec![with_props(
+            note("甲.md"),
+            &[("due", PropValue::Date("2026-12-24".into()))],
+        )];
+        let fields = calendar_fields(&def, &def.views[0], &notes, &[0]).unwrap();
+        let (entries, undated) = calendar_entries(&def, &fields, &notes, &[0]);
+        assert!(undated.is_empty());
+        assert_eq!(entries[0].start, "2026-12-26"); // 公式日期
+        assert!(!entries[0].draggable); // 只读
+        assert!(plan_schedule(&fields, "2026-12-27").is_err());
+    }
+
+    #[test]
+    fn calendar_reschedule_plan_semantics() {
+        let fields = CalendarFields {
+            date: "due".into(),
+            end: Some("end".into()),
+            title: None,
+            color: None,
+        };
+        // 原有 end：双写保时长
+        assert_eq!(
+            plan_reschedule(
+                &fields,
+                "2026-12-24",
+                Some("2026-12-26"),
+                "2026-12-28",
+                "2026-12-30"
+            )
+            .unwrap(),
+            vec![
+                ("due".into(), Some("2026-12-28".into())),
+                ("end".into(), Some("2026-12-30".into())),
+            ]
+        );
+        // 原无 end、单日：不凭空创建 end
+        assert_eq!(
+            plan_reschedule(&fields, "2026-12-24", None, "2026-12-28", "2026-12-28").unwrap(),
+            vec![("due".into(), Some("2026-12-28".into()))]
+        );
+        // 原无 end、拖成跨度（周视图小时轴）：创建 end
+        assert_eq!(
+            plan_reschedule(
+                &fields,
+                "2026-12-24",
+                None,
+                "2026-12-28T09:00",
+                "2026-12-28T10:00"
+            )
+            .unwrap()
+            .len(),
+            2
+        );
+        // 无日期排期只写 date
+        assert_eq!(
+            plan_schedule(&fields, "2026-12-25").unwrap(),
+            vec![("due".into(), Some("2026-12-25".into()))]
+        );
+    }
+
+    #[test]
+    fn update_view_scalar_preserves_rest() {
+        let text = "# 注释保留\nfilters:\n  and:\n    - file.inFolder(\"项目\")\nviews:\n  - type: table\n    name: 表格\n  - type: calendar\n    dateField: due\n    futureKey: keep\n";
+        let updated = update_view_scalar(text, 1, "mode", "week").unwrap();
+        assert!(updated.contains("# 注释保留"));
+        assert!(updated.contains("futureKey: keep"));
+        assert!(updated.contains("    mode: week"));
+        let def = parse_base(&updated).unwrap();
+        assert_eq!(def.views[1].calendar_mode.as_deref(), Some("week"));
+        // 已有 mode 时原地改，不重复
+        let again = update_view_scalar(&updated, 1, "mode", "day").unwrap();
+        assert_eq!(again.matches("mode:").count(), 1);
+        assert!(again.contains("mode: day"));
+        assert_eq!(filter_folder(&def).as_deref(), Some("项目"));
     }
 }

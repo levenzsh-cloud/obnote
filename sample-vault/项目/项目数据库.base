@@ -31,3 +31,11 @@ views:
     name: 看板
     groupBy: status
     order: [file.name, priority, due, 任务, formula.完成率]
+  - type: cards
+    name: 卡片
+    order: [file.name, status, priority, due, formula.完成率]
+  - type: calendar
+    name: 日历
+    dateField: due
+    endField: end
+    colorField: status

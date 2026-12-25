@@ -300,9 +300,17 @@ fn fire(
 ) -> impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) {
     let handler = handler.clone();
     let event = event.to_string();
-    move |_, window, cx| {
+    move |event_click, window, cx| {
         if !event.is_empty() {
-            handler(event.clone(), payload.clone(), window, cx);
+            let mut payload = payload.clone();
+            if let Some(obj) = payload.as_object_mut() {
+                let m = event_click.modifiers();
+                obj.insert(
+                    "modifiers".into(),
+                    json!({"control": m.control, "platform": m.platform, "shift": m.shift, "alt": m.alt}),
+                );
+            }
+            handler(event.clone(), payload, window, cx);
         }
     }
 }
@@ -669,9 +677,44 @@ fn day_drop_target(
         t,
         Some(std::rc::Rc::new(move |drag, _hover| match &drag.kind {
             DragKind::Calendar(cal_drag) => drop_result(cal_drag, day, None),
-            DragKind::Generic => None,
+            DragKind::Generic => undated_drop(drag, day, None),
         })),
     )
+}
+
+/// 无日期条目拖入（.base 日历侧栏）：generic drag payload 带
+/// `__baseUndated: <id>` 时，落点合成 from=null 的 drop payload，
+/// 由宿主写 dateField 排期。其他 generic drag 不受影响。
+fn undated_drop(drag: &SchemaDrag, day: i64, minutes: Option<u32>) -> Option<Value> {
+    let id = drag.payload.get("__baseUndated")?.as_str()?;
+    let start = format_moment(day, minutes);
+    Some(json!({
+        "entryId": id,
+        "from": null,
+        "to": {"start": start, "end": start, "allDay": minutes.is_none()},
+    }))
+}
+
+fn entry_open_click(
+    handler: &EventHandler,
+    event: &str,
+    entry_id: &str,
+) -> impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) {
+    let handler = handler.clone();
+    let event = event.to_string();
+    let entry_id = entry_id.to_string();
+    move |event_click, window, cx| {
+        cx.stop_propagation();
+        if !event.is_empty() {
+            let m = event_click.modifiers();
+            handler(
+                event.clone(),
+                json!({"entryId": entry_id, "modifiers": {"control": m.control, "platform": m.platform, "shift": m.shift, "alt": m.alt}}),
+                window,
+                cx,
+            );
+        }
+    }
 }
 
 fn entry_chip(
@@ -712,11 +755,7 @@ fn entry_chip(
             String::new()
         })
         .when(is_drag_source(entry), |d| d.opacity(0.4))
-        .on_click(fire(
-            handler,
-            s(node, "eventOpen"),
-            json!({"entryId": entry.id}),
-        ));
+        .on_click(entry_open_click(handler, s(node, "eventOpen"), &entry.id));
     match entry_drag(cal, entry) {
         Some(drag) => {
             crate::schema_drag::make_draggable(chip, drag, drag_events(cal, node, handler), t)
@@ -1114,11 +1153,7 @@ fn week_view(
                     entry.title
                 ))
                 .when(is_drag_source(entry), |d| d.opacity(0.4))
-                .on_click(fire(
-                    handler,
-                    s(node, "eventOpen"),
-                    json!({"entryId": entry.id}),
-                ));
+                .on_click(entry_open_click(handler, s(node, "eventOpen"), &entry.id));
             let block = match entry_drag(cal, entry) {
                 Some(drag) => crate::schema_drag::make_draggable(
                     block,
@@ -1133,6 +1168,19 @@ fn week_view(
         // Drop preview on the hour axis: snapped ghost block.
         if let Some(preview) = hour_drop_preview(t, *day) {
             column = column.child(preview);
+        }
+        {
+            let ev_double = s(node, "eventDouble").to_string();
+            let ev_select = s(node, "eventSelect").to_string();
+            let handler2 = handler.clone();
+            let date_str = format_day(*day);
+            column = column.on_click(move |event, window, cx| {
+                if event.click_count() >= 2 && !ev_double.is_empty() {
+                    handler2(ev_double.clone(), json!({"date": date_str}), window, cx);
+                } else if !ev_select.is_empty() {
+                    handler2(ev_select.clone(), json!({"date": date_str}), window, cx);
+                }
+            });
         }
         if cal.drag_enabled() {
             let target_day = *day;
@@ -1157,7 +1205,10 @@ fn week_view(
                         let minutes = hover.and_then(|h| h.minutes).unwrap_or(0);
                         drop_result(cal_drag, target_day, Some(minutes))
                     }
-                    DragKind::Generic => None,
+                    DragKind::Generic => {
+                        let minutes = hover.and_then(|h| h.minutes).unwrap_or(0);
+                        undated_drop(drag, target_day, Some(minutes))
+                    }
                 })),
             );
         }

@@ -2419,7 +2419,10 @@ impl AppView {
                 "p2-base-table"
                 | "p2-base-board"
                 | "p2-base-relation"
-                | "p2-base-relation-light" => {
+                | "p2-base-relation-light"
+                | "p2-base-calendar"
+                | "p2-base-calendar-week"
+                | "p2-base-calendar-light" => {
                     view.layout =
                         Node::Leaf(Leaf::new(1, vec!["项目/项目数据库.base".to_string()]));
                     view.focused_leaf = 1;
@@ -2429,6 +2432,27 @@ impl AppView {
                             .entry("项目/项目数据库.base".to_string())
                             .or_default()
                             .view_idx = 1;
+                    }
+                    if demo.starts_with("p2-base-calendar") {
+                        let state = view
+                            .base_states
+                            .entry("项目/项目数据库.base".to_string())
+                            .or_default();
+                        state.view_idx = 3;
+                        state.cal_anchor = Some("2026-12-24".to_string());
+                        state.cal_selected = Some("2026-12-24".to_string());
+                        state.cal_mode = Some(
+                            if demo == "p2-base-calendar-week" {
+                                "week"
+                            } else {
+                                "month"
+                            }
+                            .to_string(),
+                        );
+                    }
+                    if demo == "p2-base-calendar-light" {
+                        view.settings.theme = ThemeKind::Light;
+                        view.settings.theme_id = "light".into();
                     }
                     if demo == "p2-base-relation-light" {
                         view.settings.theme = ThemeKind::Light;

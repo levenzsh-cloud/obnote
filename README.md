@@ -11,7 +11,7 @@
 - **索引与同步**：常驻内存索引、文件监听对账（外部改动自动同步、冲突横幅、
   重命名更新双链）、全文搜索/反链/标签/图谱
 - **数据层**：typed Properties（保守 YAML）、Bases 式 `.base` 数据库视图
-  （表格/看板/公式）、附件管理、CSV 导入
+  （表格/看板/卡片/日历/公式）、附件管理、CSV 导入
 - **插件系统**：**TSX 是唯一公开插件轨道**（React 式组件+hooks，
   QuickJS 沙箱，零构建源码包）；经 GitHub / 市场注册表分发（类似
   Obsidian，源码可审计、安装前可读可 diff），同一注册表/能力权限
@@ -144,7 +144,7 @@ Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重
 `workspace.json`（侧边栏宽度/可见性/当前视图、文件夹折叠状态、文件树
 排序、分屏树与焦点、每标签页模式、每 Leaf 历史栈），重启自动恢复；旧版 workspace.json
 缺字段时回退默认。
-截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow|topbar-open-light|topbar-closed-light|topbar-open-dark|topbar-split|editor-source|editor-livepreview|editor-ime|index-search|plugin-settings|plugin-approval|plugin-view|tab-light|tab-menu|tab-drag|p2-properties|p2-base-table|p2-base-board|p2-base-relation|p2-assets|p3-ai-ask|p3-ai-edit|p3-ai-settings|tooltip|tree-multiselect|settings-hotkeys|folding|replace|divider|graph|graph-local|canvas|calendar-month|calendar-week|calendar-day|calendar-light|calendar-drag|tasks-today|tasks-light|tasks-menu|tasks-datepicker|ai-chat|ai-chat-light`（plugin-* 需配合 `OBNOTE_CONFIG_DIR` 指向隔离目录）
+截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow|topbar-open-light|topbar-closed-light|topbar-open-dark|topbar-split|editor-source|editor-livepreview|editor-ime|index-search|plugin-settings|plugin-approval|plugin-view|tab-light|tab-menu|tab-drag|p2-properties|p2-base-table|p2-base-board|p2-base-relation|p2-base-calendar|p2-base-calendar-week|p2-base-calendar-light|p2-assets|p3-ai-ask|p3-ai-edit|p3-ai-settings|tooltip|tree-multiselect|settings-hotkeys|folding|replace|divider|graph|graph-local|canvas|calendar-month|calendar-week|calendar-day|calendar-light|calendar-drag|tasks-today|tasks-light|tasks-menu|tasks-datepicker|ai-chat|ai-chat-light`（plugin-* 需配合 `OBNOTE_CONFIG_DIR` 指向隔离目录）
 以对应界面状态启动。
 
 ## 已实现
@@ -303,21 +303,26 @@ sample-vault/    示例笔记库
 - 视图：**表格**（列=属性、单元格就地编辑写回、列宽拖拽并持久化到
   `.base` 的 `columnWidths`、点表头排序、工具栏筛选行）与**看板**
   （按 select/tags 属性分列卡片，拖卡到另一列改属性值写回；列表型属性
-  拖放后设为单值）。
+  拖放后设为单值）、**卡片**（网格卡片）与**日历**
+  （`dateField/endField/titleField/colorField`，复用宿主 Calendar
+  组件：月/周/日、多日条、拖拽改期写回+撤销、无日期侧栏拖入排期、
+  双击空白日新建带日期笔记；公式日期列只读。详见
+  `docs/base-calendar.md`）。
 - `.base` 兼容 Obsidian Bases 语法子集：`filters`（and/or/not 嵌套、
   `file.inFolder("…")`、`file.hasTag("…")`、`file.hasLink("…")`、属性比较）、
   `formulas`（算术/字符串拼接/`date(due) - today()` 日期差/`if()`/
   `round` 等，安全求值无任意代码）、`properties.<k>.displayName`、
   `views[]`（type table/board/cards、name、order 或 columns、sort、
-  groupBy）。不支持：锚点/块标量 YAML、日历/地图视图。未知顶层键忽略。
+  groupBy）。不支持：锚点/块标量 YAML、地图视图。未知顶层/视图键
+  写回时原样保留。
 - **Relation + rollup**（借鉴 quiet-md 设计）：relation 存 Properties
   链接列表，`.base` 声明 `properties.<名>.relation` 候选集；表格 chip
   点击跳转、点格开搜索多选编辑器 toggle 即写回，看板卡片 chip 同。
   公式 `rollup("任务","done","checked")` 等 11 种聚合 +
   `lookup/related/incoming/rollupIncoming` 双向反查；视图
   `summaries` 列页脚统计。详见 `docs/base-relation-rollup.md`。
-- 示例：`sample-vault/项目/项目数据库.base`（表格+看板，项目→任务
-  relation、完成率/总工时 rollup、页脚合计）。
+- 示例：`sample-vault/项目/项目数据库.base`（表格+看板+卡片+日历，
+  项目→任务 relation、完成率/总工时 rollup、页脚合计、日历多日条）。
 
 ### 附件/资产管理（`src/assets.rs`）
 
