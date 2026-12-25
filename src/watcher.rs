@@ -155,7 +155,7 @@ fn snapshot_dir(root: &Path, dir: &Path, snap: &mut Snapshot) {
         if ft.is_dir() {
             snap.insert(rel, (None, 0, true));
             snapshot_dir(root, &path, snap);
-        } else if name.ends_with(".md") {
+        } else if name.ends_with(".md") || name.ends_with(".xml") {
             let meta = entry.metadata().ok();
             snap.insert(
                 rel,

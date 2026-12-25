@@ -964,6 +964,10 @@ impl AppView {
         };
         let mut applied_files = 0;
         for file in &changeset.files {
+            if file.rel_path.ends_with(".xml") {
+                self.status_msg = "富文档不支持文本 ChangeSet 落盘，请在富文档编辑器中修改".into();
+                continue;
+            }
             let result = ai::apply_file_change(file);
             if result == file.before {
                 continue;

@@ -266,8 +266,8 @@ impl VaultIndex {
             return;
         }
         if rel.ends_with(".xml") {
-            self.qdocs.insert(rel.to_string());
-            self.note_parent_dirs(rel);
+            // 富文档是索引条目（entries），不是附件类文件。
+            self.upsert_from_disk(rel);
             return;
         }
         if !AssetKind::is_attachment(rel) {
@@ -296,13 +296,15 @@ impl VaultIndex {
     }
 
     pub fn remove_other_file(&mut self, rel: &str) -> bool {
+        if rel.ends_with(".xml") {
+            return self.remove(rel).is_some();
+        }
         let before = self.attachments.len();
         self.attachments.retain(|a| a.rel_path != rel);
         let removed = self.attachments.len() != before
             || self.bases.remove(rel)
             || self.canvases.remove(rel)
-            || self.qbases.remove(rel)
-            || self.qdocs.remove(rel);
+            || self.qbases.remove(rel);
         if removed {
             self.rebuild_tree();
             self.rebuild_derived();
@@ -433,7 +435,6 @@ impl VaultIndex {
                 self.bases.retain(|b| other_set.contains(b));
                 self.canvases.retain(|c| other_set.contains(c));
                 self.qbases.retain(|c| other_set.contains(c));
-                self.qdocs.retain(|c| other_set.contains(c));
                 for o in &sub_others {
                     self.upsert_other_file(o);
                 }
@@ -491,7 +492,7 @@ impl VaultIndex {
                 }
                 continue;
             }
-            if !rel.ends_with(".md") {
+            if !rel.ends_with(".md") && !rel.ends_with(".xml") {
                 if abs.is_file() {
                     // .base / attachment created or modified.
                     let known = self.contains_file(&rel);
@@ -530,8 +531,6 @@ impl VaultIndex {
                     self.bases.retain(|b| !b.starts_with(&prefix));
                     self.canvases.retain(|b| !b.starts_with(&prefix));
                     self.qbases.retain(|b| !b.starts_with(&prefix));
-                    self.qdocs.retain(|b| !b.starts_with(&prefix));
-                    self.qdocs.retain(|b| !b.starts_with(&prefix));
                 }
                 continue;
             }
@@ -641,11 +640,6 @@ impl VaultIndex {
             .iter()
             .map(|b| remap(b).unwrap_or_else(|| b.clone()))
             .collect();
-        self.qdocs = self
-            .qdocs
-            .iter()
-            .map(|b| remap(b).unwrap_or_else(|| b.clone()))
-            .collect();
         self.rebuild_tree();
         self.rebuild_derived();
         pairs
@@ -746,32 +740,49 @@ impl VaultIndex {
         if target.is_empty() {
             return None;
         }
-        let no_ext = target.strip_suffix(".md").unwrap_or(target);
+        // Explicit extension wins its own kind; bare names try .md
+        // then .xml （富文档与笔记同名时笔记优先，确定性规则）。
+        let (no_ext, exts): (&str, &[&str]) = if let Some(t) = target.strip_suffix(".md") {
+            (t, &[".md", ".xml"])
+        } else if let Some(t) = target.strip_suffix(".xml") {
+            (t, &[".xml", ".md"])
+        } else {
+            (target, &[".md", ".xml"])
+        };
         // 1. exact path
-        let exact = format!("{no_ext}.md");
-        if self.entries.contains_key(&exact) {
-            return Some(exact);
+        for ext in exts {
+            let exact = format!("{no_ext}{ext}");
+            if self.entries.contains_key(&exact) {
+                return Some(exact);
+            }
         }
-        // 2. relative to the linking note's folder
+        // 2. relative to the linking note's folder (../ normalized,
+        // 富文档链接常写相对路径）
         if let Some(from) = from_rel {
             if let Some(dir) = from.rsplit_once('/').map(|(d, _)| d) {
-                let rel = format!("{dir}/{no_ext}.md");
-                if self.entries.contains_key(&rel) {
-                    return Some(rel);
+                if let Some(rel) = normalize_join(dir, no_ext) {
+                    for ext in exts {
+                        let cand = format!("{rel}{ext}");
+                        if self.entries.contains_key(&cand) {
+                            return Some(cand);
+                        }
+                    }
                 }
             }
         }
         // 3. path suffix
         if no_ext.contains('/') {
-            let suffix = format!("/{no_ext}.md");
-            let mut matches: Vec<&String> = self
-                .entries
-                .keys()
-                .filter(|k| k.ends_with(&suffix))
-                .collect();
-            if !matches.is_empty() {
-                matches.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
-                return Some(matches[0].clone());
+            for ext in exts {
+                let suffix = format!("/{no_ext}{ext}");
+                let mut matches: Vec<&String> = self
+                    .entries
+                    .keys()
+                    .filter(|k| k.ends_with(&suffix))
+                    .collect();
+                if !matches.is_empty() {
+                    matches.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
+                    return Some(matches[0].clone());
+                }
             }
         }
         // 4. basename / title (lookup map, shortest path first)
@@ -982,6 +993,12 @@ impl VaultIndex {
 
     fn rebuild_derived(&mut self) {
         self.generation += 1;
+        self.qdocs = self
+            .entries
+            .keys()
+            .filter(|k| k.ends_with(".xml"))
+            .cloned()
+            .collect();
         self.graph = None;
         self.rebuild_lookup_maps();
         let mut backlinks: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1017,7 +1034,6 @@ impl VaultIndex {
         let mut files: Vec<String> = self.bases.iter().cloned().collect();
         files.extend(self.canvases.iter().cloned());
         files.extend(self.qbases.iter().cloned());
-        files.extend(self.qdocs.iter().cloned());
         files.extend(self.attachments.iter().map(|a| a.rel_path.clone()));
         self.tree = build_tree(&self.dirs, &self.entries, &files);
     }
@@ -1074,7 +1090,8 @@ fn walk_vault(
         if ft.is_dir() {
             dirs.insert(rel);
             walk_vault(root, &path, dirs, notes, others);
-        } else if name.ends_with(".md") {
+        } else if name.ends_with(".md") || name.ends_with(".xml") {
+            // .md 笔记 + .xml 富文档同为索引条目（投影文本，见 qdoc_index）。
             notes.push(rel);
         } else {
             others.push(rel);
@@ -1113,6 +1130,9 @@ fn read_entry(root: &Path, rel: &str) -> Option<NoteEntry> {
 }
 
 pub fn parse_entry(rel: &str, content: String, mtime: Option<SystemTime>, size: u64) -> NoteEntry {
+    if rel.ends_with(".xml") {
+        return parse_qdoc_entry(rel, &content, mtime, size);
+    }
     let (frontmatter, _) = split_frontmatter(&content);
     let mut aliases = Vec::new();
     for (k, v) in &frontmatter {
@@ -1146,6 +1166,59 @@ pub fn parse_entry(rel: &str, content: String, mtime: Option<SystemTime>, size: 
         hash: content_hash(content.as_bytes()),
         content: Some(content),
         truncated: false,
+    }
+}
+
+/// `.xml` 富文档条目：content 是 Markdown 形投影（qdoc_index），
+/// hash 是原始 XML 的（重命名识别/自写回声按文件真相）。
+/// 解析失败的 .xml 只按标题索引，不进全文。
+fn parse_qdoc_entry(rel: &str, xml: &str, mtime: Option<SystemTime>, size: u64) -> NoteEntry {
+    let hash = content_hash(xml.as_bytes());
+    match crate::qdoc_index::extract(xml) {
+        Ok(ex) => {
+            let stem = title_of(rel);
+            let title = if ex.title.is_empty() {
+                stem.clone()
+            } else {
+                ex.title
+            };
+            let mut aliases = ex.aliases;
+            if title != stem && !aliases.contains(&stem) {
+                aliases.push(stem);
+            }
+            NoteEntry {
+                rel_path: rel.to_string(),
+                title,
+                frontmatter: ex.frontmatter,
+                props: ex.props,
+                aliases,
+                tags: ex.tags,
+                outlinks: ex.outlinks,
+                headings: ex.headings,
+                word_count: ex.word_count,
+                mtime,
+                size,
+                hash,
+                content: Some(ex.projection),
+                truncated: false,
+            }
+        }
+        Err(_) => NoteEntry {
+            rel_path: rel.to_string(),
+            title: title_of(rel),
+            frontmatter: Vec::new(),
+            props: BTreeMap::new(),
+            aliases: Vec::new(),
+            tags: Vec::new(),
+            outlinks: Vec::new(),
+            headings: Vec::new(),
+            word_count: 0,
+            mtime,
+            size,
+            hash,
+            content: None,
+            truncated: false,
+        },
     }
 }
 
@@ -1281,7 +1354,15 @@ pub fn rewrite_links_for_rename(
 ) -> Option<String> {
     let old_title = title_of(old_rel);
     let new_title = title_of(new_rel);
-    let new_no_ext = new_rel.strip_suffix(".md").unwrap_or(new_rel);
+    let new_ext = if new_rel.ends_with(".xml") {
+        ".xml"
+    } else {
+        ".md"
+    };
+    let new_no_ext = new_rel
+        .strip_suffix(".md")
+        .or_else(|| new_rel.strip_suffix(".xml"))
+        .unwrap_or(new_rel);
     let mut changed = false;
     let mut out = String::with_capacity(content.len());
     let mut rest = content;
@@ -1317,7 +1398,13 @@ pub fn rewrite_links_for_rename(
             if index.resolve_link(target, Some(from_rel)).as_deref() == Some(old_rel) {
                 changed = true;
                 let new_target = if target.contains('/') {
-                    new_no_ext.to_string()
+                    // Path-style keeps path style; explicit extension
+                    // in the old link is preserved as the new kind.
+                    if target.ends_with(".md") || target.ends_with(".xml") {
+                        format!("{new_no_ext}{new_ext}")
+                    } else {
+                        new_no_ext.to_string()
+                    }
                 } else {
                     new_title.clone()
                 };
@@ -1360,7 +1447,7 @@ pub fn rewrite_links_for_rename(
                 let new_target = if target.contains('/') {
                     relative_link(from_rel, new_rel)
                 } else {
-                    format!("{new_title}.md")
+                    format!("{new_title}{new_ext}")
                 };
                 out.push_str(&new_target.replace(' ', "%20"));
                 if let Some(a) = anchor {
@@ -1398,6 +1485,26 @@ fn relative_link(from_rel: &str, to_rel: &str) -> String {
     let mut parts: Vec<String> = (common..from_dir.len()).map(|_| "..".to_string()).collect();
     parts.extend(to_parts[common..].iter().map(|s| s.to_string()));
     parts.join("/")
+}
+
+/// Join `dir` + `rel` resolving `.`/`..` lexically; None when it
+/// escapes the vault root.
+fn normalize_join(dir: &str, rel: &str) -> Option<String> {
+    let mut parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+    for part in rel.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            p => parts.push(p),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
 }
 
 fn make_snippet(content: &str, lower: &str, query_lower: &str) -> String {
@@ -1477,7 +1584,12 @@ fn build_tree(
         child_notes.sort_by(|a, b| a.title.cmp(&b.title));
         for note in child_notes {
             nodes.push(TreeNode {
-                name: format!("{}.md", note.title),
+                name: note
+                    .rel_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&note.rel_path)
+                    .to_string(),
                 rel_path: note.rel_path.clone(),
                 is_dir: false,
                 children: Vec::new(),
@@ -1521,7 +1633,7 @@ pub(crate) mod tests {
         dir
     }
 
-    /// Count note files on disk the way `walk_vault` sees them (.md,
+    /// Count note files on disk the way `walk_vault` sees them (.md/.xml,
     /// skipping dot-entries and symlinks). Tests assert the index
     /// against this instead of a hard-coded sample-vault note count,
     /// so adding a sample note never turns the suite red.
@@ -1541,7 +1653,7 @@ pub(crate) mod tests {
             }
             if ft.is_dir() {
                 count += count_notes_on_disk(&entry.path());
-            } else if name.ends_with(".md") {
+            } else if name.ends_with(".md") || name.ends_with(".xml") {
                 count += 1;
             }
         }
@@ -1673,6 +1785,83 @@ pub(crate) mod tests {
             rewritten,
             "[[新名]] [[新名|显示名]] [[新名#小节]] [x](新名.md) [[无关]]\n"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn xml_doc_indexes_search_backlinks_and_rename() {
+        let root = temp_vault("qdoc");
+        write(
+            &root,
+            "项目/富文档.xml",
+            "<title>富文档</title>\n<properties>\n  <property name=\"status\">进行中</property>\n  <property name=\"tags\" type=\"list\"><item>富文档</item></property>\n  <property name=\"aliases\" type=\"list\"><item>块演示</item></property>\n</properties>\n<p>块树正文，链接 [[笔记甲]]</p>\n<h1>章节</h1>\n<checkbox done=\"false\">待办事项</checkbox>\n",
+        );
+        write(
+            &root,
+            "笔记甲.md",
+            "# 甲\n\n引用 [[富文档]] 与 [[块演示]]\n",
+        );
+        let mut index = VaultIndex::build(&root);
+        let entry = index.note("项目/富文档.xml").unwrap();
+        assert_eq!(entry.title, "富文档");
+        assert!(entry.tags.contains(&"富文档".to_string()));
+        assert_eq!(
+            entry.props.get("status"),
+            Some(&PropValue::Text("进行中".into()))
+        );
+        assert_eq!(entry.headings.len(), 1);
+        assert!(index.qdocs.contains("项目/富文档.xml"));
+        // 搜索命中正文与待办投影
+        assert!(index
+            .search("块树正文", 10)
+            .iter()
+            .any(|h| h.rel_path == "项目/富文档.xml"));
+        assert!(index
+            .search("待办事项", 10)
+            .iter()
+            .any(|h| h.rel_path == "项目/富文档.xml"));
+        // 双向链接：md -> xml（标题+别名），xml -> md
+        assert_eq!(index.backlinks("项目/富文档.xml").len(), 1);
+        assert!(index
+            .outgoing("项目/富文档.xml")
+            .iter()
+            .any(|(r, _)| r == "笔记甲.md"));
+        assert_eq!(
+            index.resolve_link("富文档", None).as_deref(),
+            Some("项目/富文档.xml")
+        );
+        assert_eq!(
+            index.resolve_link("项目/富文档.xml", None).as_deref(),
+            Some("项目/富文档.xml")
+        );
+        // watcher 增量：外部改 .xml
+        write(
+            &root,
+            "项目/富文档.xml",
+            "<title>富文档</title>\n<p>改后的正文</p>\n",
+        );
+        let report = index.reconcile_paths(&[root.join("项目/富文档.xml")], &HashMap::new());
+        assert_eq!(report.modified, vec!["项目/富文档.xml".to_string()]);
+        assert!(index
+            .search("改后的正文", 10)
+            .iter()
+            .any(|h| h.rel_path == "项目/富文档.xml"));
+        // 重命名改引用（md 来源，目标是 .xml）
+        let content = index.note("笔记甲.md").unwrap().content_str().to_string();
+        let rewritten = rewrite_links_for_rename(
+            &index,
+            "笔记甲.md",
+            &content,
+            "项目/富文档.xml",
+            "项目/新富文档.xml",
+        )
+        .unwrap();
+        assert!(rewritten.contains("[[新富文档]]"), "{rewritten}");
+        // 删除 .xml 条目
+        std::fs::remove_file(root.join("项目/富文档.xml")).unwrap();
+        let report = index.reconcile_paths(&[root.join("项目/富文档.xml")], &HashMap::new());
+        assert_eq!(report.deleted, vec!["项目/富文档.xml".to_string()]);
+        assert!(index.note("项目/富文档.xml").is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 

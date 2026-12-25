@@ -169,6 +169,12 @@ pub fn approve(vault_root: &Path, id: &str) -> Result<(ReviewItem, Vec<String>),
     // current content no longer matches `before`, re-diff is the user's
     // call — refuse rather than silently clobber.
     for file in &item.changeset.files {
+        if file.rel_path.ends_with(".xml") {
+            return Err(format!(
+                "{} 是富文档，不支持文本 ChangeSet 落盘；请在富文档编辑器中修改",
+                file.rel_path
+            ));
+        }
         let current = crate::vaultfs::confined_path(vault_root, &file.rel_path)
             .ok()
             .and_then(|p| std::fs::read_to_string(p).ok())

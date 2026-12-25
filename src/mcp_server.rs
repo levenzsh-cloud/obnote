@@ -410,7 +410,9 @@ impl McpServer {
 
     fn read_note(&self, rel: &str) -> Result<String, String> {
         let path = crate::vaultfs::confined_path(&self.vault_root, rel)?;
-        std::fs::read_to_string(&path).map_err(|_| format!("笔记不存在：{rel}"))
+        let raw = std::fs::read_to_string(&path).map_err(|_| format!("笔记不存在：{rel}"))?;
+        // .xml 读到 Markdown 形投影（与插件 vault.readNote 一致）。
+        Ok(crate::plugin_host::projection_of(rel, raw))
     }
 
     /// Handle one JSON-RPC message. Returns None for notifications.
@@ -651,6 +653,9 @@ impl McpServer {
             }
             "note.create" | "note.update" => {
                 let rel = crate::plugin_host::checked_note_path(&s("path"))?;
+                if rel.ends_with(".xml") {
+                    return Err("富文档不支持文本写工具，请在富文档编辑器中修改".into());
+                }
                 let content = s("content");
                 let before = self.read_note(&rel).unwrap_or_default();
                 if name == "note.create" && !before.is_empty() {
@@ -682,6 +687,9 @@ impl McpServer {
             }
             "property.set" => {
                 let rel = crate::plugin_host::checked_note_path(&s("path"))?;
+                if rel.ends_with(".xml") {
+                    return Err("富文档属性请在应用内 Properties 面板或 .base 中修改".into());
+                }
                 let key = s("key").trim().to_string();
                 if key.is_empty() {
                     return Err("key 不能为空".into());

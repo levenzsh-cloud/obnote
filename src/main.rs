@@ -48,6 +48,7 @@ mod properties;
 mod qbase;
 mod qbase_ui;
 mod qdoc;
+mod qdoc_index;
 mod qdoc_ui;
 mod reading;
 mod release;
@@ -2554,6 +2555,21 @@ impl AppView {
                     };
                     view.qdoc_demo_stage("项目/富文档演示.xml", stage);
                 }
+                "p2-qdoc-index" | "p2-qdoc-index-light" => {
+                    // 搜索命中 .xml + 反链面板 + Properties 面板同框。
+                    view.left_visible = true;
+                    view.right_visible = true;
+                    view.left_view = LeftView::Search;
+                    view.search_query = "块编辑器".to_string();
+                    view.right_view = RightView::Links;
+                    view.layout = Node::Leaf(Leaf::new(1, vec!["项目/富文档演示.xml".to_string()]));
+                    view.focused_leaf = 1;
+                    view.next_id = 2;
+                    if demo.ends_with("-light") {
+                        view.settings.theme = ThemeKind::Light;
+                        view.settings.theme_id = "light".into();
+                    }
+                }
                 "p2-assets" => {
                     view.left_view = LeftView::Assets;
                     view.asset_selected = Some("附件/架构图.svg".to_string());
@@ -3495,7 +3511,7 @@ impl AppView {
         }
         for rel in report.created.iter().chain(report.modified.iter()) {
             self.deleted_open.remove(rel);
-            if self.is_open(rel) {
+            if self.is_open(rel) && !rel.ends_with(".xml") {
                 let external = self
                     .index
                     .note(rel)
@@ -3511,7 +3527,7 @@ impl AppView {
             }
         }
         for rel in &report.deleted {
-            if self.is_open(rel) {
+            if self.is_open(rel) && !rel.ends_with(".xml") {
                 // Retain content in every leaf showing it.
                 let content = open_contents.get(rel).cloned().unwrap_or_default();
                 for leaf_id in self.leaves_showing(rel) {
@@ -3595,6 +3611,9 @@ impl AppView {
     fn rename_open_refs(&mut self, old: &str, new: &str) {
         // Tabs + pinned + per-tab modes move with the note.
         self.layout.rename_tab(old, new);
+        if let Some(state) = self.qdoc_states.remove(old) {
+            self.qdoc_states.insert(new.to_string(), state);
+        }
         self.tree_sel.remap_prefix(old, new);
         let keys: Vec<(u64, String)> = self
             .editors
@@ -3702,10 +3721,12 @@ impl AppView {
     fn rewrite_links_for_pairs(&mut self, pairs: &[(String, String)]) -> usize {
         let mut rewritten = 0usize;
         for (old_rel, new_rel) in pairs {
+            // .md 来源：文本重写（投影不参与，.xml 单独处理）。
             let sources: Vec<(String, String)> = self
                 .index
                 .entries
                 .values()
+                .filter(|e| e.rel_path.ends_with(".md"))
                 .filter_map(|e| e.content.clone().map(|c| (e.rel_path.clone(), c)))
                 .collect();
             for (rel, content) in sources {
@@ -3730,6 +3751,27 @@ impl AppView {
                     rewritten += 1;
                 }
             }
+            // .xml 来源：链接标记/提及/[[文本]]/属性关系列表在
+            // 块树内重写后序列化（未知块原样保留）。
+            let xml_rels: Vec<String> = self.index.qdocs.iter().cloned().collect();
+            for rel in xml_rels {
+                self.qdoc_save(&rel);
+                let Ok(xml) = std::fs::read_to_string(self.index.root.join(&rel)) else {
+                    continue;
+                };
+                let index = &self.index;
+                let resolve = |t: &str| index.resolve_link(t, Some(&rel));
+                if let Some(updated) =
+                    crate::qdoc_index::rewrite_links_xml(&xml, &resolve, old_rel, new_rel)
+                {
+                    if vaultfs::atomic_write(&self.index.root, &rel, updated.as_bytes()).is_ok() {
+                        self.record_self_write(&rel, &updated);
+                        self.index.upsert_content(&rel, &updated);
+                        self.qdoc_reload(&rel);
+                        rewritten += 1;
+                    }
+                }
+            }
         }
         rewritten
     }
@@ -3737,19 +3779,27 @@ impl AppView {
     /// In-app rename: move the file, then rewrite every wikilink/md link
     /// in the vault that resolved to it (alias/anchor preserved).
     fn rename_note(&mut self, old_rel: &str, new_title: &str) {
-        let new_title = new_title.trim().trim_end_matches(".md");
+        let ext = if old_rel.ends_with(".xml") {
+            ".xml"
+        } else {
+            ".md"
+        };
+        let new_title = new_title
+            .trim()
+            .trim_end_matches(".md")
+            .trim_end_matches(".xml");
         if new_title.is_empty() || new_title.contains('/') || new_title.contains('\\') {
             self.status_msg = "名称无效".into();
             return;
         }
         let new_rel = match old_rel.rsplit_once('/') {
-            Some((dir, _)) => format!("{dir}/{new_title}.md"),
-            None => format!("{new_title}.md"),
+            Some((dir, _)) => format!("{dir}/{new_title}{ext}"),
+            None => format!("{new_title}{ext}"),
         };
         if new_rel == old_rel {
             return;
         }
-        if self.index.contains(&new_rel) {
+        if self.index.contains_file(&new_rel) || self.index.root.join(&new_rel).exists() {
             self.status_msg = format!("已存在同名笔记：{new_rel}");
             return;
         }
@@ -4444,6 +4494,21 @@ impl AppView {
     /// Move the focused leaf's caret to `offset` in `rel` and scroll
     /// it into view (editor caret-follow / reading scroll_to_item).
     fn jump_to_offset(&mut self, rel: &str, offset: usize) {
+        if rel.ends_with(".xml") {
+            // 大纲偏移在投影里；按标题序映射回块。
+            let ordinal = self
+                .index
+                .note(rel)
+                .map(|n| {
+                    n.headings
+                        .iter()
+                        .position(|h| h.offset == offset)
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            self.qdoc_jump_heading(rel, ordinal);
+            return;
+        }
         let leaf_id = self.focused_leaf;
         self.unfold_to_offset(rel, offset);
         self.ensure_editor(leaf_id, rel);
@@ -4965,6 +5030,9 @@ impl AppView {
     }
 
     fn ensure_editor(&mut self, leaf_id: u64, rel: &str) {
+        if !rel.ends_with(".md") {
+            return; // .xml/.base/.canvas 等有各自的叶，文本编辑器不接
+        }
         if !self.editors.contains_key(&(leaf_id, rel.to_string())) {
             let content = self
                 .index
@@ -4990,7 +5058,7 @@ impl AppView {
 
     fn focused_editor(&mut self) -> Option<(&mut EditorState, String)> {
         let rel = self.active_rel()?;
-        if is_empty_tab(&rel) || rel.starts_with("plugin:") {
+        if is_empty_tab(&rel) || rel.starts_with("plugin:") || !rel.ends_with(".md") {
             return None;
         }
         let leaf = self.focused_leaf;
@@ -5073,6 +5141,10 @@ impl AppView {
 
     fn save_rel(&mut self, rel: &str) {
         if is_empty_tab(rel) || rel.starts_with("plugin:") {
+            return;
+        }
+        if rel.ends_with(".xml") {
+            self.qdoc_save(rel);
             return;
         }
         // A pending external-change conflict (or external deletion)
@@ -6786,6 +6858,7 @@ impl AppView {
                 }
                 strip(&mut self.layout, rel);
                 self.editors.retain(|(_, r), _| r != rel);
+                self.qdoc_states.remove(rel);
                 self.deleted_open.remove(rel);
                 self.conflicts.remove(rel);
                 self.status_msg = format!("已移入 .trash：{rel}");
@@ -6798,6 +6871,10 @@ impl AppView {
 
     fn merge_notes(&mut self, source: &str, target: &str) {
         if source == target {
+            return;
+        }
+        if !source.ends_with(".md") || !target.ends_with(".md") {
+            self.status_msg = "合并文件只支持 .md 笔记".into();
             return;
         }
         self.save_rel(source);
@@ -19770,7 +19847,9 @@ impl AppView {
                     }
                 }
                 Effect::CreateNote { path, content } => {
-                    if self.index.entries.contains_key(&path) {
+                    if path.ends_with(".xml") {
+                        self.status_msg = "插件不能以文本新建富文档，请用「新建富文档」".into();
+                    } else if self.index.entries.contains_key(&path) {
                         self.status_msg = format!("插件新建失败：{path} 已存在");
                     } else {
                         match vaultfs::atomic_write(&self.index.root, &path, content.as_bytes()) {
@@ -19788,6 +19867,23 @@ impl AppView {
                     }
                 }
                 Effect::UpdateNote { path, content } => {
+                    // .xml: content 是投影，只翻译属性/待办勾选。
+                    let content = if path.ends_with(".xml") {
+                        self.qdoc_save(&path);
+                        match std::fs::read_to_string(self.index.root.join(&path))
+                            .map_err(|e| e.to_string())
+                            .and_then(|xml| {
+                                crate::qdoc_index::apply_projection_edit(&xml, &content)
+                            }) {
+                            Ok(xml) => xml,
+                            Err(e) => {
+                                self.status_msg = format!("插件更新富文档失败：{e}");
+                                continue;
+                            }
+                        }
+                    } else {
+                        content
+                    };
                     match vaultfs::atomic_write(&self.index.root, &path, content.as_bytes()) {
                         Ok(()) => {
                             self.record_self_write(&path, &content);
@@ -19796,6 +19892,9 @@ impl AppView {
                                 self.refresh_editors(&path, &content);
                             } else if self.is_open(&path) {
                                 self.conflicts.insert(path.clone(), content);
+                            }
+                            if path.ends_with(".xml") {
+                                self.qdoc_reload(&path);
                             }
                             self.status_msg = format!("插件已更新 {path}");
                             self.emit_plugin_event(

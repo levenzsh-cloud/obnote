@@ -832,10 +832,22 @@ pub fn checked_note_path(raw: &str) -> Result<String, String> {
     if rel.starts_with(".obnote/") || rel.starts_with(".obsidian/") || rel == ".obnote" {
         return Err("不允许访问配置目录".into());
     }
-    if !rel.ends_with(".md") {
-        return Err("只允许 .md 笔记路径".into());
+    if !rel.ends_with(".md") && !rel.ends_with(".xml") {
+        return Err("只允许 .md 笔记或 .xml 富文档路径".into());
     }
     Ok(rel)
+}
+
+/// `.xml` 原始内容 -> Markdown 形投影；.md 原样。解析失败时
+/// 原样返回（读方至少看到文件真相，不假装）。
+pub fn projection_of(rel: &str, raw: String) -> String {
+    if rel.ends_with(".xml") {
+        crate::qdoc_index::extract(&raw)
+            .map(|ex| ex.projection)
+            .unwrap_or(raw)
+    } else {
+        raw
+    }
 }
 
 /// Methods recorded in the permission-usage log (settings page).
@@ -986,7 +998,11 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
                     match crate::vaultfs::confined_path(&state.vault_root, &rel).and_then(|p| {
                         std::fs::read_to_string(&p).map_err(|e| format!("读取失败：{e}"))
                     }) {
-                        Ok(content) => ok(json!({"path": rel, "content": content})),
+                        // .xml 读到的是 Markdown 形投影（qdoc_index），
+                        // updateNote 只翻译属性/待办勾选写回。
+                        Ok(content) => {
+                            ok(json!({"path": rel, "content": projection_of(&rel, content)}))
+                        }
                         Err(e) => err_response("not_found", e),
                     }
                 }
@@ -1002,6 +1018,12 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
             match checked_note_path(raw) {
                 Err(e) => err_response("invalid_path", e),
                 Ok(rel) => {
+                    if method == "vault.createNote" && rel.ends_with(".xml") {
+                        return err_response(
+                            "invalid_path",
+                            "不能以文本新建富文档，请用「新建富文档」".to_string(),
+                        );
+                    }
                     if method == "vault.createNote" {
                         state.effects.push(Effect::CreateNote {
                             path: rel.clone(),
@@ -1168,6 +1190,7 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
                         crate::vaultfs::confined_path(&state.vault_root, &rel)
                             .ok()
                             .and_then(|p| std::fs::read_to_string(p).ok())
+                            .map(|raw| projection_of(&rel, raw))
                     });
                     match content {
                         None => err_response("not_found", format!("笔记不存在：{rel}")),

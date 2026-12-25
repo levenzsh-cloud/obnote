@@ -17,7 +17,7 @@ use std::sync::Arc;
 use gpui::{
     canvas, div, img, point, prelude::*, px, AnyElement, Bounds, ClipboardItem, Context,
     DragMoveEvent, FontWeight, Hsla, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Render,
-    SharedString, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine,
+    ScrollHandle, SharedString, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine,
 };
 
 use crate::icons::icon;
@@ -31,7 +31,6 @@ use crate::qdoc::{docxml, model};
 use crate::*;
 
 /// Per-file UI state for one open 富文档.
-#[derive(Default)]
 pub struct QDocState {
     pub core: Option<Core>,
     /// (mtime secs, len) at load/last save; a different stamp means an
@@ -56,6 +55,30 @@ pub struct QDocState {
     drop_target: Option<(BlockId, bool)>,
     /// Screenshot staging: force handles visible for this block.
     demo_handle: Option<BlockId>,
+    /// Scroll container handle (outline jump).
+    pub scroll: ScrollHandle,
+    /// Block to scroll into view on next render (outline click).
+    pub pending_jump: Option<BlockId>,
+}
+
+impl Default for QDocState {
+    fn default() -> Self {
+        QDocState {
+            core: None,
+            stamp: None,
+            error: None,
+            marked: None,
+            layouts: HashMap::new(),
+            caret_rect: None,
+            slash: None,
+            block_menu: None,
+            dragging: None,
+            drop_target: None,
+            demo_handle: None,
+            scroll: ScrollHandle::new(),
+            pending_jump: None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -514,31 +537,82 @@ impl AppView {
                 }
             },
             Err(e) => {
-                state.core = None;
+                // 外部删除：保留已打开的块树（保存即恢复文件），
+                // 不把投影塞进文本编辑器。
+                if state.core.is_none() {
+                    state.error = Some(format!("打开富文档失败：{e}"));
+                }
                 state.stamp = stamp;
-                state.error = Some(format!("打开富文档失败：{e}"));
             }
         }
     }
 
-    /// Serialize + atomic write when the core is dirty.
+    /// Serialize + atomic write when the core is dirty; the
+    /// resident index re-projects from the saved XML so search /
+    /// backlinks / .base rows track every edit.
     pub(crate) fn qdoc_save(&mut self, rel: &str) {
-        let Some(state) = self.qdoc_states.get_mut(rel) else {
-            return;
+        let xml = {
+            let Some(state) = self.qdoc_states.get_mut(rel) else {
+                return;
+            };
+            let Some(core) = &mut state.core else { return };
+            if !core.dirty {
+                return;
+            }
+            docxml::serialize(&core.doc)
         };
-        let Some(core) = &mut state.core else { return };
-        if !core.dirty {
-            return;
-        }
-        let xml = docxml::serialize(&core.doc);
         match vaultfs::atomic_write(&self.index.root, rel, xml.as_bytes()) {
             Ok(()) => {
-                core.dirty = false;
-                state.stamp = file_stamp(&self.index.root.join(rel));
+                if let Some(state) = self.qdoc_states.get_mut(rel) {
+                    if let Some(core) = &mut state.core {
+                        core.dirty = false;
+                    }
+                    state.stamp = file_stamp(&self.index.root.join(rel));
+                }
+                self.record_self_write(rel, &xml);
+                self.index.upsert_content(rel, &xml);
             }
             Err(e) => {
                 self.status_msg = format!("保存富文档失败：{e}");
             }
+        }
+    }
+
+    /// Force-reload an open 富文档 from disk (property write-back
+    /// from .base/panel changed the file under the editor).
+    pub(crate) fn qdoc_reload(&mut self, rel: &str) {
+        if let Some(state) = self.qdoc_states.get_mut(rel) {
+            state.stamp = None;
+            if let Some(core) = &mut state.core {
+                core.dirty = false;
+            }
+        }
+        self.qdoc_ensure(rel);
+    }
+
+    /// Outline click: caret to the nth heading block + scroll.
+    pub(crate) fn qdoc_jump_heading(&mut self, rel: &str, ordinal: usize) {
+        self.qdoc_ensure(rel);
+        let Some(state) = self.qdoc_states.get_mut(rel) else {
+            return;
+        };
+        let Some(core) = &mut state.core else { return };
+        let mut seen = 0usize;
+        let mut target = None;
+        crate::qdoc::model::each_block(&core.doc.blocks, &mut |b| {
+            if matches!(b.kind, BlockKind::Heading { .. }) {
+                if seen == ordinal {
+                    target = Some(b.id);
+                }
+                seen += 1;
+            }
+        });
+        if let Some(id) = target {
+            core.sel = Selection::caret(Pos {
+                block: id,
+                offset: 0,
+            });
+            state.pending_jump = Some(id);
         }
     }
 
@@ -560,7 +634,8 @@ impl AppView {
         let xml = docxml::serialize(&doc);
         match vaultfs::atomic_write(&self.index.root, &rel, xml.as_bytes()) {
             Ok(()) => {
-                self.index.upsert_other_file(&rel);
+                self.record_self_write(&rel, &xml);
+                self.index.upsert_from_disk(&rel);
                 self.open_note(&rel);
                 self.status_msg = format!("已新建富文档 {rel}");
             }
@@ -1163,11 +1238,31 @@ impl AppView {
         let mut rows = Vec::new();
         collect_rows(&doc.blocks, 0, false, false, &mut rows);
 
+        // Outline jump: scroll the pending block into view using
+        // last render's layout bounds (window coords -> content y).
+        if let Some(state) = self.qdoc_states.get_mut(rel) {
+            if let Some(target) = state.pending_jump.take() {
+                if let Some(layout) = state.layouts.get(&target) {
+                    let y = f32::from(layout.bounds.borrow().origin.y);
+                    let cur = -f32::from(state.scroll.offset().y);
+                    let content_y = y - rect.1 + cur;
+                    state
+                        .scroll
+                        .set_offset(point(px(0.), px(-(content_y - 48.).max(0.))));
+                }
+            }
+        }
+        let scroll_handle = self
+            .qdoc_states
+            .get(rel)
+            .map(|s| s.scroll.clone())
+            .unwrap_or_default();
         let mut col = div()
             .id(SharedString::from(format!("qdoc-scroll-{rel}")))
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
+            .track_scroll(&scroll_handle)
             .flex()
             .flex_col()
             .items_center()
@@ -1180,6 +1275,9 @@ impl AppView {
             .flex_col()
             .gap(px(2.));
 
+        // Properties panel (same component as .md; writes go to
+        // <properties> via write_qdoc_property).
+        page = page.child(self.render_properties_panel(rel, cx));
         // Title (editable, TITLE unit).
         page = page.child(self.qdoc_text_row(
             &rel_owned, TITLE, &doc.title, 30., 40., true, &marked, sel_lo, sel_hi, &unit_idx,

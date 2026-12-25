@@ -184,6 +184,11 @@ impl AppView {
     /// Write new full content for a note through vaultfs + index,
     /// syncing any open editor buffers. Conflicts block the write.
     pub fn write_note_content(&mut self, rel: &str, content: &str) -> Result<(), String> {
+        if rel.ends_with(".xml") {
+            // 投影文本永不直接落盘（会覆盖块树）；属性/待办写回
+            // 走 qdoc_index 翻译，正文在富文档编辑器里改。
+            return Err("富文档不能以文本形式写回，请在富文档编辑器中修改".into());
+        }
         if self.conflicts.contains_key(rel) {
             return Err("该笔记有外部修改冲突，先在横幅中处理".into());
         }
@@ -216,6 +221,10 @@ impl AppView {
         ty: PropType,
         input: &str,
     ) -> Result<(), String> {
+        if rel.ends_with(".xml") {
+            let value = qdoc_prop_value(ty, input)?;
+            return self.write_qdoc_property(rel, key, Some(value));
+        }
         let content = self
             .note_content(rel)
             .ok_or_else(|| format!("笔记不存在：{rel}"))?;
@@ -224,7 +233,29 @@ impl AppView {
         self.write_note_content(rel, &updated)
     }
 
+    /// `.xml` 属性写回：改 <properties> 后序列化整篇，未知块
+    /// 原样保留；打开中的富文档状态同步（stamp 更新防重载）。
+    pub fn write_qdoc_property(
+        &mut self,
+        rel: &str,
+        key: &str,
+        value: Option<crate::qdoc::props::Value>,
+    ) -> Result<(), String> {
+        self.qdoc_save(rel);
+        let xml = std::fs::read_to_string(self.index.root.join(rel))
+            .map_err(|e| format!("读取富文档失败：{e}"))?;
+        let updated = crate::qdoc_index::set_property_xml(&xml, key, value)?;
+        vaultfs::atomic_write(&self.index.root, rel, updated.as_bytes())?;
+        self.record_self_write(rel, &updated);
+        self.index.upsert_content(rel, &updated);
+        self.qdoc_reload(rel);
+        Ok(())
+    }
+
     pub fn delete_property(&mut self, rel: &str, key: &str) -> Result<(), String> {
+        if rel.ends_with(".xml") {
+            return self.write_qdoc_property(rel, key, None);
+        }
         let content = self
             .note_content(rel)
             .ok_or_else(|| format!("笔记不存在：{rel}"))?;
@@ -263,6 +294,26 @@ impl AppView {
             );
         }
     }
+}
+
+/// Properties 面板/单元格的 (类型, 输入) -> qdoc props 值，
+/// 与 .md 的 format_value 同语义（链接/列表拆分一致）。
+fn qdoc_prop_value(ty: PropType, input: &str) -> Result<crate::qdoc::props::Value, String> {
+    use crate::qdoc::props::Value;
+    let yaml = properties::format_value(ty, input)?;
+    // format_value 产出 YAML 标量/流列表文本；借 props 解析回值。
+    let probe = format!("k: {yaml}\n");
+    crate::qdoc::props::get(&probe, "k")
+        .map(|p| p.value)
+        .ok_or_else(|| format!("属性值不合法：{input}"))
+        .map(|v| match (ty, v) {
+            (PropType::Tags | PropType::Aliases | PropType::List, Value::Text(s))
+                if !s.is_empty() =>
+            {
+                Value::List(vec![s])
+            }
+            (_, v) => v,
+        })
 }
 
 impl AppView {
@@ -2417,11 +2468,28 @@ impl AppView {
             selected.push(target_rel.to_string());
         }
         let yaml = properties::format_link_list(&selected);
-        let result = self
-            .note_content(&edit.note_rel)
-            .ok_or_else(|| format!("笔记不存在：{}", edit.note_rel))
-            .and_then(|content| properties::set_property(&content, &edit.column, &yaml))
-            .and_then(|updated| self.write_note_content(&edit.note_rel, &updated));
+        let result = if edit.note_rel.ends_with(".xml") {
+            let items = selected
+                .iter()
+                .map(|p| {
+                    format!(
+                        "[[{}]]",
+                        // .xml 目标保留扩展名消歧（同名 .md 优先规则）
+                        p.strip_suffix(".md").unwrap_or(p)
+                    )
+                })
+                .collect();
+            self.write_qdoc_property(
+                &edit.note_rel,
+                &edit.column,
+                Some(crate::qdoc::props::Value::List(items)),
+            )
+        } else {
+            self.note_content(&edit.note_rel)
+                .ok_or_else(|| format!("笔记不存在：{}", edit.note_rel))
+                .and_then(|content| properties::set_property(&content, &edit.column, &yaml))
+                .and_then(|updated| self.write_note_content(&edit.note_rel, &updated))
+        };
         match result {
             Ok(()) => {
                 if let Some(s) = self.base_states.get_mut(base_rel) {
@@ -3178,6 +3246,38 @@ impl AppView {
         let mut updated = 0;
         if let Some(notes) = refs.get(old_rel) {
             for note_rel in notes.clone() {
+                if note_rel.ends_with(".xml") {
+                    // 富文档图片源在块树里：按文件名匹配改写，
+                    // 保留相对路径形态。
+                    self.qdoc_save(&note_rel);
+                    if let Ok(xml) = std::fs::read_to_string(self.index.root.join(&note_rel)) {
+                        let old_name = old_rel.rsplit('/').next().unwrap_or(old_rel).to_string();
+                        let new_name = new_rel.rsplit('/').next().unwrap_or(&new_rel).to_string();
+                        let map = |src: &str| -> Option<String> {
+                            let name = src.rsplit('/').next().unwrap_or(src);
+                            if name == old_name {
+                                Some(format!("{}{}", &src[..src.len() - name.len()], new_name))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(new_xml) = crate::qdoc_index::rewrite_sources_xml(&xml, &map) {
+                            if vaultfs::atomic_write(
+                                &self.index.root,
+                                &note_rel,
+                                new_xml.as_bytes(),
+                            )
+                            .is_ok()
+                            {
+                                self.record_self_write(&note_rel, &new_xml);
+                                self.index.upsert_content(&note_rel, &new_xml);
+                                self.qdoc_reload(&note_rel);
+                                updated += 1;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if let Some(content) = self.note_content(&note_rel) {
                     let rewritten = crate::assets::rewrite_asset_refs(&content, old_rel, &new_rel);
                     if rewritten != content

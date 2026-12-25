@@ -1,7 +1,14 @@
 <title>富文档演示</title>
+<properties>
+  <property name="status">进行中</property>
+  <property name="priority" type="number">2</property>
+  <property name="due" type="date">2026-12-30</property>
+  <property name="tags" type="list"><item>项目</item><item>富文档</item></property>
+  <property name="aliases" type="list"><item>块编辑器演示</item></property>
+</properties>
 <p>这是 <b>ObNote 富文档</b>（.xml 块编辑器试点）：块树为真相，文件是飞书 DocxXML 格式，与 .md 笔记并存、互不转换。点任意位置即可编辑，试试输入 <code># </code> 等 Markdown 快捷输入，或在空块输入 <code>/</code> 打开斜杠菜单；hover 块左侧有 + 与拖拽手柄，可拖拽重排。</p>
 <h1>一级标题</h1>
-<p>普通段落，含 <em>斜体</em>、<u>下划线</u>、<del>删除线</del> 与 <a href="https://example.com">链接</a>。</p>
+<p>普通段落，链接到 [[双链与图谱]]，含 <em>斜体</em>、<u>下划线</u>、<del>删除线</del> 与 <a href="https://example.com">链接</a>。</p>
 <h2>列表与待办</h2>
 <ul>
   <li>无序列表项
@@ -16,7 +23,7 @@
   <li>第二步</li>
 </ol>
 <checkbox done="true">已完成的待办</checkbox>
-<checkbox done="false">未完成的待办（点方框切换）</checkbox>
+<checkbox done="false">未完成的待办（点方框切换）📅 2026-12-31</checkbox>
 <blockquote>
   <p>引用块：双编辑器共存，.md 侧保持 Obsidian 1:1，.xml 侧是飞书式富文档。</p>
 </blockquote>
