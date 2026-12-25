@@ -43,3 +43,41 @@ cherry-picking feasible. The fractional-indexing order keys
 Rust crates are declared in `Cargo.toml`/`Cargo.lock` and checked by
 cargo-deny in CI. Notable: `rusqlite` (MIT) with bundled SQLite
 (public domain) for the 多维表 file format.
+
+## Quiet (.xml block-document engine)
+
+`src/qdoc/` is ported from [Quiet](https://github.com/s1dashu/quiet-md)
+(`crates/core/src/{model,docxml,props}.rs` and
+`crates/core/src/editor/{core,multi,table_ops,find,calc,json}.rs` at
+commit `36fbe1d`, plus the test fixture
+`crates/core/tests/fixtures/all-blocks.xml`), used under the MIT License
+(same copyright and permission notice as the Quiet section above).
+Each ported file carries a header note; module layout mirrors upstream
+to keep cherry-picking feasible. Upstream sync is manual.
+
+Adaptations for ObNote: namespace `crate::qdoc::*` (DataTable blocks
+point at the already-ported `crate::qbase::table_model`, time at
+`crate::qbase::time`); let-chains rewritten for edition 2021;
+`rustc_hash`/`web_time`/`uuid` replaced by std/`getrandom`; ICU CJK
+word segmentation dropped (`word_at` falls back to UAX #29);
+quick-xml 0.41 instead of upstream's 0.37 (entity references arrive as
+their own events and are resolved back into text; attribute values are
+unescaped, not normalized, as upstream). New pinned dependencies:
+`quick-xml` and `unicode-segmentation` (both already in the tree
+transitively).
+
+Dropped vs upstream, and how each degrades (never silently losing
+data): `editor/{vim,vim_tests}` (later slice) and `editor/fuzz_tests`
+(drives vim/board/paste/comments surfaces not ported); `markdown.rs`
+(.md reading/writing is a separate decision; four upstream tests that
+asserted Markdown round-trips were dropped or trimmed, listed in the
+commit); `paste.rs` degraded to plain-text paste in `src/qdoc/paste.rs`
+(characters kept, Markdown structure interpretation missing; the small
+typing-shortcut helpers are upstream verbatim); `board*` replaced by a
+verbatim scene-JSON stub in `src/qdoc/board_model.rs` (board blocks
+round-trip byte for byte, uneditable for now); `comments.rs` reduced
+to the anchor bookkeeping subset in `src/qdoc/comments.rs` (threads
+themselves round-trip through `docxml` in full; quote/merge/sidecar
+dropped). Taken whole because they are small and round-trip/shortcut
+correctness depends on them: `lang.rs`, `spacing.rs`; from
+`picture.rs` only `picture_row`.

@@ -3839,6 +3839,9 @@ impl AppView {
 
     pub fn data_key(&mut self, ks: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
         let secondary = ks.modifiers.control || ks.modifiers.platform;
+        if self.qdoc_key(ks, cx) {
+            return true;
+        }
         if self.qbase_key(ks, cx) {
             return true;
         }

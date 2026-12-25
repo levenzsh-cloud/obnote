@@ -35,6 +35,12 @@ rquickjs = "=0.15.0"
 # SQLite C source so all three platforms ship the same SQLite version
 # (see src/qbase/, THIRD_PARTY.md).
 rusqlite = { version = "=0.43.0", features = ["bundled"] }
+# .xml block-document engine ported from Quiet (see src/qdoc/,
+# THIRD_PARTY.md): DocxXML reader + grapheme/word boundaries. Both
+# already in the tree transitively at these versions; pinned exact
+# like every direct dependency.
+quick-xml = "=0.41.0"
+unicode-segmentation = "=1.14.0"
 
 [profile.dev]
 debug = 1

@@ -1,0 +1,41 @@
+<title>富文档演示</title>
+<p>这是 <b>ObNote 富文档</b>（.xml 块编辑器试点）：块树为真相，文件是飞书 DocxXML 格式，与 .md 笔记并存、互不转换。点任意位置即可编辑，试试输入 <code># </code>、<code>- </code>、<code>[] </code> 等 Markdown 快捷输入。</p>
+<h1>一级标题</h1>
+<p>普通段落，含 <em>斜体</em>、<u>下划线</u>、<del>删除线</del> 与 <a href="https://example.com">链接</a>。</p>
+<h2>列表与待办</h2>
+<ul>
+  <li>无序列表项
+    <ul>
+      <li>嵌套子项</li>
+    </ul>
+  </li>
+  <li>第二项</li>
+</ul>
+<ol>
+  <li>第一步</li>
+  <li>第二步</li>
+</ol>
+<checkbox done="true">已完成的待办</checkbox>
+<checkbox done="false">未完成的待办（点方框切换）</checkbox>
+<blockquote>
+  <p>引用块：双编辑器共存，.md 侧保持 Obsidian 1:1，.xml 侧是飞书式富文档。</p>
+</blockquote>
+<callout emoji="💡" background-color="light-orange" border-color="orange">
+  <p>提示块：未知元素会原样保留往返，不会静默丢数据。</p>
+</callout>
+<pre lang="rust"><code>fn main() {
+    println!("hello, qdoc");
+}</code></pre>
+<hr/>
+<table>
+  <tr>
+    <td><p>字段</p></td>
+    <td><p>说明</p></td>
+  </tr>
+  <tr>
+    <td><p>表格</p></td>
+    <td><p>基础渲染，单元格可点选编辑</p></td>
+  </tr>
+</table>
+<future-block data-x="1">未知块原样保留</future-block>
+<p>最后一行，点下方空白处会新建段落。</p>

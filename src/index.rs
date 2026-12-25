@@ -125,6 +125,8 @@ pub struct VaultIndex {
     pub canvases: BTreeSet<String>,
     /// `.sqlite` 多维表 files (rel paths; second data source beside .base).
     pub qbases: BTreeSet<String>,
+    /// `.xml` 富文档 files (rel paths; block-editor pilot, beside .md).
+    pub qdocs: BTreeSet<String>,
     /// All folders (rel paths), including empty ones, for the file tree.
     pub dirs: BTreeSet<String>,
     /// False while the background build is still running (stub entries).
@@ -151,6 +153,7 @@ impl VaultIndex {
             bases: BTreeSet::new(),
             canvases: BTreeSet::new(),
             qbases: BTreeSet::new(),
+            qdocs: BTreeSet::new(),
             dirs: BTreeSet::new(),
             ready: false,
             generation: 0,
@@ -230,6 +233,7 @@ impl VaultIndex {
             || self.bases.contains(rel)
             || self.canvases.contains(rel)
             || self.qbases.contains(rel)
+            || self.qdocs.contains(rel)
             || self.attachments.iter().any(|a| a.rel_path == rel)
     }
 
@@ -238,6 +242,7 @@ impl VaultIndex {
         self.bases.clear();
         self.canvases.clear();
         self.qbases.clear();
+        self.qdocs.clear();
         for rel in others {
             self.upsert_other_file(rel);
         }
@@ -257,6 +262,11 @@ impl VaultIndex {
         }
         if rel.ends_with(".sqlite") {
             self.qbases.insert(rel.to_string());
+            self.note_parent_dirs(rel);
+            return;
+        }
+        if rel.ends_with(".xml") {
+            self.qdocs.insert(rel.to_string());
             self.note_parent_dirs(rel);
             return;
         }
@@ -291,7 +301,8 @@ impl VaultIndex {
         let removed = self.attachments.len() != before
             || self.bases.remove(rel)
             || self.canvases.remove(rel)
-            || self.qbases.remove(rel);
+            || self.qbases.remove(rel)
+            || self.qdocs.remove(rel);
         if removed {
             self.rebuild_tree();
             self.rebuild_derived();
@@ -325,6 +336,7 @@ impl VaultIndex {
             .chain(self.bases.iter().map(|b| b.as_str()))
             .chain(self.canvases.iter().map(|b| b.as_str()))
             .chain(self.qbases.iter().map(|b| b.as_str()))
+            .chain(self.qdocs.iter().map(|b| b.as_str()))
             .filter(|rel| rel.rsplit('/').next() == Some(base))
             .collect();
         cands.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
@@ -421,6 +433,7 @@ impl VaultIndex {
                 self.bases.retain(|b| other_set.contains(b));
                 self.canvases.retain(|c| other_set.contains(c));
                 self.qbases.retain(|c| other_set.contains(c));
+                self.qdocs.retain(|c| other_set.contains(c));
                 for o in &sub_others {
                     self.upsert_other_file(o);
                 }
@@ -517,6 +530,8 @@ impl VaultIndex {
                     self.bases.retain(|b| !b.starts_with(&prefix));
                     self.canvases.retain(|b| !b.starts_with(&prefix));
                     self.qbases.retain(|b| !b.starts_with(&prefix));
+                    self.qdocs.retain(|b| !b.starts_with(&prefix));
+                    self.qdocs.retain(|b| !b.starts_with(&prefix));
                 }
                 continue;
             }
@@ -623,6 +638,11 @@ impl VaultIndex {
             .collect();
         self.qbases = self
             .qbases
+            .iter()
+            .map(|b| remap(b).unwrap_or_else(|| b.clone()))
+            .collect();
+        self.qdocs = self
+            .qdocs
             .iter()
             .map(|b| remap(b).unwrap_or_else(|| b.clone()))
             .collect();
@@ -997,6 +1017,7 @@ impl VaultIndex {
         let mut files: Vec<String> = self.bases.iter().cloned().collect();
         files.extend(self.canvases.iter().cloned());
         files.extend(self.qbases.iter().cloned());
+        files.extend(self.qdocs.iter().cloned());
         files.extend(self.attachments.iter().map(|a| a.rel_path.clone()));
         self.tree = build_tree(&self.dirs, &self.entries, &files);
     }
@@ -1010,7 +1031,7 @@ fn vault_name(root: &Path) -> String {
 
 pub fn title_of(rel: &str) -> String {
     let name = rel.rsplit('/').next().unwrap_or(rel);
-    for ext in [".md", ".base", ".canvas", ".sqlite"] {
+    for ext in [".md", ".base", ".canvas", ".sqlite", ".xml"] {
         if let Some(stripped) = name.strip_suffix(ext) {
             return stripped.to_string();
         }

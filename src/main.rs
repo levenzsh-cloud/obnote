@@ -47,6 +47,8 @@ mod properties;
 #[allow(dead_code)]
 mod qbase;
 mod qbase_ui;
+mod qdoc;
+mod qdoc_ui;
 mod reading;
 mod release;
 mod rendering;
@@ -516,6 +518,10 @@ enum MenuAction {
     TreeNewFolder,
     TreeNewQBase,
     FolderNewQBase {
+        dir: String,
+    },
+    TreeNewQDoc,
+    FolderNewQDoc {
         dir: String,
     },
     QBaseSelect {
@@ -1158,6 +1164,7 @@ struct AppView {
     prop_edit: Option<data_ui::PropEdit>,
     base_states: HashMap<String, data_ui::BaseUiState>,
     qbase_states: HashMap<String, qbase_ui::QBaseState>,
+    qdoc_states: HashMap<String, qdoc_ui::QDocState>,
     base_col_widths: HashMap<String, std::collections::BTreeMap<String, f64>>,
     asset_filter: Option<assets::AssetKind>,
     asset_selected: Option<String>,
@@ -1716,6 +1723,7 @@ impl AppView {
             prop_edit: None,
             base_states: HashMap::new(),
             qbase_states: HashMap::new(),
+            qdoc_states: HashMap::new(),
             base_col_widths: HashMap::new(),
             asset_filter: None,
             asset_selected: None,
@@ -2518,6 +2526,15 @@ impl AppView {
                     view.focused_leaf = 1;
                     view.next_id = 2;
                     if demo == "p2-qbase-light" {
+                        view.settings.theme = ThemeKind::Light;
+                        view.settings.theme_id = "light".into();
+                    }
+                }
+                "p2-qdoc" | "p2-qdoc-light" => {
+                    view.layout = Node::Leaf(Leaf::new(1, vec!["项目/富文档演示.xml".to_string()]));
+                    view.focused_leaf = 1;
+                    view.next_id = 2;
+                    if demo == "p2-qdoc-light" {
                         view.settings.theme = ThemeKind::Light;
                         view.settings.theme_id = "light".into();
                     }
@@ -3859,6 +3876,7 @@ impl AppView {
                 Some(r) if r.ends_with(".canvas") => "canvas",
                 Some(r) if r.ends_with(".base") => "base",
                 Some(r) if r.ends_with(".sqlite") => "qbase",
+                Some(r) if r.ends_with(".xml") => "qdoc",
                 Some(_) => "markdown",
             }
         };
@@ -4779,6 +4797,7 @@ impl AppView {
             CommandAction::InsertTemplate => self.open_template_picker(),
             CommandAction::NewBase => self.new_base(),
             CommandAction::NewQBase => self.new_qbase_in(""),
+            CommandAction::NewQDoc => self.new_qdoc_in(""),
             CommandAction::OpenAssets => {
                 self.left_visible = true;
                 self.left_view = LeftView::Assets;
@@ -5936,6 +5955,10 @@ impl AppView {
                 MenuAction::FolderNewQBase { dir: rel.clone() },
             );
             a.insert(
+                "new-qdoc".into(),
+                MenuAction::FolderNewQDoc { dir: rel.clone() },
+            );
+            a.insert(
                 "new-folder".into(),
                 MenuAction::FolderNewFolder { dir: rel.clone() },
             );
@@ -5970,6 +5993,7 @@ impl AppView {
                 M::new("new-note", "新建笔记").icon("pen-line"),
                 M::new("new-folder", "新建文件夹").icon("folder-plus"),
                 M::new("new-qbase", "新建多维表").icon("table"),
+                M::new("new-qdoc", "新建富文档").icon("pen-line"),
                 M::new("rename", "重命名").icon("pen-line").sep(),
                 M::new("move-to", "移动到…")
                     .icon("folder-open")
@@ -6511,10 +6535,12 @@ impl AppView {
         a.insert("new-note".into(), MenuAction::TreeNewNote);
         a.insert("new-folder".into(), MenuAction::TreeNewFolder);
         a.insert("new-qbase".into(), MenuAction::TreeNewQBase);
+        a.insert("new-qdoc".into(), MenuAction::TreeNewQDoc);
         let items = vec![
             M::new("new-note", "新建笔记").icon("pen-line"),
             M::new("new-folder", "新建文件夹").icon("folder-plus"),
             M::new("new-qbase", "新建多维表").icon("table"),
+            M::new("new-qdoc", "新建富文档").icon("pen-line"),
         ];
         self.open_menu(x, y, items, a);
     }
@@ -7051,6 +7077,8 @@ impl AppView {
             | MenuAction::QBaseDeleteRow { .. } => {}
             MenuAction::TreeNewQBase => self.new_qbase_in(""),
             MenuAction::FolderNewQBase { dir } => self.new_qbase_in(&dir),
+            MenuAction::TreeNewQDoc => self.new_qdoc_in(""),
+            MenuAction::FolderNewQDoc { dir } => self.new_qdoc_in(&dir),
             MenuAction::FolderRename { rel } => self.start_tree_rename(rel, true),
             MenuAction::FolderDelete { rel } => {
                 let count = self
@@ -10462,10 +10490,12 @@ impl AppView {
                 let is_base = node.rel_path.ends_with(".base");
                 let is_canvas = node.rel_path.ends_with(".canvas");
                 let is_qbase = node.rel_path.ends_with(".sqlite");
+                let is_qdoc = node.rel_path.ends_with(".xml");
                 if !is_note
                     && !is_base
                     && !is_canvas
                     && !is_qbase
+                    && !is_qdoc
                     && !self.settings.show_attachments
                 {
                     continue;
@@ -10487,6 +10517,8 @@ impl AppView {
                     node.name.trim_end_matches(".canvas").to_string()
                 } else if is_qbase {
                     node.name.trim_end_matches(".sqlite").to_string()
+                } else if is_qdoc {
+                    node.name.trim_end_matches(".xml").to_string()
                 } else {
                     node.name.clone()
                 };
@@ -10518,6 +10550,8 @@ impl AppView {
                                     "database"
                                 } else if is_qbase {
                                     "table"
+                                } else if is_qdoc {
+                                    "pen-line"
                                 } else {
                                     match assets::AssetKind::from_path(&node.rel_path) {
                                         assets::AssetKind::Image => "image",
@@ -10669,7 +10703,8 @@ impl AppView {
                     let is_note = node.rel_path.ends_with(".md");
                     let is_base = node.rel_path.ends_with(".base");
                     let is_qbase = node.rel_path.ends_with(".sqlite");
-                    if !is_note && !is_base && !is_qbase && !show_attachments {
+                    let is_qdoc = node.rel_path.ends_with(".xml");
+                    if !is_note && !is_base && !is_qbase && !is_qdoc && !show_attachments {
                         continue;
                     }
                     if node.rel_path == active {
@@ -14460,6 +14495,13 @@ impl AppView {
         {
             let rel = leaf.active_tab().unwrap().to_string();
             self.render_qbase_view(&rel, cx)
+        } else if leaf
+            .active_tab()
+            .map(|rel| rel.ends_with(".xml"))
+            .unwrap_or(false)
+        {
+            let rel = leaf.active_tab().unwrap().to_string();
+            self.render_qdoc_view(&rel, rect, window, cx)
         } else if leaf
             .active_tab()
             .map(|rel| rel.ends_with(".canvas"))
@@ -18832,6 +18874,9 @@ impl EntityInputHandler for AppView {
         if self.canvas_input_active() {
             return true;
         }
+        if self.qdoc_input_active() {
+            return true;
+        }
         // A canvas leaf that is not inline-editing a card takes no
         // text input; falling through would route typing into an
         // EditorState loaded with the raw .canvas JSON.
@@ -18881,6 +18926,11 @@ impl EntityInputHandler for AppView {
             *adjusted_range = Some(range);
             return Some(text);
         }
+        if self.qdoc_input_active() {
+            let text = self.qdoc_input_text_for_range(range.clone())?;
+            *adjusted_range = Some(range);
+            return Some(text);
+        }
         let (ed, _) = self.focused_editor()?;
         let text = ed.text_for_utf16_range(range.clone())?;
         *adjusted_range = Some(range);
@@ -18913,6 +18963,10 @@ impl EntityInputHandler for AppView {
             let (range, reversed) = self.canvas_input_selection()?;
             return Some(UTF16Selection { range, reversed });
         }
+        if self.qdoc_input_active() {
+            let (range, reversed) = self.qdoc_input_selection()?;
+            return Some(UTF16Selection { range, reversed });
+        }
         let (ed, _) = self.focused_editor()?;
         let sel = ed.selection();
         Some(UTF16Selection {
@@ -18943,6 +18997,9 @@ impl EntityInputHandler for AppView {
         if self.canvas_input_active() {
             return self.canvas_input_marked_range();
         }
+        if self.qdoc_input_active() {
+            return self.qdoc_input_marked_range();
+        }
         let rel = self.active_rel()?;
         let ed = self.editors.get(&(self.focused_leaf, rel))?;
         ed.marked
@@ -18963,6 +19020,11 @@ impl EntityInputHandler for AppView {
         }
         if self.canvas_input_active() {
             self.canvas_input_unmark();
+            cx.notify();
+            return;
+        }
+        if self.qdoc_input_active() {
+            self.qdoc_input_unmark();
             cx.notify();
             return;
         }
@@ -19010,6 +19072,11 @@ impl EntityInputHandler for AppView {
         }
         if self.canvas_input_active() {
             self.canvas_input_commit(range, text);
+            cx.notify();
+            return;
+        }
+        if self.qdoc_input_active() {
+            self.qdoc_input_commit(range, text);
             cx.notify();
             return;
         }
@@ -19099,6 +19166,11 @@ impl EntityInputHandler for AppView {
             cx.notify();
             return;
         }
+        if self.qdoc_input_active() {
+            self.qdoc_input_mark(range, new_text, new_selected_range);
+            cx.notify();
+            return;
+        }
         let byte_range = match (range, self.active_rel()) {
             (Some(r), Some(rel)) => self
                 .editors
@@ -19164,6 +19236,13 @@ impl EntityInputHandler for AppView {
                 size: size(px(w), px(h)),
             });
         }
+        if self.qdoc_input_active() {
+            let (x, y, w, h) = self.qdoc_input_caret_bounds()?;
+            return Some(Bounds {
+                origin: point(px(x), px(y)),
+                size: size(px(w), px(h)),
+            });
+        }
         let rel = self.active_rel()?;
         let ed = self.editors.get(&(self.focused_leaf, rel))?;
         let start = ed.utf16_to_byte(range_utf16.start);
@@ -19196,6 +19275,9 @@ impl EntityInputHandler for AppView {
             // caret (same approximation as the AI input).
             return self.canvas_input_head_utf16();
         }
+        if self.qdoc_input_active() {
+            return self.qdoc_input_head_utf16();
+        }
         let offset =
             self.offset_for_point(self.focused_leaf, f32::from(point.x), f32::from(point.y))?;
         let rel = self.active_rel()?;
@@ -19227,6 +19309,11 @@ impl EntityInputHandler for AppView {
             cx.notify();
             return;
         }
+        if self.qdoc_input_active() {
+            self.qdoc_input_set_selection(range_utf16);
+            cx.notify();
+            return;
+        }
         let byte_range = match self.active_rel() {
             Some(rel) => self
                 .editors
@@ -19255,6 +19342,9 @@ impl EntityInputHandler for AppView {
         }
         if self.canvas_input_active() {
             return self.canvas_input_text_len_utf16();
+        }
+        if self.qdoc_input_active() {
+            return self.qdoc_input_text_len_utf16();
         }
         let (ed, _) = self.focused_editor()?;
         Some(ed.byte_to_utf16(ed.text.len()))
