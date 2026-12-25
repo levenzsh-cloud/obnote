@@ -31,6 +31,10 @@ getrandom = "=0.3.4"
 # plugin gets its own Runtime/Context with memory/stack/interrupt
 # limits (see tsx.rs). Default features only (std).
 rquickjs = "=0.15.0"
+# 多维表 (.sqlite) engine ported from Quiet: rusqlite with bundled
+# SQLite C source so all three platforms ship the same SQLite version
+# (see src/qbase/, THIRD_PARTY.md).
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
 
 [profile.dev]
 debug = 1

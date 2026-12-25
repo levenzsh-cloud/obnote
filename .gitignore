@@ -10,3 +10,6 @@ sample-vault/.obnote/
 crash.log
 .idea/
 .vscode/
+
+# Generated at runtime in the sample vault (binary, not in snapshot pushes)
+sample-vault/项目/项目管理.sqlite

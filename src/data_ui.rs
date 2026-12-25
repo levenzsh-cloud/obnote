@@ -3839,6 +3839,9 @@ impl AppView {
 
     pub fn data_key(&mut self, ks: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
         let secondary = ks.modifiers.control || ks.modifiers.platform;
+        if self.qbase_key(ks, cx) {
+            return true;
+        }
         // 日历无日期点选排期：Esc 取消
         if ks.key == "escape"
             && self

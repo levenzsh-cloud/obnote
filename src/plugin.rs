@@ -589,6 +589,7 @@ pub enum CommandAction {
     OpenSettings,
     InsertInspiration,
     NewBase,
+    NewQBase,
     OpenAssets,
     ImportCsv,
     OpenAi,
@@ -933,6 +934,11 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
             Contributes {
                 commands: vec![
                     cmd("new-base", "新建数据库", "Create new base"),
+                    cmd(
+                        "new-qbase",
+                        "新建多维表",
+                        "Create new multidimensional table",
+                    ),
                     cmd("open-assets", "打开附件面板", "Open attachments"),
                     cmd("import-csv", "导入 CSV", "Import CSV"),
                 ],
@@ -957,6 +963,7 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
         ),
         vec![
             ("new-base", CommandAction::NewBase),
+            ("new-qbase", CommandAction::NewQBase),
             ("open-assets", CommandAction::OpenAssets),
             ("import-csv", CommandAction::ImportCsv),
         ],

@@ -43,6 +43,10 @@ mod plugin;
 mod plugin_api;
 mod plugin_host;
 mod properties;
+// Ported engine: keep upstream API surface for later slices/sync.
+#[allow(dead_code)]
+mod qbase;
+mod qbase_ui;
 mod reading;
 mod release;
 mod rendering;
@@ -510,6 +514,33 @@ enum MenuAction {
     },
     TreeNewNote,
     TreeNewFolder,
+    TreeNewQBase,
+    FolderNewQBase {
+        dir: String,
+    },
+    QBaseSelect {
+        rel: String,
+        rec: u64,
+        fid: u64,
+        opt: Option<u64>,
+    },
+    QBaseSelectNew {
+        rel: String,
+        rec: u64,
+        fid: u64,
+    },
+    QBaseAddField {
+        rel: String,
+        ty: qbase::table_model::FieldType,
+    },
+    QBaseDeleteField {
+        rel: String,
+        fid: u64,
+    },
+    QBaseDeleteRow {
+        rel: String,
+        rec: u64,
+    },
     TabLinkTo {
         leaf: u64,
         target: Option<u64>,
@@ -1126,6 +1157,7 @@ struct AppView {
     props_collapsed: HashSet<String>,
     prop_edit: Option<data_ui::PropEdit>,
     base_states: HashMap<String, data_ui::BaseUiState>,
+    qbase_states: HashMap<String, qbase_ui::QBaseState>,
     base_col_widths: HashMap<String, std::collections::BTreeMap<String, f64>>,
     asset_filter: Option<assets::AssetKind>,
     asset_selected: Option<String>,
@@ -1683,6 +1715,7 @@ impl AppView {
             props_collapsed: HashSet::new(),
             prop_edit: None,
             base_states: HashMap::new(),
+            qbase_states: HashMap::new(),
             base_col_widths: HashMap::new(),
             asset_filter: None,
             asset_selected: None,
@@ -2476,6 +2509,17 @@ impl AppView {
                             anchor_x: 760.,
                             anchor_y: 210.,
                         });
+                    }
+                }
+                "p2-qbase" | "p2-qbase-light" => {
+                    view.ensure_sample_qbase();
+                    view.layout =
+                        Node::Leaf(Leaf::new(1, vec!["项目/项目管理.sqlite".to_string()]));
+                    view.focused_leaf = 1;
+                    view.next_id = 2;
+                    if demo == "p2-qbase-light" {
+                        view.settings.theme = ThemeKind::Light;
+                        view.settings.theme_id = "light".into();
                     }
                 }
                 "p2-assets" => {
@@ -3304,6 +3348,7 @@ impl AppView {
                     self.index.approx_memory_bytes() as f64 / 1048576.0
                 );
                 self.status_msg = format!("已索引 {} 篇笔记", self.index.len());
+                self.ensure_sample_qbase();
                 // Plugin views/code blocks rendered against the stub
                 // index need a refresh with real data: notify data
                 // plugins (noteChanged = reload) and re-render every
@@ -3366,6 +3411,7 @@ impl AppView {
                 index.entries.contains_key(rel)
                     || index.dirs.contains(rel)
                     || index.bases.contains(rel)
+                    || index.qbases.contains(rel)
                     || index.attachments.iter().any(|a| a.rel_path == rel)
             });
             self.collapsed_dirs.retain(|d| self.index.dirs.contains(d));
@@ -3812,6 +3858,7 @@ impl AppView {
                 Some(r) if r.starts_with("plugin:") => "plugin",
                 Some(r) if r.ends_with(".canvas") => "canvas",
                 Some(r) if r.ends_with(".base") => "base",
+                Some(r) if r.ends_with(".sqlite") => "qbase",
                 Some(_) => "markdown",
             }
         };
@@ -4097,6 +4144,15 @@ impl AppView {
             }
             for st in self.base_states.values_mut() {
                 st.filter_focused = false;
+            }
+            let qediting: Vec<String> = self
+                .qbase_states
+                .iter()
+                .filter(|(_, st)| st.editing.is_some())
+                .map(|(rel, _)| rel.clone())
+                .collect();
+            for rel in qediting {
+                self.qbase_commit_edit(&rel);
             }
         }
         self.active_input = input;
@@ -4722,6 +4778,7 @@ impl AppView {
             }
             CommandAction::InsertTemplate => self.open_template_picker(),
             CommandAction::NewBase => self.new_base(),
+            CommandAction::NewQBase => self.new_qbase_in(""),
             CommandAction::OpenAssets => {
                 self.left_visible = true;
                 self.left_view = LeftView::Assets;
@@ -5875,6 +5932,10 @@ impl AppView {
                 MenuAction::FolderNewNote { dir: rel.clone() },
             );
             a.insert(
+                "new-qbase".into(),
+                MenuAction::FolderNewQBase { dir: rel.clone() },
+            );
+            a.insert(
                 "new-folder".into(),
                 MenuAction::FolderNewFolder { dir: rel.clone() },
             );
@@ -5908,6 +5969,7 @@ impl AppView {
             vec![
                 M::new("new-note", "新建笔记").icon("pen-line"),
                 M::new("new-folder", "新建文件夹").icon("folder-plus"),
+                M::new("new-qbase", "新建多维表").icon("table"),
                 M::new("rename", "重命名").icon("pen-line").sep(),
                 M::new("move-to", "移动到…")
                     .icon("folder-open")
@@ -6448,9 +6510,11 @@ impl AppView {
         let mut a: HashMap<String, MenuAction> = HashMap::new();
         a.insert("new-note".into(), MenuAction::TreeNewNote);
         a.insert("new-folder".into(), MenuAction::TreeNewFolder);
+        a.insert("new-qbase".into(), MenuAction::TreeNewQBase);
         let items = vec![
             M::new("new-note", "新建笔记").icon("pen-line"),
             M::new("new-folder", "新建文件夹").icon("folder-plus"),
+            M::new("new-qbase", "新建多维表").icon("table"),
         ];
         self.open_menu(x, y, items, a);
     }
@@ -6754,6 +6818,9 @@ impl AppView {
     }
 
     fn run_menu_action(&mut self, action: MenuAction, cx: &mut Context<Self>) {
+        if self.qbase_menu_action(&action) {
+            return;
+        }
         match action {
             MenuAction::GraphLocal { rel } => {
                 self.graph_state.local = true;
@@ -6976,6 +7043,14 @@ impl AppView {
                 self.create_note_in(&folder);
             }
             MenuAction::TreeNewFolder => self.create_folder_in(""),
+            // QBase* handled by qbase_menu_action above.
+            MenuAction::QBaseSelect { .. }
+            | MenuAction::QBaseSelectNew { .. }
+            | MenuAction::QBaseAddField { .. }
+            | MenuAction::QBaseDeleteField { .. }
+            | MenuAction::QBaseDeleteRow { .. } => {}
+            MenuAction::TreeNewQBase => self.new_qbase_in(""),
+            MenuAction::FolderNewQBase { dir } => self.new_qbase_in(&dir),
             MenuAction::FolderRename { rel } => self.start_tree_rename(rel, true),
             MenuAction::FolderDelete { rel } => {
                 let count = self
@@ -10386,7 +10461,13 @@ impl AppView {
                 let is_note = node.rel_path.ends_with(".md");
                 let is_base = node.rel_path.ends_with(".base");
                 let is_canvas = node.rel_path.ends_with(".canvas");
-                if !is_note && !is_base && !is_canvas && !self.settings.show_attachments {
+                let is_qbase = node.rel_path.ends_with(".sqlite");
+                if !is_note
+                    && !is_base
+                    && !is_canvas
+                    && !is_qbase
+                    && !self.settings.show_attachments
+                {
                     continue;
                 }
                 let is_active =
@@ -10404,6 +10485,8 @@ impl AppView {
                     node.name.trim_end_matches(".base").to_string()
                 } else if is_canvas {
                     node.name.trim_end_matches(".canvas").to_string()
+                } else if is_qbase {
+                    node.name.trim_end_matches(".sqlite").to_string()
                 } else {
                     node.name.clone()
                 };
@@ -10433,6 +10516,8 @@ impl AppView {
                             d.child(icon(
                                 if is_base {
                                     "database"
+                                } else if is_qbase {
+                                    "table"
                                 } else {
                                     match assets::AssetKind::from_path(&node.rel_path) {
                                         assets::AssetKind::Image => "image",
@@ -10583,7 +10668,8 @@ impl AppView {
                 } else {
                     let is_note = node.rel_path.ends_with(".md");
                     let is_base = node.rel_path.ends_with(".base");
-                    if !is_note && !is_base && !show_attachments {
+                    let is_qbase = node.rel_path.ends_with(".sqlite");
+                    if !is_note && !is_base && !is_qbase && !show_attachments {
                         continue;
                     }
                     if node.rel_path == active {
@@ -11406,7 +11492,9 @@ impl AppView {
                         .get(rel)
                         .map(|n| n.title.clone())
                         .unwrap_or_else(|| index::title_of(rel)),
-                    if rel.ends_with(".base") {
+                    if rel.ends_with(".sqlite") {
+                        "table".to_string()
+                    } else if rel.ends_with(".base") {
                         "database".to_string()
                     } else if rel.ends_with(".canvas") {
                         "layout-dashboard".to_string()
@@ -14365,6 +14453,13 @@ impl AppView {
         {
             let rel = leaf.active_tab().unwrap().to_string();
             self.render_base_view(&rel, cx)
+        } else if leaf
+            .active_tab()
+            .map(|rel| rel.ends_with(".sqlite"))
+            .unwrap_or(false)
+        {
+            let rel = leaf.active_tab().unwrap().to_string();
+            self.render_qbase_view(&rel, cx)
         } else if leaf
             .active_tab()
             .map(|rel| rel.ends_with(".canvas"))
