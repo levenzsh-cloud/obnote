@@ -69,6 +69,9 @@
     <tr><td><p>单元格导航</p></td><td><p>Tab / 方向键</p></td><td><p>试一试</p></td></tr>
   </tbody>
 </table>
+<h2>多维表联动</h2>
+<p>下面的 DataTable 块引用同文件夹的「项目管理」多维表（.sqlite），在文档内直接编辑单元格、勾选、改单选，写回表文件；点标题打开完整多维表，块菜单可切换表/视图。空块输入 <code>/</code> 选「多维表」可嵌入已有表或新建。</p>
+<datatable src="项目/项目管理.sqlite" table="项目管理" height="320"/>
 <img path="../附件/架构图.svg" width="420" caption="vault 内图片真渲染（相对文档路径）"/>
 <future-block data-x="1">未知块原样保留</future-block>
 <p>最后一行，点下方空白处会新建段落。</p>

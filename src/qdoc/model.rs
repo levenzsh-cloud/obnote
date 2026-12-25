@@ -1640,6 +1640,13 @@ impl Document {
                             walk(&mut cell.blocks, f)
                         }
                     }
+                    // ObNote: a datatable's src is a file reference
+                    // like an image's — asset rename rewrites it too.
+                    BlockKind::DataTable(t) => {
+                        if let Some(new) = f(&t.src) {
+                            t.src = new
+                        }
+                    }
                     _ => {}
                 }
                 for r in &mut b.text.runs {

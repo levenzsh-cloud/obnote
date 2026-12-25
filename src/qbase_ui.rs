@@ -132,6 +132,69 @@ impl AppView {
         doc.base.tables.get(state.table_idx).map(|t| t.id)
     }
 
+    /// Point the shared per-file state at table `tid` — embedded
+    /// grids (qdoc DataTable / .md embed) may show a different table
+    /// than the leaf's tab, and cell-edit/menu actions resolve
+    /// through `table_idx`, so interacting with an embed focuses
+    /// its table first.
+    fn qbase_focus_table(&mut self, rel: &str, tid: TableId) {
+        if let Some(state) = self.qbase_states.get_mut(rel) {
+            if let Some(doc) = &state.doc {
+                if let Some(i) = doc.base.tables.iter().position(|t| t.id == tid) {
+                    state.table_idx = i;
+                }
+            }
+        }
+    }
+
+    /// Table/view names of a 多维表 file (qdoc block menu pickers).
+    /// Loads the file; empty when missing/not a table file.
+    pub(crate) fn qbase_table_views(&mut self, rel: &str) -> Vec<(String, Vec<String>)> {
+        self.qbase_ensure(rel);
+        self.qbase_states
+            .get(rel)
+            .and_then(|s| s.doc.as_ref())
+            .map(|doc| {
+                doc.base
+                    .tables
+                    .iter()
+                    .map(|t| {
+                        (
+                            t.name.clone(),
+                            t.views.iter().map(|v| v.name.clone()).collect(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Create a blank 多维表 file in `dir`, return its vault rel.
+    pub(crate) fn create_qbase_file(&mut self, dir: &str) -> Option<String> {
+        let prefix = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
+        let mut n = 1;
+        let mut rel = format!("{prefix}未命名多维表.sqlite");
+        while self.index.root.join(&rel).exists() {
+            n += 1;
+            rel = format!("{prefix}未命名多维表 {n}.sqlite");
+        }
+        let base = Base::blank(field::now());
+        match sqlite::create(&self.index.root.join(&rel), &base) {
+            Ok(()) => {
+                self.index.upsert_other_file(&rel);
+                Some(rel)
+            }
+            Err(e) => {
+                self.status_msg = format!("新建多维表失败：{e:#}");
+                None
+            }
+        }
+    }
+
     pub(crate) fn qbase_commit_edit(&mut self, rel: &str) {
         let Some(state) = self.qbase_states.get_mut(rel) else {
             return;
@@ -220,25 +283,9 @@ impl AppView {
 
     /// Create a blank 多维表 in `dir` ("" = vault root) and open it.
     pub fn new_qbase_in(&mut self, dir: &str) {
-        let prefix = if dir.is_empty() {
-            String::new()
-        } else {
-            format!("{dir}/")
-        };
-        let mut n = 1;
-        let mut rel = format!("{prefix}未命名多维表.sqlite");
-        while self.index.root.join(&rel).exists() {
-            n += 1;
-            rel = format!("{prefix}未命名多维表 {n}.sqlite");
-        }
-        let base = Base::blank(field::now());
-        match sqlite::create(&self.index.root.join(&rel), &base) {
-            Ok(()) => {
-                self.index.upsert_other_file(&rel);
-                self.open_note(&rel);
-                self.status_msg = format!("已新建多维表 {rel}");
-            }
-            Err(e) => self.status_msg = format!("新建多维表失败：{e:#}"),
+        if let Some(rel) = self.create_qbase_file(dir) {
+            self.open_note(&rel);
+            self.status_msg = format!("已新建多维表 {rel}");
         }
     }
 
@@ -257,6 +304,171 @@ impl AppView {
         if sqlite::create(&root.join(rel), &demo_qbase()).is_ok() {
             self.index.upsert_other_file(rel);
         }
+    }
+
+    /// Embedded 多维表 (qdoc DataTable block / .md `![[x.sqlite]]`):
+    /// header strip + the shared editable grid at `height`. A named
+    /// table that no longer exists, a missing file or a non-table
+    /// .sqlite renders an explicit placeholder — the referencing
+    /// block/embed is never dropped. Non-grid views (kanban etc.,
+    /// not yet in the leaf either) show as grid with their widths.
+    pub fn render_qbase_embed(
+        &mut self,
+        rel: &str,
+        table_name: Option<&str>,
+        view_name: Option<&str>,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        self.qbase_ensure(rel);
+        let t = self.theme();
+        let placeholder = |msg: String| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(c(t.border))
+                .bg(c(t.bg_secondary))
+                .text_size(px(13.))
+                .text_color(c(t.text_muted))
+                .child(icon("table", 15., c(t.text_faint)))
+                .child(msg)
+        };
+        let Some(state) = self.qbase_states.get(rel) else {
+            return placeholder(format!("多维表 {rel}（无法打开）"));
+        };
+        if state.doc.is_none() {
+            let why = state
+                .error
+                .clone()
+                .unwrap_or_else(|| "无法打开".to_string());
+            return placeholder(format!("多维表 {rel}：{why}"));
+        }
+        let doc = state.doc.as_ref().unwrap();
+        let table_idx = match table_name {
+            Some(name) => match doc.base.tables.iter().position(|tb| tb.name == name) {
+                Some(i) => i,
+                None => {
+                    let have: Vec<&str> =
+                        doc.base.tables.iter().map(|tb| tb.name.as_str()).collect();
+                    return placeholder(format!(
+                        "多维表 {rel} 中没有表「{name}」（现有：{}）",
+                        have.join("、")
+                    ));
+                }
+            },
+            None => 0,
+        };
+        let Some(table) = doc.base.tables.get(table_idx) else {
+            return placeholder(format!("多维表 {rel} 里还没有表"));
+        };
+        let tid = table.id;
+        let shown_table = table.name.clone();
+        let shown_view = view_name
+            .and_then(|n| table.views.iter().find(|v| v.name == n))
+            .or_else(|| table.views.first())
+            .map(|v| v.name.clone());
+        let rows = table.records.len();
+        let stem = rel
+            .rsplit('/')
+            .next()
+            .unwrap_or(rel)
+            .trim_end_matches(".sqlite")
+            .to_string();
+        let rel_open = rel.to_string();
+        let rel_add = rel.to_string();
+        let title = match &shown_view {
+            Some(v) if stem == shown_table => format!("{stem} · {v}"),
+            Some(v) if *v != shown_table => format!("{stem} · {shown_table} · {v}"),
+            _ if stem == shown_table => stem.clone(),
+            _ => format!("{stem} · {shown_table}"),
+        };
+        div()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(c(t.border))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(12.))
+                    .py(px(7.))
+                    .flex_none()
+                    .bg(c(t.bg_secondary))
+                    .border_b_1()
+                    .border_color(c(t.border))
+                    .child(icon("database", 14., c(t.text_muted)))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("qbase-embed-open-{rel}")))
+                            .text_size(px(self.ui_fs()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(t.text))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(c(t.accent)))
+                            .child(title)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.qbase_focus_table(&rel_open, tid);
+                                this.open_note(&rel_open);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(c(t.text_faint))
+                            .child(format!("{rows} 行")),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("qbase-embed-add-{rel}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c(t.bg_hover)))
+                            .child(icon("plus", 13., c(t.text_muted)))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(c(t.text_muted))
+                                    .child("加行"),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.qbase_commit_edit(&rel_add);
+                                this.qbase_focus_table(&rel_add, tid);
+                                if let Some(s) = this.qbase_states.get_mut(&rel_add) {
+                                    if let Some(doc) = &mut s.doc {
+                                        doc.add_records(tid, None, 1, &[]);
+                                    }
+                                }
+                                this.qbase_save(&rel_add);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("qbase-embed-grid-{rel}")))
+                    .h(px(height.clamp(160., 720.)))
+                    .overflow_x_scroll()
+                    .overflow_y_scroll()
+                    .child(self.qbase_grid(rel, table_idx, view_name, true, cx)),
+            )
     }
 
     pub fn render_qbase_view(&mut self, rel: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -294,7 +506,6 @@ impl AppView {
                 .child("这个多维表文件里还没有表")
                 .into_any_element();
         };
-        let tid = table.id;
         let rel_owned = rel.to_string();
         let can_undo = doc.can_undo();
         let can_redo = doc.can_redo();
@@ -436,8 +647,62 @@ impl AppView {
                 })),
         );
 
-        // Grid.
-        let view = table.views.first();
+        let mut root = div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .child(toolbar);
+        if let Some(err) = error {
+            root = root.child(
+                div()
+                    .px(px(14.))
+                    .py(px(6.))
+                    .flex_none()
+                    .text_size(px(12.5))
+                    .text_color(c(0xe5534b))
+                    .child(err),
+            );
+        }
+        root.child(
+            div()
+                .id(SharedString::from(format!("qbase-grid-{rel}")))
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_x_scroll()
+                .overflow_y_scroll()
+                .child(self.qbase_grid(rel, table_idx, None, false, cx)),
+        )
+        .into_any_element()
+    }
+
+    /// The editable grid (header + rows) for one table of `rel`.
+    /// Shared by the full 多维表 leaf and embedded tables (qdoc
+    /// DataTable blocks, .md `![[x.sqlite]]` embeds) — same state,
+    /// same cell editing, writes land in the .sqlite file.
+    fn qbase_grid(
+        &mut self,
+        rel: &str,
+        table_idx: usize,
+        view_name: Option<&str>,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme();
+        let rel_owned = rel.to_string();
+        let Some(state) = self.qbase_states.get(rel) else {
+            return div().into_any_element();
+        };
+        let Some(doc) = &state.doc else {
+            return div().into_any_element();
+        };
+        let Some(table) = doc.base.tables.get(table_idx) else {
+            return div().into_any_element();
+        };
+        let tid = table.id;
+        let view = view_name
+            .and_then(|n| table.views.iter().find(|v| v.name == n))
+            .or_else(|| table.views.first());
         let widths: Vec<f32> = table
             .fields
             .iter()
@@ -490,16 +755,19 @@ impl AppView {
                             .text_color(c(t.text_muted))
                             .child(f.name.clone()),
                     )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(c(t.text_faint))
-                            .child(f.ty.label()),
-                    )
+                    .when(!compact, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(c(t.text_faint))
+                                .child(f.ty.label()),
+                        )
+                    })
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
+                            this.qbase_focus_table(&rel_h, tid);
                             if !is_primary {
                                 this.qbase_field_menu(
                                     rel_h.clone(),
@@ -534,6 +802,7 @@ impl AppView {
                         .child("加列"),
                 )
                 .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                    this.qbase_focus_table(&rel_add_field, tid);
                     let pos = event.position();
                     this.qbase_add_field_menu(
                         rel_add_field.clone(),
@@ -575,6 +844,7 @@ impl AppView {
                         MouseButton::Right,
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
+                            this.qbase_focus_table(&rel_row, tid);
                             this.qbase_row_menu(
                                 rel_row.clone(),
                                 rec_id,
@@ -611,33 +881,7 @@ impl AppView {
             );
         }
 
-        let mut root = div()
-            .flex_1()
-            .min_h(px(0.))
-            .flex()
-            .flex_col()
-            .child(toolbar);
-        if let Some(err) = error {
-            root = root.child(
-                div()
-                    .px(px(14.))
-                    .py(px(6.))
-                    .flex_none()
-                    .text_size(px(12.5))
-                    .text_color(c(0xe5534b))
-                    .child(err),
-            );
-        }
-        root.child(
-            div()
-                .id(SharedString::from(format!("qbase-grid-{rel}")))
-                .flex_1()
-                .min_h(px(0.))
-                .overflow_x_scroll()
-                .overflow_y_scroll()
-                .child(grid),
-        )
-        .into_any_element()
+        grid.into_any_element()
     }
 
     fn render_qbase_cell(
@@ -753,7 +997,9 @@ impl AppView {
             .when(editable(ty), |d| {
                 d.hover(|s| s.bg(c(t.bg_hover))).on_click(cx.listener(
                     move |this, event: &gpui::ClickEvent, _, cx| {
+                        cx.stop_propagation();
                         this.qbase_commit_edit(&rel_c);
+                        this.qbase_focus_table(&rel_c, tid);
                         match ty {
                             FieldType::Checkbox => {
                                 let cur = this
@@ -1030,6 +1276,59 @@ impl AppView {
     }
 }
 
+/// Resolve a DataTable block's `src` to a vault-relative .sqlite
+/// path. Candidates: vault-root relative (Quiet's library-relative
+/// form, what our slash picker writes), then relative to the
+/// document's folder. Lexical `..` normalization must stay inside
+/// the vault; remote/absolute/data srcs and non-.sqlite targets
+/// reject. The file must exist and no path component may be a
+/// symlink (shared resolver). None = placeholder, block kept.
+pub(crate) fn resolve_qbase_src(
+    root: &std::path::Path,
+    doc_rel: &str,
+    src: &str,
+) -> Option<String> {
+    let src = src.trim();
+    if src.is_empty()
+        || crate::schema_ui::is_remote_src(src)
+        || src.starts_with("data:")
+        || src.starts_with('/')
+        || src.contains("://")
+        || !src.to_lowercase().ends_with(".sqlite")
+    {
+        return None;
+    }
+    let doc_dir = doc_rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    for base in ["", doc_dir] {
+        let joined = if base.is_empty() {
+            src.to_string()
+        } else {
+            format!("{base}/{src}")
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        let mut ok = true;
+        for part in joined.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    if parts.pop().is_none() {
+                        ok = false;
+                        break;
+                    }
+                }
+                p => parts.push(p),
+            }
+        }
+        if ok && !parts.is_empty() {
+            let rel = parts.join("/");
+            if crate::schema_ui::resolve_vault_image(Some(root), &rel).is_some() {
+                return Some(rel);
+            }
+        }
+    }
+    None
+}
+
 /// Demo 多维表 for the sample vault: 项目管理 with select/date/checkbox/
 /// number/formula columns.
 pub fn demo_qbase() -> Base {
@@ -1173,6 +1472,69 @@ mod tests {
         // Formula column computed: 64 / 8 = 8.
         let formula = table.field_named("工时天数").unwrap();
         assert_eq!(table.records[0].get(formula.id), &Value::Number(8.));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_qbase_src_fences_and_candidates() {
+        let dir = std::env::temp_dir().join(format!("obnote-qbase-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("项目")).unwrap();
+        std::fs::create_dir_all(dir.join("数据")).unwrap();
+        sqlite::create(&dir.join("项目/项目管理.sqlite"), &demo_qbase()).unwrap();
+        sqlite::create(&dir.join("数据/表.sqlite"), &demo_qbase()).unwrap();
+        let doc = "项目/富文档演示.xml";
+        // Vault-root relative (what the slash picker writes).
+        assert_eq!(
+            resolve_qbase_src(&dir, doc, "项目/项目管理.sqlite").as_deref(),
+            Some("项目/项目管理.sqlite")
+        );
+        // Document-folder relative.
+        assert_eq!(
+            resolve_qbase_src(&dir, doc, "项目管理.sqlite").as_deref(),
+            Some("项目/项目管理.sqlite")
+        );
+        // ../ that stays inside the vault.
+        assert_eq!(
+            resolve_qbase_src(&dir, doc, "../数据/表.sqlite").as_deref(),
+            Some("数据/表.sqlite")
+        );
+        // Escapes, absolutes, remote, wrong type, missing: reject.
+        for bad in [
+            "../../etc/passwd.sqlite",
+            "/etc/passwd.sqlite",
+            "https://example.com/t.sqlite",
+            "项目/富文档演示.xml",
+            "项目/不存在.sqlite",
+            "",
+        ] {
+            assert_eq!(resolve_qbase_src(&dir, doc, bad), None, "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embed_cell_edit_writes_back_to_sqlite() {
+        // The embedded grid shares the leaf's Doc + save path:
+        // set_cells -> sqlite::save(dirty) -> reload sees the edit
+        // (what an external sqlite3 reader would see too).
+        let dir = std::env::temp_dir().join(format!("obnote-qbase-embed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("项目管理.sqlite");
+        sqlite::create(&path, &demo_qbase()).unwrap();
+        let mut doc = Doc::new(sqlite::load(&path).unwrap());
+        let tid = doc.base.tables[0].id;
+        let rec = doc.base.tables[0].records[0].id;
+        let hours = doc.base.tables[0].field_named("工时").unwrap().id;
+        doc.set_cells(tid, vec![(rec, hours, Value::Number(80.))]);
+        sqlite::save(&path, &doc.base, &doc.dirty).unwrap();
+        let reloaded = Doc::new(sqlite::load(&path).unwrap());
+        let table = &reloaded.base.tables[0];
+        assert_eq!(table.records[0].get(hours), &Value::Number(80.));
+        // Formula column followed: 80 / 8 = 10.
+        let formula = table.field_named("工时天数").unwrap();
+        assert_eq!(table.records[0].get(formula.id), &Value::Number(10.));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

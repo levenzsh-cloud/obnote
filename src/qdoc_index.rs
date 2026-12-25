@@ -147,6 +147,24 @@ fn project_block(
             push_line(out, line_no, "```");
         }
         BlockKind::Divider => push_line(out, line_no, "---"),
+        BlockKind::DataTable(tref) => {
+            // Searchable placeholder: file stem + table/view names
+            // (plain text, not a wikilink — .sqlite is not a note).
+            let stem = tref
+                .src
+                .rsplit('/')
+                .next()
+                .unwrap_or(&tref.src)
+                .trim_end_matches(".sqlite");
+            let mut line = format!("多维表 {stem}");
+            if let Some(table) = &tref.table {
+                line.push_str(&format!(" {table}"));
+            }
+            if let Some(view) = &tref.view {
+                line.push_str(&format!(" {view}"));
+            }
+            push_line(out, line_no, &line);
+        }
         BlockKind::Image { src, caption, .. } => {
             let cap = caption.clone().unwrap_or_default();
             push_line(out, line_no, &format!("![{cap}]({src})"));
@@ -601,6 +619,24 @@ mod tests {
         assert!(apply_projection_edit(XML, &edited).is_err());
         let edited = format!("{before}- [ ] 新增待办\n");
         assert!(apply_projection_edit(XML, &edited).is_err());
+    }
+
+    #[test]
+    fn datatable_projection_line_and_source_rewrite() {
+        let xml = "<title>t</title>\n<datatable src=\"项目/项目管理.sqlite\" table=\"项目管理\" view=\"表格\" height=\"320\"/>\n";
+        let ex = extract(xml).unwrap();
+        assert!(
+            ex.projection.contains("多维表 项目管理 项目管理 表格"),
+            "{}",
+            ex.projection
+        );
+        // Asset rename rewrites the datatable src like an image's.
+        let out = rewrite_sources_xml(xml, &|src| {
+            (src == "项目/项目管理.sqlite").then(|| "项目/项目总表.sqlite".to_string())
+        })
+        .unwrap();
+        assert!(out.contains("src=\"项目/项目总表.sqlite\""), "{out}");
+        assert!(rewrite_sources_xml(xml, &|_| None).is_none());
     }
 
     #[test]

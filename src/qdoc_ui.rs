@@ -52,6 +52,9 @@ pub struct QDocState {
     slash: Option<SlashState>,
     /// Open block menu from a handle click (window coords anchor).
     block_menu: Option<BlockMenuState>,
+    /// Open 多维表 picker (slash menu chose 多维表): the slash block
+    /// the DataTable block will replace/insert after.
+    datatable_pick: Option<BlockId>,
     /// Block being dragged by its handle + current drop line target
     /// (block, insert-after).
     dragging: Option<BlockId>,
@@ -100,6 +103,7 @@ impl Default for QDocState {
             caret_rect: None,
             slash: None,
             block_menu: None,
+            datatable_pick: None,
             dragging: None,
             drop_target: None,
             demo_handle: None,
@@ -180,6 +184,7 @@ enum SlashKind {
     Divider,
     Table,
     Columns,
+    DataTable,
 }
 
 struct SlashItem {
@@ -277,6 +282,13 @@ const SLASH_ITEMS: &[SlashItem] = &[
         keys: "bg table",
     },
     SlashItem {
+        kind: SlashKind::DataTable,
+        label: "多维表",
+        hint: "嵌入 .sqlite 多维表",
+        icon: "database",
+        keys: "dwb duoweibiao datatable sqlite base",
+    },
+    SlashItem {
         kind: SlashKind::Columns,
         label: "分栏",
         hint: "两栏并排布局",
@@ -313,7 +325,7 @@ enum TableAction {
     Distribute,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum BlockAction {
     Duplicate,
     Delete,
@@ -321,6 +333,12 @@ enum BlockAction {
     MoveDown,
     Convert(SlashKind),
     InsertBelow,
+    /// DataTable block: open the .sqlite leaf.
+    DataTableOpen,
+    /// DataTable block: show this table (view resets to its first).
+    DataTableSetTable(String),
+    /// DataTable block: show this view of the current table.
+    DataTableSetView(String),
 }
 
 fn slash_block_kind(kind: SlashKind) -> Option<BlockKind> {
@@ -342,7 +360,9 @@ fn slash_block_kind(kind: SlashKind) -> Option<BlockKind> {
             md: None,
         },
         SlashKind::Code => BlockKind::code(""),
-        SlashKind::Divider | SlashKind::Table | SlashKind::Columns => return None,
+        SlashKind::Divider | SlashKind::Table | SlashKind::Columns | SlashKind::DataTable => {
+            return None
+        }
     })
 }
 
@@ -782,6 +802,15 @@ impl AppView {
             core.replace_in_block(slash.block, 0..1, "");
         }
         core.sel = Selection::caret(Pos::new(slash.block, 0));
+        if kind == SlashKind::DataTable {
+            // Pick an existing .sqlite or create one first; the
+            // block lands when the picker resolves.
+            if let Some(s) = self.qdoc_states.get_mut(rel) {
+                s.datatable_pick = Some(slash.block);
+            }
+            self.qdoc_save(rel);
+            return;
+        }
         match kind {
             SlashKind::Divider => {
                 let id = core.insert_block(Block::new(BlockKind::Divider, RichText::plain("")));
@@ -815,6 +844,41 @@ impl AppView {
             }
         }
         self.qdoc_save(rel);
+    }
+
+    /// Picker resolved: insert the DataTable block at the slash
+    /// block (replacing it when empty, like table/columns).
+    /// `src` is stored vault-root relative — stable when the
+    /// document itself moves.
+    fn qdoc_insert_datatable(&mut self, rel: &str, src: String) {
+        let Some(anchor) = self
+            .qdoc_states
+            .get_mut(rel)
+            .and_then(|s| s.datatable_pick.take())
+        else {
+            return;
+        };
+        let Some(core) = self.qdoc_states.get_mut(rel).and_then(|s| s.core.as_mut()) else {
+            return;
+        };
+        core.sel = Selection::caret(Pos::new(anchor, 0));
+        let id = core.insert_block(Block::new(
+            BlockKind::DataTable(crate::qbase::table_model::TableRef::new(src)),
+            RichText::plain(""),
+        ));
+        let para = core.ensure_paragraph_after(id);
+        core.sel = Selection::caret(Pos::new(para, 0));
+        self.qdoc_save(rel);
+    }
+
+    /// Picker "新建多维表": create beside the document, then insert.
+    fn qdoc_datatable_pick_new(&mut self, rel: &str) {
+        let dir = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        if let Some(src) = self.create_qbase_file(dir) {
+            self.qdoc_insert_datatable(rel, src);
+        } else if let Some(s) = self.qdoc_states.get_mut(rel) {
+            s.datatable_pick = None;
+        }
     }
 
     /// Block-menu actions (handle click menu).
@@ -865,6 +929,31 @@ impl AppView {
             BlockAction::InsertBelow => {
                 let para = core.insert_paragraph_after(block);
                 core.sel = Selection::caret(Pos::new(para, 0));
+            }
+            BlockAction::DataTableOpen => {
+                if let Some(BlockKind::DataTable(t)) = core.kind_of(block).cloned() {
+                    if let Some(src) =
+                        crate::qbase_ui::resolve_qbase_src(&self.index.root, rel, &t.src)
+                    {
+                        self.open_note(&src);
+                    } else {
+                        self.status_msg = format!("多维表文件不存在：{}", t.src);
+                    }
+                }
+                return;
+            }
+            BlockAction::DataTableSetTable(name) => {
+                if let Some(BlockKind::DataTable(mut t)) = core.kind_of(block).cloned() {
+                    t.table = Some(name);
+                    t.view = None;
+                    core.set_table_ref(block, t);
+                }
+            }
+            BlockAction::DataTableSetView(name) => {
+                if let Some(BlockKind::DataTable(mut t)) = core.kind_of(block).cloned() {
+                    t.view = Some(name);
+                    core.set_table_ref(block, t);
+                }
             }
         }
         self.qdoc_save(rel);
@@ -934,6 +1023,9 @@ impl AppView {
                 }
                 state.demo_handle = grid_id;
                 state.scroll.set_offset(point(px(0.), px(-1050.)));
+            }
+            "datatable" => {
+                state.scroll.set_offset(point(px(0.), px(-1500.)));
             }
             _ => {}
         }
@@ -1112,11 +1204,12 @@ impl AppView {
             && self
                 .qdoc_states
                 .get(&rel)
-                .map(|s| s.block_menu.is_some())
+                .map(|s| s.block_menu.is_some() || s.datatable_pick.is_some())
                 .unwrap_or(false)
         {
             if let Some(s) = self.qdoc_states.get_mut(&rel) {
                 s.block_menu = None;
+                s.datatable_pick = None;
             }
             cx.notify();
             return true;
@@ -1563,12 +1656,17 @@ impl AppView {
                     let had_menu = this
                         .qdoc_states
                         .get(&rel_close)
-                        .map(|s| s.block_menu.is_some() || s.slash.is_some())
+                        .map(|s| {
+                            s.block_menu.is_some()
+                                || s.slash.is_some()
+                                || s.datatable_pick.is_some()
+                        })
                         .unwrap_or(false);
                     if had_menu {
                         this.qdoc_slash_dismiss(&rel_close);
                         if let Some(s) = this.qdoc_states.get_mut(&rel_close) {
                             s.block_menu = None;
+                            s.datatable_pick = None;
                         }
                         cx.notify();
                     }
@@ -1658,6 +1756,17 @@ impl AppView {
                 menu.y - rect.1,
                 cx,
             ));
+        }
+        if self
+            .qdoc_states
+            .get(rel)
+            .map(|s| s.datatable_pick.is_some())
+            .unwrap_or(false)
+        {
+            let (px0, py0) = caret_rect
+                .map(|(x, y, h)| (x - rect.0, y - rect.1 + h + 4.))
+                .unwrap_or((80., 120.));
+            outer = outer.child(self.qdoc_datatable_picker(&rel_owned, px0, py0, cx));
         }
         outer.into_any_element()
     }
@@ -1761,6 +1870,117 @@ impl AppView {
         menu.into_any_element()
     }
 
+    /// 多维表 picker: existing .sqlite files in the vault, or a
+    /// new one beside the document.
+    fn qdoc_datatable_picker(
+        &mut self,
+        rel: &str,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme();
+        let mut panel = div()
+            .id(SharedString::from(format!("qdoc-datatable-pick-{rel}")))
+            .absolute()
+            .left(px(x.max(8.)))
+            .top(px(y.max(8.)))
+            .w(px(300.))
+            .max_h(px(360.))
+            .overflow_y_scroll()
+            .occlude()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(c(t.modal_border))
+            .bg(c(t.modal_bg))
+            .shadow_lg()
+            .p(px(4.))
+            .flex()
+            .flex_col()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
+            )
+            .child(
+                div()
+                    .px(px(8.))
+                    .py(px(4.))
+                    .text_size(px(11.))
+                    .text_color(c(t.text_faint))
+                    .child("嵌入多维表"),
+            );
+        let rel_new = rel.to_string();
+        panel = panel.child(
+            div()
+                .id(SharedString::from("qdoc-datatable-pick-new"))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.bg(c(t.bg_hover)))
+                .child(icon("plus", 14., c(t.text_muted)))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .text_color(c(t.text))
+                        .child("新建多维表（文档同文件夹）"),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.qdoc_datatable_pick_new(&rel_new);
+                    this.reset_blink();
+                    cx.notify();
+                })),
+        );
+        let existing: Vec<String> = self.index.qbases.iter().cloned().collect();
+        if existing.is_empty() {
+            panel = panel.child(
+                div()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .text_size(px(12.5))
+                    .text_color(c(t.text_faint))
+                    .child("库里还没有多维表文件"),
+            );
+        }
+        for src in existing {
+            let rel_item = rel.to_string();
+            let src_item = src.clone();
+            panel = panel.child(
+                div()
+                    .id(SharedString::from(format!("qdoc-datatable-pick-{src}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(t.bg_hover)))
+                    .child(icon("database", 14., c(t.text_muted)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .text_size(px(13.5))
+                            .text_color(c(t.text))
+                            .child(src.clone()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.qdoc_insert_datatable(&rel_item, src_item.clone());
+                        this.reset_blink();
+                        cx.notify();
+                    })),
+            );
+        }
+        panel.into_any_element()
+    }
+
     fn qdoc_block_menu(
         &mut self,
         rel: &str,
@@ -1823,7 +2043,7 @@ impl AppView {
                     .child(label.to_string())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.qdoc_block_action(&rel_item, block, action);
+                        this.qdoc_block_action(&rel_item, block, action.clone());
                         this.reset_blink();
                         cx.notify();
                     })),
@@ -1847,6 +2067,91 @@ impl AppView {
             BlockAction::MoveDown,
             cx,
         );
+        // DataTable blocks: open the full leaf, switch table/view.
+        let datatable = self
+            .qdoc_states
+            .get(rel)
+            .and_then(|s| s.core.as_ref())
+            .and_then(|core| core.kind_of(block).cloned())
+            .and_then(|k| match k {
+                BlockKind::DataTable(tref) => Some(tref),
+                _ => None,
+            });
+        if let Some(tref) = datatable {
+            panel = panel.child(div().h(px(1.)).my(px(4.)).bg(c(t.border)));
+            panel = add(
+                panel,
+                "打开完整多维表",
+                "database",
+                false,
+                BlockAction::DataTableOpen,
+                cx,
+            );
+            if let Some(src) = crate::qbase_ui::resolve_qbase_src(&self.index.root, rel, &tref.src)
+            {
+                let tables = self.qbase_table_views(&src);
+                let current_table = tref
+                    .table
+                    .clone()
+                    .or_else(|| tables.first().map(|(n, _)| n.clone()));
+                if tables.len() > 1 {
+                    panel = panel.child(
+                        div()
+                            .px(px(8.))
+                            .py(px(2.))
+                            .text_size(px(11.))
+                            .text_color(c(t.text_faint))
+                            .child("切换表"),
+                    );
+                    for (name, _) in &tables {
+                        let mark = if Some(name) == current_table.as_ref() {
+                            "✓ "
+                        } else {
+                            ""
+                        };
+                        panel = add(
+                            panel,
+                            &format!("{mark}{name}"),
+                            "table",
+                            false,
+                            BlockAction::DataTableSetTable(name.clone()),
+                            cx,
+                        );
+                    }
+                }
+                let views: Vec<String> = tables
+                    .iter()
+                    .find(|(n, _)| Some(n) == current_table.as_ref())
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                if views.len() > 1 {
+                    panel = panel.child(
+                        div()
+                            .px(px(8.))
+                            .py(px(2.))
+                            .text_size(px(11.))
+                            .text_color(c(t.text_faint))
+                            .child("切换视图"),
+                    );
+                    let current_view = tref.view.clone().or_else(|| views.first().cloned());
+                    for name in &views {
+                        let mark = if Some(name) == current_view.as_ref() {
+                            "✓ "
+                        } else {
+                            ""
+                        };
+                        panel = add(
+                            panel,
+                            &format!("{mark}{name}"),
+                            "layout-grid",
+                            false,
+                            BlockAction::DataTableSetView(name.clone()),
+                            cx,
+                        );
+                    }
+                }
+            }
+        }
         panel = panel.child(div().h(px(1.)).my(px(4.)).bg(c(t.border)));
         panel = panel.child(
             div()
@@ -2077,8 +2382,29 @@ impl AppView {
                 qdoc_placeholder(&t, "code", &format!("未支持的块 <{tag}>（原样保留）"))
             }
             BlockKind::Board(_) => qdoc_placeholder(&t, "shapes", "画板块（原样保留，暂不可编辑）"),
-            BlockKind::DataTable(_) => {
-                qdoc_placeholder(&t, "table", "数据表块（后续刀联动多维表）")
+            BlockKind::DataTable(tref) => {
+                match crate::qbase_ui::resolve_qbase_src(&self.index.root, rel, &tref.src) {
+                    Some(src) => {
+                        let embed = self.render_qbase_embed(
+                            &src,
+                            tref.table.as_deref(),
+                            tref.view.as_deref(),
+                            tref.height,
+                            cx,
+                        );
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .when_some(tref.width, |d, w| d.w(px(w.clamp(240., inner_w))))
+                            .child(embed)
+                            .into_any_element()
+                    }
+                    None => qdoc_placeholder(
+                        &t,
+                        "table",
+                        &format!("多维表 {}（文件不存在或路径不合法，块保留）", tref.src),
+                    ),
+                }
             }
             BlockKind::Embed { .. } => qdoc_placeholder(&t, "link", "嵌入块"),
             BlockKind::Html(_) => qdoc_placeholder(&t, "code", "HTML 块（原样保留）"),
@@ -3647,6 +3973,19 @@ mod tests {
     }
 
     #[test]
+    fn slash_menu_finds_datatable() {
+        for q in ["多维表", "dwb", "datatable", "sqlite"] {
+            let items = filter_slash(q);
+            assert!(
+                items.iter().any(|i| i.kind == SlashKind::DataTable),
+                "query {q}"
+            );
+        }
+        // Not a convert target (needs a file pick first).
+        assert!(slash_block_kind(SlashKind::DataTable).is_none());
+    }
+
+    #[test]
     fn columns_and_merged_table_round_trip() {
         // New columns block: two 0.5 columns, each with a paragraph,
         // serializes to <grid><column width-ratio> and parses back.
@@ -3720,7 +4059,7 @@ mod tests {
         assert_eq!(labels("标题"), vec!["一级标题", "二级标题", "三级标题"]);
         assert_eq!(labels("bt2"), vec!["二级标题"]);
         assert_eq!(labels("db"), vec!["待办事项"]);
-        assert_eq!(labels("table"), vec!["表格"]);
+        assert_eq!(labels("table"), vec!["表格", "多维表"]);
         assert_eq!(labels("fgx"), vec!["分割线"]);
         assert_eq!(labels("分栏"), vec!["分栏"]);
         assert_eq!(labels("fl"), vec!["分栏"]);

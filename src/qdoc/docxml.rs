@@ -699,6 +699,19 @@ fn parse_block_inner(e: &Element, out: &mut Vec<Block>) {
                 .attr("width")
                 .and_then(|v| v.parse::<f32>().ok())
                 .filter(|w| w.is_finite() && *w > 0.);
+            // Unknown attributes ride along verbatim (ObNote): a
+            // newer tool's datatable attrs must survive our save.
+            let extra = e
+                .attrs
+                .iter()
+                .filter(|(k, _)| {
+                    !matches!(
+                        k.as_str(),
+                        "doc-id" | "src" | "table" | "view" | "height" | "width" | "comment-ids"
+                    )
+                })
+                .cloned()
+                .collect();
             let mut b = Block::new(
                 BlockKind::DataTable(crate::qbase::table_model::TableRef {
                     doc_id: named("doc-id"),
@@ -707,6 +720,7 @@ fn parse_block_inner(e: &Element, out: &mut Vec<Block>) {
                     view: named("view"),
                     height,
                     width,
+                    extra,
                 }),
                 RichText::default(),
             );
@@ -1948,6 +1962,9 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             s.push_str(&format!(" height=\"{}\"", fmt_num(t.height)));
             if let Some(w) = t.width {
                 s.push_str(&format!(" width=\"{}\"", fmt_num(w)));
+            }
+            for (k, v) in &t.extra {
+                s.push_str(&format!(" {k}=\"{}\"", esc_attr(v)));
             }
             s.push_str(&cm_attr(b));
             s.push_str("/>\n");

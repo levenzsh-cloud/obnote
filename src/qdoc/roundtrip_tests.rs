@@ -126,3 +126,16 @@ fn board_scene_and_datatable_and_comments_round_trip() {
     assert_semantically_equal(&doc, &again);
     assert_eq!(serialize(&again), saved);
 }
+
+#[test]
+fn datatable_unknown_attrs_round_trip() {
+    // A newer tool's datatable attributes must survive our save.
+    let src = "<title>T</title>\n<datatable src=\"项目/项目管理.sqlite\" table=\"项目管理\" view=\"表格\" height=\"320\" data-future=\"x&amp;y\" custom-flag=\"1\"/>\n";
+    let doc = parse(src).unwrap();
+    let saved = serialize(&doc);
+    assert!(saved.contains("data-future=\"x&amp;y\""), "{saved}");
+    assert!(saved.contains("custom-flag=\"1\""), "{saved}");
+    let again = parse(&saved).unwrap();
+    assert_semantically_equal(&doc, &again);
+    assert_eq!(serialize(&again), saved, "serialize is a fixed point");
+}

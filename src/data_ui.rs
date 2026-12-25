@@ -3772,6 +3772,13 @@ impl AppView {
         if resolved.ends_with(".base") {
             return self.render_embedded_base(&resolved, cx);
         }
+        if resolved.ends_with(".sqlite") {
+            // Editable, like the .base embed: same shared grid,
+            // writes land in the .sqlite file.
+            return div()
+                .mb(px(16.))
+                .child(self.render_qbase_embed(&resolved, None, None, 420., cx));
+        }
         if AssetKind::from_path(&resolved) == AssetKind::Image {
             let w = width.unwrap_or(640.).min(760.);
             return div().mb(px(14.)).child(
@@ -3939,10 +3946,13 @@ impl AppView {
 
     pub fn data_key(&mut self, ks: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
         let secondary = ks.modifiers.control || ks.modifiers.platform;
-        if self.qdoc_key(ks, cx) {
+        // qbase first: it only consumes while a cell edit is in
+        // flight, which inside a qdoc DataTable embed must win
+        // over the block editor's keyboard.
+        if self.qbase_key(ks, cx) {
             return true;
         }
-        if self.qbase_key(ks, cx) {
+        if self.qdoc_key(ks, cx) {
             return true;
         }
         // 日历无日期点选排期：Esc 取消

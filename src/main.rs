@@ -2563,6 +2563,17 @@ impl AppView {
                     };
                     view.qdoc_demo_stage("项目/富文档演示.xml", stage);
                 }
+                "p2-qdoc-datatable" | "p2-qdoc-datatable-light" => {
+                    view.ensure_sample_qbase();
+                    view.layout = Node::Leaf(Leaf::new(1, vec!["项目/富文档演示.xml".to_string()]));
+                    view.focused_leaf = 1;
+                    view.next_id = 2;
+                    if demo.ends_with("-light") {
+                        view.settings.theme = ThemeKind::Light;
+                        view.settings.theme_id = "light".into();
+                    }
+                    view.qdoc_demo_stage("项目/富文档演示.xml", "datatable");
+                }
                 "p2-qdoc-index" | "p2-qdoc-index-light" => {
                     // 搜索命中 .xml + 反链面板 + Properties 面板同框。
                     view.left_visible = true;

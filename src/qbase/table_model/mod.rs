@@ -42,6 +42,10 @@ pub struct TableRef {
     pub height: f32,
     /// Dragged wider or narrower than the text column, centred on it (None: the column's width).
     pub width: Option<f32>,
+    /// ObNote: unknown `<datatable>` attributes, kept verbatim so a
+    /// round trip through ObNote never drops what a newer Quiet (or
+    /// another tool) wrote. Serialized after the known attributes.
+    pub extra: Vec<(String, String)>,
 }
 
 impl TableRef {
@@ -53,6 +57,7 @@ impl TableRef {
             view: None,
             height: DEFAULT_HEIGHT,
             width: None,
+            extra: Vec::new(),
         }
     }
 }
