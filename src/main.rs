@@ -2416,7 +2416,10 @@ impl AppView {
                     view.focused_leaf = 1;
                     view.next_id = 2;
                 }
-                "p2-base-table" | "p2-base-board" => {
+                "p2-base-table"
+                | "p2-base-board"
+                | "p2-base-relation"
+                | "p2-base-relation-light" => {
                     view.layout =
                         Node::Leaf(Leaf::new(1, vec!["项目/项目数据库.base".to_string()]));
                     view.focused_leaf = 1;
@@ -2426,6 +2429,29 @@ impl AppView {
                             .entry("项目/项目数据库.base".to_string())
                             .or_default()
                             .view_idx = 1;
+                    }
+                    if demo == "p2-base-relation-light" {
+                        view.settings.theme = ThemeKind::Light;
+                        view.settings.theme_id = "light".into();
+                    }
+                    if demo.starts_with("p2-base-relation") {
+                        // Staged relation editor open (screenshot).
+                        view.base_states
+                            .entry("项目/项目数据库.base".to_string())
+                            .or_default()
+                            .relation_edit = Some(crate::data_ui::RelationEdit {
+                            note_rel: "项目/GPUI 复刻计划.md".to_string(),
+                            column: "任务".to_string(),
+                            query: String::new(),
+                            selected: vec![
+                                "任务/编辑器三模式验收.md".to_string(),
+                                "任务/图谱与 Canvas 打磨.md".to_string(),
+                                "任务/插件市场签名.md".to_string(),
+                            ],
+                            index: 0,
+                            anchor_x: 760.,
+                            anchor_y: 210.,
+                        });
                     }
                 }
                 "p2-assets" => {
@@ -20421,6 +20447,7 @@ impl Render for AppView {
             .children(self.render_vault_switcher(win_w, win_h, cx))
             .children(self.render_menus(win_w, win_h, cx))
             .children(self.render_plugin_popover(win_w, win_h, cx))
+            .children(self.render_relation_editor(win_w, win_h, cx))
             .when(self.demo_tooltip, |d| {
                 // OBNOTE_DEMO=tooltip: forced tooltip bubble next to
                 // the ribbon command-palette button (screenshot).

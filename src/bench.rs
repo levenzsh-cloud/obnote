@@ -74,6 +74,9 @@ fn budget(name: &str) -> f64 {
         // VirtualList sync for 1000 chat rows: key diff + content
         // hash + visible window (one plugin re-render).
         "virtual_list_1000" => (30.0, 10.0),
+        // Rollup over 2000 notes (1000 projects x 1 task each):
+        // full compute via CellCache + one incremental invalidation.
+        "base_rollup_2000" => (80.0, 40.0),
         _ => (f64::INFINITY, f64::INFINITY),
     };
     if cfg!(debug_assertions) {
@@ -284,6 +287,76 @@ fn bench_virtual_list() -> BenchResult {
     )
 }
 
+/// .base relation+rollup over 2000 notes: 1000 projects each
+/// rollup-ing one task's done/hours. Measures full-table compute
+/// through CellCache plus incremental invalidation after one task
+/// changes (only the affected project row recomputes).
+#[cfg(test)]
+fn bench_base_rollup() -> BenchResult {
+    use crate::base::{self, NoteData};
+    use crate::properties::PropValue;
+    use std::collections::BTreeMap;
+    let def = base::parse_base(
+        "formulas:\n  完成率: rollup(\"任务\", \"done\", \"checked\")\n  总工时: rollup(\"任务\", \"hours\", \"sum\")\nproperties:\n  任务:\n    relation: 任务\nviews:\n  - type: table\n",
+    )
+    .unwrap();
+    let mut notes: Vec<NoteData> = Vec::new();
+    for i in 0..1000 {
+        let mut props = BTreeMap::new();
+        props.insert("done".to_string(), PropValue::Bool(i % 2 == 0));
+        props.insert("hours".to_string(), PropValue::Number(2.0));
+        notes.push(NoteData {
+            rel_path: format!("任务/T{i}.md"),
+            title: format!("T{i}"),
+            folder: "任务".into(),
+            tags: Vec::new(),
+            props,
+            links: Vec::new(),
+            mtime: None,
+            ctime: None,
+            size: 0,
+        });
+        let mut props = BTreeMap::new();
+        props.insert(
+            "任务".to_string(),
+            PropValue::List(vec![format!("[[任务/T{i}]]")]),
+        );
+        notes.push(NoteData {
+            rel_path: format!("项目/P{i}.md"),
+            title: format!("P{i}"),
+            folder: "项目".into(),
+            tags: Vec::new(),
+            props,
+            links: Vec::new(),
+            mtime: None,
+            ctime: None,
+            size: 0,
+        });
+    }
+    let millis = best_of(5, || {
+        let mut cache = base::CellCache::new();
+        let mut total = 0.0;
+        for n in &notes {
+            if let PropValue::Number(v) = cache.get(&def, n, "formula.总工时", &notes) {
+                total += v;
+            }
+        }
+        // One task changes: invalidate + recompute affected only.
+        cache.invalidate(&notes, &["任务/T7.md".to_string()]);
+        for n in &notes {
+            if let PropValue::Number(v) = cache.get(&def, n, "formula.总工时", &notes) {
+                total += v;
+            }
+        }
+        std::hint::black_box(total);
+    });
+    result(
+        "base_rollup_2000",
+        "2000 笔记 rollup 全表计算 + 单任务增量失效重算".into(),
+        millis,
+    )
+}
+
 #[cfg(test)]
 pub fn run_all() -> Vec<BenchResult> {
     let mut results = vec![bench_frame_build()];
@@ -291,6 +364,7 @@ pub fn run_all() -> Vec<BenchResult> {
     results.push(bench_graph());
     results.push(bench_tsx());
     results.push(bench_virtual_list());
+    results.push(bench_base_rollup());
     results
 }
 

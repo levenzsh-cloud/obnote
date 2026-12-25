@@ -144,7 +144,7 @@ Shift 扩选、`Ctrl/Cmd+A` 全选、`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` 撤销重
 `workspace.json`（侧边栏宽度/可见性/当前视图、文件夹折叠状态、文件树
 排序、分屏树与焦点、每标签页模式、每 Leaf 历史栈），重启自动恢复；旧版 workspace.json
 缺字段时回退默认。
-截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow|topbar-open-light|topbar-closed-light|topbar-open-dark|topbar-split|editor-source|editor-livepreview|editor-ime|index-search|plugin-settings|plugin-approval|plugin-view|tab-light|tab-menu|tab-drag|p2-properties|p2-base-table|p2-base-board|p2-assets|p3-ai-ask|p3-ai-edit|p3-ai-settings|tooltip|tree-multiselect|settings-hotkeys|folding|replace|divider|graph|graph-local|canvas|calendar-month|calendar-week|calendar-day|calendar-light|calendar-drag|tasks-today|tasks-light|tasks-menu|tasks-datepicker|ai-chat|ai-chat-light`（plugin-* 需配合 `OBNOTE_CONFIG_DIR` 指向隔离目录）
+截图验证可用环境变量 `OBNOTE_DEMO=split|settings|settings-plugins|palette|narrow|topbar-open-light|topbar-closed-light|topbar-open-dark|topbar-split|editor-source|editor-livepreview|editor-ime|index-search|plugin-settings|plugin-approval|plugin-view|tab-light|tab-menu|tab-drag|p2-properties|p2-base-table|p2-base-board|p2-base-relation|p2-assets|p3-ai-ask|p3-ai-edit|p3-ai-settings|tooltip|tree-multiselect|settings-hotkeys|folding|replace|divider|graph|graph-local|canvas|calendar-month|calendar-week|calendar-day|calendar-light|calendar-drag|tasks-today|tasks-light|tasks-menu|tasks-datepicker|ai-chat|ai-chat-light`（plugin-* 需配合 `OBNOTE_CONFIG_DIR` 指向隔离目录）
 以对应界面状态启动。
 
 ## 已实现
@@ -309,9 +309,15 @@ sample-vault/    示例笔记库
   `formulas`（算术/字符串拼接/`date(due) - today()` 日期差/`if()`/
   `round` 等，安全求值无任意代码）、`properties.<k>.displayName`、
   `views[]`（type table/board/cards、name、order 或 columns、sort、
-  groupBy）。不支持：锚点/块标量 YAML、Obsidian 的 summaries、日历/地图
-  视图、公式的完整函数库。未知顶层键忽略。
-- 示例：`sample-vault/项目/项目数据库.base`（表格+看板，公式列「剩余天数」）。
+  groupBy）。不支持：锚点/块标量 YAML、日历/地图视图。未知顶层键忽略。
+- **Relation + rollup**（借鉴 quiet-md 设计）：relation 存 Properties
+  链接列表，`.base` 声明 `properties.<名>.relation` 候选集；表格 chip
+  点击跳转、点格开搜索多选编辑器 toggle 即写回，看板卡片 chip 同。
+  公式 `rollup("任务","done","checked")` 等 11 种聚合 +
+  `lookup/related/incoming/rollupIncoming` 双向反查；视图
+  `summaries` 列页脚统计。详见 `docs/base-relation-rollup.md`。
+- 示例：`sample-vault/项目/项目数据库.base`（表格+看板，项目→任务
+  relation、完成率/总工时 rollup、页脚合计）。
 
 ### 附件/资产管理（`src/assets.rs`）
 

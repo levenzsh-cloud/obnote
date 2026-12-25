@@ -4,6 +4,7 @@ status: 待开始
 priority: 3
 due: 2027-01-15
 done: false
+任务: ["[[任务/RAG 引用卡片]]", "[[任务/Agent 审核中心]]"]
 ---
 
 # AI 侧边栏规划

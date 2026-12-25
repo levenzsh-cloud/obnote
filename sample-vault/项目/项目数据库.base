@@ -1,9 +1,12 @@
-# ObNote 数据库视图（Bases 兼容子集，见 README）
+# ObNote 数据库视图（Bases 兼容子集 + relation/rollup，见 README）
 filters:
   and:
     - file.inFolder("项目")
 formulas:
   剩余天数: date(due) - today()
+  任务数: rollup("任务", "done", "count")
+  完成率: rollup("任务", "done", "checked")
+  总工时: rollup("任务", "hours", "sum")
 properties:
   status:
     displayName: 状态
@@ -11,14 +14,20 @@ properties:
     displayName: 优先级
   due:
     displayName: 截止
+  任务:
+    displayName: 任务
+    relation: 任务
 views:
   - type: table
     name: 表格
-    order: [file.name, status, priority, due, formula.剩余天数, done]
+    order: [file.name, status, priority, due, 任务, formula.完成率, formula.总工时, formula.剩余天数]
     sort:
       - property: priority
         direction: ASC
+    summaries:
+      formula.总工时: sum
+      formula.完成率: avg
   - type: board
     name: 看板
     groupBy: status
-    order: [file.name, priority, due]
+    order: [file.name, priority, due, 任务, formula.完成率]

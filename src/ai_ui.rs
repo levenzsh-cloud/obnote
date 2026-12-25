@@ -773,6 +773,7 @@ impl AppView {
                     },
                     formulas: Vec::new(),
                     display_names: Default::default(),
+                    relations: Default::default(),
                     views: Vec::new(),
                 };
                 let matched: Vec<String> = notes

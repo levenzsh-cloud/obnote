@@ -327,6 +327,20 @@ pub fn format_value(ty: PropType, input: &str) -> Result<String, String> {
     }
 }
 
+/// Relation 写回：目标路径列表 -> YAML 链接列表
+/// `["[[任务/A]]", "[[任务/B]]"]`（用路径而非标题，避免重名歧义；
+/// 标题含逗号/括号也不受文本 buffer 切分影响）。空列表 -> `[]`。
+pub fn format_link_list(targets: &[String]) -> String {
+    let items: Vec<String> = targets
+        .iter()
+        .map(|t| {
+            let inner = t.strip_suffix(".md").unwrap_or(t);
+            quote_double(&format!("[[{inner}]]"))
+        })
+        .collect();
+    format!("[{}]", items.join(", "))
+}
+
 /// 就地设置属性：只替换该 key 的行（块列表替换其全部行），保留行尾注释、
 /// 其他行逐字节不变；key 不存在则插入到 closing fence 前；无 frontmatter
 /// 则在文件头创建。目标只读/坏 YAML/非法 key 或值返回 Err 中文说明。
@@ -1887,7 +1901,11 @@ fn format_number_display(n: f64) -> String {
     if n == 0.0 {
         return "0".to_string();
     }
-    // Rust 的 f64 Display 是最短往返表示：3.0 -> "3"，3.5 -> "3.5"。
+    // 最短往返表示，但长小数（rollup 完成率 66.666…）截到 4 位显示。
+    if n.fract() != 0.0 && n.abs() < 100_000.0 {
+        let text = format!("{n:.4}");
+        return text.trim_end_matches('0').trim_end_matches('.').to_string();
+    }
     format!("{}", n)
 }
 

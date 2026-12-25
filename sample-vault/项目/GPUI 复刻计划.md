@@ -4,6 +4,7 @@ status: 进行中
 priority: 1
 due: 2026-12-31
 owner: "[[欢迎使用 obnote]]"
+任务: ["[[任务/编辑器三模式验收]]", "[[任务/图谱与 Canvas 打磨]]", "[[任务/插件市场签名]]"]
 done: false
 ---
 

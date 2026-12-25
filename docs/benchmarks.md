@@ -32,6 +32,7 @@ O(n²) 爆炸），不是管 20% 的波动。
 | `graph_step_2000` | 图谱 2000 节点/6000 边力导向单步 | 8.6ms | 50ms | 25ms |
 | `tsx_transpile_large` | 150KB TSX 插件源码转译 | 505ms | 2500ms | 1000ms |
 | `virtual_list_1000` | 1000 条聊天消息 VirtualList 单帧同步（key diff+行内容 hash+可见窗口，不含 GPUI 元素构建；实测每帧只建 6–11 行） | 1.6ms | 30ms | 10ms |
+| `base_rollup_2000` | 2000 笔记（1000 项目×1 任务）rollup 全表计算 + 单任务增量失效重算（CellCache+Resolver） | 29.0ms | 80ms | 40ms |
 
 实测环境：开发 VM（Linux x86_64，debug 构建），2026-12-24。
 release 实测未在本机跑（冷构建约 12 分钟），release 预算按

@@ -612,6 +612,7 @@ impl McpServer {
                     },
                     formulas: Vec::new(),
                     display_names: Default::default(),
+                    relations: Default::default(),
                     views: Vec::new(),
                 };
                 let limit = args.get("limit").and_then(|l| l.as_u64()).unwrap_or(50) as usize;

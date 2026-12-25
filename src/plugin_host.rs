@@ -1037,14 +1037,27 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
                     serde_json::to_string(tag.trim_start_matches('#')).unwrap_or_default()
                 )));
             }
+            // computed: {名: 公式表达式}，可含 rollup/lookup/related，
+            // 结果逐笔记放进 computed 字段（relation/rollup 暴露给插件）
+            let computed: Vec<(String, String)> = params
+                .get("computed")
+                .and_then(|c| c.as_object())
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|expr| (k.clone(), expr.to_string())))
+                        .take(32)
+                        .collect()
+                })
+                .unwrap_or_default();
             let def = BaseDef {
                 filters: if filters.is_empty() {
                     None
                 } else {
                     Some(Filter::And(filters))
                 },
-                formulas: Vec::new(),
+                formulas: computed.clone(),
                 display_names: BTreeMap::new(),
+                relations: BTreeMap::new(),
                 views: Vec::new(),
             };
             let limit = params
@@ -1069,7 +1082,7 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
                 .ctx
                 .data_notes
                 .iter()
-                .filter(|n| base::matches(&def, n))
+                .filter(|n| base::matches_in(&def, n, Some(&state.ctx.data_notes)))
                 .collect();
             let total = matched.len();
             matched.sort_by(|a, b| {
@@ -1090,17 +1103,32 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
                     ord
                 }
             });
+            let all_notes = &state.ctx.data_notes;
             let notes: Vec<Value> = matched
                 .into_iter()
                 .skip(offset)
                 .take(limit)
                 .map(|n| {
-                    json!({
+                    let mut row = json!({
                         "path": n.rel_path,
                         "title": n.title,
                         "tags": n.tags,
                         "properties": props_to_json(&n.props),
-                    })
+                    });
+                    if !computed.is_empty() {
+                        let mut map = serde_json::Map::new();
+                        for (name, _) in &computed {
+                            let value = base::cell_value_in(
+                                &def,
+                                n,
+                                &format!("formula.{name}"),
+                                Some(all_notes),
+                            );
+                            map.insert(name.clone(), prop_to_json(&value));
+                        }
+                        row["computed"] = Value::Object(map);
+                    }
+                    row
                 })
                 .collect();
             ok(json!({"notes": notes, "total": total}))

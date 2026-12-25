@@ -25,6 +25,16 @@
 //!   除零/类型错误在公式返回 Err、过滤中视为不匹配。表达式长度、
 //!   嵌套深度、公式互相引用深度均有上限。
 //! - `today()`/`now()` 与 `file.mtime/ctime` 按 UTC 计算（纯 std 无本地时区）。
+//!
+//! Relation + rollup（借鉴 quiet-md 的 lookup/rollup 设计，自研实现；
+//! quiet 为 MIT）：relation 存在 Properties 的链接列表里
+//! （`任务: ["[[任务A]]", "[[任务B]]"]`，行即笔记、文件即真相不变），
+//! `.base` 的 `properties.<名>.relation` 声明目标集（folder 和/或
+//! filter 表达式）供编辑器选候选；公式里 `rollup("任务","done","checked")`
+//! 经 relation 聚合目标笔记属性，`rollupIncoming("项目","hours","sum")`
+//! 反向聚合「哪些笔记的 relation 指向我」——反向关系派生计算、不写文件，
+//! 双向一致由构造保证。聚合：count/sum/avg/min/max/earliest/latest/
+//! checked/list/unique/join。视图 `summaries: {列: 聚合}` 给列页脚统计。
 
 use crate::properties::PropValue;
 use std::cmp::Ordering;
@@ -73,6 +83,18 @@ pub struct BaseView {
     pub group_by: Option<String>,
     /// 列宽（px），key=列名（ObNote 扩展字段 columnWidths）
     pub column_widths: BTreeMap<String, f64>,
+    /// 列页脚统计：列名 -> 聚合名（count/sum/avg/min/max/checked…，
+    /// ObNote 扩展字段 summaries）
+    pub summaries: BTreeMap<String, String>,
+}
+
+/// Relation 列声明（properties.<名>.relation）：目标候选集。
+/// 数据本身存在笔记 Properties 的链接列表里，这里只声明编辑器
+/// 选候选的范围；未声明的链接属性也能 rollup，只是无候选约束。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RelationDef {
+    pub folder: Option<String>,
+    pub filter: Option<Filter>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -91,6 +113,8 @@ pub struct BaseDef {
     pub formulas: Vec<(String, String)>,
     /// properties.<k>.displayName
     pub display_names: BTreeMap<String, String>,
+    /// properties.<k>.relation
+    pub relations: BTreeMap<String, RelationDef>,
     pub views: Vec<BaseView>,
 }
 
@@ -750,7 +774,57 @@ struct Ctx<'a> {
     def: &'a BaseDef,
     note: &'a NoteData,
     formula_depth: usize,
+    /// 全库笔记快照（relation 解析/rollup 需要）；None 时 rollup 为 Null
+    all: Option<&'a [NoteData]>,
+    /// relation 嵌套深度（循环 relation 防护）
+    relation_depth: usize,
+    /// 链接解析索引（批量求值时构建一次，避免逐行线性扫全库）
+    resolver: Option<&'a Resolver>,
 }
+
+/// 链接目标 -> 笔记下标索引：rel_path / 去扩展名路径 / 路径后缀 /
+/// 标题四类键，冲突取 rel_path 字典序首个（与线性解析一致）。
+pub struct Resolver {
+    map: std::collections::HashMap<String, usize>,
+}
+
+impl Resolver {
+    pub fn build(all: &[NoteData]) -> Resolver {
+        let mut order: Vec<usize> = (0..all.len()).collect();
+        order.sort_by(|&a, &b| all[a].rel_path.cmp(&all[b].rel_path));
+        let mut map = std::collections::HashMap::new();
+        // 精确路径优先于后缀/标题：分两轮插入
+        for &i in &order {
+            map.entry(all[i].rel_path.clone()).or_insert(i);
+            let no_ext = all[i]
+                .rel_path
+                .strip_suffix(".md")
+                .unwrap_or(&all[i].rel_path);
+            map.entry(no_ext.to_string()).or_insert(i);
+            map.entry(format!("{no_ext}.md")).or_insert(i);
+        }
+        for &i in &order {
+            let no_ext = all[i]
+                .rel_path
+                .strip_suffix(".md")
+                .unwrap_or(&all[i].rel_path);
+            // 路径后缀：a/b/c -> b/c、c
+            let mut rest = no_ext;
+            while let Some(pos) = rest.find('/') {
+                rest = &rest[pos + 1..];
+                map.entry(rest.to_string()).or_insert(i);
+            }
+            map.entry(all[i].title.clone()).or_insert(i);
+        }
+        Resolver { map }
+    }
+    fn resolve<'a>(&self, all: &'a [NoteData], target: &str) -> Option<&'a NoteData> {
+        let target = target.trim().trim_start_matches('/');
+        self.map.get(target).map(|&i| &all[i])
+    }
+}
+
+const MAX_RELATION_DEPTH: usize = 4;
 
 fn eval_formula_named(ctx: Ctx, name: &str) -> Result<Val, String> {
     if ctx.formula_depth >= MAX_FORMULA_DEPTH {
@@ -1018,7 +1092,354 @@ fn arith(op: &str, a: Val, b: Val) -> Result<Val, String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Relation + rollup（设计借鉴 quiet-md lookup/rollup，MIT；自研实现）
+// ---------------------------------------------------------------------------
+
+/// 从属性值抽链接目标：Link 单值、List 里的 `[[目标]]`/`[[目标|别名]]`/
+/// `[[目标#标题]]`、裸文本目标。非链接文本也按目标名处理（宽容）。
+pub fn link_targets(value: &PropValue) -> Vec<String> {
+    let raw: Vec<String> = match value {
+        PropValue::Link(s) => vec![s.clone()],
+        PropValue::List(items) => items.clone(),
+        PropValue::Text(s) if s.contains("[[") => vec![s.clone()],
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    for item in raw {
+        let item = item.trim();
+        let inner = if item.starts_with("[[") && item.ends_with("]]") && item.len() >= 4 {
+            &item[2..item.len() - 2]
+        } else {
+            item
+        };
+        let target = inner
+            .split('|')
+            .next()
+            .unwrap_or(inner)
+            .split('#')
+            .next()
+            .unwrap_or(inner)
+            .trim();
+        if !target.is_empty() {
+            out.push(target.to_string());
+        }
+    }
+    out
+}
+
+/// 链接目标解析到笔记：精确路径 > 路径+.md > 路径后缀 > 标题；
+/// 同级多候选取 rel_path 字典序首个，保证确定性。
+fn resolve_target<'a>(all: &'a [NoteData], target: &str) -> Option<&'a NoteData> {
+    let target = target.trim().trim_start_matches('/');
+    let mut suffix: Vec<&NoteData> = Vec::new();
+    let mut by_title: Vec<&NoteData> = Vec::new();
+    for n in all {
+        if n.rel_path == target || n.rel_path == format!("{target}.md") {
+            return Some(n);
+        }
+        let no_ext = n.rel_path.strip_suffix(".md").unwrap_or(&n.rel_path);
+        if no_ext == target || no_ext.ends_with(&format!("/{target}")) {
+            suffix.push(n);
+        } else if n.title == target {
+            by_title.push(n);
+        }
+    }
+    suffix.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    by_title.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    suffix
+        .into_iter()
+        .next()
+        .or_else(|| by_title.into_iter().next())
+}
+
+/// 本笔记 relation 属性指向的目标笔记（去重、保序；未解析目标跳过）。
+fn relation_notes<'a>(ctx: Ctx<'a>, prop: &str) -> Vec<&'a NoteData> {
+    let Some(all) = ctx.all else {
+        return Vec::new();
+    };
+    let Some(value) = ctx.note.props.get(prop) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for target in link_targets(value) {
+        let resolved = match ctx.resolver {
+            Some(r) => r.resolve(all, &target),
+            None => resolve_target(all, &target),
+        };
+        if let Some(n) = resolved {
+            if seen.insert(n.rel_path.clone()) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
+/// 反向：哪些笔记的 relation 属性指向本笔记（派生，不写文件）。
+fn incoming_notes<'a>(ctx: Ctx<'a>, prop: &str) -> Vec<&'a NoteData> {
+    let Some(all) = ctx.all else {
+        return Vec::new();
+    };
+    let mut out: Vec<&NoteData> = all
+        .iter()
+        .filter(|n| n.rel_path != ctx.note.rel_path)
+        .filter(|n| {
+            n.props.get(prop).is_some_and(|v| {
+                link_targets(v).iter().any(|t| {
+                    let resolved = match ctx.resolver {
+                        Some(r) => r.resolve(all, t),
+                        None => resolve_target(all, t),
+                    };
+                    resolved.is_some_and(|r| r.rel_path == ctx.note.rel_path)
+                })
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    out
+}
+
+/// relation 列已解析目标的 rel_path 列表（UI chip / 编辑器用）。
+pub fn relation_target_paths(note: &NoteData, prop: &str, all: &[NoteData]) -> Vec<String> {
+    let Some(value) = note.props.get(prop) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    link_targets(value)
+        .iter()
+        .filter_map(|t| resolve_target(all, t))
+        .filter(|n| seen.insert(n.rel_path.clone()))
+        .map(|n| n.rel_path.clone())
+        .collect()
+}
+
+/// 反向来源 rel_path 列表（双向反查，UI 展示「被引用」）。
+#[allow(dead_code)] // pub API surface（双向反查，测试覆盖）
+pub fn incoming_source_paths(note: &NoteData, prop: &str, all: &[NoteData]) -> Vec<String> {
+    all.iter()
+        .filter(|n| n.rel_path != note.rel_path)
+        .filter(|n| {
+            n.props.get(prop).is_some_and(|v| {
+                link_targets(v)
+                    .iter()
+                    .any(|t| resolve_target(all, t).is_some_and(|r| r.rel_path == note.rel_path))
+            })
+        })
+        .map(|n| n.rel_path.clone())
+        .collect()
+}
+
+/// relation 编辑器候选：按声明的 folder/filter 约束过滤全库；
+/// 未声明 relation 的属性候选为全库。返回 all 下标，按标题排序。
+pub fn relation_candidates(def: &BaseDef, prop: &str, all: &[NoteData]) -> Vec<usize> {
+    let rel = def.relations.get(prop);
+    let mut idx: Vec<usize> = (0..all.len())
+        .filter(|&i| {
+            let n = &all[i];
+            if let Some(rel) = rel {
+                if let Some(folder) = &rel.folder {
+                    let folder = folder.trim_matches('/');
+                    if !(folder.is_empty()
+                        || n.folder == folder
+                        || n.folder.starts_with(&format!("{folder}/")))
+                    {
+                        return false;
+                    }
+                }
+                if let Some(filter) = &rel.filter {
+                    if !eval_filter_in(filter, def, n, 0, Some(all)) {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+        .collect();
+    idx.sort_by(|&a, &b| {
+        all[a]
+            .title
+            .cmp(&all[b].title)
+            .then_with(|| all[a].rel_path.cmp(&all[b].rel_path))
+    });
+    idx
+}
+
+/// 聚合语义（对齐 quiet 9 种 + checked/earliest/latest）：
+/// - count：目标个数（含属性缺失的目标）
+/// - sum/avg：只算可转数字的值，混杂类型跳过；无可算值 sum=0? 否，
+///   与空集一致返回 Null（avg 同），避免把「没数据」误读为 0
+/// - min/max：全日期按日期、全数字按数字，否则按文本
+/// - earliest/latest：只算日期
+/// - checked：布尔 true / 布尔总数 ×100；无布尔值 Null
+/// - list：原样列表（缺失跳过）；unique：去重保序；
+///   join：合并文本（分隔符参数，默认 ", "）
+fn aggregate(vals: &[Val], agg: &str, target_count: usize, sep: &str) -> Result<Val, String> {
+    let present: Vec<&Val> = vals.iter().filter(|v| **v != Val::Null).collect();
+    Ok(match agg {
+        "count" => Val::Num(target_count as f64),
+        "sum" | "avg" => {
+            let nums: Vec<f64> = present.iter().filter_map(|v| v.as_num()).collect();
+            if nums.is_empty() {
+                Val::Null
+            } else if agg == "sum" {
+                Val::Num(nums.iter().sum())
+            } else {
+                Val::Num(nums.iter().sum::<f64>() / nums.len() as f64)
+            }
+        }
+        "min" | "max" => {
+            let mut best: Option<&Val> = None;
+            for v in &present {
+                best = Some(match best {
+                    None => v,
+                    Some(b) => {
+                        let ord = cmp_vals(v, b).unwrap_or(Ordering::Equal);
+                        if (agg == "min" && ord == Ordering::Less)
+                            || (agg == "max" && ord == Ordering::Greater)
+                        {
+                            v
+                        } else {
+                            b
+                        }
+                    }
+                });
+            }
+            best.map(|v| (*v).clone()).unwrap_or(Val::Null)
+        }
+        "earliest" | "latest" => {
+            let dates: Vec<DateVal> = present.iter().filter_map(|v| v.as_date()).collect();
+            match dates.iter().min_by_key(|d| (d.days, d.secs.unwrap_or(0))) {
+                None => Val::Null,
+                Some(min) => {
+                    if agg == "earliest" {
+                        Val::Date(*min)
+                    } else {
+                        Val::Date(
+                            *dates
+                                .iter()
+                                .max_by_key(|d| (d.days, d.secs.unwrap_or(0)))
+                                .unwrap(),
+                        )
+                    }
+                }
+            }
+        }
+        "checked" => {
+            let bools: Vec<bool> = present
+                .iter()
+                .filter_map(|v| match v {
+                    Val::Bool(b) => Some(*b),
+                    _ => None,
+                })
+                .collect();
+            if bools.is_empty() {
+                Val::Null
+            } else {
+                let done = bools.iter().filter(|b| **b).count();
+                Val::Num(done as f64 * 100.0 / bools.len() as f64)
+            }
+        }
+        "list" => Val::List(present.iter().map(|v| v.display()).collect()),
+        "unique" => {
+            let mut seen = std::collections::BTreeSet::new();
+            Val::List(
+                present
+                    .iter()
+                    .map(|v| v.display())
+                    .filter(|s| seen.insert(s.clone()))
+                    .collect(),
+            )
+        }
+        "join" => Val::Str(
+            present
+                .iter()
+                .map(|v| v.display())
+                .collect::<Vec<_>>()
+                .join(sep),
+        ),
+        other => {
+            return Err(format!(
+                "未知聚合「{other}」，支持 count/sum/avg/min/max/earliest/latest/checked/list/unique/join"
+            ))
+        }
+    })
+}
+
+/// 目标笔记上取列值（属性 / formula.* / file.*），relation 深度+1 防循环。
+fn target_value(ctx: Ctx, target: &NoteData, column: &str) -> Result<Val, String> {
+    if ctx.relation_depth >= MAX_RELATION_DEPTH {
+        return Err("relation 嵌套过深或循环引用".to_string());
+    }
+    let sub = Ctx {
+        note: target,
+        formula_depth: 0,
+        relation_depth: ctx.relation_depth + 1,
+        ..ctx
+    };
+    if let Some(member) = column.strip_prefix("file.") {
+        return file_field(target, member);
+    }
+    if let Some(name) = column.strip_prefix("formula.") {
+        return eval_formula_named(sub, name);
+    }
+    if column == "tags" {
+        return Ok(Val::List(note_tags(target)));
+    }
+    if let Some(p) = target.props.get(column) {
+        return Ok(Val::from_prop(p));
+    }
+    if ctx.def.formulas.iter().any(|(n, _)| n == column) {
+        return eval_formula_named(sub, column);
+    }
+    Ok(Val::Null)
+}
+
+fn eval_relation_call(ctx: Ctx, name: &str, args: &[Expr]) -> Result<Val, String> {
+    let arg_str = |i: usize| -> Result<String, String> {
+        args.get(i)
+            .map(|e| eval(e, ctx).map(|v| v.display()))
+            .transpose()?
+            .ok_or_else(|| format!("{name}() 缺少第 {} 个参数", i + 1))
+    };
+    let prop = arg_str(0)?;
+    let notes = if name == "rollupIncoming" || name == "incoming" {
+        incoming_notes(ctx, &prop)
+    } else {
+        relation_notes(ctx, &prop)
+    };
+    match name {
+        "related" | "incoming" => Ok(Val::List(notes.iter().map(|n| n.title.clone()).collect())),
+        "lookup" => {
+            let column = arg_str(1)?;
+            let vals: Vec<Val> = notes
+                .iter()
+                .map(|n| target_value(ctx, n, &column))
+                .collect::<Result<_, _>>()?;
+            aggregate(&vals, "list", notes.len(), ", ")
+        }
+        "rollup" | "rollupIncoming" => {
+            let column = arg_str(1)?;
+            let agg = arg_str(2)?;
+            let sep = arg_str(3).unwrap_or_else(|_| ", ".to_string());
+            let vals: Vec<Val> = notes
+                .iter()
+                .map(|n| target_value(ctx, n, &column))
+                .collect::<Result<_, _>>()?;
+            aggregate(&vals, &agg, notes.len(), &sep)
+        }
+        _ => unreachable!(),
+    }
+}
+
 fn eval_call(ctx: Ctx, name: &str, args: &[Expr]) -> Result<Val, String> {
+    if matches!(
+        name,
+        "rollup" | "rollupIncoming" | "lookup" | "related" | "incoming"
+    ) {
+        return eval_relation_call(ctx, name, args);
+    }
     // if 惰性求值
     if name == "if" {
         if args.len() < 2 || args.len() > 3 {
@@ -1107,6 +1528,185 @@ fn eval_call(ctx: Ctx, name: &str, args: &[Expr]) -> Result<Val, String> {
             .map(Val::Num)
             .unwrap_or(Val::Null),
         "string" => Val::Str(vals.first().map(|v| v.display()).unwrap_or_default()),
+        // 字符串（借鉴 quiet formula 函数集设计，自研）
+        "lower" => Val::Str(
+            vals.first()
+                .map(|v| v.display().to_lowercase())
+                .unwrap_or_default(),
+        ),
+        "upper" => Val::Str(
+            vals.first()
+                .map(|v| v.display().to_uppercase())
+                .unwrap_or_default(),
+        ),
+        "trim" => Val::Str(
+            vals.first()
+                .map(|v| v.display().trim().to_string())
+                .unwrap_or_default(),
+        ),
+        "contains" => match (vals.first(), vals.get(1)) {
+            (Some(Val::List(items)), Some(want)) => {
+                Val::Bool(items.iter().any(|i| i == &want.display()))
+            }
+            (Some(v), Some(want)) => Val::Bool(v.display().contains(&want.display())),
+            _ => return Err("contains() 需要 2 个参数".to_string()),
+        },
+        "startsWith" => Val::Bool(
+            vals.first()
+                .map(|v| v.display())
+                .unwrap_or_default()
+                .starts_with(&vals.get(1).map(|v| v.display()).unwrap_or_default()),
+        ),
+        "endsWith" => Val::Bool(
+            vals.first()
+                .map(|v| v.display())
+                .unwrap_or_default()
+                .ends_with(&vals.get(1).map(|v| v.display()).unwrap_or_default()),
+        ),
+        "replace" => Val::Str(
+            vals.first()
+                .map(|v| v.display())
+                .unwrap_or_default()
+                .replace(
+                    &vals.get(1).map(|v| v.display()).unwrap_or_default(),
+                    &vals.get(2).map(|v| v.display()).unwrap_or_default(),
+                ),
+        ),
+        "concat" => Val::Str(vals.iter().map(|v| v.display()).collect()),
+        "coalesce" => vals
+            .iter()
+            .find(|v| !v.is_empty())
+            .cloned()
+            .unwrap_or(Val::Null),
+        "split" => {
+            let text = vals.first().map(|v| v.display()).unwrap_or_default();
+            let sep = vals
+                .get(1)
+                .map(|v| v.display())
+                .unwrap_or_else(|| ",".into());
+            if sep.is_empty() {
+                Val::List(vec![text])
+            } else {
+                Val::List(text.split(&sep).map(|x| x.trim().to_string()).collect())
+            }
+        }
+        // 列表
+        "join" => match vals.first() {
+            Some(Val::List(items)) => Val::Str(
+                items.join(
+                    &vals
+                        .get(1)
+                        .map(|v| v.display())
+                        .unwrap_or_else(|| ", ".into()),
+                ),
+            ),
+            _ => Val::Str(vals.first().map(|v| v.display()).unwrap_or_default()),
+        },
+        "first" => match vals.first() {
+            Some(Val::List(items)) => items
+                .first()
+                .map(|x| Val::Str(x.clone()))
+                .unwrap_or(Val::Null),
+            other => other.cloned().unwrap_or(Val::Null),
+        },
+        "last" => match vals.first() {
+            Some(Val::List(items)) => items
+                .last()
+                .map(|x| Val::Str(x.clone()))
+                .unwrap_or(Val::Null),
+            other => other.cloned().unwrap_or(Val::Null),
+        },
+        "unique" => match vals.first() {
+            Some(Val::List(items)) => {
+                let mut seen = std::collections::BTreeSet::new();
+                Val::List(
+                    items
+                        .iter()
+                        .filter(|x| seen.insert((*x).clone()))
+                        .cloned()
+                        .collect(),
+                )
+            }
+            other => other.cloned().unwrap_or(Val::Null),
+        },
+        // 日期
+        "year" | "month" | "day" | "weekday" => {
+            match vals.first().and_then(|v| v.as_date()) {
+                None => Val::Null,
+                Some(d) => {
+                    let (y, m, day) = civil_from_days(d.days);
+                    Val::Num(match name {
+                        "year" => y as f64,
+                        "month" => m as f64,
+                        "day" => day as f64,
+                        // 1970-01-01 是周四；返回 1=周一..7=周日
+                        _ => (d.days + 3).rem_euclid(7) as f64 + 1.0,
+                    })
+                }
+            }
+        }
+        "dateAdd" => match (
+            vals.first().and_then(|v| v.as_date()),
+            vals.get(1).and_then(|v| v.as_num()),
+        ) {
+            (Some(d), Some(n)) => {
+                let unit = vals
+                    .get(2)
+                    .map(|v| v.display())
+                    .unwrap_or_else(|| "day".into());
+                let days = match unit.as_str() {
+                    "week" => n.round() as i64 * 7,
+                    "month" => {
+                        let (y, m, day) = civil_from_days(d.days);
+                        let total = y * 12 + (m - 1) + n.round() as i64;
+                        let (ny, nm) = (total.div_euclid(12), total.rem_euclid(12) + 1);
+                        // 月末钳制：1-31 +1月 -> 2-28
+                        let mut nd = day;
+                        while civil_from_days(days_from_civil(ny, nm, nd)) != (ny, nm, nd) {
+                            nd -= 1;
+                        }
+                        return Ok(Val::Date(DateVal {
+                            days: days_from_civil(ny, nm, nd),
+                            secs: d.secs,
+                        }));
+                    }
+                    "year" => {
+                        let (y, m, day) = civil_from_days(d.days);
+                        let ny = y + n.round() as i64;
+                        let mut nd = day;
+                        while civil_from_days(days_from_civil(ny, m, nd)) != (ny, m, nd) {
+                            nd -= 1;
+                        }
+                        return Ok(Val::Date(DateVal {
+                            days: days_from_civil(ny, m, nd),
+                            secs: d.secs,
+                        }));
+                    }
+                    _ => n.round() as i64,
+                };
+                Val::Date(DateVal {
+                    days: d.days + days,
+                    secs: d.secs,
+                })
+            }
+            _ => Val::Null,
+        },
+        "dateDiff" => match (
+            vals.first().and_then(|v| v.as_date()),
+            vals.get(1).and_then(|v| v.as_date()),
+        ) {
+            (Some(a), Some(b)) => Val::Num((a.days - b.days) as f64),
+            _ => Val::Null,
+        },
+        // 数学
+        "sqrt" => {
+            let x = num(0)?;
+            if x < 0.0 {
+                return Err("sqrt() 参数不能为负".to_string());
+            }
+            Val::Num(x.sqrt())
+        }
+        "pow" => Val::Num(num(0)?.powf(num(1)?)),
         other => return Err(format!("未知函数 {other}()")),
     })
 }
@@ -1795,6 +2395,17 @@ fn parse_view(y: &Yaml) -> Result<Option<BaseView>, String> {
             }
         }
     }
+    let mut summaries = BTreeMap::new();
+    if let Some(s) = y.get("summaries") {
+        if let YamlKind::Map(entries) = &s.kind {
+            for (col, v) in entries {
+                let agg = v
+                    .as_scalar()
+                    .ok_or_else(|| format!("第 {} 行：summaries.{col} 应为聚合名", v.line))?;
+                summaries.insert(col.clone(), agg.to_string());
+            }
+        }
+    }
     Ok(Some(BaseView {
         kind,
         name,
@@ -1802,6 +2413,7 @@ fn parse_view(y: &Yaml) -> Result<Option<BaseView>, String> {
         sort,
         group_by,
         column_widths,
+        summaries,
     }))
 }
 
@@ -1813,6 +2425,33 @@ fn default_view() -> BaseView {
         sort: Vec::new(),
         group_by: None,
         column_widths: BTreeMap::new(),
+        summaries: BTreeMap::new(),
+    }
+}
+
+/// relation 声明：标量 = 目标文件夹简写；map 可含 folder 与
+/// filter（表达式字符串或 and/or/not 结构）。
+fn parse_relation(y: &Yaml) -> Result<RelationDef, String> {
+    match &y.kind {
+        YamlKind::Scalar(folder) => Ok(RelationDef {
+            folder: Some(folder.clone()),
+            filter: None,
+        }),
+        YamlKind::Map(_) => Ok(RelationDef {
+            folder: y
+                .get("folder")
+                .and_then(|v| v.as_scalar())
+                .map(|s| s.to_string()),
+            filter: match y.get("filter").or_else(|| y.get("filters")) {
+                Some(f) if f.kind != YamlKind::Null => Some(parse_filter(f, 0)?),
+                _ => None,
+            },
+        }),
+        YamlKind::Null => Ok(RelationDef::default()),
+        _ => Err(format!(
+            "第 {} 行：relation 应为文件夹字符串或含 folder/filter 的 map",
+            y.line
+        )),
     }
 }
 
@@ -1824,6 +2463,7 @@ pub fn parse_base(text: &str) -> Result<BaseDef, String> {
             filters: None,
             formulas: Vec::new(),
             display_names: BTreeMap::new(),
+            relations: BTreeMap::new(),
             views: vec![default_view()],
         });
     }
@@ -1858,6 +2498,7 @@ pub fn parse_base(text: &str) -> Result<BaseDef, String> {
     }
 
     let mut display_names = BTreeMap::new();
+    let mut relations = BTreeMap::new();
     if let Some(p) = doc.get("properties") {
         if let YamlKind::Map(entries) = &p.kind {
             for (name, v) in entries {
@@ -1865,6 +2506,9 @@ pub fn parse_base(text: &str) -> Result<BaseDef, String> {
                     YamlKind::Map(_) => {
                         if let Some(dn) = v.get("displayName").and_then(|d| d.as_scalar()) {
                             display_names.insert(name.clone(), dn.to_string());
+                        }
+                        if let Some(r) = v.get("relation") {
+                            relations.insert(name.clone(), parse_relation(r)?);
                         }
                     }
                     // 简写：properties.status: 状态
@@ -1899,6 +2543,7 @@ pub fn parse_base(text: &str) -> Result<BaseDef, String> {
         filters,
         formulas,
         display_names,
+        relations,
         views,
     })
 }
@@ -1907,7 +2552,13 @@ pub fn parse_base(text: &str) -> Result<BaseDef, String> {
 // 查询 API
 // ---------------------------------------------------------------------------
 
-fn eval_filter(f: &Filter, def: &BaseDef, note: &NoteData, depth: usize) -> bool {
+fn eval_filter_in(
+    f: &Filter,
+    def: &BaseDef,
+    note: &NoteData,
+    depth: usize,
+    all: Option<&[NoteData]>,
+) -> bool {
     if depth > 64 {
         return false;
     }
@@ -1920,28 +2571,52 @@ fn eval_filter(f: &Filter, def: &BaseDef, note: &NoteData, depth: usize) -> bool
                         def,
                         note,
                         formula_depth: 0,
+                        all,
+                        relation_depth: 0,
+                        resolver: None,
                     },
                 )
             })
             .map(|v| v.truthy())
             .unwrap_or(false), // 表达式错误视为不匹配，不崩
-        Filter::And(items) => items.iter().all(|f| eval_filter(f, def, note, depth + 1)),
-        Filter::Or(items) => items.iter().any(|f| eval_filter(f, def, note, depth + 1)),
-        Filter::Not(items) => !items.iter().any(|f| eval_filter(f, def, note, depth + 1)),
+        Filter::And(items) => items
+            .iter()
+            .all(|f| eval_filter_in(f, def, note, depth + 1, all)),
+        Filter::Or(items) => items
+            .iter()
+            .any(|f| eval_filter_in(f, def, note, depth + 1, all)),
+        Filter::Not(items) => !items
+            .iter()
+            .any(|f| eval_filter_in(f, def, note, depth + 1, all)),
     }
 }
 
 /// 笔记是否通过 def 的 filters（无 filters 时恒真）。
 pub fn matches(def: &BaseDef, note: &NoteData) -> bool {
+    matches_in(def, note, None)
+}
+
+/// 同 matches，但带全库快照（filter 里可用 rollup/related）。
+pub fn matches_in(def: &BaseDef, note: &NoteData, all: Option<&[NoteData]>) -> bool {
     match &def.filters {
         None => true,
-        Some(f) => eval_filter(f, def, note, 0),
+        Some(f) => eval_filter_in(f, def, note, 0, all),
     }
 }
 
 /// 求值公式表达式。类型错误/除零/未知函数返回 Err（中文说明）。
 #[allow(dead_code)] // pub API surface
 pub fn eval_formula(def: &BaseDef, note: &NoteData, expr: &str) -> Result<PropValue, String> {
+    eval_formula_in(def, note, expr, None)
+}
+
+/// 同 eval_formula，带全库快照（rollup/lookup/related 需要）。
+pub fn eval_formula_in(
+    def: &BaseDef,
+    note: &NoteData,
+    expr: &str,
+    all: Option<&[NoteData]>,
+) -> Result<PropValue, String> {
     let parsed = parse_expr_cached(expr)?;
     let val = eval(
         &parsed,
@@ -1949,6 +2624,9 @@ pub fn eval_formula(def: &BaseDef, note: &NoteData, expr: &str) -> Result<PropVa
             def,
             note,
             formula_depth: 0,
+            all,
+            relation_depth: 0,
+            resolver: None,
         },
     )?;
     Ok(val.to_prop())
@@ -1956,22 +2634,53 @@ pub fn eval_formula(def: &BaseDef, note: &NoteData, expr: &str) -> Result<PropVa
 
 /// 单元格值：列名解析 file.* / formula.* / 属性名；缺失（或公式出错）为 Null。
 pub fn cell_value(def: &BaseDef, note: &NoteData, column: &str) -> PropValue {
+    cell_value_in(def, note, column, None)
+}
+
+/// 同 cell_value，带全库快照（rollup 公式列需要）。
+pub fn cell_value_in(
+    def: &BaseDef,
+    note: &NoteData,
+    column: &str,
+    all: Option<&[NoteData]>,
+) -> PropValue {
+    cell_value_ctx(def, note, column, all, None)
+}
+
+fn cell_value_resolved(
+    def: &BaseDef,
+    note: &NoteData,
+    column: &str,
+    all: &[NoteData],
+    resolver: &Resolver,
+) -> PropValue {
+    cell_value_ctx(def, note, column, Some(all), Some(resolver))
+}
+
+fn cell_value_ctx(
+    def: &BaseDef,
+    note: &NoteData,
+    column: &str,
+    all: Option<&[NoteData]>,
+    resolver: Option<&Resolver>,
+) -> PropValue {
+    let ctx = Ctx {
+        def,
+        note,
+        formula_depth: 0,
+        all,
+        relation_depth: 0,
+        resolver,
+    };
     if let Some(member) = column.strip_prefix("file.") {
         return file_field(note, member)
             .map(|v| v.to_prop())
             .unwrap_or(PropValue::Null);
     }
     if let Some(name) = column.strip_prefix("formula.") {
-        return eval_formula_named(
-            Ctx {
-                def,
-                note,
-                formula_depth: 0,
-            },
-            name,
-        )
-        .map(|v| v.to_prop())
-        .unwrap_or(PropValue::Null);
+        return eval_formula_named(ctx, name)
+            .map(|v| v.to_prop())
+            .unwrap_or(PropValue::Null);
     }
     if column == "tags" {
         return PropValue::List(note_tags(note));
@@ -1980,30 +2689,138 @@ pub fn cell_value(def: &BaseDef, note: &NoteData, column: &str) -> PropValue {
         return p.clone();
     }
     if def.formulas.iter().any(|(n, _)| n == column) {
-        return eval_formula_named(
-            Ctx {
-                def,
-                note,
-                formula_depth: 0,
-            },
-            column,
-        )
-        .map(|v| v.to_prop())
-        .unwrap_or(PropValue::Null);
+        return eval_formula_named(ctx, column)
+            .map(|v| v.to_prop())
+            .unwrap_or(PropValue::Null);
     }
     PropValue::Null
+}
+
+/// 列页脚统计：对当前行集的列值做聚合（summaries 声明）。
+pub fn column_summary(
+    def: &BaseDef,
+    notes: &[NoteData],
+    rows: &[usize],
+    column: &str,
+    agg: &str,
+) -> PropValue {
+    let vals: Vec<Val> = rows
+        .iter()
+        .map(|&i| Val::from_prop(&cell_value_in(def, &notes[i], column, Some(notes))))
+        .collect();
+    aggregate(&vals, agg, rows.len(), ", ")
+        .map(|v| v.to_prop())
+        .unwrap_or(PropValue::Null)
+}
+
+/// 受影响行：变更笔记本身 + relation 指向变更笔记的笔记 +
+/// 被变更笔记 relation 指向的笔记（incoming rollup 的宿主）。
+/// 增量重算只失效这些行的缓存，其余行 rollup 结果不变。
+#[allow(dead_code)] // pub API surface（增量失效，bench/测试覆盖）
+pub fn affected_paths(
+    notes: &[NoteData],
+    changed: &[String],
+) -> std::collections::BTreeSet<String> {
+    let changed_set: std::collections::BTreeSet<&str> =
+        changed.iter().map(|s| s.as_str()).collect();
+    let mut affected: std::collections::BTreeSet<String> = changed.iter().cloned().collect();
+    let resolver = Resolver::build(notes);
+    for n in notes {
+        for value in n.props.values() {
+            for target in link_targets(value) {
+                if let Some(resolved) = resolver.resolve(notes, &target) {
+                    if changed_set.contains(resolved.rel_path.as_str()) {
+                        affected.insert(n.rel_path.clone());
+                    }
+                    if changed_set.contains(n.rel_path.as_str()) {
+                        affected.insert(resolved.rel_path.clone());
+                    }
+                }
+            }
+        }
+    }
+    affected
+}
+
+/// 单元格值缓存（rollup 列增量重算）：key=(笔记路径, 列)。
+/// 笔记变更时用 affected_paths 只失效受影响行。
+#[derive(Default)]
+pub struct CellCache {
+    entries: std::collections::HashMap<(String, String), PropValue>,
+    resolver: Option<(usize, usize, Resolver)>,
+    /// 实际计算次数（测试/bench 断言增量效果）
+    pub computes: usize,
+}
+
+#[allow(dead_code)] // new/invalidate 供 bench/测试与后续增量接入
+impl CellCache {
+    pub fn new() -> CellCache {
+        CellCache::default()
+    }
+    pub fn get(
+        &mut self,
+        def: &BaseDef,
+        note: &NoteData,
+        column: &str,
+        all: &[NoteData],
+    ) -> PropValue {
+        let key = (note.rel_path.clone(), column.to_string());
+        if let Some(v) = self.entries.get(&key) {
+            return v.clone();
+        }
+        self.computes += 1;
+        // Resolver 按 (指针, 长度) 缓存：同一快照批量求值只建一次；
+        // 快照更换（新 Vec）自动重建。路径集合变化但指针/长度相同
+        // 的极端情况由调用方 clear() 兜底（UI 按 index generation 清）。
+        let ptr = all.as_ptr() as usize;
+        let stale = match &self.resolver {
+            Some((p, l, _)) => *p != ptr || *l != all.len(),
+            None => true,
+        };
+        if stale {
+            self.resolver = Some((ptr, all.len(), Resolver::build(all)));
+        }
+        let resolver = &self.resolver.as_ref().unwrap().2;
+        let value = cell_value_resolved(def, note, column, all, resolver);
+        self.entries.insert(key, value.clone());
+        value
+    }
+    /// 变更笔记后失效受影响行；返回失效行数。
+    pub fn invalidate(&mut self, notes: &[NoteData], changed: &[String]) -> usize {
+        let affected = affected_paths(notes, changed);
+        let before = self.entries.len();
+        self.entries.retain(|(path, _), _| !affected.contains(path));
+        before - self.entries.len()
+    }
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.resolver = None;
+    }
 }
 
 /// 过滤 + 排序后返回 notes 下标序列。Null 恒排最后（升/降序皆然）；
 /// 无 sort 时按标题。平局按标题、路径，保证稳定。
 pub fn query(def: &BaseDef, view: &BaseView, notes: &[NoteData]) -> Vec<usize> {
     let mut rows: Vec<usize> = (0..notes.len())
-        .filter(|&i| matches(def, &notes[i]))
+        .filter(|&i| matches_in(def, &notes[i], Some(notes)))
         .collect();
+    let resolver = Resolver::build(notes);
     rows.sort_by(|&a, &b| {
         for spec in &view.sort {
-            let va = Val::from_prop(&cell_value(def, &notes[a], &spec.property));
-            let vb = Val::from_prop(&cell_value(def, &notes[b], &spec.property));
+            let va = Val::from_prop(&cell_value_resolved(
+                def,
+                &notes[a],
+                &spec.property,
+                notes,
+                &resolver,
+            ));
+            let vb = Val::from_prop(&cell_value_resolved(
+                def,
+                &notes[b],
+                &spec.property,
+                notes,
+                &resolver,
+            ));
             let ord = match (&va, &vb) {
                 (Val::Null, Val::Null) => Ordering::Equal,
                 (Val::Null, _) => return Ordering::Greater,
@@ -2049,7 +2866,7 @@ pub fn group_notes(
         .unwrap_or_else(|| "file.name".to_string());
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for &row in rows {
-        let name = match cell_value(def, &notes[row], &column) {
+        let name = match cell_value_in(def, &notes[row], &column, Some(notes)) {
             PropValue::Null => "（无）".to_string(),
             PropValue::List(items) => items
                 .first()
@@ -2107,6 +2924,9 @@ filters:
     - status != "已完成"
 formulas:
   剩余天数: (date(due) - today()).days
+  任务数: rollup("任务", "done", "count")
+  完成率: rollup("任务", "done", "checked")
+  总工时: rollup("任务", "hours", "sum")
 properties:
   status:
     displayName: 状态
@@ -2114,20 +2934,26 @@ properties:
     displayName: 优先级
   due:
     displayName: 截止日期
+  任务:
+    displayName: 任务
+    relation: 任务
 views:
   - type: table
     name: 表格
-    order: [file.name, status, priority, due, formula.剩余天数]
+    order: [file.name, status, priority, due, 任务, formula.完成率, formula.总工时, formula.剩余天数]
     sort:
       - property: due
         direction: ASC
     columnWidths: # ObNote 扩展字段（Obsidian Bases 无此字段）
       status: 120
       formula.剩余天数: 100
+    summaries: # ObNote 扩展字段：列页脚统计
+      formula.总工时: sum
+      formula.完成率: avg
   - type: board
     name: 看板
     groupBy: status
-    order: [file.name, priority, due]
+    order: [file.name, priority, due, 任务, formula.完成率]
 "#
 }
 
@@ -2215,14 +3041,32 @@ pub fn to_yaml(def: &BaseDef) -> String {
             out.push_str(&format!("  {}: {}\n", yaml_scalar(name), yaml_scalar(expr)));
         }
     }
-    if !def.display_names.is_empty() {
+    if !def.display_names.is_empty() || !def.relations.is_empty() {
         out.push_str("properties:\n");
-        for (name, display) in &def.display_names {
-            out.push_str(&format!(
-                "  {}:\n    displayName: {}\n",
-                yaml_scalar(name),
-                yaml_scalar(display)
-            ));
+        let mut names: std::collections::BTreeSet<&String> = def.display_names.keys().collect();
+        names.extend(def.relations.keys());
+        for name in names {
+            out.push_str(&format!("  {}:\n", yaml_scalar(name)));
+            if let Some(display) = def.display_names.get(name) {
+                out.push_str(&format!("    displayName: {}\n", yaml_scalar(display)));
+            }
+            if let Some(rel) = def.relations.get(name) {
+                match (&rel.folder, &rel.filter) {
+                    (Some(folder), None) => {
+                        out.push_str(&format!("    relation: {}\n", yaml_scalar(folder)));
+                    }
+                    _ => {
+                        out.push_str("    relation:\n");
+                        if let Some(folder) = &rel.folder {
+                            out.push_str(&format!("      folder: {}\n", yaml_scalar(folder)));
+                        }
+                        if let Some(filter) = &rel.filter {
+                            out.push_str("      filter:\n");
+                            write_filter(&mut out, filter, 8);
+                        }
+                    }
+                }
+            }
         }
     }
     out.push_str("views:\n");
@@ -2252,6 +3096,16 @@ pub fn to_yaml(def: &BaseDef) -> String {
             out.push_str("    columnWidths:\n");
             for (col, w) in &view.column_widths {
                 out.push_str(&format!("      {}: {}\n", yaml_scalar(col), fmt_num(*w)));
+            }
+        }
+        if !view.summaries.is_empty() {
+            out.push_str("    summaries:\n");
+            for (col, agg) in &view.summaries {
+                out.push_str(&format!(
+                    "      {}: {}\n",
+                    yaml_scalar(col),
+                    yaml_scalar(agg)
+                ));
             }
         }
     }
@@ -2306,8 +3160,19 @@ mod tests {
         assert_eq!(def.views[0].sort[0].property, "due");
         assert!(!def.views[0].sort[0].descending);
         assert_eq!(def.views[0].column_widths.get("status"), Some(&120.0));
-        assert_eq!(def.formulas.len(), 1);
+        assert_eq!(def.formulas.len(), 4);
         assert_eq!(def.formulas[0].0, "剩余天数");
+        assert_eq!(
+            def.relations.get("任务").and_then(|r| r.folder.as_deref()),
+            Some("任务")
+        );
+        assert_eq!(
+            def.views[0]
+                .summaries
+                .get("formula.总工时")
+                .map(|s| s.as_str()),
+            Some("sum")
+        );
         assert_eq!(
             def.display_names.get("status").map(|s| s.as_str()),
             Some("状态")
@@ -2649,5 +3514,245 @@ views:
         assert_eq!(def.views[0].name, "看板");
         assert_eq!(def.views[0].group_by.as_deref(), Some("status"));
         assert!(def.views[0].sort[0].descending);
+    }
+
+    fn relation_fixture() -> (BaseDef, Vec<NoteData>) {
+        let def = parse_base(
+            r#"
+formulas:
+  完成率: rollup("任务", "done", "checked")
+  总工时: rollup("任务", "hours", "sum")
+properties:
+  任务:
+    relation: 任务
+views:
+  - type: table
+    order: [file.name, 任务, formula.完成率]
+    summaries:
+      formula.总工时: sum
+"#,
+        )
+        .unwrap();
+        let task = |name: &str, done: Option<bool>, hours: Option<f64>, due: &str| {
+            let mut props = vec![("due", PropValue::Date(due.to_string()))];
+            if let Some(d) = done {
+                props.push(("done", PropValue::Bool(d)));
+            }
+            if let Some(h) = hours {
+                props.push(("hours", PropValue::Number(h)));
+            }
+            with_props(note(&format!("任务/{name}.md")), &props)
+        };
+        let project = with_props(
+            note("项目/甲.md"),
+            &[(
+                "任务",
+                PropValue::List(vec![
+                    "[[任务/A]]".into(),
+                    "[[B|别名]]".into(),
+                    "[[任务/C#小节]]".into(),
+                    "[[不存在]]".into(),
+                    "[[任务/A]]".into(),
+                ]),
+            )],
+        );
+        let empty = with_props(note("项目/乙.md"), &[("任务", PropValue::List(vec![]))]);
+        let notes = vec![
+            project,
+            empty,
+            task("A", Some(true), Some(2.0), "2026-12-20"),
+            task("B", Some(false), Some(3.5), "2026-12-28"),
+            task("C", None, None, "2026-12-25"),
+        ];
+        (def, notes)
+    }
+
+    #[test]
+    fn relation_parse_resolve_and_candidates() {
+        let (def, notes) = relation_fixture();
+        // 解析：路径/标题/锚点/别名，去重，未解析跳过
+        assert_eq!(
+            relation_target_paths(&notes[0], "任务", &notes),
+            vec!["任务/A.md", "任务/B.md", "任务/C.md"]
+        );
+        // 候选只含声明文件夹
+        let cands = relation_candidates(&def, "任务", &notes);
+        assert_eq!(cands.len(), 3);
+        // 双向反查
+        assert_eq!(
+            incoming_source_paths(&notes[2], "任务", &notes),
+            vec!["项目/甲.md"]
+        );
+        // roundtrip 保 relation + summaries
+        assert_eq!(parse_base(&to_yaml(&def)).unwrap(), def);
+    }
+
+    #[test]
+    fn rollup_aggregates_and_empty_semantics() {
+        let (def, notes) = relation_fixture();
+        let eval = |expr: &str| eval_formula_in(&def, &notes[0], expr, Some(&notes)).unwrap();
+        assert_eq!(
+            eval(r#"rollup("任务","done","count")"#),
+            PropValue::Number(3.0)
+        );
+        assert_eq!(
+            eval(r#"rollup("任务","done","checked")"#),
+            PropValue::Number(50.0)
+        );
+        assert_eq!(
+            eval(r#"rollup("任务","hours","sum")"#),
+            PropValue::Number(5.5)
+        );
+        assert_eq!(
+            eval(r#"rollup("任务","hours","avg")"#),
+            PropValue::Number(2.75)
+        );
+        assert_eq!(
+            eval(r#"rollup("任务","hours","min")"#),
+            PropValue::Number(2.0)
+        );
+        assert_eq!(
+            eval(r#"rollup("任务","hours","max")"#),
+            PropValue::Number(3.5)
+        );
+        assert_eq!(
+            eval(r#"rollup("任务","due","earliest")"#),
+            PropValue::Date("2026-12-20".into())
+        );
+        assert_eq!(
+            eval(r#"rollup("任务","due","latest")"#),
+            PropValue::Date("2026-12-28".into())
+        );
+        assert_eq!(
+            eval(r#"lookup("任务","file.name")"#),
+            PropValue::List(vec!["A".into(), "B".into(), "C".into()])
+        );
+        assert_eq!(
+            eval(r#"rollup("任务","done","join","/")"#),
+            PropValue::Text("true/false".into())
+        );
+        assert_eq!(
+            eval(r#"related("任务")"#),
+            PropValue::List(vec!["A".into(), "B".into(), "C".into()])
+        );
+        // 反向 rollup：任务 A 被 1 个项目引用
+        assert_eq!(
+            eval_formula_in(
+                &def,
+                &notes[2],
+                r#"rollupIncoming("任务","file.name","count")"#,
+                Some(&notes)
+            )
+            .unwrap(),
+            PropValue::Number(1.0)
+        );
+        // 空 relation：count=0，其余 Null（不误读为 0）
+        let empty = |expr: &str| eval_formula_in(&def, &notes[1], expr, Some(&notes)).unwrap();
+        assert_eq!(
+            empty(r#"rollup("任务","done","count")"#),
+            PropValue::Number(0.0)
+        );
+        assert_eq!(empty(r#"rollup("任务","hours","sum")"#), PropValue::Null);
+        assert_eq!(empty(r#"rollup("任务","done","checked")"#), PropValue::Null);
+        // 公式列 + 列汇总
+        assert_eq!(
+            cell_value_in(&def, &notes[0], "formula.完成率", Some(&notes)),
+            PropValue::Number(50.0)
+        );
+        assert_eq!(
+            column_summary(&def, &notes, &[0, 1], "formula.总工时", "sum"),
+            PropValue::Number(5.5)
+        );
+        // 未知聚合报错
+        assert!(eval_formula_in(
+            &def,
+            &notes[0],
+            r#"rollup("任务","done","median")"#,
+            Some(&notes)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rollup_cycle_is_guarded() {
+        // 甲 -> 乙 -> 甲，公式互相 rollup：深度防护返回 Err/Null 不死循环
+        let def = parse_base(
+            "formulas:\n  x: rollup(\"rel\", \"formula.x\", \"sum\")\nviews:\n  - type: table\n",
+        )
+        .unwrap();
+        let a = with_props(
+            note("甲.md"),
+            &[("rel", PropValue::List(vec!["[[乙]]".into()]))],
+        );
+        let b = with_props(
+            note("乙.md"),
+            &[("rel", PropValue::List(vec!["[[甲]]".into()]))],
+        );
+        let notes = vec![a, b];
+        let v = cell_value_in(&def, &notes[0], "formula.x", Some(&notes));
+        assert_eq!(v, PropValue::Null);
+    }
+
+    #[test]
+    fn cell_cache_incremental_invalidation() {
+        let (def, mut notes) = relation_fixture();
+        // 扩到 200 个项目各挂 1 个任务，验证只失效受影响行
+        for i in 0..200 {
+            notes.push(with_props(
+                note(&format!("任务/T{i}.md")),
+                &[("done", PropValue::Bool(i % 2 == 0))],
+            ));
+            notes.push(with_props(
+                note(&format!("项目/P{i}.md")),
+                &[("任务", PropValue::List(vec![format!("[[任务/T{i}]]")]))],
+            ));
+        }
+        let mut cache = CellCache::new();
+        for n in notes.clone() {
+            cache.get(&def, &n, "formula.完成率", &notes);
+        }
+        let computes_before = cache.computes;
+        // 改一个任务：只失效它自己 + 引用它的项目
+        let invalidated = cache.invalidate(&notes, &["任务/T7.md".to_string()]);
+        assert!(invalidated <= 2, "失效行数应很小，实际 {invalidated}");
+        for n in notes.clone() {
+            cache.get(&def, &n, "formula.完成率", &notes);
+        }
+        assert!(
+            cache.computes - computes_before <= 2,
+            "增量重算应只算受影响行"
+        );
+    }
+
+    #[test]
+    fn formula_function_library_expansion() {
+        let def = parse_base("views:\n  - type: table\n").unwrap();
+        let n = note("甲.md");
+        let eval = |expr: &str| eval_ok(&def, &n, expr);
+        assert_eq!(eval(r#"lower("AbC")"#), text("abc"));
+        assert_eq!(eval(r#"concat("a", "-", "b")"#), text("a-b"));
+        assert_eq!(eval(r#"coalesce(null, "", "x")"#), text("x"));
+        assert_eq!(
+            eval(r#"split("a, b,c", ",")"#),
+            PropValue::List(vec!["a".into(), "b".into(), "c".into()])
+        );
+        assert_eq!(eval(r#"contains("hello", "ell")"#), PropValue::Bool(true));
+        assert_eq!(
+            eval(r#"year(date("2026-12-25"))"#),
+            PropValue::Number(2026.0)
+        );
+        assert_eq!(
+            eval(r#"dateAdd(date("2026-01-31"), 1, "month")"#),
+            PropValue::Date("2026-02-28".into())
+        );
+        assert_eq!(
+            eval(r#"dateDiff(date("2026-12-25"), date("2026-12-20"))"#),
+            PropValue::Number(5.0)
+        );
+        assert_eq!(eval("sqrt(9) + pow(2, 3)"), PropValue::Number(11.0));
+        assert_eq!(
+            eval(r#"weekday(date("2026-12-25"))"#),
+            PropValue::Number(5.0)
+        );
     }
 }

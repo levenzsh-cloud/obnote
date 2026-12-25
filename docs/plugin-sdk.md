@@ -682,7 +682,7 @@ reject，`error.message` 为宿主错误文案，`error.code` 如
 - `obnote.vault.readNote(path)` → `{path,content}`；`createNote(path,content)`；
   `updateNote(path,content)`；`deleteNote(path)`（移入 .trash）；
   `renameNote(from,to)`（重写链接）；`search(query,limit?)` → `{hits:[...]}`
-- `obnote.data.query({filter?,folder?,tag?,sort?,order?,limit?,offset?})`
+- `obnote.data.query({filter?,folder?,tag?,sort?,order?,limit?,offset?,computed?})`
   → `{notes:[{path,title,tags,properties}],total}`；
   `getProperties(path)`；`setProperty(path,key,value)`（null 删除）
 - `obnote.editor.getActiveNote()` → `{path,title} | null`；

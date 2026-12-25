@@ -33,6 +33,20 @@ pub struct CellEdit {
     pub buffer: String,
 }
 
+/// Relation 单元格编辑器（搜索选笔记、多选、toggle 即写回）。
+#[derive(Clone)]
+pub struct RelationEdit {
+    pub note_rel: String,
+    pub column: String,
+    pub query: String,
+    /// 已选目标 rel_path（保序）
+    pub selected: Vec<String>,
+    /// 键盘高亮候选下标
+    pub index: usize,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+}
+
 #[derive(Default)]
 pub struct BaseUiState {
     pub view_idx: usize,
@@ -49,6 +63,11 @@ pub struct BaseUiState {
     pub drag_y: f32,
     /// Column width drag: (column, start_x, start_w).
     pub col_drag: Option<(String, f32, f32)>,
+    pub relation_edit: Option<RelationEdit>,
+    /// rollup 单元格缓存（索引 generation 变化时清空；
+    /// 增量失效 API 见 base::CellCache::invalidate）
+    pub cell_cache: std::cell::RefCell<base::CellCache>,
+    pub cache_generation: std::cell::Cell<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -694,7 +713,7 @@ impl AppView {
             let desc = *desc;
             rows.sort_by(|&a, &b| {
                 let ord = compare_prop(
-                    &base::cell_value(def, &notes[a], &col),
+                    &base::cell_value_in(def, &notes[a], &col, Some(notes)),
                     &base::cell_value(def, &notes[b], &col),
                 );
                 if desc {
@@ -710,7 +729,7 @@ impl AppView {
                 let note = &notes[i];
                 note.title.to_lowercase().contains(&q)
                     || view.columns.iter().any(|col| {
-                        base::cell_value(def, note, col)
+                        base::cell_value_in(def, note, col, Some(notes))
                             .display()
                             .to_lowercase()
                             .contains(&q)
@@ -1133,6 +1152,7 @@ impl AppView {
                                                     sort: Vec::new(),
                                                     group_by: None,
                                                     column_widths: BTreeMap::new(),
+                                                    summaries: BTreeMap::new(),
                                                 })
                                             })
                                             .unwrap_or(BaseView {
@@ -1142,6 +1162,7 @@ impl AppView {
                                                 sort: Vec::new(),
                                                 group_by: None,
                                                 column_widths: BTreeMap::new(),
+                                                summaries: BTreeMap::new(),
                                             }),
                                         &col_drag,
                                     );
@@ -1172,7 +1193,7 @@ impl AppView {
                 .border_color(c(t.border))
                 .hover(|s| s.bg(c(t.bg_hover)));
             for col in &view.columns {
-                row = row.child(self.render_base_cell(rel, def, view, note, col, cx));
+                row = row.child(self.render_base_cell(rel, def, view, note, notes, col, cx));
             }
             table = table.child(row);
         }
@@ -1185,6 +1206,52 @@ impl AppView {
                     .text_color(c(t.text_faint))
                     .child("没有符合条件的笔记"),
             );
+        }
+        // 列页脚统计（summaries 声明；基于全部 rows 非截断后）
+        if !view.summaries.is_empty() && !embedded {
+            let mut footer = div()
+                .flex()
+                .bg(c(t.bg_secondary))
+                .border_t_1()
+                .border_color(c(t.border));
+            for col in &view.columns {
+                let w = self.col_width(rel, view, col);
+                let text = match view.summaries.get(col) {
+                    Some(agg) => {
+                        let v = base::column_summary(def, notes, rows, col, agg);
+                        let label = match agg.as_str() {
+                            "sum" => "合计",
+                            "avg" => "平均",
+                            "count" => "计数",
+                            "min" => "最小",
+                            "max" => "最大",
+                            "checked" => "完成率",
+                            other => other,
+                        };
+                        if matches!(v, PropValue::Null) {
+                            format!("{label} —")
+                        } else if agg == "checked" || agg == "avg" {
+                            format!("{label} {:.0}", v.display().parse::<f64>().unwrap_or(0.0))
+                        } else {
+                            format!("{label} {}", v.display())
+                        }
+                    }
+                    None => String::new(),
+                };
+                footer = footer.child(
+                    div()
+                        .w(px(w))
+                        .flex_none()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .border_r_1()
+                        .border_color(c(t.border))
+                        .text_size(px(12.))
+                        .text_color(c(t.text_muted))
+                        .child(text),
+                );
+            }
+            table = table.child(footer);
         }
         div()
             .id(SharedString::from(format!("base-table-{rel}")))
@@ -1202,12 +1269,28 @@ impl AppView {
         def: &BaseDef,
         view: &BaseView,
         note: &NoteData,
+        notes: &[NoteData],
         column: &str,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = self.theme();
         let w = self.col_width(rel, view, column);
-        let value = base::cell_value(def, note, column);
+        // formula 列走单元格缓存（rollup 重算贵）；索引变化即清空
+        let value = if column.starts_with("formula.") {
+            match self.base_states.get(rel) {
+                Some(state) => {
+                    if state.cache_generation.get() != self.index.generation {
+                        state.cell_cache.borrow_mut().clear();
+                        state.cache_generation.set(self.index.generation);
+                    }
+                    state.cell_cache.borrow_mut().get(def, note, column, notes)
+                }
+                None => base::cell_value_in(def, note, column, Some(notes)),
+            }
+        } else {
+            base::cell_value_in(def, note, column, Some(notes))
+        };
+        let is_relation = def.relations.contains_key(column);
         let state = self.base_states.get(rel);
         let editing = state
             .and_then(|s| s.editing.clone())
@@ -1234,6 +1317,68 @@ impl AppView {
                 .text_color(c(t.text))
                 .child(format!("{}▏", edit.buffer))
                 .into_any_element()
+        } else if is_relation {
+            // Relation chip：已解析目标可点击跳转，未解析灰显
+            let targets = base::relation_target_paths(note, column, notes);
+            let raw = note
+                .props
+                .get(column)
+                .map(base::link_targets)
+                .unwrap_or_default();
+            let mut row = div().flex().flex_wrap().gap(px(4.)).items_center();
+            if raw.is_empty() {
+                row = row.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(c(t.text_faint))
+                        .child("+ 选择"),
+                );
+            }
+            for target_rel in &targets {
+                let title = notes
+                    .iter()
+                    .find(|n| &n.rel_path == target_rel)
+                    .map(|n| n.title.clone())
+                    .unwrap_or_else(|| target_rel.clone());
+                let open_rel = target_rel.clone();
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "rel-chip-{rel}-{}-{column}-{target_rel}",
+                            note.rel_path
+                        )))
+                        .px(px(7.))
+                        .py(px(0.))
+                        .rounded_full()
+                        .bg(rgb(t.accent).opacity(0.14))
+                        .text_size(px(12.))
+                        .text_color(c(t.accent))
+                        .hover(|s| s.opacity(0.75))
+                        .child(title)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            let mods = event.modifiers();
+                            let new_tab = mods.control || mods.platform;
+                            this.open_note_click(&open_rel, new_tab);
+                            cx.notify();
+                        })),
+                );
+            }
+            if targets.len() < raw.len() {
+                row = row.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(c(t.text_faint))
+                        .child(format!("{} 个未解析", raw.len() - targets.len())),
+                );
+            }
+            row.into_any_element()
         } else if column == "file.name" {
             div()
                 .text_size(px(13.5))
@@ -1282,7 +1427,8 @@ impl AppView {
                     .child(if n.fract() == 0. {
                         format!("{}", *n as i64)
                     } else {
-                        format!("{n}")
+                        let text = format!("{n:.2}");
+                        text.trim_end_matches('0').trim_end_matches('.').to_string()
                     })
                     .into_any_element(),
                 other => div()
@@ -1307,8 +1453,31 @@ impl AppView {
             .border_r_1()
             .border_color(c(t.border))
             .child(inner)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if column_owned == "file.name" {
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                if is_relation {
+                    this.set_active_input(ActiveInput::BaseCell);
+                    let selected = {
+                        let notes = this.note_data_all();
+                        notes
+                            .iter()
+                            .find(|n| n.rel_path == note_rel)
+                            .map(|n| base::relation_target_paths(n, &column_owned, &notes))
+                            .unwrap_or_default()
+                    };
+                    if let Some(s) = this.base_states.get_mut(&base_rel) {
+                        s.editing = None;
+                        s.filter_focused = false;
+                        s.relation_edit = Some(RelationEdit {
+                            note_rel: note_rel.clone(),
+                            column: column_owned.clone(),
+                            query: String::new(),
+                            selected,
+                            index: 0,
+                            anchor_x: f32::from(event.position().x),
+                            anchor_y: f32::from(event.position().y),
+                        });
+                    }
+                } else if column_owned == "file.name" {
                     this.open_note(&note_rel);
                 } else if editable {
                     if matches!(
@@ -1420,7 +1589,7 @@ impl AppView {
                 }));
             for &i in idxs {
                 let note = &notes[i];
-                column = column.child(self.render_board_card(rel, def, view, note, cx));
+                column = column.child(self.render_board_card(rel, def, view, note, notes, cx));
             }
             board = board.child(column);
         }
@@ -1441,6 +1610,7 @@ impl AppView {
         def: &BaseDef,
         view: &BaseView,
         note: &NoteData,
+        notes: &[NoteData],
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = self.theme();
@@ -1473,8 +1643,65 @@ impl AppView {
                     .child(note.title.clone()),
             );
         for col in view.columns.iter().filter(|c| *c != "file.name") {
-            let value = base::cell_value(def, note, col);
+            let value = base::cell_value_in(def, note, col, Some(notes));
             if matches!(value, PropValue::Null) {
+                continue;
+            }
+            if def.relations.contains_key(col.as_str()) {
+                let targets = base::relation_target_paths(note, col, notes);
+                if targets.is_empty() {
+                    continue;
+                }
+                let mut chips = div().flex().flex_wrap().gap(px(4.));
+                for target_rel in &targets {
+                    let title = notes
+                        .iter()
+                        .find(|n| &n.rel_path == target_rel)
+                        .map(|n| n.title.clone())
+                        .unwrap_or_else(|| target_rel.clone());
+                    let open_rel = target_rel.clone();
+                    chips = chips.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "rel-card-chip-{rel}-{}-{col}-{target_rel}",
+                                note.rel_path
+                            )))
+                            .px(px(7.))
+                            .rounded_full()
+                            .bg(rgb(t.accent).opacity(0.14))
+                            .text_size(px(12.))
+                            .text_color(c(t.accent))
+                            .hover(|s| s.opacity(0.75))
+                            .child(title)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_note_click(&open_rel, {
+                                    let m = event.modifiers();
+                                    m.control || m.platform
+                                });
+                                cx.notify();
+                            })),
+                    );
+                }
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(c(t.text_faint))
+                                .child(base::display_name(def, col).to_string()),
+                        )
+                        .child(chips),
+                );
                 continue;
             }
             card = card.child(
@@ -1522,6 +1749,283 @@ impl AppView {
             this.open_note(&note_click);
             cx.notify();
         }))
+    }
+
+    /// Relation 编辑器候选（已按声明约束 + 查询过滤，排除自身）。
+    fn relation_candidate_paths(&self, base_rel: &str) -> Vec<String> {
+        let Some(edit) = self
+            .base_states
+            .get(base_rel)
+            .and_then(|s| s.relation_edit.clone())
+        else {
+            return Vec::new();
+        };
+        let Ok(def) = self.load_base_def(base_rel) else {
+            return Vec::new();
+        };
+        let notes = self.note_data_all();
+        let mut scored: Vec<(i32, String)> = base::relation_candidates(&def, &edit.column, &notes)
+            .into_iter()
+            .map(|i| &notes[i])
+            .filter(|n| n.rel_path != edit.note_rel)
+            .filter_map(|n| {
+                if edit.query.trim().is_empty() {
+                    Some((0, n.rel_path.clone()))
+                } else {
+                    fuzzy_score(&edit.query, &n.title)
+                        .or_else(|| fuzzy_score(&edit.query, &n.rel_path).map(|s| s - 20))
+                        .map(|score| (score, n.rel_path.clone()))
+                }
+            })
+            .collect();
+        if !edit.query.trim().is_empty() {
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        }
+        scored.into_iter().take(50).map(|(_, p)| p).collect()
+    }
+
+    /// Toggle 一个 relation 目标并立即写回（与 Bool 格一致的即时写回；
+    /// 点外关闭只是关闭，Esc 不回滚已写内容）。
+    pub fn toggle_relation_target(&mut self, base_rel: &str, target_rel: &str) {
+        let Some(edit) = self
+            .base_states
+            .get(base_rel)
+            .and_then(|s| s.relation_edit.clone())
+        else {
+            return;
+        };
+        let mut selected = edit.selected.clone();
+        if let Some(pos) = selected.iter().position(|p| p == target_rel) {
+            selected.remove(pos);
+        } else {
+            selected.push(target_rel.to_string());
+        }
+        let yaml = properties::format_link_list(&selected);
+        let result = self
+            .note_content(&edit.note_rel)
+            .ok_or_else(|| format!("笔记不存在：{}", edit.note_rel))
+            .and_then(|content| properties::set_property(&content, &edit.column, &yaml))
+            .and_then(|updated| self.write_note_content(&edit.note_rel, &updated));
+        match result {
+            Ok(()) => {
+                if let Some(s) = self.base_states.get_mut(base_rel) {
+                    if let Some(e) = &mut s.relation_edit {
+                        e.selected = selected;
+                    }
+                    s.cell_cache.borrow_mut().clear();
+                }
+            }
+            Err(e) => self.status_msg = e,
+        }
+    }
+
+    /// Relation 编辑器根 overlay（照 DatePicker popover 模式：
+    /// scrim+panel 双 occlude、place_menu 锚定、点外/Esc 关闭）。
+    pub fn render_relation_editor(
+        &mut self,
+        win_w: f32,
+        win_h: f32,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let Some((base_rel, edit)) = self
+            .base_states
+            .iter()
+            .find_map(|(rel, s)| s.relation_edit.clone().map(|e| (rel.clone(), e)))
+        else {
+            return Vec::new();
+        };
+        let t = self.theme();
+        let candidates = self.relation_candidate_paths(&base_rel);
+        let notes = self.note_data_all();
+        let (x, y) =
+            crate::menu::place_menu(edit.anchor_x, edit.anchor_y + 8., 320., 380., win_w, win_h);
+        let base_close = base_rel.clone();
+        let mut list = div()
+            .id("base-relation-list")
+            .flex()
+            .flex_col()
+            .max_h(px(280.))
+            .overflow_y_scroll();
+        if candidates.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(12.))
+                    .py(px(14.))
+                    .text_size(px(12.5))
+                    .text_color(c(t.text_faint))
+                    .child("没有可选笔记"),
+            );
+        }
+        for (i, cand) in candidates.iter().enumerate() {
+            let checked = edit.selected.contains(cand);
+            let title = notes
+                .iter()
+                .find(|n| &n.rel_path == cand)
+                .map(|n| n.title.clone())
+                .unwrap_or_else(|| cand.clone());
+            let folder = notes
+                .iter()
+                .find(|n| &n.rel_path == cand)
+                .map(|n| n.folder.clone())
+                .unwrap_or_default();
+            let base_toggle = base_rel.clone();
+            let cand_toggle = cand.clone();
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("rel-cand-{cand}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .when(i == edit.index, |d| d.bg(c(t.bg_active)))
+                    .hover(|s| s.bg(c(t.bg_hover)))
+                    .child(
+                        div()
+                            .size(px(16.))
+                            .flex_none()
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(checked, |d| d.bg(c(t.accent_deep)))
+                            .when(!checked, |d| d.border_1().border_color(c(t.text_faint)))
+                            .when(checked, |d| d.child(icon("check", 11., c(0xffffff)))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(div().text_size(px(13.)).text_color(c(t.text)).child(title))
+                            .when(!folder.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(c(t.text_faint))
+                                        .child(folder),
+                                )
+                            }),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_relation_target(&base_toggle, &cand_toggle);
+                        cx.notify();
+                    })),
+            );
+        }
+        let base_done = base_rel.clone();
+        let base_clear = base_rel.clone();
+        let selected_count = edit.selected.len();
+        vec![
+            overlay_scrim("base-relation-scrim")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        if let Some(s) = this.base_states.get_mut(&base_close) {
+                            s.relation_edit = None;
+                        }
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            overlay_panel(cx)
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(320.))
+                .flex()
+                .flex_col()
+                .rounded(px(10.))
+                .bg(c(t.bg_secondary))
+                .border_1()
+                .border_color(c(t.border))
+                .shadow_lg()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(12.))
+                        .py(px(9.))
+                        .border_b_1()
+                        .border_color(c(t.border))
+                        .child(icon("search", 13., c(t.text_faint)))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(c(if edit.query.is_empty() {
+                                    t.text_faint
+                                } else {
+                                    t.text
+                                }))
+                                .child(if edit.query.is_empty() {
+                                    "搜索笔记…▏".to_string()
+                                } else {
+                                    format!("{}▏", edit.query)
+                                }),
+                        ),
+                )
+                .child(list)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .border_t_1()
+                        .border_color(c(t.border))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(c(t.text_muted))
+                                .child(format!("已选 {selected_count}")),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .id("rel-clear")
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(6.))
+                                .text_size(px(12.5))
+                                .text_color(c(t.text_muted))
+                                .hover(|s| s.bg(c(t.bg_hover)))
+                                .child("清空")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let selected = this
+                                        .base_states
+                                        .get(&base_clear)
+                                        .and_then(|s| s.relation_edit.clone())
+                                        .map(|e| e.selected)
+                                        .unwrap_or_default();
+                                    for target in selected {
+                                        this.toggle_relation_target(&base_clear, &target);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("rel-done")
+                                .px(px(10.))
+                                .py(px(3.))
+                                .rounded(px(6.))
+                                .bg(c(t.accent_deep))
+                                .text_size(px(12.5))
+                                .text_color(c(0xffffff))
+                                .child("完成")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(s) = this.base_states.get_mut(&base_done) {
+                                        s.relation_edit = None;
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        ]
     }
 
     /// Embedded `![[x.base]]` in reading view: compact first-view table.
@@ -2815,6 +3319,68 @@ impl AppView {
                                     edit.key.push_str(ch);
                                 } else {
                                     edit.buffer.push_str(ch);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cx.notify();
+            return true;
+        }
+        // Relation editor (search + multi-select)
+        let relation_base = self
+            .base_states
+            .iter()
+            .find(|(_, s)| s.relation_edit.is_some())
+            .map(|(rel, _)| rel.clone());
+        if let Some(base_rel) = relation_base {
+            match ks.key.as_str() {
+                "escape" | "enter" if ks.key == "escape" => {
+                    if let Some(s) = self.base_states.get_mut(&base_rel) {
+                        s.relation_edit = None;
+                    }
+                }
+                "enter" => {
+                    let index = self
+                        .base_states
+                        .get(&base_rel)
+                        .and_then(|s| s.relation_edit.as_ref().map(|e| e.index))
+                        .unwrap_or(0);
+                    let candidates = self.relation_candidate_paths(&base_rel);
+                    if let Some(target) = candidates.get(index).cloned() {
+                        self.toggle_relation_target(&base_rel, &target);
+                    }
+                }
+                "up" | "down" => {
+                    let count = self.relation_candidate_paths(&base_rel).len();
+                    if let Some(s) = self.base_states.get_mut(&base_rel) {
+                        if let Some(e) = &mut s.relation_edit {
+                            if count > 0 {
+                                e.index = if ks.key == "down" {
+                                    (e.index + 1).min(count - 1)
+                                } else {
+                                    e.index.saturating_sub(1)
+                                };
+                            }
+                        }
+                    }
+                }
+                "backspace" => {
+                    if let Some(s) = self.base_states.get_mut(&base_rel) {
+                        if let Some(e) = &mut s.relation_edit {
+                            e.query.pop();
+                            e.index = 0;
+                        }
+                    }
+                }
+                _ => {
+                    if !secondary {
+                        if let Some(ch) = &ks.key_char {
+                            if let Some(s) = self.base_states.get_mut(&base_rel) {
+                                if let Some(e) = &mut s.relation_edit {
+                                    e.query.push_str(ch);
+                                    e.index = 0;
                                 }
                             }
                         }
