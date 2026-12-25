@@ -51,6 +51,14 @@ THIRD_PARTY.md），UI 为 ObNote 自写（`src/qdoc_ui.rs`）。
   可编辑，写回只改目标键、未知块原样保留。`.base` 候选集包含
   `.xml` 行（表格/看板/日历/relation/rollup 读其属性，单元格编辑
   与看板拖拽写回 `<properties>`）。
+- **插件块寻址（apiVersion 1.1）**：`editor.getBlocks/
+  insertBlock/updateBlock/deleteBlock/moveBlock`（路径 id、
+  editor:read/write 逐次复检、未知块只读拒绝、原子落盘+索引
+  增量；.md 活动文档报 `not_block_document`）；MCP `doc.getBlocks`
+  只读 + `doc.*Block` 写提议；Agent/MCP 块写进审核中心为块
+  ChangeSet（投影 diff 预览+操作清单，批准重演、拒绝任一段即
+  拒绝整个操作、提议后文件被改则拒绝应用）。示例插件
+  block-outline（块大纲+一键加待办）进内置市场。
 - **任务聚合**：`.xml` 待办块进 tasks 一方插件（投影 `- [ ]` 行），
   勾选/改期写回经投影翻译（只认属性与待办勾选变化，正文差异
   拒绝并报错，不静默覆盖块树）。插件 `vault.readNote` 读投影、
@@ -60,7 +68,7 @@ THIRD_PARTY.md），UI 为 ObNote 自写（`src/qdoc_ui.rs`）。
 ## 明确不做（后续刀顺序）
 
 1. 粘贴图片、图片缩放/裁剪 UI。
-2. 插件 editor API 块寻址；DataTable 块联动多维表。
+2. DataTable 块联动多维表。
 3. 富文本粘贴（HTML 结构解析，现纯文本降级，字符不丢）、评论 UI、LaTeX 渲染。
 4. 表格单元格右键菜单、行列拖拽移动、填充柄（核心已有，UI 未接）。
 

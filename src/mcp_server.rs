@@ -14,7 +14,7 @@
 //! keychain (secrets.rs, labeled file fallback), migrated out of
 //! `mcp-server.json` on first load. Read tools answer from the
 //! resident index; write tools (note.create / note.update /
-//! property.set) never touch note files — they queue a ChangeSet in
+//! property.set, doc.*Block) never touch note files — they queue a ChangeSet in
 //! `.obnote/changesets/` and return a `pending_review` receipt. The
 //! user approves in the app's review center. Paths are confined by
 //! vaultfs + the same note-path check plugins pass.
@@ -251,6 +251,46 @@ pub fn tool_definitions() -> Vec<Value> {
                 "key": {"type": "string", "maxLength": 100},
                 "value": {}
             }), &["path", "key", "value"])}),
+        json!({"name": "doc.getBlocks",
+            "description": "读取富文档（.xml）块树：路径 id/type/text/props/readonly/children（只读）",
+            "inputSchema": obj(json!({
+                "path": {"type": "string", "maxLength": 500}
+            }), &["path"])}),
+        json!({"name": "doc.insertBlock",
+            "description": "提议向富文档（.xml）插入块：生成待审核块 ChangeSet（投影 diff 预览），批准后落盘。block.type∈text/heading/bullet/ordered/todo/code/quote/callout/divider",
+            "inputSchema": obj(json!({
+                "path": {"type": "string", "maxLength": 500},
+                "block": {"type": "object"},
+                "afterId": {"type": "string", "maxLength": 100},
+                "beforeId": {"type": "string", "maxLength": 100},
+                "parentId": {"type": "string", "maxLength": 100},
+                "index": {"type": "integer", "minimum": 0, "maximum": 100000}
+            }), &["path", "block"])}),
+        json!({"name": "doc.updateBlock",
+            "description": "提议更新富文档块文本/类型/属性（未知块只读）：生成待审核块 ChangeSet",
+            "inputSchema": obj(json!({
+                "path": {"type": "string", "maxLength": 500},
+                "id": {"type": "string", "maxLength": 100},
+                "text": {"type": "string", "maxLength": 20000},
+                "type": {"type": "string", "maxLength": 32},
+                "props": {"type": "object"}
+            }), &["path", "id"])}),
+        json!({"name": "doc.deleteBlock",
+            "description": "提议删除富文档块（含子树，含未知块时拒绝）：生成待审核块 ChangeSet",
+            "inputSchema": obj(json!({
+                "path": {"type": "string", "maxLength": 500},
+                "id": {"type": "string", "maxLength": 100}
+            }), &["path", "id"])}),
+        json!({"name": "doc.moveBlock",
+            "description": "提议移动富文档块到 afterId/beforeId/parentId 位置：生成待审核块 ChangeSet",
+            "inputSchema": obj(json!({
+                "path": {"type": "string", "maxLength": 500},
+                "id": {"type": "string", "maxLength": 100},
+                "afterId": {"type": "string", "maxLength": 100},
+                "beforeId": {"type": "string", "maxLength": 100},
+                "parentId": {"type": "string", "maxLength": 100},
+                "index": {"type": "integer", "minimum": 0, "maximum": 100000}
+            }), &["path", "id"])}),
     ]
 }
 
@@ -711,6 +751,50 @@ impl McpServer {
                 )?;
                 Ok(pending_receipt(&item.id, &rel))
             }
+            "doc.getBlocks" | "doc.insertBlock" | "doc.updateBlock" | "doc.deleteBlock"
+            | "doc.moveBlock" => {
+                let rel = crate::plugin_host::checked_note_path(&s("path"))?;
+                if !rel.ends_with(".xml") {
+                    return Err(format!(
+                        "not_block_document：{rel} 不是富文档（.xml），块工具只适用于 .xml"
+                    ));
+                }
+                let xml = crate::vaultfs::confined_path(&self.vault_root, &rel).and_then(|p| {
+                    std::fs::read_to_string(&p).map_err(|e| format!("读取失败：{e}"))
+                })?;
+                if name == "doc.getBlocks" {
+                    let mut tree = crate::qdoc_blocks::blocks_json(&xml)
+                        .map_err(|e| format!("{}：{}", e.code, e.message))?;
+                    tree["path"] = json!(rel);
+                    return Ok(tree);
+                }
+                let mut op = args.clone();
+                if let Some(obj) = op.as_object_mut() {
+                    obj.remove("path");
+                }
+                op["kind"] = json!(match name {
+                    "doc.insertBlock" => "insert",
+                    "doc.updateBlock" => "update",
+                    "doc.deleteBlock" => "delete",
+                    _ => "move",
+                });
+                let (after_xml, summary, _result) = crate::qdoc_blocks::apply_op(&xml, &op)
+                    .map_err(|e| format!("{}：{}", e.code, e.message))?;
+                let before = crate::qdoc_index::extract(&xml)
+                    .map(|ex| ex.projection)
+                    .unwrap_or_default();
+                let after = crate::qdoc_index::extract(&after_xml)
+                    .map(|ex| ex.projection)
+                    .unwrap_or_default();
+                let title = format!("MCP 块操作 {rel}：{summary}");
+                let item = changeset_store::submit(
+                    &self.vault_root,
+                    "mcp",
+                    &title,
+                    crate::ai::block_changeset(&rel, &summary, &before, &after, op, &summary),
+                )?;
+                Ok(pending_receipt(&item.id, &rel))
+            }
             _ => Err(format!("未知工具 {name}")),
         }
     }
@@ -1047,8 +1131,9 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 8);
+        assert_eq!(names.len(), 13);
         assert!(names.contains(&"note.create"));
+        assert!(names.contains(&"doc.getBlocks"));
 
         let resp = rpc(
             &mut server,
@@ -1183,5 +1268,67 @@ mod tests {
         let parsed: Value = serde_json::from_str(&snippet).unwrap();
         assert_eq!(parsed["mcpServers"]["obnote"]["args"][0], "mcp");
         assert_eq!(parsed["mcpServers"]["obnote"]["args"][2], "/tmp/vault");
+    }
+
+    #[test]
+    fn doc_block_tools_read_and_queue_changeset() {
+        let dir = temp_vault("docblocks");
+        let xml = "<title>演示</title>\n<p>第一段</p>\n";
+        std::fs::write(dir.join("演示.xml"), xml).unwrap();
+        let mut server = McpServer::new(&dir);
+        rpc(
+            &mut server,
+            "initialize",
+            json!({"protocolVersion": "2025-06-18"}),
+        );
+        // Read block tree.
+        let resp = rpc(
+            &mut server,
+            "tools/call",
+            json!({"name": "doc.getBlocks", "arguments": {"path": "演示.xml"}}),
+        );
+        let tree = &resp["result"]["structuredContent"];
+        assert_eq!(tree["blocks"][0]["type"], "text", "{resp}");
+        // .md path: explicit not_block_document error.
+        let resp = rpc(
+            &mut server,
+            "tools/call",
+            json!({"name": "doc.getBlocks", "arguments": {"path": "欢迎.md"}}),
+        );
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not_block_document"),
+            "{resp}"
+        );
+        // Write queues a block ChangeSet; file untouched until approve.
+        let resp = rpc(
+            &mut server,
+            "tools/call",
+            json!({"name": "doc.insertBlock",
+                   "arguments": {"path": "演示.xml",
+                                 "block": {"type": "todo", "text": "MCP 待办"}}}),
+        );
+        assert_eq!(
+            resp["result"]["structuredContent"]["status"], "pending_review",
+            "{resp}"
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("演示.xml")).unwrap(), xml);
+        let items = changeset_store::list(&dir);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].changeset.files[0].block_op.is_some());
+        assert!(items[0].changeset.files[0]
+            .block_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("插入待办块"));
+        // Approve lands the block op.
+        let (_item, written) = changeset_store::approve(&dir, &items[0].id).unwrap();
+        assert_eq!(written, vec!["演示.xml".to_string()]);
+        assert!(std::fs::read_to_string(dir.join("演示.xml"))
+            .unwrap()
+            .contains("MCP 待办"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

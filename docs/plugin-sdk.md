@@ -167,7 +167,7 @@ manifest 声明 `"apiVersion": "1.0"`（`"主.次"` 字符串），表示插件
   更低 1.y 的插件。
 - **超范围拒载**：声明次版本高于宿主（可能用了宿主还没有的
   方法）、主版本不同、或低于宿主仍支持的最低版
-  （当前宿主 contract 1.0，最低支持 1.0），发现（设置灰显）、
+  （当前宿主 contract 1.1，最低支持 1.0），发现（设置灰显）、
   市场安装、`obnote plugin check` 三处都拒载并给出中文原因与
   出路（升级 ObNote / 安装兼容版本）。格式不合法同样拒载。
 - **缺省兼容**：未声明 `apiVersion` 的旧插件按最低支持版处理，
@@ -191,8 +191,8 @@ manifest 声明 `"apiVersion": "1.0"`（`"主.次"` 字符串），表示插件
 |---|---|---|
 | `vault:read` | 列出/读取/搜索笔记 | `vault.listNotes`、`vault.readNote`、`vault.search`、`data.query`、`data.getProperties`；`noteChanged/noteCreated/noteDeleted` 事件 |
 | `vault:write` | 新建/修改/删除/重命名笔记（安全写通道） | `vault.createNote`、`vault.updateNote`、`vault.deleteNote`、`vault.renameNote`、`data.setProperty` |
-| `editor:read` | 当前笔记与选区 | `editor.getActiveNote`、`editor.getSelection`；`activeNoteChanged` 事件 |
-| `editor:write` | 插入/替换选区/移动光标 | `editor.insertText`、`editor.replaceSelection`、`editor.setCursor` |
+| `editor:read` | 当前笔记、选区与富文档块树 | `editor.getActiveNote`、`editor.getSelection`、`editor.getBlocks`；`activeNoteChanged` 事件 |
+| `editor:write` | 插入/替换选区/移动光标/富文档块写 | `editor.insertText`、`editor.replaceSelection`、`editor.setCursor`、`editor.insertBlock`、`editor.updateBlock`、`editor.deleteBlock`、`editor.moveBlock` |
 | `network` | 经宿主代理向已批准域名发起 HTTPS 请求 | `net.fetch`（别名 `network.fetch`）；域名受 manifest `networkDomains` 白名单约束，见 SDK「网络围栏」 |
 | `clipboard` | 读取或写入系统剪贴板（读取记入权限使用日志） | `clipboard.read`、`clipboard.write` |
 | `ai:invoke` | 通过宿主调用用户配置的大模型（拿不到 Key） | `ai.complete`（别名 `ai.invoke`） |
@@ -217,7 +217,7 @@ TSX / 声明式兼容 / Agent 入口共用同一 effective grants
 （方法/时间/结果摘要，绝不记录正文、剪贴板内容或凭据），设置 → 第三方
 插件的插件卡片显示最近 8 条。
 
-## Host API（contract 1.0）
+## Host API（contract 1.1）
 
 下表、权限表、事件表与 `docs/obnote.d.ts` 的 Host 段、
 `docs/schemas/manifest.schema.json` 的权限/事件枚举与
@@ -245,6 +245,11 @@ contract 再重跑生成器。
 | `editor.insertText` | `editor:write` | `{"text": "..."}` | 在光标处插入（入撤销栈、自动保存） |
 | `editor.replaceSelection` | `editor:write` | `{"text": "..."}` | 替换选区（无选区即插入） |
 | `editor.setCursor` | `editor:write` | `{"offset": 字节偏移}` 或 `{"line": 1, "column": 1}`（1 基） | 移动光标并清除选区/多光标 |
+| `editor.getBlocks` | `editor:read` | `{}` | `{path, title, blocks: BlockNode[]}`；块 id 为路径 id（`"0"`/`"0.2"`，写后会移位请重读）；当前文档非 .xml 时 error.code=`not_block_document` |
+| `editor.insertBlock` | `editor:write` | `{block: {type, text?, props?, children?}, afterId?/beforeId?/parentId?, index?}`；type∈text/heading/bullet/ordered/todo/code/quote/callout/divider，文本 ≤20000 字符 | `{id, path, queued, summary}`（id 为新块路径 id） |
+| `editor.updateBlock` | `editor:write` | `{id, text?, type?, props?: {done?, level?, lang?}}`；text 为纯文本替换（行内格式重置） | `{id, path, queued, summary}`；未知/未建模块 error.code=`readonly_block` |
+| `editor.deleteBlock` | `editor:write` | `{id}` | `{id, path, queued, summary}`；子树含未知块时拒绝（readonly_block） |
+| `editor.moveBlock` | `editor:write` | `{id, afterId?/beforeId?/parentId?, index?}`（缺省移到文末；不能移入自身子树） | `{id, path, queued, summary}`（id 为移动后新路径） |
 | `ui.notice` | 无 | `{"message": "..."}` | 状态栏提示 |
 | `ui.setStatusBar` | 无 | `{"text": "..."}` | 更新本插件状态栏项 |
 | `ui.openNote` | 无 | `{"path", "newTab"?: false}` | 打开笔记（复用标签或新标签） |
@@ -688,6 +693,26 @@ reject，`error.message` 为宿主错误文案，`error.code` 如
 - `obnote.editor.getActiveNote()` → `{path,title} | null`；
   `getSelection()` → `{text}`；`insertText(text)`；
   `replaceSelection(text)`；`setCursor({offset} | {line,column})`
+- **富文档块寻址（apiVersion 1.1）**：当前文档为 `.xml` 时
+  `getBlocks()` → `{path,title,blocks}` 块树（节点
+  `{id,type,text,props,readonly,children}`，表格子节点为单元格块
+  展平、`props.cell=[行,列]`）；`insertBlock({block,afterId?/
+  beforeId?/parentId?,index?})`、`updateBlock({id,text?,type?,
+  props?})`、`deleteBlock(id)`、`moveBlock({id,afterId?/...})`
+  块写（`editor:write` 逐次复检，原子落盘+索引增量）。块 id 是
+  **路径 id**（`"0"`/`"0.2"`），插入/删除/移动后移位，写后
+  请重新 `getBlocks`（写结果带新 id 与中文 summary）。可写类型
+  text/heading/bullet/ordered/todo/code/quote/callout/divider，
+  单块文本 ≤20000 字符、一次插入 ≤200 块；未知/未建模块
+  （`readonly:true`，含表格/画板/数据表/图片）不可改写，子树
+  含只读块的删除/移动整体拒绝（`error.code="readonly_block"`），
+  不静默丢数据。当前文档为 `.md` 时五方法以
+  `error.code="not_block_document"` 拒绝（.md 用文本 API）；
+  `.xml` 上文本 API 仍走投影翻译（只认属性/待办勾选）。
+  Agent 经插件命令触发的块写不直接落盘，进审核中心为块
+  ChangeSet（文本投影 diff 预览+块操作清单，批准时重演操作）。
+  示例：`examples/plugins/block-outline`（块大纲+一键加待办，
+  内置市场可装，manifest 声明 `"apiVersion": "1.1"`）。
 - `obnote.ui.notice(msg)`；`setStatusBar(text)`；
   `openNote(path,{newTab?})`；`openView(viewId)`；
   `setViewTitle(viewId,title,icon?)`

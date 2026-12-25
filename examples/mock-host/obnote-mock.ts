@@ -15,7 +15,7 @@
  * assertEqual(actual, expected, msg)，fn 可 async。
  *
  * 边界（与真实宿主的差异，刻意保持最小）：
- * - 覆盖 contract 全部 31 个 host 方法（docs/contract.json），
+ * - 覆盖 contract 全部 36 个 host 方法（docs/contract.json），
  *   权限表段由生成器注入，与宿主同源；seed.permissions 给定后
  *   缺权限调用 reject 且 error.code === "permission_denied"，同宿主。
  * - 状态全内存：notes/storage/secrets/clipboard/选区/状态栏/通知/打开记录
@@ -50,6 +50,11 @@ const MOCK_METHOD_PERMISSIONS = {
   "editor.insertText": "editor:write",
   "editor.replaceSelection": "editor:write",
   "editor.setCursor": "editor:write",
+  "editor.getBlocks": "editor:read",
+  "editor.insertBlock": "editor:write",
+  "editor.updateBlock": "editor:write",
+  "editor.deleteBlock": "editor:write",
+  "editor.moveBlock": "editor:write",
   "ui.notice": null,
   "ui.setStatusBar": null,
   "ui.openNote": null,
@@ -99,6 +104,8 @@ export interface MockSeed {
   notes?: MockNote[];
   activePath?: string | null;
   selection?: string;
+  /** editor.getBlocks 的块树种子（activePath 为 .xml 时生效）。 */
+  activeBlocks?: any[];
   storage?: Record<string, unknown>;
   secrets?: Record<string, string>;
   clipboard?: string;
@@ -131,6 +138,7 @@ export function createMockHost(seed: MockSeed = {}) {
     viewTitles: {} as Record<string, string>,
     logs: [] as string[],
     cursor: null as any,
+    blocks: JSON.parse(JSON.stringify(seed.activeBlocks || [])),
     inserted: [] as string[],
     locale: seed.locale || "zh",
   };
@@ -149,6 +157,52 @@ export function createMockHost(seed: MockSeed = {}) {
     const n = notes.get(path);
     if (!n) throw fail("not_found", `笔记不存在：${path}`);
     return n;
+  };
+
+  // 块寻址（路径 id，与真实宿主一致）：state.blocks 为块树。
+  const blockList = (parentId: string | null) => {
+    if (!parentId) return state.blocks;
+    const node = findBlock(parentId);
+    if (!node) throw fail("block_not_found", `块不存在：${parentId}`);
+    node.children = node.children || [];
+    return node.children;
+  };
+  const findBlock = (id: string) => {
+    let list = state.blocks;
+    let node = null;
+    for (const seg of String(id).split(".")) {
+      node = list[Number(seg)];
+      if (!node) return null;
+      list = node.children || [];
+    }
+    return node;
+  };
+  const mustBlockDoc = () => {
+    if (!state.activePath || !state.activePath.endsWith(".xml")) {
+      throw fail("not_block_document", "当前文档不是富文档（.xml）");
+    }
+  };
+  const reindex = (list: any[], prefix: string) => {
+    list.forEach((b: any, i: number) => {
+      b.id = prefix ? `${prefix}.${i}` : String(i);
+      reindex(b.children || [], b.id);
+    });
+  };
+  const landing = (p: any) => {
+    if (p.afterId) {
+      const parts = String(p.afterId).split(".");
+      const idx = Number(parts.pop());
+      return { list: blockList(parts.join(".") || null), index: idx + 1, prefix: parts.join(".") };
+    }
+    if (p.beforeId) {
+      const parts = String(p.beforeId).split(".");
+      const idx = Number(parts.pop());
+      return { list: blockList(parts.join(".") || null), index: idx, prefix: parts.join(".") };
+    }
+    if (p.parentId) {
+      return { list: blockList(p.parentId), index: p.index ?? Number.MAX_SAFE_INTEGER, prefix: p.parentId };
+    }
+    return { list: state.blocks, index: Number.MAX_SAFE_INTEGER, prefix: "" };
   };
 
   // host 方法分发表：键名即 contract 方法名（生成器校验覆盖完整）。
@@ -238,6 +292,60 @@ export function createMockHost(seed: MockSeed = {}) {
     "editor.setCursor": (p) => {
       state.cursor = p;
       return { queued: true };
+    },
+    "editor.getBlocks": () => {
+      mustBlockDoc();
+      reindex(state.blocks, "");
+      return { path: state.activePath, title: titleOf(state.activePath, ""), blocks: state.blocks };
+    },
+    "editor.insertBlock": (p) => {
+      mustBlockDoc();
+      const spec = p.block || p;
+      const node = {
+        id: "", type: spec.type || "text", text: spec.text || "",
+        props: spec.props || {}, readonly: false, children: spec.children || [],
+      };
+      const at = landing(p);
+      const index = Math.min(at.index, at.list.length);
+      at.list.splice(index, 0, node);
+      reindex(state.blocks, "");
+      return { id: node.id, path: state.activePath, queued: true, summary: `插入${node.type}块` };
+    },
+    "editor.updateBlock": (p) => {
+      mustBlockDoc();
+      const node = findBlock(p.id);
+      if (!node) throw fail("block_not_found", `块不存在：${p.id}`);
+      if (node.readonly) throw fail("readonly_block", "未知块只读");
+      if (p.type) node.type = p.type;
+      if (p.text !== undefined) node.text = p.text;
+      if (p.props) node.props = { ...(node.props || {}), ...p.props };
+      return { id: p.id, path: state.activePath, queued: true, summary: "更新块" };
+    },
+    "editor.deleteBlock": (p) => {
+      mustBlockDoc();
+      const node = findBlock(p.id);
+      if (!node) throw fail("block_not_found", `块不存在：${p.id}`);
+      if (node.readonly) throw fail("readonly_block", "未知块只读");
+      const parts = String(p.id).split(".");
+      const idx = Number(parts.pop());
+      blockList(parts.join(".") || null).splice(idx, 1);
+      reindex(state.blocks, "");
+      return { id: p.id, path: state.activePath, queued: true, summary: "删除块" };
+    },
+    "editor.moveBlock": (p) => {
+      mustBlockDoc();
+      const node = findBlock(p.id);
+      if (!node) throw fail("block_not_found", `块不存在：${p.id}`);
+      if (node.readonly) throw fail("readonly_block", "未知块只读");
+      const parts = String(p.id).split(".");
+      const idx = Number(parts.pop());
+      const src = blockList(parts.join(".") || null);
+      const at = landing(p);
+      src.splice(idx, 1);
+      let index = Math.min(at.index, at.list.length);
+      at.list.splice(index, 0, node);
+      reindex(state.blocks, "");
+      return { id: node.id, path: state.activePath, queued: true, summary: "移动块" };
     },
     "ui.notice": (p) => {
       state.notices.push(p.message);
@@ -342,6 +450,11 @@ export function createMockHost(seed: MockSeed = {}) {
       insertText: (text: string) => call("editor.insertText", { text }),
       replaceSelection: (text: string) => call("editor.replaceSelection", { text }),
       setCursor: (pos: any) => call("editor.setCursor", pos || {}),
+      getBlocks: () => call("editor.getBlocks"),
+      insertBlock: (params: any) => call("editor.insertBlock", params || {}),
+      updateBlock: (params: any) => call("editor.updateBlock", params || {}),
+      deleteBlock: (id: string) => call("editor.deleteBlock", { id }),
+      moveBlock: (params: any) => call("editor.moveBlock", params || {}),
     },
     ui: {
       notice: (message: string) => call("ui.notice", { message: String(message) }),

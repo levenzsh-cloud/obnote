@@ -572,7 +572,7 @@ mod tests {
             ..Default::default()
         };
         let mut client = McpClient::connect(cfg).unwrap();
-        assert_eq!(client.tools.len(), 8);
+        assert_eq!(client.tools.len(), 13);
         assert!(client
             .tools
             .iter()

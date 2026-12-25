@@ -1704,6 +1704,11 @@ const obnote = {
     replaceSelection: function (text) {
       return __hostCall("editor.replaceSelection", { text: text }); },
     setCursor: function (pos) { return __hostCall("editor.setCursor", pos || {}); },
+    getBlocks: function () { return __hostCall("editor.getBlocks", {}); },
+    insertBlock: function (params) { return __hostCall("editor.insertBlock", params || {}); },
+    updateBlock: function (params) { return __hostCall("editor.updateBlock", params || {}); },
+    deleteBlock: function (id) { return __hostCall("editor.deleteBlock", { id: id }); },
+    moveBlock: function (params) { return __hostCall("editor.moveBlock", params || {}); },
   },
   ui: {
     notice: function (message) { return __hostCall("ui.notice", { message: String(message) }); },

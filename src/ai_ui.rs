@@ -895,6 +895,34 @@ impl AppView {
                                                 .push(ai::diff_file(&path, &before, &content));
                                             notes.push(format!("提议修改 {path}（待审核）"));
                                         }
+                                        crate::plugin_host::Effect::BlockWrite {
+                                            path,
+                                            xml,
+                                            op,
+                                            summary,
+                                            ..
+                                        } => {
+                                            // Block writes review as a
+                                            // block ChangeSet (projection
+                                            // diff + op), never direct.
+                                            let before_xml = std::fs::read_to_string(
+                                                self.index.root.join(&path),
+                                            )
+                                            .unwrap_or_default();
+                                            let before = crate::qdoc_index::extract(&before_xml)
+                                                .map(|ex| ex.projection)
+                                                .unwrap_or_default();
+                                            let after = crate::qdoc_index::extract(&xml)
+                                                .map(|ex| ex.projection)
+                                                .unwrap_or_default();
+                                            let mut file = ai::diff_file(&path, &before, &after);
+                                            file.block_op = Some(op);
+                                            file.block_summary = Some(summary.clone());
+                                            job.proposed.push(file);
+                                            notes.push(format!(
+                                                "提议块操作 {path}：{summary}（待审核）"
+                                            ));
+                                        }
                                         crate::plugin_host::Effect::Notice(m) => notes.push(m),
                                         crate::plugin_host::Effect::SetStatus(t) => {
                                             self.plugin_status.insert(plugin_id.clone(), t);

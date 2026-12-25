@@ -48,6 +48,7 @@ mod properties;
 mod qbase;
 mod qbase_ui;
 mod qdoc;
+mod qdoc_blocks;
 mod qdoc_index;
 mod qdoc_ui;
 mod reading;
@@ -3211,6 +3212,32 @@ impl AppView {
                             ai::ChangeSet::single(&path, "插件修改", &before, &content),
                         );
                         self.status_msg = format!("插件 {pid} 的修改已进入审核中心：{path}");
+                    }
+                    Effect::BlockWrite {
+                        path,
+                        xml,
+                        op,
+                        summary,
+                        ..
+                    } => {
+                        // Agent block writes review as a block
+                        // ChangeSet: projection diff preview + op
+                        // re-applied on approval.
+                        let before_xml = std::fs::read_to_string(self.index.root.join(&path))
+                            .unwrap_or_default();
+                        let before = crate::qdoc_index::extract(&before_xml)
+                            .map(|ex| ex.projection)
+                            .unwrap_or_default();
+                        let after = crate::qdoc_index::extract(&xml)
+                            .map(|ex| ex.projection)
+                            .unwrap_or_default();
+                        let _ = changeset_store::submit(
+                            &self.index.root,
+                            &format!("plugin:{pid}"),
+                            &format!("Agent 经插件 {pid} 块操作 {path}：{summary}"),
+                            ai::block_changeset(&path, &summary, &before, &after, op, &summary),
+                        );
+                        self.status_msg = format!("插件 {pid} 的块操作已进入审核中心：{path}");
                     }
                     Effect::Notice(message) => self.status_msg = message,
                     Effect::Log(message) => self.push_plugin_log(&pid, &message),
@@ -19781,10 +19808,23 @@ impl AppView {
         } else {
             None
         };
+        // Active .xml serialized from the open editor state so
+        // block APIs see unsaved edits; dispatch falls back to
+        // disk when the state is not loaded yet.
+        let active_xml = active.as_ref().and_then(|a| {
+            if !a.path.ends_with(".xml") {
+                return None;
+            }
+            self.qdoc_states
+                .get(&a.path)
+                .and_then(|state| state.core.as_ref())
+                .map(|core| crate::qdoc::docxml::serialize(&core.doc))
+        });
         HostContext {
             notes,
             contents,
             active,
+            active_xml,
             data_notes: self.note_data_all(),
             ai_config: Some(self.ai.config.clone()),
             clipboard,
@@ -19822,6 +19862,39 @@ impl AppView {
         }
         if self.pending_plugin_events.len() < 256 {
             self.pending_plugin_events.push((name.to_string(), payload));
+        }
+    }
+
+    /// Land one validated plugin block write: flush the open
+    /// editor first, refuse if the file changed since dispatch
+    /// computed it (base_hash), then atomic write + index +
+    /// editor reload + noteChanged.
+    fn apply_block_write(
+        &mut self,
+        plugin_id: &str,
+        path: &str,
+        xml: &str,
+        base_hash: u64,
+        summary: &str,
+    ) {
+        self.qdoc_save(path);
+        let current = std::fs::read_to_string(self.index.root.join(path)).unwrap_or_default();
+        if crate::vaultfs::content_hash(current.as_bytes()) != base_hash {
+            self.status_msg =
+                format!("插件 {plugin_id} 的块操作已放弃：{path} 在调用后已被修改，请重试");
+            return;
+        }
+        match vaultfs::atomic_write(&self.index.root, path, xml.as_bytes()) {
+            Ok(()) => {
+                self.record_self_write(path, xml);
+                self.index.upsert_content(path, xml);
+                self.qdoc_reload(path);
+                self.status_msg = format!("插件 {plugin_id}：{summary}（{path}）");
+                self.emit_plugin_event("noteChanged", serde_json::json!({ "path": path }));
+            }
+            Err(err) => {
+                self.status_msg = format!("插件 {plugin_id} 块操作落盘失败：{err}");
+            }
         }
     }
 
@@ -20009,6 +20082,16 @@ impl AppView {
                         .insert((plugin_id.to_string(), view_id), (title, icon));
                     cx.notify();
                 }
+                Effect::BlockWrite {
+                    path,
+                    xml,
+                    base_hash,
+                    summary,
+                    ..
+                } => {
+                    self.apply_block_write(plugin_id, &path, &xml, base_hash, &summary);
+                    cx.notify();
+                }
                 Effect::ClipboardWrite(text) => {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                 }
@@ -20157,6 +20240,15 @@ impl AppView {
                         } => {
                             self.plugin_view_titles
                                 .insert((plugin_id.to_string(), view_id), (title, icon));
+                        }
+                        Effect::BlockWrite {
+                            path,
+                            xml,
+                            base_hash,
+                            summary,
+                            ..
+                        } => {
+                            self.apply_block_write(plugin_id, &path, &xml, base_hash, &summary);
                         }
                         Effect::ClipboardWrite(text) => {
                             self.pending_clipboard_write = Some(text);

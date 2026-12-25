@@ -588,6 +588,10 @@ pub struct HostContext {
     pub search: Option<std::sync::Arc<dyn Fn(&str, usize) -> Vec<SearchHitLite> + Send + Sync>>,
     /// App language ("zh" | "en") for plugin localizations.
     pub language: String,
+    /// Serialized XML of the active `.xml` rich document (including
+    /// unsaved in-editor state), for `editor.getBlocks` / block
+    /// writes. None when the active note is `.md` or absent.
+    pub active_xml: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -632,6 +636,19 @@ pub enum Effect {
         icon: Option<String>,
     },
     ClipboardWrite(String),
+    /// One validated block operation on an `.xml` rich document:
+    /// `xml` is the full new serialization computed at dispatch
+    /// time; the app lands it atomically only if the file still
+    /// hashes to `base_hash` (no clobbering edits made since).
+    /// Agent-triggered writes are quarantined into a block
+    /// ChangeSet built from `op` + projection diff instead.
+    BlockWrite {
+        path: String,
+        xml: String,
+        base_hash: u64,
+        op: Value,
+        summary: String,
+    },
 }
 
 struct HostState {
@@ -927,6 +944,13 @@ fn usage_detail(method: &str, params: &Value, response: &Value) -> Option<String
                 format!("AI 补全失败：{err}")
             }
         }
+        "editor.insertBlock" | "editor.updateBlock" | "editor.deleteBlock" | "editor.moveBlock" => {
+            if ok {
+                format!("{method} 成功")
+            } else {
+                format!("{method} 拒绝：{err}")
+            }
+        }
         "vault.deleteNote" | "vault.renameNote" => {
             let path = params
                 .get("path")
@@ -942,6 +966,36 @@ fn usage_detail(method: &str, params: &Value, response: &Value) -> Option<String
         _ => return None,
     };
     Some(detail)
+}
+
+/// Active document as block-addressable XML, or the error envelope
+/// to return: `.md` (or no) active note is `not_block_document`.
+fn active_block_xml(state: &HostState) -> Result<(String, String), Value> {
+    let Some(active) = &state.ctx.active else {
+        return Err(err_response(
+            "not_block_document",
+            "当前没有打开的富文档（.xml）；块 API 只适用于 .xml 文档",
+        ));
+    };
+    if !active.path.ends_with(".xml") {
+        return Err(err_response(
+            "not_block_document",
+            format!(
+                "当前文档 {} 不是富文档（.xml）；.md 请用 editor.insertText 等文本 API",
+                active.path
+            ),
+        ));
+    }
+    if let Some(xml) = &state.ctx.active_xml {
+        return Ok((active.path.clone(), xml.clone()));
+    }
+    // Fallback: read from disk (trial runs / stale context).
+    match crate::vaultfs::confined_path(&state.vault_root, &active.path)
+        .and_then(|p| std::fs::read_to_string(&p).map_err(|e| format!("读取失败：{e}")))
+    {
+        Ok(xml) => Ok((active.path.clone(), xml)),
+        Err(e) => Err(err_response("not_found", e)),
+    }
 }
 
 fn dispatch(state: &mut HostState, request: &Value) -> Value {
@@ -1613,6 +1667,56 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
             });
             ok(json!({"queued": true}))
         }
+        "editor.getBlocks" => match active_block_xml(state) {
+            Err(resp) => resp,
+            Ok((_path, xml)) => match crate::qdoc_blocks::blocks_json(&xml) {
+                Ok(mut tree) => {
+                    tree["path"] = json!(_path);
+                    ok(tree)
+                }
+                Err(e) => err_response(e.code, e.message),
+            },
+        },
+        "editor.insertBlock" | "editor.updateBlock" | "editor.deleteBlock" | "editor.moveBlock" => {
+            // Permission already rechecked above via the contract
+            // table (editor:write). Validate + compute the new
+            // document now; landing is an Effect so the app keeps
+            // single-writer discipline (atomic write + index +
+            // editor reload, or ChangeSet quarantine for Agent).
+            let op_kind = match method {
+                "editor.insertBlock" => "insert",
+                "editor.updateBlock" => "update",
+                "editor.deleteBlock" => "delete",
+                _ => "move",
+            };
+            let mut op = params.clone();
+            if !op.is_object() {
+                op = json!({});
+            }
+            op["kind"] = json!(op_kind);
+            match active_block_xml(state) {
+                Err(resp) => resp,
+                Ok((path, xml)) => match crate::qdoc_blocks::apply_op(&xml, &op) {
+                    Ok((new_xml, summary, result)) => {
+                        if !state.dry_run {
+                            state.effects.push(Effect::BlockWrite {
+                                path: path.clone(),
+                                base_hash: crate::vaultfs::content_hash(xml.as_bytes()),
+                                xml: new_xml,
+                                op,
+                                summary: summary.clone(),
+                            });
+                        }
+                        let mut result = result;
+                        result["path"] = json!(path);
+                        result["queued"] = json!(true);
+                        result["summary"] = json!(summary);
+                        ok(result)
+                    }
+                    Err(e) => err_response(e.code, e.message),
+                },
+            }
+        }
         "ui.openNote" => {
             let raw = params.get("path").and_then(|p| p.as_str()).unwrap_or("");
             match checked_note_path(raw) {
@@ -2282,6 +2386,7 @@ mod tests {
                     clipboard: None,
                     search: None,
                     language: "zh".into(),
+                    active_xml: None,
                 },
                 effects: Vec::new(),
                 ai_calls: (std::time::Instant::now(), 0),
@@ -2457,6 +2562,7 @@ mod tests {
                 selection: String::new(),
             }),
             language: "zh".into(),
+            active_xml: None,
         };
         // View data loads in useEffect; poll + re-render until settled.
         let mut schema_text = String::new();
@@ -2848,6 +2954,74 @@ mod tests {
             "{:?}",
             by_id("legacy").error
         );
+        let _ = std::fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn block_api_permission_document_kind_and_effect() {
+        let vault = temp_dir("blocks");
+        let xml = "<title>演示</title>\n<p>第一段</p>\n<future-block>未知</future-block>\n";
+        let ctx = |path: &str| HostContext {
+            active: Some(ActiveNote {
+                path: path.to_string(),
+                title: "演示".into(),
+                selection: String::new(),
+            }),
+            active_xml: Some(xml.to_string()),
+            ..Default::default()
+        };
+        let session = |permissions: &str, path: &str| {
+            let manifest: Manifest =
+                serde_json::from_str(&manifest_json("blocks", permissions)).unwrap();
+            HostSession::new(&vault, &vault, &manifest, ctx(path), false)
+        };
+        // No editor:read/write grants: per-call permission recheck.
+        let mut denied = session("[]", "doc.xml");
+        let resp = denied.call("editor.getBlocks", json!({}));
+        assert_eq!(resp["error"]["code"], json!("permission_denied"), "{resp}");
+        let resp = denied.call(
+            "editor.insertBlock",
+            json!({"block": {"type": "todo", "text": "x"}}),
+        );
+        assert_eq!(resp["error"]["code"], json!("permission_denied"), "{resp}");
+        // .md active document: explicit not_block_document.
+        let mut md = session(r#"["editor:read", "editor:write"]"#, "note.md");
+        let resp = md.call("editor.getBlocks", json!({}));
+        assert_eq!(resp["error"]["code"], json!("not_block_document"), "{resp}");
+        let resp = md.call("editor.deleteBlock", json!({"id": "0"}));
+        assert_eq!(resp["error"]["code"], json!("not_block_document"), "{resp}");
+        // .xml: read tree, insert queues a BlockWrite effect with
+        // the computed document; unknown block preserved.
+        let mut ok_session = session(r#"["editor:read", "editor:write"]"#, "doc.xml");
+        let resp = ok_session.call("editor.getBlocks", json!({}));
+        assert_eq!(resp["ok"], json!(true), "{resp}");
+        assert_eq!(resp["result"]["blocks"][1]["type"], json!("raw"));
+        let resp = ok_session.call(
+            "editor.insertBlock",
+            json!({"afterId": "0", "block": {"type": "todo", "text": "插件待办"}}),
+        );
+        assert_eq!(resp["ok"], json!(true), "{resp}");
+        assert_eq!(resp["result"]["id"], json!("1"));
+        let effects = ok_session.take_effects();
+        assert_eq!(effects.len(), 1);
+        match &effects[0] {
+            Effect::BlockWrite {
+                path,
+                xml: new_xml,
+                summary,
+                ..
+            } => {
+                assert_eq!(path, "doc.xml");
+                assert!(new_xml.contains("插件待办"));
+                assert!(new_xml.contains("<future-block>未知</future-block>"));
+                assert!(summary.contains("插入待办块"));
+            }
+            other => panic!("expected BlockWrite, got {other:?}"),
+        }
+        // Readonly block write refused at dispatch, no effect queued.
+        let resp = ok_session.call("editor.deleteBlock", json!({"id": "1"}));
+        assert_eq!(resp["error"]["code"], json!("readonly_block"), "{resp}");
+        assert!(ok_session.take_effects().is_empty());
         let _ = std::fs::remove_dir_all(&vault);
     }
 }

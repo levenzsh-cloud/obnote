@@ -450,6 +450,62 @@ declare namespace ObNote {
     [key: string]: unknown;
   }
 
+  /** 富文档块节点（editor.getBlocks，apiVersion 1.1）。id 为路径 id
+   *  （"0" / "0.2"），插入/删除/移动后会移位，写后请重新 getBlocks。
+   *  readonly 块（未知/未建模）不可 update/delete/move。 */
+  interface BlockNode {
+    id: string;
+    type: string;
+    text: string;
+    props: Record<string, unknown>;
+    readonly: boolean;
+    children: BlockNode[];
+  }
+
+  interface BlockTree {
+    path: string;
+    title: string;
+    blocks: BlockNode[];
+  }
+
+  interface BlockSpec {
+    type: "text" | "heading" | "bullet" | "ordered" | "todo" | "code" | "quote" | "callout" | "divider";
+    text?: string;
+    props?: { level?: number; done?: boolean; lang?: string; emoji?: string };
+    children?: BlockSpec[];
+  }
+
+  interface InsertBlockParams {
+    block: BlockSpec;
+    afterId?: string;
+    beforeId?: string;
+    parentId?: string;
+    index?: number;
+  }
+
+  interface UpdateBlockParams {
+    id: string;
+    /** 纯文本替换（行内格式重置）。 */
+    text?: string;
+    type?: BlockSpec["type"];
+    props?: { done?: boolean; level?: number; lang?: string };
+  }
+
+  interface MoveBlockParams {
+    id: string;
+    afterId?: string;
+    beforeId?: string;
+    parentId?: string;
+    index?: number;
+  }
+
+  interface BlockWriteResult {
+    id: string;
+    path: string;
+    queued: boolean;
+    summary: string;
+  }
+
   interface ActiveNote {
     path: string;
     title: string;
@@ -602,6 +658,16 @@ declare namespace ObNote {
       replaceSelection(text: string): Promise<void>;
       /** 按字节偏移或行列定位光标。 */
       setCursor(pos: { offset: number } | { line: number; column: number }): Promise<void>;
+      /** 读取当前富文档（.xml）块树（id/type/text/props/readonly/children）。apiVersion 1.1。 */
+      getBlocks(): Promise<BlockTree>;
+      /** 向当前富文档插入块（缺省追加到文末）。apiVersion 1.1。 */
+      insertBlock(params: InsertBlockParams): Promise<BlockWriteResult>;
+      /** 更新当前富文档某块的文本/类型/属性。apiVersion 1.1。 */
+      updateBlock(params: UpdateBlockParams): Promise<BlockWriteResult>;
+      /** 删除当前富文档某块（含子树）。apiVersion 1.1。 */
+      deleteBlock(id: string): Promise<BlockWriteResult>;
+      /** 移动当前富文档某块（含子树）到新位置。apiVersion 1.1。 */
+      moveBlock(params: MoveBlockParams): Promise<BlockWriteResult>;
     };
 
     ui: {
@@ -793,6 +859,9 @@ declare module "obnote" {
   export type DataNote = ObNote.DataNote;
   export type DataQueryParams = ObNote.DataQueryParams;
   export type ActiveNote = ObNote.ActiveNote;
+  export type BlockNode = ObNote.BlockNode;
+  export type BlockTree = ObNote.BlockTree;
+  export type BlockSpec = ObNote.BlockSpec;
   export type FetchOptions = ObNote.FetchOptions;
   export type FetchResult = ObNote.FetchResult;
   export type NoteChangedEvent = ObNote.NoteChangedEvent;

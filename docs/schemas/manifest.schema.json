@@ -45,7 +45,7 @@
     },
     "apiVersion": {
       "default": "1.0",
-      "description": "插件针对的 Host API 版本（\"主.次\"，当前宿主 1.0，最低支持 1.0）。1.x 只加不改：声明更低 1.y 可在更新宿主运行；次版本高于宿主或主版本不同则拒载。缺省按最低版处理（兼容旧插件）。策略见 docs/plugin-sdk.md「apiVersion 与弃用策略」。",
+      "description": "插件针对的 Host API 版本（\"主.次\"，当前宿主 1.1，最低支持 1.0）。1.x 只加不改：声明更低 1.y 可在更新宿主运行；次版本高于宿主或主版本不同则拒载。缺省按最低版处理（兼容旧插件）。策略见 docs/plugin-sdk.md「apiVersion 与弃用策略」。",
       "pattern": "^[0-9]+\\.[0-9]+$",
       "type": "string"
     },

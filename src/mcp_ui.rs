@@ -192,6 +192,9 @@ impl AppView {
                         ) {
                             self.record_self_write(rel, &content);
                             self.index.upsert_content(rel, &content);
+                            if rel.ends_with(".xml") {
+                                self.qdoc_reload(rel);
+                            }
                             if self.is_open(rel) && !self.rel_is_dirty(rel) {
                                 self.refresh_editors(rel, &content);
                             } else if self.is_open(rel) {
@@ -1013,6 +1016,13 @@ impl AppView {
             );
         if expanded {
             for (fi, file) in item.changeset.files.iter().enumerate() {
+                if let Some(summary) = &file.block_summary {
+                    card = card.child(div().text_size(px(11.)).text_color(c(t.accent)).child(
+                        format!(
+                            "块操作：{summary}（下方为文本投影 diff；拒绝任一段即拒绝整个块操作）"
+                        ),
+                    ));
+                }
                 for (hi, hunk) in file.hunks.iter().enumerate() {
                     let mut diff = div()
                         .flex()

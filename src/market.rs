@@ -979,6 +979,19 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             0,
         ),
         builtin_entry(
+            "block-outline",
+            "块大纲",
+            "1.0.0",
+            "TSX 示例插件（apiVersion 1.1 块寻址）：当前富文档块树大纲与待办，勾选写回、一键加待办。",
+            vec![
+                Permission::VaultRead,
+                Permission::EditorRead,
+                Permission::EditorWrite,
+            ],
+            PluginKind::Tsx,
+            0,
+        ),
+        builtin_entry(
             "random-note",
             "随机笔记",
             "1.1.0",
@@ -1037,6 +1050,11 @@ pub fn builtin_package_files(id: &str) -> Option<Vec<(String, Vec<u8>)>> {
             include_str!("../examples/plugins/ai-chat/manifest.json"),
             include_str!("../examples/plugins/ai-chat/main.tsx"),
             include_str!("../examples/plugins/ai-chat/README.md"),
+        ),
+        "block-outline" => (
+            include_str!("../examples/plugins/block-outline/manifest.json"),
+            include_str!("../examples/plugins/block-outline/main.tsx"),
+            include_str!("../examples/plugins/block-outline/README.md"),
         ),
         "random-note" => (
             include_str!("../examples/plugins/random-note/manifest.json"),

@@ -169,9 +169,9 @@ pub fn approve(vault_root: &Path, id: &str) -> Result<(ReviewItem, Vec<String>),
     // current content no longer matches `before`, re-diff is the user's
     // call — refuse rather than silently clobber.
     for file in &item.changeset.files {
-        if file.rel_path.ends_with(".xml") {
+        if file.rel_path.ends_with(".xml") && file.block_op.is_none() {
             return Err(format!(
-                "{} 是富文档，不支持文本 ChangeSet 落盘；请在富文档编辑器中修改",
+                "{} 是富文档，不支持文本 ChangeSet 落盘；请用块操作（doc.* / editor.*Block）提议",
                 file.rel_path
             ));
         }
@@ -179,7 +179,16 @@ pub fn approve(vault_root: &Path, id: &str) -> Result<(ReviewItem, Vec<String>),
             .ok()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .unwrap_or_default();
-        if current != file.before {
+        // Block changesets diff projections; stale-check on the
+        // projection of the current XML.
+        let current_cmp = if file.block_op.is_some() {
+            crate::qdoc_index::extract(&current)
+                .map(|ex| ex.projection)
+                .unwrap_or(current)
+        } else {
+            current
+        };
+        if current_cmp != file.before {
             return Err(format!(
                 "{} 在提议后已被修改，拒绝应用以免覆盖；请让提议方重新生成",
                 file.rel_path
@@ -188,6 +197,30 @@ pub fn approve(vault_root: &Path, id: &str) -> Result<(ReviewItem, Vec<String>),
     }
     let mut written = Vec::new();
     for file in &mut item.changeset.files {
+        if let Some(op) = &file.block_op {
+            // A block op is atomic: rejecting any preview hunk
+            // rejects the whole operation (no partial block write).
+            if file.hunks.iter().any(|h| h.state == HunkState::Rejected) {
+                continue;
+            }
+            for hunk in &mut file.hunks {
+                if hunk.state == HunkState::Pending {
+                    hunk.state = HunkState::Accepted;
+                }
+            }
+            let current = crate::vaultfs::confined_path(vault_root, &file.rel_path)
+                .ok()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .unwrap_or_default();
+            let (xml, _summary, _result) = crate::qdoc_blocks::apply_op(&current, op)
+                .map_err(|e| format!("块操作应用失败：{}", e.message))?;
+            if xml == current {
+                continue;
+            }
+            crate::vaultfs::atomic_write(vault_root, &file.rel_path, xml.as_bytes())?;
+            written.push(file.rel_path.clone());
+            continue;
+        }
         for hunk in &mut file.hunks {
             if hunk.state == HunkState::Pending {
                 hunk.state = HunkState::Accepted;
@@ -263,6 +296,58 @@ mod tests {
             std::fs::read_to_string(dir.join("b.md")).unwrap(),
             "v1.5 用户手改\n"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_changeset_approve_applies_op_not_projection() {
+        let dir = temp_vault("block");
+        let xml = "<title>演示</title>\n<p>第一段</p>\n";
+        std::fs::write(dir.join("doc.xml"), xml).unwrap();
+        let before = crate::qdoc_index::extract(xml).unwrap().projection;
+        let op = serde_json::json!({"kind":"insert","block":{"type":"todo","text":"审核待办"}});
+        let (after_xml, summary, _) = crate::qdoc_blocks::apply_op(xml, &op).unwrap();
+        let after = crate::qdoc_index::extract(&after_xml).unwrap().projection;
+        let cs = crate::ai::block_changeset("doc.xml", "块操作", &before, &after, op, &summary);
+        let item = submit(&dir, "mcp", "MCP 块操作 doc.xml", cs).unwrap();
+        // Pending: file untouched.
+        assert_eq!(std::fs::read_to_string(dir.join("doc.xml")).unwrap(), xml);
+        let (_item, written) = approve(&dir, &item.id).unwrap();
+        assert_eq!(written, vec!["doc.xml".to_string()]);
+        let landed = std::fs::read_to_string(dir.join("doc.xml")).unwrap();
+        assert!(landed.contains("审核待办"), "{landed}");
+        assert!(landed.contains("<title>演示</title>"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_changeset_stale_guard_and_hunk_reject() {
+        let dir = temp_vault("block-stale");
+        let xml = "<title>演示</title>\n<p>第一段</p>\n";
+        std::fs::write(dir.join("doc.xml"), xml).unwrap();
+        let before = crate::qdoc_index::extract(xml).unwrap().projection;
+        let op = serde_json::json!({"kind":"delete","id":"0"});
+        let (after_xml, summary, _) = crate::qdoc_blocks::apply_op(xml, &op).unwrap();
+        let after = crate::qdoc_index::extract(&after_xml).unwrap().projection;
+        // User edits after proposal -> approve refuses.
+        let cs =
+            crate::ai::block_changeset("doc.xml", "块操作", &before, &after, op.clone(), &summary);
+        let item = submit(&dir, "agent", "块操作", cs).unwrap();
+        std::fs::write(
+            dir.join("doc.xml"),
+            "<title>演示</title>\n<p>用户改了</p>\n",
+        )
+        .unwrap();
+        assert!(approve(&dir, &item.id).is_err());
+        // Rejecting a preview hunk rejects the whole op.
+        std::fs::write(dir.join("doc.xml"), xml).unwrap();
+        let cs = crate::ai::block_changeset("doc.xml", "块操作", &before, &after, op, &summary);
+        let mut item = submit(&dir, "agent", "块操作", cs).unwrap();
+        item.changeset.files[0].hunks[0].state = HunkState::Rejected;
+        save_hunk_states(&dir, &item).unwrap();
+        let (_item, written) = approve(&dir, &item.id).unwrap();
+        assert!(written.is_empty());
+        assert_eq!(std::fs::read_to_string(dir.join("doc.xml")).unwrap(), xml);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

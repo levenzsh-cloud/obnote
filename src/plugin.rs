@@ -1472,7 +1472,9 @@ mod tests {
             contract["apiVersion"]["minSupported"].as_str().unwrap(),
             fmt(crate::contract_gen::API_VERSION_MIN_SUPPORTED)
         );
-        // Every shipped example declares the current apiVersion.
+        // Every shipped example declares an apiVersion the host
+        // runs (minSupported..=current): older declarations prove
+        // 1.x backward compatibility, block-outline declares 1.1.
         let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/plugins");
         let mut count = 0;
         for entry in std::fs::read_dir(examples).unwrap().flatten() {
@@ -1483,14 +1485,23 @@ mod tests {
             count += 1;
             let manifest: Manifest =
                 serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
-            assert_eq!(
-                manifest.api_version.as_deref(),
-                Some(fmt(crate::contract_gen::API_VERSION_CURRENT).as_str()),
-                "{} 未声明当前 apiVersion",
+            let declared = manifest
+                .api_version
+                .as_deref()
+                .unwrap_or_else(|| panic!("{} 未声明 apiVersion", manifest_path.display()));
+            let mut parts = declared.split('.');
+            let declared = (
+                parts.next().unwrap().parse::<u32>().unwrap(),
+                parts.next().unwrap().parse::<u32>().unwrap(),
+            );
+            assert!(
+                declared >= crate::contract_gen::API_VERSION_MIN_SUPPORTED
+                    && declared <= crate::contract_gen::API_VERSION_CURRENT,
+                "{} apiVersion {declared:?} 超出宿主支持范围",
                 manifest_path.display()
             );
             manifest.validate("9999.0.0").unwrap();
         }
-        assert_eq!(count, 10, "TSX 示例数量变化时同步更新本断言");
+        assert_eq!(count, 11, "TSX 示例数量变化时同步更新本断言");
     }
 }

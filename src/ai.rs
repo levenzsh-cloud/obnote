@@ -1193,6 +1193,15 @@ pub struct FileChange {
     pub hunks: Vec<Hunk>,
     /// Line index in `before` where each hunk starts (parallel to hunks).
     pub hunk_starts: Vec<usize>,
+    /// Block operation for `.xml` rich documents (apiVersion 1.1):
+    /// `before`/`after` hold the Markdown projections for the diff
+    /// preview, and approval re-applies this op to the current XML
+    /// instead of writing projection text. None for text changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_op: Option<serde_json::Value>,
+    /// Human summary of the block operation (review center).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1240,6 +1249,32 @@ pub fn diff_file(rel_path: &str, before: &str, after: &str) -> FileChange {
         after: after.to_string(),
         hunks,
         hunk_starts: starts,
+        block_op: None,
+        block_summary: None,
+    }
+}
+
+/// ChangeSet for one `.xml` block operation: projection diff for
+/// preview + the op itself for approval-time application.
+pub fn block_changeset(
+    rel_path: &str,
+    title: &str,
+    before_projection: &str,
+    after_projection: &str,
+    op: serde_json::Value,
+    summary: &str,
+) -> ChangeSet {
+    let mut file = diff_file(rel_path, before_projection, after_projection);
+    file.block_op = Some(op);
+    file.block_summary = Some(summary.to_string());
+    ChangeSet {
+        id: format!(
+            "cs-{}",
+            crate::vaultfs::content_hash(after_projection.as_bytes())
+        ),
+        title: title.to_string(),
+        files: vec![file],
+        applied: false,
     }
 }
 
