@@ -31,6 +31,8 @@ pub enum Permission {
     Clipboard,
     #[serde(rename = "ai:invoke")]
     AiInvoke,
+    #[serde(rename = "secrets")]
+    Secrets,
 }
 
 impl Permission {
@@ -43,6 +45,7 @@ impl Permission {
             Permission::Network => "network",
             Permission::Clipboard => "clipboard",
             Permission::AiInvoke => "ai:invoke",
+            Permission::Secrets => "secrets",
         }
     }
     /// (short label, plain-language explanation) for the approval dialog.
@@ -58,6 +61,10 @@ impl Permission {
             ),
             Permission::Clipboard => ("剪贴板", "读取或写入系统剪贴板（读取会记入权限使用日志）"),
             Permission::AiInvoke => ("调用 AI", "通过宿主调用已配置的大模型（P3 起）"),
+            Permission::Secrets => (
+                "插件密钥",
+                "在系统钥匙串中保存本插件自己的密钥（如第三方 API Key），只能读写本插件命名空间，卸载删除数据时一并清除",
+            ),
         }
     }
 }

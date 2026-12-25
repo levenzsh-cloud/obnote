@@ -33,6 +33,7 @@ PERM_VARIANT = {
     "network": "Network",
     "clipboard": "Clipboard",
     "ai:invoke": "AiInvoke",
+    "secrets": "Secrets",
 }
 
 HEADER = "由 scripts/gen-contract.py 从 docs/contract.json 生成，勿手改；改 contract 后重跑生成器。"

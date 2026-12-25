@@ -658,8 +658,12 @@ struct HostState {
     /// while the worker thread is inside the provider call.
     ai_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
     /// Trial/preview mode: writes are captured as effects only,
-    /// storage.set does not persist, ai.complete returns mock text.
+    /// storage.set does not persist, ai.complete returns mock text,
+    /// secrets.get returns null (trial never reads real secrets).
     dry_run: bool,
+    /// System-keychain store for `secrets.*` (namespace forced to
+    /// `plugin.<id>` in dispatch).
+    secrets: std::sync::Arc<dyn crate::secrets::SecretStore>,
 }
 
 /// Host-call session shared by the TSX runtime and the declarative
@@ -715,6 +719,7 @@ impl HostSession {
                 ai_stream: None,
                 ai_cancel: None,
                 dry_run,
+                secrets: crate::secrets::default_store(),
             },
         }
     }
@@ -731,6 +736,13 @@ impl HostSession {
     /// job (see HostState fields). Called by the TSX runtime
     /// before `call`; the sink closes when the session drops,
     /// which is how the forwarder knows the stream ended.
+    /// Inject a secret store (tests use MemoryStore so they never
+    /// touch the developer's real keychain).
+    #[allow(dead_code)]
+    pub fn set_secret_store(&mut self, store: std::sync::Arc<dyn crate::secrets::SecretStore>) {
+        self.state.secrets = store;
+    }
+
     pub fn set_ai_stream(
         &mut self,
         sink: Option<std::sync::mpsc::Sender<String>>,
@@ -886,6 +898,14 @@ fn usage_detail(method: &str, params: &Value, response: &Value) -> Option<String
                 format!("写入剪贴板（{len} 字节）")
             } else {
                 format!("写入剪贴板拒绝：{err}")
+            }
+        }
+        "secrets.get" | "secrets.set" | "secrets.delete" => {
+            let key = params.get("key").and_then(|k| k.as_str()).unwrap_or("");
+            if ok {
+                format!("{method} {key}")
+            } else {
+                format!("{method} {key} 拒绝/失败：{err}")
             }
         }
         "ai.complete" | "ai.invoke" => {
@@ -1200,6 +1220,47 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
             match write_plugin_data(&state.plugin_dir, &data) {
                 Ok(()) => ok(json!({})),
                 Err(e) => err_response("io", e),
+            }
+        }
+        // Plugin secrets: system keychain, namespace forced to
+        // this plugin (a plugin can never name another namespace,
+        // core secrets included). Permission `secrets` rechecked
+        // above; values never enter effects/logs/usage details.
+        "secrets.get" => {
+            let key = params.get("key").and_then(|k| k.as_str()).unwrap_or("");
+            if state.dry_run {
+                return ok(json!({"value": Value::Null, "dryRun": true}));
+            }
+            let ns = crate::secrets::plugin_namespace(&state.plugin_id);
+            match state.secrets.get(&ns, key) {
+                Ok(value) => ok(json!({"value": value})),
+                Err(e) => err_response("secrets_unavailable", e),
+            }
+        }
+        "secrets.set" => {
+            let key = params.get("key").and_then(|k| k.as_str()).unwrap_or("");
+            let value = params.get("value").and_then(|v| v.as_str()).unwrap_or("");
+            if value.len() > 16 * 1024 {
+                return err_response("too_large", "secret value 超过 16KB 上限");
+            }
+            if state.dry_run {
+                return ok(json!({"queued": true, "dryRun": true}));
+            }
+            let ns = crate::secrets::plugin_namespace(&state.plugin_id);
+            match state.secrets.set(&ns, key, value) {
+                Ok(()) => ok(json!({})),
+                Err(e) => err_response("secrets_unavailable", e),
+            }
+        }
+        "secrets.delete" => {
+            let key = params.get("key").and_then(|k| k.as_str()).unwrap_or("");
+            if state.dry_run {
+                return ok(json!({"queued": true, "dryRun": true}));
+            }
+            let ns = crate::secrets::plugin_namespace(&state.plugin_id);
+            match state.secrets.delete(&ns, key) {
+                Ok(()) => ok(json!({})),
+                Err(e) => err_response("secrets_unavailable", e),
             }
         }
         "log" => {
@@ -1950,6 +2011,77 @@ mod tests {
     }
 
     #[test]
+    fn plugin_secrets_namespace_isolation_and_permission() {
+        use crate::secrets::{MemoryStore, SecretStore};
+        let vault = temp_dir("secrets");
+        let store: std::sync::Arc<dyn SecretStore> = std::sync::Arc::new(MemoryStore::default());
+        // Core secret exists; plugins must never reach it.
+        store
+            .set(
+                crate::secrets::CORE_AI_NS,
+                crate::secrets::CORE_AI_KEY,
+                "sk-core",
+            )
+            .unwrap();
+        let session_for = |id: &str, permissions: &str, dry_run: bool| {
+            let manifest: Manifest = serde_json::from_str(&manifest_json(id, permissions)).unwrap();
+            let mut session =
+                HostSession::new(&vault, &vault, &manifest, HostContext::default(), dry_run);
+            session.set_secret_store(store.clone());
+            session
+        };
+        // Without the secrets permission: denied per-call.
+        let mut denied = session_for("alpha", "[]", false);
+        let resp = denied.call("secrets.get", json!({"key": "api-key"}));
+        assert_eq!(resp["error"]["code"], json!("permission_denied"), "{resp}");
+        // Alpha stores its own key.
+        let mut alpha = session_for("alpha", r#"["secrets"]"#, false);
+        let resp = alpha.call(
+            "secrets.set",
+            json!({"key": "api-key", "value": "alpha-key"}),
+        );
+        assert_eq!(resp["ok"], json!(true), "{resp}");
+        let resp = alpha.call("secrets.get", json!({"key": "api-key"}));
+        assert_eq!(resp["result"]["value"], json!("alpha-key"));
+        // Beta sees its own (empty) namespace, not alpha's, and
+        // cannot name the core namespace through the key either.
+        let mut beta = session_for("beta", r#"["secrets"]"#, false);
+        let resp = beta.call("secrets.get", json!({"key": "api-key"}));
+        assert_eq!(resp["result"]["value"], Value::Null);
+        let resp = beta.call("secrets.get", json!({"key": "../core.ai/api-key"}));
+        assert_eq!(resp["ok"], json!(false), "{resp}");
+        assert_eq!(
+            store
+                .get(crate::secrets::CORE_AI_NS, crate::secrets::CORE_AI_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("sk-core")
+        );
+        // Usage log records the key name, never the value.
+        let usage = alpha.take_usage();
+        assert!(usage
+            .iter()
+            .any(|u| u.detail.contains("secrets.set api-key")));
+        assert!(usage.iter().all(|u| !u.detail.contains("alpha-key")));
+        // Dry-run (trial) never reads or writes real secrets.
+        let mut trial = session_for("alpha", r#"["secrets"]"#, true);
+        let resp = trial.call("secrets.get", json!({"key": "api-key"}));
+        assert_eq!(resp["result"]["value"], Value::Null);
+        let resp = trial.call("secrets.set", json!({"key": "api-key", "value": "trial"}));
+        assert_eq!(resp["ok"], json!(true));
+        assert_eq!(
+            store.get("plugin.alpha", "api-key").unwrap().as_deref(),
+            Some("alpha-key")
+        );
+        // Delete + namespace clear (uninstall path).
+        let resp = alpha.call("secrets.delete", json!({"key": "api-key"}));
+        assert_eq!(resp["ok"], json!(true));
+        alpha.call("secrets.set", json!({"key": "other", "value": "x"}));
+        assert_eq!(store.delete_namespace("plugin.alpha").unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&vault);
+    }
+
+    #[test]
     fn discovery_reports_broken_plugins() {
         let vault = temp_dir("discover");
         write_plugin(
@@ -2104,6 +2236,7 @@ mod tests {
                 ai_stream: None,
                 ai_cancel: None,
                 dry_run: false,
+                secrets: std::sync::Arc::new(crate::secrets::MemoryStore::default()),
             }
         };
         // No permissions: denied.

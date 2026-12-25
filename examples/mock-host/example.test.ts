@@ -68,3 +68,24 @@ test("net.fetch 用 fetchHandler 注入假响应（不发真实请求）", async
   assertEqual(r.status, 200);
   assertEqual(r.json.url, "https://api.example.com/x");
 });
+
+test("secrets 注入/读写/删除 + 权限复检", async () => {
+  const host = createMockHost({
+    secrets: { "api-key": "sk-seeded" },
+    permissions: ["secrets"],
+  });
+  assertEqual(await host.obnote.secrets.get("api-key"), "sk-seeded");
+  await host.obnote.secrets.set("api-key", "sk-new");
+  assertEqual(host.state.secrets.get("api-key"), "sk-new");
+  await host.obnote.secrets.delete("api-key");
+  assertEqual(await host.obnote.secrets.get("api-key"), null);
+
+  const denied = createMockHost({ permissions: ["vault:read"] });
+  let code = "";
+  try {
+    await denied.obnote.secrets.get("api-key");
+  } catch (e) {
+    code = (e as any).code;
+  }
+  assertEqual(code, "permission_denied", "未批准 secrets 权限应被拒");
+});

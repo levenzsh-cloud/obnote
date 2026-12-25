@@ -624,6 +624,15 @@ declare namespace ObNote {
       set(key: string, value: unknown): Promise<void>;
     };
 
+    secrets: {
+      /** 读取本插件保存在系统钥匙串中的密钥（仅本插件命名空间）。 */
+      get(key: string): Promise<string | null>;
+      /** 把密钥（如第三方 API Key）存入系统钥匙串，不要放进 storage/data.json。 */
+      set(key: string, value: string): Promise<void>;
+      /** 删除本插件保存的密钥。 */
+      delete(key: string): Promise<void>;
+    };
+
     net: {
       /** 经宿主发 HTTP 请求（域名受 manifest networkDomains 白名单约束）。 */
       fetch(url: string, options?: FetchOptions): Promise<FetchResult>;

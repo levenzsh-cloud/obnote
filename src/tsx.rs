@@ -1720,6 +1720,16 @@ const obnote = {
         return r ? r.value : null; }); },
     set: function (key, value) { return __hostCall("storage.set", { key: key, value: value }); },
   },
+  // System-keychain secrets (permission "secrets", own namespace
+  // only). Use for third-party API keys instead of storage.
+  secrets: {
+    get: function (key) {
+      return __hostCall("secrets.get", { key: key }).then(function (r) {
+        return r ? r.value : null; }); },
+    set: function (key, value) {
+      return __hostCall("secrets.set", { key: key, value: String(value) }); },
+    delete: function (key) { return __hostCall("secrets.delete", { key: key }); },
+  },
   net: {
     fetch: function (url, opts) {
       opts = opts || {};
@@ -2975,7 +2985,7 @@ mod tests {
         // same runner authors use (`obnote plugin test`).
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/mock-host/example.test.ts");
         let report = run_plugin_test_file(&file).unwrap();
-        assert!(report.contains("4 通过"), "{report}");
+        assert!(report.contains("5 通过"), "{report}");
     }
 
     #[test]

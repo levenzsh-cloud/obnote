@@ -350,6 +350,7 @@ impl AppView {
             token: self.mcp.draft_token.trim().to_string(),
             trusted: false,
             enabled: true,
+            secret_state: Default::default(),
         };
         if let Err(err) = config.validate() {
             self.status_msg = err;
@@ -444,7 +445,7 @@ impl AppView {
 
         body = body.child(self.setting_row(
             "MCP Server",
-            "把 Vault 以 typed intents 暴露给 Claude Desktop / Cursor 等外部 AI。默认关闭；开关与 token 存在 Vault 之外，Vault 不能自行开启。写工具只生成待审核 ChangeSet。",
+            "把 Vault 以 typed intents 暴露给 Claude Desktop / Cursor 等外部 AI。默认关闭；开关存在 Vault 之外，Vault 不能自行开启；token 存系统钥匙串。写工具只生成待审核 ChangeSet。",
             self.mcp_toggle("mcp-enabled", server.enabled, cx, |this, on| {
                 this.mcp_set_enabled(on)
             })
@@ -532,6 +533,14 @@ impl AppView {
                     .into_any_element(),
             ),
         );
+        body = body.child(self.setting_row(
+            "密钥存储",
+            &format!(
+                "HTTP token 与外部 server token 存储位置：{}。mcp-server.json / mcp-clients.json 只存非密配置。",
+                server.secret_state.label()
+            ),
+            div().into_any_element(),
+        ));
         body = body.child(
             self.setting_row(
                 "审核中心",
@@ -723,7 +732,7 @@ impl AppView {
             body = body.child(
                 self.setting_row(
                     "Token（可选）",
-                    "Bearer token，存 Vault 外配置（0600）。",
+                    "Bearer token，存入系统钥匙串（不可用时 Vault 外 0600 文件回退）。",
                     self.ai_text_field(
                         TextField::McpClientToken,
                         &self.mcp.draft_token,

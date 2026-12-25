@@ -67,3 +67,11 @@ allow-git = []
 # QuickJS C source) + relative-path (MIT/Apache-2.0) — within the
 # allowlist above; exact pin in Cargo.toml (rquickjs =0.15.0, sync
 # runtime only, no async feature).
+
+# System-keychain secrets (src/secrets.rs): security-framework
+# =3.7.0 (MIT/Apache-2.0, macOS only) + secret-service =6.0.0
+# (MIT/Apache-2.0, Linux only, crypto-rust: aes/cbc/hkdf/sha2
+# RustCrypto MIT/Apache-2.0; zbus 6 already in tree). Windows
+# uses direct advapi32 FFI, no crate. The `keyring` crate was
+# evaluated and rejected (zbus 4 / windows-sys 0.60 version skew,
+# silent kernel-keyring fallback, libdbus link on sync path).

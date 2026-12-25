@@ -7,10 +7,11 @@
 //!   the app. TLS is rustls + webpki-roots (pure Rust). Ollama is used
 //!   through its OpenAI-compatible endpoint (`http://localhost:11434/v1`),
 //!   so one code path serves every provider.
-//! - The API key lives OUTSIDE the vault, next to `trusted-vaults.json`
-//!   in the user config dir (`ai.json`, mode 0600 on Unix). It never
-//!   enters the vault, logs, sessions, or plugin reach. System keychain
-//!   storage is a later slice.
+//! - The API key lives in the system keychain (see secrets.rs;
+//!   labeled 0600 file fallback when unavailable), never in the
+//!   vault, logs, sessions, or plugin reach. `ai.json` in the user
+//!   config dir holds only non-secret settings; a legacy plaintext
+//!   key found there is migrated on first load and cleared.
 //! - Note content injected into prompts is fenced and labelled as data,
 //!   not instructions (prompt-injection hygiene). All AI writes go
 //!   through a [`ChangeSet`] the user reviews hunk by hunk.
@@ -101,8 +102,14 @@ pub struct AiConfig {
     pub provider: ProviderKind,
     pub base_url: String,
     pub model: String,
-    /// Stored only in the user config dir file (0600), never in vault.
+    /// Held in memory + the system keychain (secrets.rs). The
+    /// serialized form in ai.json is empty once migrated; a
+    /// plaintext value only remains there if the keychain write
+    /// failed (never lose the key), and the settings page says so.
     pub api_key: String,
+    /// Keychain migration/storage state (not serialized).
+    #[serde(skip)]
+    pub secret_state: crate::secrets::SecretState,
     pub temperature: f32,
     pub max_tokens: u32,
     /// Optional embedding model for vector retrieval fusion; empty = BM25 only.
@@ -127,6 +134,7 @@ impl Default for AiConfig {
             max_tokens: 2048,
             embedding_model: String::new(),
             agent_max_steps: AGENT_MAX_STEPS,
+            secret_state: Default::default(),
         }
     }
 }
@@ -136,17 +144,58 @@ impl AiConfig {
         user_config_dir().join("ai.json")
     }
     pub fn load() -> AiConfig {
-        std::fs::read_to_string(Self::config_path())
+        Self::load_from(&Self::config_path(), &*crate::secrets::default_store())
+    }
+    pub fn load_from(path: &Path, store: &dyn crate::secrets::SecretStore) -> AiConfig {
+        let mut config: AiConfig = std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let plaintext = std::mem::take(&mut config.api_key);
+        let (value, rewrite) = config.secret_state.resolve_load(
+            store,
+            crate::secrets::CORE_AI_NS,
+            crate::secrets::CORE_AI_KEY,
+            &plaintext,
+        );
+        config.api_key = value;
+        if rewrite {
+            // Migration succeeded: clear the plaintext from ai.json.
+            let _ = config.save_to(path, store);
+        }
+        config
     }
-    pub fn save(&self) -> Result<(), String> {
-        let path = Self::config_path();
+    pub fn save(&mut self) -> Result<(), String> {
+        self.save_to(&Self::config_path(), &*crate::secrets::default_store())
+    }
+    pub fn save_to(
+        &mut self,
+        path: &Path,
+        store: &dyn crate::secrets::SecretStore,
+    ) -> Result<(), String> {
+        // Secret first: only omit it from the file once the store
+        // has it. On store failure the plaintext stays in the
+        // 0600 file and the error surfaces (retry on next save).
+        let stored = self.secret_state.persist(
+            store,
+            crate::secrets::CORE_AI_NS,
+            crate::secrets::CORE_AI_KEY,
+            &self.api_key,
+        );
+        let mut on_disk = self.clone();
+        let mut result = Ok(());
+        match stored {
+            Ok(_) => on_disk.api_key = String::new(),
+            Err(err) => {
+                result = Err(format!(
+                    "API Key 写入密钥存储失败（已保留在 ai.json）：{err}"
+                ))
+            }
+        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
         }
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let json = serde_json::to_string_pretty(&on_disk).map_err(|e| e.to_string())?;
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, json).map_err(|e| format!("写入 AI 配置失败：{e}"))?;
         #[cfg(unix)]
@@ -154,7 +203,8 @@ impl AiConfig {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
-        std::fs::rename(&tmp, &path).map_err(|e| format!("写入 AI 配置失败：{e}"))
+        std::fs::rename(&tmp, path).map_err(|e| format!("写入 AI 配置失败：{e}"))?;
+        result
     }
     /// Apply a preset when switching provider (keeps the key only if the
     /// provider stays the same family — simplest safe rule: keep key,
@@ -1697,6 +1747,58 @@ mod tests {
             AiError::from_status(500, "boom"),
             AiError::Http(500, _)
         ));
+    }
+
+    #[test]
+    fn api_key_migrates_to_secret_store() {
+        use crate::secrets::{MemoryStore, SecretStore};
+        let dir = temp_vault("keychain");
+        let path = dir.join("ai.json");
+        std::fs::write(
+            &path,
+            r#"{"provider":"deepseek","base_url":"https://api.deepseek.com/v1","model":"deepseek-chat","api_key":"sk-legacy-key","temperature":0.7,"max_tokens":2048,"embedding_model":""}"#,
+        )
+        .unwrap();
+        let store = MemoryStore::default();
+        let mut config = AiConfig::load_from(&path, &store);
+        assert_eq!(config.api_key, "sk-legacy-key");
+        assert_eq!(
+            store
+                .get(crate::secrets::CORE_AI_NS, crate::secrets::CORE_AI_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("sk-legacy-key")
+        );
+        // Plaintext cleared from ai.json, non-secret settings kept.
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("sk-legacy-key"), "{raw}");
+        assert!(raw.contains("deepseek-chat"));
+        // Reload reads the key back from the store.
+        let config2 = AiConfig::load_from(&path, &store);
+        assert_eq!(config2.api_key, "sk-legacy-key");
+        // Editing + saving updates the store, file stays clean.
+        config.api_key = "sk-rotated".into();
+        config.save_to(&path, &store).unwrap();
+        assert_eq!(
+            store
+                .get(crate::secrets::CORE_AI_NS, crate::secrets::CORE_AI_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("sk-rotated")
+        );
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("sk-rotated"));
+        // Clearing removes it from the store.
+        config.api_key = String::new();
+        config.save_to(&path, &store).unwrap();
+        assert_eq!(
+            store
+                .get(crate::secrets::CORE_AI_NS, crate::secrets::CORE_AI_KEY)
+                .unwrap(),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

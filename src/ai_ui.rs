@@ -2297,10 +2297,14 @@ impl AppView {
                     .into_any_element(),
             ),
         );
+        let key_storage = format!(
+            "存储位置：{}。不进 Vault/日志/插件，ai.json 只存非密设置。",
+            config.secret_state.label()
+        );
         body = body.child(
             self.setting_row(
                 "API Key",
-                "只存 Vault 外的应用配置目录（0600），不进 Vault/日志/插件；系统钥匙串后置。",
+                &key_storage,
                 self.ai_text_field(
                     TextField::AiApiKey,
                     &config.api_key,

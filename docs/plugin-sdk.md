@@ -196,6 +196,7 @@ manifest 声明 `"apiVersion": "1.0"`（`"主.次"` 字符串），表示插件
 | `network` | 经宿主代理向已批准域名发起 HTTPS 请求 | `net.fetch`（别名 `network.fetch`）；域名受 manifest `networkDomains` 白名单约束，见 SDK「网络围栏」 |
 | `clipboard` | 读取或写入系统剪贴板（读取记入权限使用日志） | `clipboard.read`、`clipboard.write` |
 | `ai:invoke` | 通过宿主调用用户配置的大模型（拿不到 Key） | `ai.complete`（别名 `ai.invoke`） |
+| `secrets` | 在系统钥匙串保存本插件自己的密钥 | `secrets.get`、`secrets.set`、`secrets.delete`；只能读写本插件命名空间（plugin.<id>）；卸载删除数据时一并清除 |
 <!-- </contract:permissions> -->
 
 
@@ -211,7 +212,7 @@ TSX / 声明式兼容 / Agent 入口共用同一 effective grants
 下「Host API」表中权限为「无」者（`ui.*`、`storage.*`、`i18n.t`、
 `log`）。贡献 `snippets` 必须声明 `editor:write`（见「文本片段」）。
 
-**权限使用日志**：`net.fetch`、`clipboard.read/write`、`ai.complete`、
+**权限使用日志**：`net.fetch`、`clipboard.read/write`、`ai.complete`、`secrets.*`、
 `vault.deleteNote/renameNote` 的每次调用（成功/拒绝）记入内存日志
 （方法/时间/结果摘要，绝不记录正文、剪贴板内容或凭据），设置 → 第三方
 插件的插件卡片显示最近 8 条。
@@ -251,6 +252,9 @@ contract 再重跑生成器。
 | `ui.setViewTitle` | 无 | `{"viewId", "title", "icon"?}` | 动态更新视图标题/图标（侧边栏头 + 中央标签） |
 | `storage.get` | 无 | `{"key": "..."}` | `{"value": ...}`（无则 null） |
 | `storage.set` | 无 | `{"key": "...", "value": ...}` | 存入插件目录 `data.json` |
+| `secrets.get` | `secrets` | `{"key": "..."}` | `{"value": "..."}`（无则 null）；TSX 侧直接返回 value |
+| `secrets.set` | `secrets` | `{"key": "...", "value": "..."}`（value ≤16KB） | 存入系统钥匙串（不可用时 Vault 外 0600 文件回退，设置页标注） |
+| `secrets.delete` | `secrets` | `{"key": "..."}` | 删除本插件命名空间下的该密钥（不存在也成功） |
 | `net.fetch`（别名 `network.fetch`） | `network` | `{"url", "method"?, "headers"?, "body"? \| "json"?}` | `{"status","headers","body","json","finalUrl","redirects"}`；围栏见 SDK「网络围栏」 |
 | `clipboard.read` | `clipboard` | `{}` | `{"text"}`；仅命令/事件/定时入口可用，渲染期间拒绝（`unavailable`）；≤256KB |
 | `clipboard.write` | `clipboard` | `{"text"}` | 写系统剪贴板（≤256KB） |
@@ -298,6 +302,24 @@ contract 再重跑生成器。
 使用日志）」。`clipboard.read` 只在命令/事件/定时入口提供快照——视图
 渲染期间读取被拒绝，避免插件在后台静默轮询剪贴板。读写各 30 次/分钟、
 单次 ≤256KB；日志只记字节数。
+
+## 密钥存储（secrets.*）
+
+第三方 API Key 等插件自己的密钥用 `obnote.secrets.get/set/delete(key)`
+（权限 `secrets`，逐项审批、逐调用复检），不要放进 `storage` /
+`data.json`（那在 Vault 内的插件目录里，明文且随 Vault 同步）。
+宿主把密钥存进系统钥匙串（macOS Keychain / Windows Credential
+Manager / Linux Secret Service），命名空间强制为 `plugin.<你的 id>`：
+插件只能读写自己的密钥，读不到其他插件或宿主核心的 AI Key / MCP
+token，也无法通过 key 名越界（key 只允许 `[A-Za-z0-9._-]`、≤64 字符，
+value ≤16KB）。系统钥匙串不可用时（无桌面会话的 Linux 等）回退到
+Vault 外应用配置目录的 `secrets.json`（0600），设置页会明确标注
+回退与原因；钥匙串恢复可用后，首次读取自动迁移进去并清除文件副本。
+卸载插件时选择「删除数据与密钥」会一并清除本插件全部密钥；
+「保留」则保留。调用记入权限使用日志（只记 key 名，绝不记值）；
+试运行（dry-run）不读不写真实密钥。宿主核心的 AI API Key 与 MCP
+token 走同一存储与迁移规则（旧版明文配置首次启动自动迁入钥匙串
+并从 JSON 清除，迁移失败保留明文并在设置页报错、保存时重试）。
 
 ## 事件与定时任务
 
@@ -671,6 +693,8 @@ reject，`error.message` 为宿主错误文案，`error.code` 如
   `setViewTitle(viewId,title,icon?)`
 - `obnote.storage.get(key)` → 值或 null；`set(key,value)`（插件私有
   `data.json`，更新/重装保留）
+- `obnote.secrets.get(key)` → 字符串或 null；`set(key,value)`；
+  `delete(key)`（系统钥匙串、仅本插件命名空间，见「密钥存储」）
 - `obnote.net.fetch(url,{method?,headers?,body?})` →
   `{status,headers,body,json,finalUrl}`；全局 `fetch(url,opts)` 为
   浏览器习惯别名（返回 `{ok,status,headers,json(),text()}`），同样

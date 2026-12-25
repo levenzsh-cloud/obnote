@@ -386,9 +386,10 @@ Ollama 本地 / 自定义（均为 OpenAI 兼容接口；Ollama 走
 HTTP 为 ureq 阻塞客户端跑在工作线程（无异步运行时），TLS 为
 rustls + webpki-roots。错误分类展示：未配置 / 401 鉴权 / 429 限流 / 网络。
 
-**API Key 只存 Vault 外的应用配置目录**（与 `trusted-vaults.json` 同处，
-`ai.json`，Unix 权限 0600），绝不进 Vault、日志、会话或插件；
-系统钥匙串存储后置。笔记内容注入 prompt 时围栏标注为数据非指令
+**API Key 存系统钥匙串**（macOS Keychain / Windows Credential
+Manager / Linux Secret Service；不可用时回退 Vault 外
+`secrets.json` 0600 并在设置页标注），绝不进 Vault、日志、会话或
+插件；`ai.json` 只存非密设置，旧版明文 Key 首次启动自动迁移并清除。笔记内容注入 prompt 时围栏标注为数据非指令
 （提示注入防护）；所有 AI 写操作经 ChangeSet 审核。
 
 **Mock Provider** 是离线演示：基于检索摘录拼装带引用回答、确定性文本
@@ -402,8 +403,8 @@ Provider，插件拿不到 Key；prompt 上限 20000 字符、20 次/分钟限�
 
 ### MCP Server（`src/mcp_server.rs`，默认关闭）
 
-设置 → MCP 打开总开关（开关与 token 存 Vault 外应用配置
-`mcp-server.json`，Unix 0600；Vault 不能自行开启）。两种传输：
+设置 → MCP 打开总开关（开关存 Vault 外应用配置
+`mcp-server.json`，Vault 不能自行开启；HTTP token 存系统钥匙串）。两种传输：
 
 - **stdio**：`obnote mcp --vault <path>`（设置页一键复制 Claude Desktop /
   Cursor 通用 `mcpServers` JSON 片段）。未开启时每个请求返回
@@ -437,7 +438,7 @@ ChangeSet（来源 mcp/agent/plugin 徽章、diff 展开预览、逐段拒绝/�
 ### MCP Client（`src/mcp_client.rs`）
 
 设置 → MCP → 外部 MCP Server：添加 stdio 命令或 HTTP URL（+可选
-token），配置存 Vault 外 `mcp-clients.json`（0600）。连接后发现工具
+token），非密配置存 Vault 外 `mcp-clients.json`，token 存系统钥匙串。连接后发现工具
 注册进 Agent 工具表为 `ext.<server>.<tool>`；Agent 调用外部工具前
 逐次弹确认卡（参数预览、允许一次/拒绝），或按 server 打开「信任」
 开关免确认；轨迹写入会话。子进程显式命令+参数（无 shell）、20 秒

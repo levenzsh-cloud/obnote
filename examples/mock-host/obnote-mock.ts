@@ -15,10 +15,10 @@
  * assertEqual(actual, expected, msg)，fn 可 async。
  *
  * 边界（与真实宿主的差异，刻意保持最小）：
- * - 覆盖 contract 全部 28 个 host 方法（docs/contract.json），
+ * - 覆盖 contract 全部 31 个 host 方法（docs/contract.json），
  *   权限表段由生成器注入，与宿主同源；seed.permissions 给定后
  *   缺权限调用 reject 且 error.code === "permission_denied"，同宿主。
- * - 状态全内存：notes/storage/clipboard/选区/状态栏/通知/打开记录
+ * - 状态全内存：notes/storage/secrets/clipboard/选区/状态栏/通知/打开记录
  *   都在 host.state 里，可注入、可断言；不落盘、不走安全写通道、
  *   不做链接重写（renameNote 只改键）、不校验路径围栏细节。
  * - data.query 只实现 folder/tag/sort(title|path)/limit/offset；
@@ -57,6 +57,9 @@ const MOCK_METHOD_PERMISSIONS = {
   "ui.setViewTitle": null,
   "storage.get": null,
   "storage.set": null,
+  "secrets.get": "secrets",
+  "secrets.set": "secrets",
+  "secrets.delete": "secrets",
   "net.fetch": "network",
   "clipboard.read": "clipboard",
   "clipboard.write": "clipboard",
@@ -97,6 +100,7 @@ export interface MockSeed {
   activePath?: string | null;
   selection?: string;
   storage?: Record<string, unknown>;
+  secrets?: Record<string, string>;
   clipboard?: string;
   locale?: string;
   localizations?: Record<string, Record<string, string>>;
@@ -118,6 +122,7 @@ export function createMockHost(seed: MockSeed = {}) {
     activePath: seed.activePath ?? null,
     selection: seed.selection || "",
     storage: new Map(Object.entries(seed.storage || {})),
+    secrets: new Map(Object.entries(seed.secrets || {})),
     clipboard: seed.clipboard || "",
     statusBar: "",
     notices: [] as string[],
@@ -263,6 +268,18 @@ export function createMockHost(seed: MockSeed = {}) {
       state.storage.set(p.key, p.value);
       return {};
     },
+    "secrets.get": (p) => {
+      if (!state.secrets.has(p.key)) return { value: null };
+      return { value: state.secrets.get(p.key) };
+    },
+    "secrets.set": (p) => {
+      state.secrets.set(p.key, String(p.value));
+      return {};
+    },
+    "secrets.delete": (p) => {
+      state.secrets.delete(p.key);
+      return {};
+    },
     "net.fetch": (p) => {
       if (!seed.fetchHandler) throw fail("unavailable", "mock-host 不发真实网络请求，请用 seed.fetchHandler 注入假响应");
       return seed.fetchHandler(p.url, p);
@@ -336,6 +353,11 @@ export function createMockHost(seed: MockSeed = {}) {
     storage: {
       get: (key: string) => call("storage.get", { key }).then((r: any) => r.value),
       set: (key: string, value: any) => call("storage.set", { key, value }),
+    },
+    secrets: {
+      get: (key: string) => call("secrets.get", { key }).then((r: any) => r.value),
+      set: (key: string, value: string) => call("secrets.set", { key, value: String(value) }),
+      delete: (key: string) => call("secrets.delete", { key }),
     },
     net: {
       fetch: (url: string, options?: any) => call("net.fetch", { url, ...(options || {}) }),

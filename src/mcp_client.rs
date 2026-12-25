@@ -41,8 +41,12 @@ pub struct McpClientConfig {
     pub args: Vec<String>,
     /// HTTP: endpoint URL.
     pub url: String,
-    /// HTTP bearer token (optional).
+    /// HTTP bearer token (optional). Held in the system keychain
+    /// under the server name (secrets.rs); serialized empty once
+    /// migrated.
     pub token: String,
+    #[serde(skip)]
+    pub secret_state: crate::secrets::SecretState,
     /// Trusted servers' tools run without per-call confirmation.
     pub trusted: bool,
     pub enabled: bool,
@@ -57,6 +61,7 @@ impl Default for McpClientConfig {
             args: Vec::new(),
             url: String::new(),
             token: String::new(),
+            secret_state: Default::default(),
             trusted: false,
             enabled: true,
         }
@@ -96,10 +101,14 @@ impl McpClientConfig {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct McpClientsFile {
     #[serde(default)]
     pub servers: Vec<McpClientConfig>,
+    /// Server names present at load/last save, so removing a
+    /// server also removes its keychain token.
+    #[serde(skip)]
+    known_names: Vec<String>,
 }
 
 impl McpClientsFile {
@@ -110,17 +119,72 @@ impl McpClientsFile {
         Self::load_from(&Self::path())
     }
     pub fn load_from(path: &Path) -> McpClientsFile {
-        std::fs::read_to_string(path)
+        Self::load_from_with_store(path, &*crate::secrets::default_store())
+    }
+    pub fn load_from_with_store(
+        path: &Path,
+        store: &dyn crate::secrets::SecretStore,
+    ) -> McpClientsFile {
+        let mut file: McpClientsFile = std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let mut rewrite = false;
+        for server in &mut file.servers {
+            let plaintext = std::mem::take(&mut server.token);
+            let (value, migrated) = server.secret_state.resolve_load(
+                store,
+                crate::secrets::CORE_MCP_CLIENT_NS,
+                &server.name.clone(),
+                &plaintext,
+            );
+            server.token = value;
+            rewrite |= migrated;
+        }
+        file.known_names = file.servers.iter().map(|s| s.name.clone()).collect();
+        if rewrite {
+            let _ = file.save_to(path, store);
+        }
+        file
     }
-    pub fn save(&self) -> Result<(), String> {
-        let path = Self::path();
+    pub fn save(&mut self) -> Result<(), String> {
+        self.save_to(&Self::path(), &*crate::secrets::default_store())
+    }
+    pub fn save_to(
+        &mut self,
+        path: &Path,
+        store: &dyn crate::secrets::SecretStore,
+    ) -> Result<(), String> {
+        let mut on_disk = self.clone();
+        let mut result = Ok(());
+        for (server, disk) in self.servers.iter_mut().zip(on_disk.servers.iter_mut()) {
+            let stored = server.secret_state.persist(
+                store,
+                crate::secrets::CORE_MCP_CLIENT_NS,
+                &server.name.clone(),
+                &server.token,
+            );
+            match stored {
+                Ok(_) => disk.token = String::new(),
+                Err(err) => {
+                    result = Err(format!(
+                        "MCP 客户端 {} 的 token 写入密钥存储失败（已保留在 mcp-clients.json）：{err}",
+                        server.name
+                    ));
+                }
+            }
+        }
+        // Removed servers lose their keychain token too.
+        for name in &self.known_names {
+            if !self.servers.iter().any(|s| &s.name == name) {
+                let _ = store.delete(crate::secrets::CORE_MCP_CLIENT_NS, name);
+            }
+        }
+        self.known_names = self.servers.iter().map(|s| s.name.clone()).collect();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let json = serde_json::to_string_pretty(&on_disk).map_err(|e| e.to_string())?;
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
         #[cfg(unix)]
@@ -128,7 +192,8 @@ impl McpClientsFile {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
-        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        result
     }
 }
 
@@ -409,6 +474,44 @@ fn http_post(url: &str, token: &str, msg: &Value) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn client_tokens_migrate_and_removal_clears_secret() {
+        use crate::secrets::{MemoryStore, SecretStore};
+        let dir =
+            std::env::temp_dir().join(format!("obnote-mcp-client-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mcp-clients.json");
+        std::fs::write(
+            &path,
+            r#"{"servers":[{"name":"weather","transport":"http","command":"","args":[],"url":"http://127.0.0.1:8080/mcp","token":"client-secret-1","trusted":false,"enabled":true}]}"#,
+        )
+        .unwrap();
+        let store = MemoryStore::default();
+        let mut file = McpClientsFile::load_from_with_store(&path, &store);
+        assert_eq!(file.servers[0].token, "client-secret-1");
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("client-secret-1"));
+        assert_eq!(
+            store
+                .get(crate::secrets::CORE_MCP_CLIENT_NS, "weather")
+                .unwrap()
+                .as_deref(),
+            Some("client-secret-1")
+        );
+        // Removing the server and saving clears its keychain token.
+        file.servers.clear();
+        file.save_to(&path, &store).unwrap();
+        assert_eq!(
+            store
+                .get(crate::secrets::CORE_MCP_CLIENT_NS, "weather")
+                .unwrap(),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]

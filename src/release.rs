@@ -148,6 +148,7 @@ pub fn diagnostics(vault_root: &Path, note_count: usize) -> String {
          Arch: {}\n\
          Vault: {} ({} notes)\n\
          Config dir: {}\n\
+         Secret storage: {}\n\
          Crash log: {}\n{}",
         std::env::consts::OS,
         os_version_hint(),
@@ -155,6 +156,7 @@ pub fn diagnostics(vault_root: &Path, note_count: usize) -> String {
         vault_root.display(),
         note_count,
         user_config_dir().display(),
+        crate::secrets::storage_label(),
         crash_log_path().display(),
         if tail.is_empty() {
             "--- crash log tail: (empty) ---".to_string()

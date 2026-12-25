@@ -47,6 +47,18 @@ strip = "symbols"
 debug = false
 panic = "unwind"
 
+# System-keychain secret storage (src/secrets.rs): macOS Keychain
+# via security-framework, Linux Secret Service via secret-service
+# (blocking, DH session with pure-Rust crypto; zbus 6 already in
+# the tree via gpui/ashpd). Windows uses direct advapi32 FFI, no
+# crate. The `keyring` crate was evaluated and rejected (old
+# zbus/windows-sys majors, silent kernel-keyring fallback).
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "=3.7.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "=6.0.0", features = ["crypto-rust"] }
+
 # Windows exe icon/version resource (build.rs); not built elsewhere.
 [target.'cfg(windows)'.build-dependencies]
 winresource = "=0.1.31"

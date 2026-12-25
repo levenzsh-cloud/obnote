@@ -8,9 +8,11 @@
 //! - HTTP: optional in-app listener on 127.0.0.1 with a random bearer
 //!   token (POST /mcp, JSON-RPC request → JSON response; no SSE).
 //!
-//! Safety: the server is **off by default**. The enable switch and the
-//! HTTP token live in the user config dir (outside the vault), so a
-//! vault cannot turn its own MCP server on. Read tools answer from the
+//! Safety: the server is **off by default**. The enable switch lives
+//! in the user config dir (outside the vault), so a vault cannot
+//! turn its own MCP server on; the HTTP token lives in the system
+//! keychain (secrets.rs, labeled file fallback), migrated out of
+//! `mcp-server.json` on first load. Read tools answer from the
 //! resident index; write tools (note.create / note.update /
 //! property.set) never touch note files — they queue a ChangeSet in
 //! `.obnote/changesets/` and return a `pending_review` receipt. The
@@ -51,8 +53,12 @@ pub struct McpServerConfig {
     /// HTTP listener switch (only meaningful when `enabled`).
     pub http_enabled: bool,
     pub http_port: u16,
-    /// Bearer token for HTTP; generated on first enable.
+    /// Bearer token for HTTP; generated on first enable. Held in
+    /// the system keychain (secrets.rs); the serialized form is
+    /// empty once migrated.
     pub token: String,
+    #[serde(skip)]
+    pub secret_state: crate::secrets::SecretState,
 }
 
 impl Default for McpServerConfig {
@@ -62,6 +68,7 @@ impl Default for McpServerConfig {
             http_enabled: false,
             http_port: 27182,
             token: String::new(),
+            secret_state: Default::default(),
         }
     }
 }
@@ -74,17 +81,57 @@ impl McpServerConfig {
         Self::load_from(&Self::path())
     }
     pub fn load_from(path: &Path) -> McpServerConfig {
-        std::fs::read_to_string(path)
+        Self::load_from_with_store(path, &*crate::secrets::default_store())
+    }
+    pub fn load_from_with_store(
+        path: &Path,
+        store: &dyn crate::secrets::SecretStore,
+    ) -> McpServerConfig {
+        let mut config: McpServerConfig = std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let plaintext = std::mem::take(&mut config.token);
+        let (value, rewrite) = config.secret_state.resolve_load(
+            store,
+            crate::secrets::CORE_MCP_SERVER_NS,
+            crate::secrets::CORE_MCP_SERVER_KEY,
+            &plaintext,
+        );
+        config.token = value;
+        if rewrite {
+            let _ = config.save_to(path, store);
+        }
+        config
     }
-    pub fn save(&self) -> Result<(), String> {
-        let path = Self::path();
+    pub fn save(&mut self) -> Result<(), String> {
+        self.save_to(&Self::path(), &*crate::secrets::default_store())
+    }
+    pub fn save_to(
+        &mut self,
+        path: &Path,
+        store: &dyn crate::secrets::SecretStore,
+    ) -> Result<(), String> {
+        let stored = self.secret_state.persist(
+            store,
+            crate::secrets::CORE_MCP_SERVER_NS,
+            crate::secrets::CORE_MCP_SERVER_KEY,
+            &self.token,
+        );
+        let mut on_disk = self.clone();
+        let mut result = Ok(());
+        match stored {
+            Ok(_) => on_disk.token = String::new(),
+            Err(err) => {
+                result = Err(format!(
+                    "MCP token 写入密钥存储失败（已保留在 mcp-server.json）：{err}"
+                ))
+            }
+        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let json = serde_json::to_string_pretty(&on_disk).map_err(|e| e.to_string())?;
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
         #[cfg(unix)]
@@ -92,7 +139,8 @@ impl McpServerConfig {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
-        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        result
     }
     pub fn ensure_token(&mut self) {
         if self.token.len() < 24 {
@@ -904,6 +952,42 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_token_migrates_to_secret_store() {
+        use crate::secrets::{MemoryStore, SecretStore};
+        let dir = temp_vault("token");
+        let path = dir.join("mcp-server.json");
+        std::fs::write(
+            &path,
+            r#"{"enabled":true,"http_enabled":true,"http_port":27182,"token":"legacy-token-value-123456"}"#,
+        )
+        .unwrap();
+        let store = MemoryStore::default();
+        let mut config = McpServerConfig::load_from_with_store(&path, &store);
+        assert_eq!(config.token, "legacy-token-value-123456");
+        assert!(config.enabled && config.http_enabled);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("legacy-token-value"), "{raw}");
+        assert_eq!(
+            store
+                .get(
+                    crate::secrets::CORE_MCP_SERVER_NS,
+                    crate::secrets::CORE_MCP_SERVER_KEY
+                )
+                .unwrap()
+                .as_deref(),
+            Some("legacy-token-value-123456")
+        );
+        config.token = generate_token();
+        config.save_to(&path, &store).unwrap();
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(&config.token));
+        let reloaded = McpServerConfig::load_from_with_store(&path, &store);
+        assert_eq!(reloaded.token, config.token);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn temp_vault(tag: &str) -> PathBuf {
         let dir =

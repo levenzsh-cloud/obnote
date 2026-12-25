@@ -53,6 +53,7 @@ mod schema_popover;
 mod schema_ui;
 mod schema_virtual;
 mod scrollbar;
+mod secrets;
 mod settings;
 mod templates;
 mod theme;
@@ -17532,18 +17533,18 @@ impl AppView {
                         div()
                             .text_size(px(12.))
                             .text_color(c(0xe06a5a))
-                            .child("卸载并如何处理插件数据？"),
+                            .child("卸载并如何处理插件数据与密钥？"),
                     )
                     .child(self.small_button(
                         format!("plugin-uninstall-keep-{pid}"),
-                        "保留数据卸载",
+                        "保留数据与密钥卸载",
                         true,
                         cx,
                         move |this, _cx| this.uninstall_plugin(&pid_keep, true),
                     ))
                     .child(self.small_button(
                         format!("plugin-uninstall-delete-{pid}"),
-                        "删除数据卸载",
+                        "删除数据与密钥卸载",
                         false,
                         cx,
                         move |this, _cx| this.uninstall_plugin(&pid_delete, false),
@@ -19341,13 +19342,26 @@ impl AppView {
         self.persist_settings();
         match market::uninstall(&self.index.root, plugin_id, keep_data) {
             Ok(()) => {
+                // Deleting plugin data also clears its keychain
+                // secrets (the uninstall dialog asks keep vs
+                // delete for both together).
+                let mut secret_note = "";
+                if !keep_data {
+                    let ns = secrets::plugin_namespace(plugin_id);
+                    match secrets::default_store().delete_namespace(&ns) {
+                        Ok(0) => {}
+                        Ok(_) => secret_note = "，插件密钥已清除",
+                        Err(_) => secret_note = "，但插件密钥清除失败（可在钥匙串中手动删除）",
+                    }
+                }
                 self.status_msg = format!(
-                    "插件 {plugin_id} 已卸载{}",
+                    "插件 {plugin_id} 已卸载{}{}",
                     if keep_data {
-                        "（数据已保留）"
+                        "（数据与密钥已保留）"
                     } else {
                         ""
-                    }
+                    },
+                    secret_note
                 )
             }
             Err(err) => self.status_msg = err,

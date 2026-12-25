@@ -369,7 +369,8 @@
           "editor:write",
           "network",
           "clipboard",
-          "ai:invoke"
+          "ai:invoke",
+          "secrets"
         ],
         "type": "string"
       },
