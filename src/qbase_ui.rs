@@ -570,6 +570,22 @@ impl AppView {
     }
 
     /// Keyboard for qbase inline edit. Returns true when consumed.
+    /// A qbase inline input (cell edit / rename / filter / search)
+    /// owns typing via key_char. While true the platform text-input
+    /// handler must decline (accepts_text_input = false) or macOS
+    /// consumes the characters before key_down ever sees them —
+    /// critical inside a qdoc DataTable embed, where the block
+    /// editor now registers its handler.
+    pub(crate) fn qbase_keyboard_active(&self) -> bool {
+        self.qbase_states.values().any(|s| {
+            s.editing.is_some()
+                || s.renaming_view.is_some()
+                || s.renaming_field.is_some()
+                || s.filter_edit.is_some()
+                || s.search_active
+        })
+    }
+
     pub fn qbase_key(&mut self, ks: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
         let secondary = ks.modifiers.control || ks.modifiers.platform;
         let Some(rel) = self

@@ -1566,6 +1566,8 @@ impl AppView {
             && !self.settings_open
             && self.context_menu.is_none()
             && self.confirm.is_none()
+            // Embedded 多维表 inline edit owns typing (key_char).
+            && !self.qbase_keyboard_active()
             && self
                 .active_qdoc_rel()
                 .and_then(|rel| self.qdoc_states.get(&rel))
@@ -1966,6 +1968,29 @@ impl AppView {
                 .map(|(x, y, h)| (x - rect.0, y - rect.1 + h + 4.))
                 .unwrap_or((80., 120.));
             outer = outer.child(self.qdoc_datatable_picker(&rel_owned, px0, py0, cx));
+        }
+        // Register the platform text-input handler while this 富文档
+        // is the focused leaf's active tab — exactly like the .md
+        // editor and Canvas card editing do. Without this the OS
+        // never delivers insertText/marked text to the
+        // EntityInputHandler, so plain typing, `/` and IME commit
+        // silently do nothing (control keys still arrive via
+        // on_key_down → qdoc_key, which masked the bug in staged
+        // screenshots). Regression guard:
+        // qdoc_view_registers_platform_input_handler below.
+        if self.active_qdoc_rel().as_deref() == Some(rel) {
+            let focus = self.focus.clone();
+            let entity = cx.entity();
+            outer = outer.child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
         }
         outer.into_any_element()
     }
@@ -4613,6 +4638,29 @@ mod tests {
         assert_eq!(doc.blocks.len(), doc2.blocks.len());
         assert!(out.contains("<future-block"));
         assert!(out.contains("富文档演示"));
+    }
+
+    #[test]
+    fn qdoc_view_registers_platform_input_handler() {
+        // Structural guard for the Mac "富文档没法编辑" bug: typing,
+        // `/` and IME reach the block editor only through the
+        // platform input handler registered in render_qdoc_view.
+        // Staged demo screenshots bypass real typing, so pin the
+        // registration in source.
+        let src = include_str!("qdoc_ui.rs");
+        let view = src
+            .split("pub fn render_qdoc_view")
+            .nth(1)
+            .expect("render_qdoc_view exists");
+        let view = view.split("fn qdoc_selection_toolbar").next().unwrap();
+        assert!(
+            view.contains("window.handle_input"),
+            "render_qdoc_view must register window.handle_input or typing/IME/slash die on macOS"
+        );
+        assert!(
+            view.contains("active_qdoc_rel"),
+            "only the focused leaf registers"
+        );
     }
 
     #[test]

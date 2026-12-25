@@ -591,6 +591,9 @@ pub enum CommandAction {
     NewBase,
     NewQBase,
     NewQDoc,
+    /// Open the active .md note in the block editor as a converted
+    /// .xml copy (original untouched).
+    OpenInBlockEditor,
     OpenAssets,
     ImportCsv,
     OpenAi,
@@ -903,6 +906,11 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
             Contributes {
                 commands: vec![
                     cmd("new-note", "新建笔记", "Create new note"),
+                    cmd(
+                        "open-in-block-editor",
+                        "用块编辑器打开当前笔记",
+                        "Open current note in block editor (converted copy)",
+                    ),
                     cmd("toggle-left", "切换左侧边栏", "Toggle left sidebar"),
                     cmd("toggle-right", "切换右侧边栏", "Toggle right sidebar"),
                     cmd("toggle-edit", "切换编辑模式", "Toggle edit mode"),
@@ -917,6 +925,7 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
         ),
         vec![
             ("new-note", CommandAction::NewNote),
+            ("open-in-block-editor", CommandAction::OpenInBlockEditor),
             ("toggle-left", CommandAction::ToggleLeftSidebar),
             ("toggle-right", CommandAction::ToggleRightSidebar),
             ("toggle-edit", CommandAction::ToggleEditMode),
@@ -945,6 +954,20 @@ pub fn core_manifests(opts: PluginOptions) -> Vec<(Manifest, Vec<(&'static str, 
                     cmd("import-csv", "导入 CSV", "Import CSV"),
                 ],
                 ribbon: vec![
+                    RibbonContrib {
+                        icon: "layout-grid".into(),
+                        tooltip: "新建富文档（块编辑器）".into(),
+                        command: "new-qdoc".into(),
+                        context_command: None,
+                        when: None,
+                    },
+                    RibbonContrib {
+                        icon: "table".into(),
+                        tooltip: "新建多维表".into(),
+                        command: "new-qbase".into(),
+                        context_command: None,
+                        when: None,
+                    },
                     RibbonContrib {
                         icon: "database".into(),
                         tooltip: "新建数据库".into(),

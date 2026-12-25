@@ -2,14 +2,27 @@
 
 双编辑器共存试点：`.md` 笔记保持 Obsidian 文本真相（Live Preview），
 `.xml` 富文档是第二种文档形态——块树为真相，文件为飞书 DocxXML 格式，
-与 Quiet（s1dashu/quiet-md，MIT）文件互通。两种形态并存、互不转换。
+与 Quiet（s1dashu/quiet-md，MIT）文件互通。两种形态并存；单向转换只生成副本（见下），从不回写原文。
 
 引擎摘自 Quiet `crates/core`（model/docxml/props/editor core，见
 THIRD_PARTY.md），UI 为 ObNote 自写（`src/qdoc_ui.rs`）。
 
 ## 本刀已通
 
-- 文件树/Tab 打开 `.xml`；命令面板「新建富文档」、文件树右键新建。
+- 文件树/Tab 打开 `.xml`（树里 layout-grid 图标与 .md 区分）；新建入口：
+  文件树顶部工具栏、Ribbon、空状态页、命令面板「新建富文档」、右键菜单。
+- **默认编辑器切换**（设置→编辑器）：Markdown 编辑器 / 块编辑器。
+  选块编辑器后新建笔记默认建 `.xml` 富文档；打开 `.md` 时叶顶部横幅
+  「用块编辑器打开（转换副本，原文件不变）」，命令面板同名命令任何
+  默认下可用。转换（`src/md_convert.rs`）生成同名 `.xml` 副本：
+  frontmatter→props、标题/段落/列表嵌套/待办/引用/callout/代码/
+  分割线/图片/简单表格/行内标记结构化；HTML 块、脚注、嵌入等
+  不能结构化的构造保留原文并在状态栏提示降级。原 `.md` 永不改动，
+  副本与原文之后各自独立；同名副本已存在时直接打开副本。
+- **输入修复**：富文档叶注册平台文本输入 handler（与 .md 编辑器/
+  Canvas 同模式）；此前未注册，macOS 打字/`/`/IME 提交无反应
+  （控制键走 on_key_down 掩盖了问题，演示截图为程序化摆态）。
+  内嵌多维表行内编辑时 handler 让位 key_char。
 - 块渲染：标题/段落/无序·有序列表/待办（点方框切换）/引用/callout/
   代码/分割线/表格（基础，单元格可点选编辑）；vault 内图片真渲染
   （相对文档或 vault 根路径、围栏不出 vault，远程图片占位不加载）；

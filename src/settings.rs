@@ -139,6 +139,21 @@ pub enum DefaultMode {
     Source,
 }
 
+/// Which editor is the default (设置→编辑器「默认编辑器」).
+/// Markdown = the original .md editor (Live Preview/reading/source);
+/// Block = Quiet-style block editor over .xml 富文档. Block default
+/// makes new notes .xml and offers .md files a conversion copy —
+/// the original .md is never rewritten (md→块→md cannot round-trip
+/// comments/exact formatting/HTML/footnotes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DefaultEditor {
+    #[serde(rename = "markdown")]
+    #[default]
+    Markdown,
+    #[serde(rename = "block")]
+    Block,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LinkFormat {
@@ -160,6 +175,10 @@ pub struct Settings {
     /// explicit choice (including Reading) is respected forever.
     #[serde(default)]
     pub default_mode_migrated: bool,
+    /// Default editor family; legacy settings.json without the
+    /// field keeps the Markdown editor (serde default on struct).
+    #[serde(default)]
+    pub default_editor: DefaultEditor,
     pub show_properties: bool,
     // Appearance
     pub theme: ThemeKind,
@@ -253,6 +272,7 @@ impl Default for Settings {
             line_width: 700.,
             default_mode: DefaultMode::LivePreview,
             default_mode_migrated: true,
+            default_editor: DefaultEditor::Markdown,
             show_properties: true,
             theme: ThemeKind::Dark,
             accent: 0xa882ff,
@@ -568,6 +588,22 @@ mod tests {
         let mut s: Settings = serde_json::from_str(r#"{"default_mode":"source"}"#).unwrap();
         assert!(s.migrate_default_mode());
         assert_eq!(s.default_mode, DefaultMode::Source);
+    }
+
+    #[test]
+    fn default_editor_defaults_markdown_and_persists_block() {
+        // Factory + legacy settings.json (no field) = Markdown editor,
+        // so existing installs see no behavior change.
+        assert_eq!(Settings::default().default_editor, DefaultEditor::Markdown);
+        let legacy: Settings = serde_json::from_str(r#"{"default_mode":"source"}"#).unwrap();
+        assert_eq!(legacy.default_editor, DefaultEditor::Markdown);
+        // Block choice round-trips through JSON.
+        let mut s = Settings::default();
+        s.default_editor = DefaultEditor::Block;
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""default_editor":"block""#));
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.default_editor, DefaultEditor::Block);
     }
 
     #[test]

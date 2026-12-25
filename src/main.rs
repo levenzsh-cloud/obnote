@@ -38,6 +38,7 @@ mod market_ui;
 mod mcp_client;
 mod mcp_server;
 mod mcp_ui;
+mod md_convert;
 mod menu;
 mod plugin;
 mod plugin_api;
@@ -103,7 +104,7 @@ use index::{NoteEntry, VaultIndex};
 use markdown::{Block, Span};
 use plugin::{CommandAction, PluginOptions, Registry, ViewPlacement};
 use plugin_host::{DiscoveredPlugin, Effect, HostContext, PluginRuntime, TrustStore};
-use settings::{DefaultMode, LinkFormat, Settings, ThemeKind, WorkspaceState};
+use settings::{DefaultEditor, DefaultMode, LinkFormat, Settings, ThemeKind, WorkspaceState};
 use vault::TreeNode;
 use workspace::{Leaf, NavHistory, Node, OpenMode, SplitDir, TabMode};
 
@@ -1694,6 +1695,8 @@ impl AppView {
             settings_open: demo.starts_with("settings"),
             settings_page: if demo == "settings-plugins" {
                 SettingsPage::CorePlugins
+            } else if demo.starts_with("settings-editor") {
+                SettingsPage::Editor
             } else if demo.starts_with("settings-hotkeys") {
                 SettingsPage::Hotkeys
             } else {
@@ -1817,6 +1820,21 @@ impl AppView {
         }
         if demo.contains("dark") {
             view.settings.theme = ThemeKind::Dark;
+        }
+        // Editor-switch screenshot states (in-memory only).
+        if demo.starts_with("settings-editor") || demo == "editor-banner" {
+            view.settings.default_editor = DefaultEditor::Block;
+        }
+        if demo == "editor-banner" {
+            view.layout = Node::Leaf(Leaf::new(1, vec!["欢迎使用 obnote.md".to_string()]));
+            view.focused_leaf = 1;
+            view.next_id = 2;
+        }
+        if demo == "empty-state" || demo == "empty-state-light" {
+            view.ensure_sample_qbase();
+            view.layout = Node::Leaf(Leaf::new(1, vec!["obnote:empty:1".to_string()]));
+            view.focused_leaf = 1;
+            view.next_id = 2;
         }
         if demo.starts_with("topbar") {
             view.left_visible = !demo.contains("closed");
@@ -4972,8 +4990,14 @@ impl AppView {
                     .trim()
                     .trim_matches('/')
                     .to_string();
-                self.create_note_in(&folder);
+                // 默认编辑器=块编辑器时新建笔记直接建 .xml 富文档。
+                if self.settings.default_editor == DefaultEditor::Block {
+                    self.new_qdoc_in(&folder);
+                } else {
+                    self.create_note_in(&folder);
+                }
             }
+            CommandAction::OpenInBlockEditor => self.open_active_in_block_editor(),
             CommandAction::OpenDailyNote => {
                 if let Some(rel) = self
                     .index
@@ -6212,7 +6236,7 @@ impl AppView {
                 M::new("new-note", "新建笔记").icon("pen-line"),
                 M::new("new-folder", "新建文件夹").icon("folder-plus"),
                 M::new("new-qbase", "新建多维表").icon("table"),
-                M::new("new-qdoc", "新建富文档").icon("pen-line"),
+                M::new("new-qdoc", "新建富文档（块编辑器）").icon("layout-grid"),
                 M::new("rename", "重命名").icon("pen-line").sep(),
                 M::new("move-to", "移动到…")
                     .icon("folder-open")
@@ -6759,7 +6783,7 @@ impl AppView {
             M::new("new-note", "新建笔记").icon("pen-line"),
             M::new("new-folder", "新建文件夹").icon("folder-plus"),
             M::new("new-qbase", "新建多维表").icon("table"),
-            M::new("new-qdoc", "新建富文档").icon("pen-line"),
+            M::new("new-qdoc", "新建富文档（块编辑器）").icon("layout-grid"),
         ];
         self.open_menu(x, y, items, a);
     }
@@ -10785,7 +10809,7 @@ impl AppView {
                                 } else if is_qbase {
                                     "table"
                                 } else if is_qdoc {
-                                    "pen-line"
+                                    "layout-grid"
                                 } else {
                                     match assets::AssetKind::from_path(&node.rel_path) {
                                         assets::AssetKind::Image => "image",
@@ -10989,6 +11013,61 @@ impl AppView {
                 self.emit_plugin_event("noteCreated", serde_json::json!({"path": rel}));
             }
             Err(err) => self.status_msg = err,
+        }
+    }
+
+    /// 「用块编辑器打开当前笔记」: convert the active .md note into
+    /// a sibling .xml 富文档 copy and open it in the block editor.
+    /// The original .md is never modified (md→块→md cannot
+    /// round-trip); an existing sibling copy is opened as-is.
+    fn open_active_in_block_editor(&mut self) {
+        let Some(rel) = self.active_rel() else {
+            self.status_msg = "没有打开的笔记".into();
+            return;
+        };
+        if rel.ends_with(".xml") {
+            self.status_msg = "当前已是富文档（块编辑器）".into();
+            return;
+        }
+        if !rel.ends_with(".md") {
+            self.status_msg = "只有 Markdown 笔记可以转换到块编辑器".into();
+            return;
+        }
+        let xml_rel = format!("{}.xml", rel.trim_end_matches(".md"));
+        if self.index.root.join(&xml_rel).exists() {
+            self.open_note(&xml_rel);
+            self.status_msg = format!(
+                "已打开同名富文档副本 {xml_rel}（原 {rel} 未改动；需重新转换请先改名或删除副本）"
+            );
+            return;
+        }
+        // Prefer the live buffer (unsaved edits included) over disk.
+        let md = self
+            .editors
+            .get(&(self.focused_leaf, rel.clone()))
+            .map(|ed| ed.text.clone())
+            .or_else(|| std::fs::read_to_string(self.index.root.join(&rel)).ok());
+        let Some(md) = md else {
+            self.status_msg = format!("读取 {rel} 失败");
+            return;
+        };
+        let converted = md_convert::markdown_to_document(&md, &index::title_of(&rel));
+        let xml = qdoc::docxml::serialize(&converted.doc);
+        match vaultfs::atomic_write(&self.index.root, &xml_rel, xml.as_bytes()) {
+            Ok(()) => {
+                self.record_self_write(&xml_rel, &xml);
+                self.index.upsert_from_disk(&xml_rel);
+                self.open_note(&xml_rel);
+                self.status_msg = if converted.warnings.is_empty() {
+                    format!("已生成块编辑副本 {xml_rel}，原 {rel} 未改动")
+                } else {
+                    format!(
+                        "已生成块编辑副本 {xml_rel}，原 {rel} 未改动；降级保留：{}",
+                        converted.warnings.join("；")
+                    )
+                };
+            }
+            Err(e) => self.status_msg = format!("生成富文档副本失败：{e}"),
         }
     }
 
@@ -11200,6 +11279,23 @@ impl AppView {
                 )
                 .on_click(
                     cx.listener(|this, _, _, cx| this.run_action(CommandAction::NewNote, cx)),
+                ),
+            )
+            .child(
+                icon_button(
+                    &t,
+                    "tool-new-qdoc",
+                    "layout-grid",
+                    false,
+                    "新建富文档（块编辑器）",
+                )
+                .on_click(
+                    cx.listener(|this, _, _, cx| this.run_action(CommandAction::NewQDoc, cx)),
+                ),
+            )
+            .child(
+                icon_button(&t, "tool-new-qbase", "table", false, "新建多维表").on_click(
+                    cx.listener(|this, _, _, cx| this.run_action(CommandAction::NewQBase, cx)),
                 ),
             )
             .child(
@@ -14255,11 +14351,58 @@ impl AppView {
             .child(action(
                 "empty-new-note",
                 "pen-line",
-                "新建笔记".into(),
+                if self.settings.default_editor == DefaultEditor::Block {
+                    "新建笔记（富文档 · 块编辑器）".into()
+                } else {
+                    "新建笔记".into()
+                },
                 self.hotkey_label("new-note"),
                 cx,
                 |this, cx| this.run_action(CommandAction::NewNote, cx),
             ))
+            .child(action(
+                "empty-new-qdoc",
+                "layout-grid",
+                "新建富文档（块编辑器）".into(),
+                ".xml".into(),
+                cx,
+                |this, cx| this.run_action(CommandAction::NewQDoc, cx),
+            ))
+            .child(action(
+                "empty-new-qbase",
+                "table",
+                "新建多维表".into(),
+                "飞书式表格".into(),
+                cx,
+                |this, cx| this.run_action(CommandAction::NewQBase, cx),
+            ))
+            .when(self.index.contains_file("项目/富文档演示.xml"), |d| {
+                d.child(action(
+                    "empty-open-qdoc-demo",
+                    "layout-grid",
+                    "打开富文档演示（块编辑器）".into(),
+                    "示例库".into(),
+                    cx,
+                    |this, _cx| this.open_note("项目/富文档演示.xml"),
+                ))
+            })
+            .when(
+                self.index.root.join("欢迎使用 obnote.md").exists()
+                    && self.index.root.join("项目/项目数据库.base").exists(),
+                |d| {
+                    d.child(action(
+                        "empty-open-qbase-demo",
+                        "table",
+                        "打开多维表演示".into(),
+                        "示例库".into(),
+                        cx,
+                        |this, _cx| {
+                            this.ensure_sample_qbase();
+                            this.open_note("项目/项目管理.sqlite");
+                        },
+                    ))
+                },
+            )
             .child(action(
                 "empty-quick-switch",
                 "file-search",
@@ -14276,6 +14419,16 @@ impl AppView {
                 cx,
                 |this, _cx| this.open_palette(PaletteMode::Commands),
             ))
+            .child(
+                div()
+                    .mt(px(14.))
+                    .w(px(340.))
+                    .text_size(px(12.))
+                    .text_color(c(t.text_faint))
+                    .child(
+                        "块编辑器编辑 .xml 富文档，Markdown 编辑器编辑 .md 笔记（设置→编辑器可切换默认）；多维表是 .sqlite 文件，演示表只在示例库中，本库可直接新建。",
+                    ),
+            )
             .into_any_element()
     }
 
@@ -14798,6 +14951,67 @@ impl AppView {
             self.render_reading(leaf_id, &rel, rect, cx)
         } else {
             self.render_empty_state(leaf_id, cx)
+        };
+
+        // 默认编辑器=块编辑器时，.md 叶顶部横幅直达块编辑（转换副本，
+        // 原文件不变）——解决「切了块编辑器打开 .md 却没变化」。
+        let content = if self.settings.default_editor == DefaultEditor::Block
+            && leaf
+                .active_tab()
+                .map(|r| r.ends_with(".md"))
+                .unwrap_or(false)
+            && !leaf.graph
+        {
+            let t = self.theme();
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(16.))
+                        .py(px(7.))
+                        .bg(c(t.bg_secondary))
+                        .border_b_1()
+                        .border_color(c(t.border))
+                        .child(icon("layout-grid", 14., c(t.accent)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(12.5))
+                                .text_color(c(t.text_muted))
+                                .child(
+                                    "默认编辑器为块编辑器；此文件是 Markdown（.md），仍用 Markdown 编辑器打开。",
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("md-to-block-{leaf_id}")))
+                                .flex_none()
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded(px(6.))
+                                .bg(c(t.accent))
+                                .text_size(px(12.5))
+                                .text_color(c(t.bg_primary))
+                                .hover(|s| s.opacity(0.88))
+                                .child("用块编辑器打开（转换副本，原文件不变）")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.run_action(CommandAction::OpenInBlockEditor, cx);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(content)
+                .into_any_element()
+        } else {
+            content
         };
 
         self.leaf_rects.borrow_mut().insert(leaf_id, rect);
@@ -16246,6 +16460,8 @@ impl AppView {
                                 this.settings.theme_id = "light".into();
                                 this.settings.accent_override = false;
                             }
+                            "editor-md" => this.settings.default_editor = DefaultEditor::Markdown,
+                            "editor-block" => this.settings.default_editor = DefaultEditor::Block,
                             "mode-reading" => this.settings.default_mode = DefaultMode::Reading,
                             "mode-live" => this.settings.default_mode = DefaultMode::LivePreview,
                             "mode-source" => this.settings.default_mode = DefaultMode::Source,
@@ -16433,6 +16649,26 @@ impl AppView {
             SettingsPage::Editor => (
                 "编辑器".into(),
                 body.child(self.setting_row(
+                    "默认编辑器",
+                    "Markdown 编辑器打开 .md 笔记（实时预览/阅读/源码）；块编辑器（Quiet 式）打开 .xml 富文档。选块编辑器后新建笔记默认建富文档；打开 .md 时顶部会出现「用块编辑器打开」——它生成同名 .xml 转换副本供块编辑，原 .md 文件永不改动（两种格式无法无损互转，副本与原文之后各自独立）。",
+                    self.segmented(
+                        vec![
+                            (
+                                "Markdown 编辑器",
+                                s.default_editor == DefaultEditor::Markdown,
+                                "editor-md",
+                            ),
+                            (
+                                "块编辑器",
+                                s.default_editor == DefaultEditor::Block,
+                                "editor-block",
+                            ),
+                        ],
+                        cx,
+                    )
+                    .into_any_element(),
+                ))
+                .child(self.setting_row(
                     "正文字号",
                     "阅读视图的正文字体大小，标题按比例缩放。",
                     self.slider_control(
@@ -19099,6 +19335,11 @@ impl AppView {
 
 impl EntityInputHandler for AppView {
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        // qbase inline inputs type via key_char; declining here is
+        // what lets key_down deliver the characters at all.
+        if self.qbase_keyboard_active() {
+            return false;
+        }
         if self.plugin_input_active() {
             return true;
         }

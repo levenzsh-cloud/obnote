@@ -434,7 +434,7 @@ impl AppView {
                 "welcome-sample",
                 "vault",
                 "打开示例 Vault",
-                "10 篇中文示例笔记：双链、属性、项目数据库、插件与 AI 演示。",
+                "中文示例笔记 + 富文档演示（块编辑器）+ 多维表演示：双链、属性、数据库、插件与 AI。",
                 cx,
                 move |this, cx| this.open_vault_in_new_process(sample_path.clone(), cx),
             ));
