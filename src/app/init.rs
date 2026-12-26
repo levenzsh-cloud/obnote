@@ -1127,7 +1127,9 @@ impl AppView {
                 | "p2-qbase-gantt"
                 | "p2-qbase-gantt-light"
                 | "p2-qbase-form"
-                | "p2-qbase-form-light" => {
+                | "p2-qbase-form-light"
+                | "p2-qbase-gallery"
+                | "p2-qbase-gallery-light" => {
                     view.ensure_sample_qbase();
                     view.space.layout =
                         Node::Leaf(Leaf::new(1, vec!["项目/项目管理.sqlite".to_string()]));
@@ -1143,6 +1145,8 @@ impl AppView {
                             qbase::table_model::ViewKind::Kanban
                         } else if demo.contains("gantt") {
                             qbase::table_model::ViewKind::Gantt
+                        } else if demo.contains("gallery") {
+                            qbase::table_model::ViewKind::Gallery
                         } else if demo.contains("form") {
                             qbase::table_model::ViewKind::Form
                         } else {

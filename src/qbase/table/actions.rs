@@ -637,7 +637,19 @@ impl Doc {
                     .fields
                     .iter()
                     .find(|f| f.ty == FieldType::SingleSelect)
-                    .map(|f| f.id)
+                    .map(|f| f.id);
+                opts.cover = t
+                    .fields
+                    .iter()
+                    .find(|f| f.ty == FieldType::Attachment)
+                    .map(|f| f.id);
+            }
+            ViewKind::Gallery => {
+                opts.cover = t
+                    .fields
+                    .iter()
+                    .find(|f| f.ty == FieldType::Attachment)
+                    .map(|f| f.id);
             }
             ViewKind::Calendar | ViewKind::Gantt => {
                 let mut dates = t

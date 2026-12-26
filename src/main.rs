@@ -58,6 +58,7 @@ mod clipboard_html;
 mod qbase;
 mod qbase_csv_ui;
 mod qbase_field_panel;
+mod qbase_gallery_ui;
 mod qbase_query;
 mod qbase_ui;
 mod qdoc;

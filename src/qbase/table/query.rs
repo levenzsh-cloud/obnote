@@ -734,6 +734,59 @@ pub fn kanban(base: &Base, t: &Table, view: &View) -> Vec<(Option<OptId>, Vec<us
     cols
 }
 
+/// 画廊: the records that pass the view's filter, in its sort order,
+/// narrowed by the toolbar search (any field's shown text contains it,
+/// case-insensitive; "" = no narrowing).
+pub fn gallery(base: &Base, t: &Table, view: &View, search: &str) -> Vec<usize> {
+    let (records, _) = ordered(base, t, view, false);
+    let q = search.trim().to_lowercase();
+    if q.is_empty() {
+        return records;
+    }
+    records
+        .into_iter()
+        .filter(|&i| {
+            t.fields.iter().any(|f| {
+                field::display_in(base, f, t.records[i].get(f.id))
+                    .to_lowercase()
+                    .contains(&q)
+            })
+        })
+        .collect()
+}
+
+/// Image file extensions a cover can show (by name, case-insensitive).
+pub fn is_image_name(name: &str) -> bool {
+    let lower = name.split(['?', '#']).next().unwrap_or(name).to_lowercase();
+    [
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".avif",
+    ]
+    .iter()
+    .any(|e| lower.ends_with(e))
+}
+
+/// A record's cover source: the view's `cover` field (else the first
+/// 附件 field), its first image — an attachment's path, or a 文本/超链接
+/// value that names an image (path or http(s) URL). None = placeholder.
+pub fn cover_source(t: &Table, view: &View, rec: &Record) -> Option<String> {
+    let f = view
+        .opts
+        .cover
+        .and_then(|id| t.field(id))
+        .or_else(|| t.fields.iter().find(|f| f.ty == FieldType::Attachment))?;
+    match rec.get(f.id) {
+        Value::Files(fs) => fs
+            .iter()
+            .find(|a| is_image_name(&a.name) || is_image_name(&a.path))
+            .map(|a| a.path.clone()),
+        Value::Text(s) => {
+            let s = s.trim();
+            (is_image_name(s)).then(|| s.to_string())
+        }
+        _ => None,
+    }
+}
+
 /// What a record made in this view starts with, so it shows where it was
 /// made: the values the filter's 等于 conditions ask for (when all must
 /// hold), and the values of the group it was added under (and that group's parents).

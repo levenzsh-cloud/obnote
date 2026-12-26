@@ -1689,6 +1689,40 @@ impl AppView {
         board.into_any_element()
     }
 
+    /// .base card cover: a `cover`/`image`/`封面` property, else the
+    /// first property whose value names an image file in the vault
+    /// (plain path, `[[embed]]`, or `![[embed]]`). Aligns .base cards
+    /// with the qbase gallery cover.
+    fn base_card_cover(&self, note: &NoteData) -> Option<std::path::PathBuf> {
+        let candidates = ["cover", "image", "封面", "图片"]
+            .iter()
+            .filter_map(|k| note.props.get(*k))
+            .chain(note.props.values());
+        for v in candidates {
+            let raw = v.display();
+            let raw = raw.trim().trim_start_matches('!').trim();
+            let raw = raw
+                .strip_prefix("[[")
+                .and_then(|r| r.strip_suffix("]]"))
+                .unwrap_or(raw)
+                .split('|')
+                .next()
+                .unwrap_or(raw)
+                .trim();
+            if !crate::qbase::table::query::is_image_name(raw) {
+                continue;
+            }
+            if let Some(path) = crate::qbase_gallery_ui::gallery_cover_path(
+                &self.core.index.root,
+                &note.rel_path,
+                raw,
+            ) {
+                return Some(path);
+            }
+        }
+        None
+    }
+
     fn render_board_card(
         &self,
         rel: &str,
@@ -1720,14 +1754,29 @@ impl AppView {
             .border_1()
             .border_color(c(t.border))
             .when(dragging, |d| d.opacity(0.45))
-            .hover(|s| s.border_color(c(t.accent)))
-            .child(
+            .hover(|s| s.border_color(c(t.accent)));
+        if let Some(path) = self.base_card_cover(note) {
+            card = card.child(
                 div()
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(c(t.text))
-                    .child(note.title.clone()),
+                    .flex_none()
+                    .h(px(120.))
+                    .rounded(px(6.))
+                    .overflow_hidden()
+                    .child(
+                        img(path)
+                            .w_full()
+                            .h(px(120.))
+                            .object_fit(gpui::ObjectFit::Cover),
+                    ),
             );
+        }
+        card = card.child(
+            div()
+                .text_size(px(13.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c(t.text))
+                .child(note.title.clone()),
+        );
         for col in view.columns.iter().filter(|c| *c != "file.name") {
             let value = base::cell_value_in(def, note, col, Some(notes));
             if matches!(value, PropValue::Null) {

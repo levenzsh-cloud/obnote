@@ -570,7 +570,9 @@ impl RowHeight {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-/// A file's old 画册 view reads back as 表格 (an unknown kind is the default).
+/// Unknown kinds read back as 表格 (the default). Gallery is an
+/// ObNote extension kind ("gallery", as Feishu names it); Quiet
+/// reads it back as 表格 and keeps the row.
 pub enum ViewKind {
     #[default]
     Grid,
@@ -578,6 +580,7 @@ pub enum ViewKind {
     Calendar,
     Gantt,
     Form,
+    Gallery,
 }
 
 impl ViewKind {
@@ -587,6 +590,7 @@ impl ViewKind {
         ViewKind::Calendar,
         ViewKind::Gantt,
         ViewKind::Form,
+        ViewKind::Gallery,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -595,6 +599,7 @@ impl ViewKind {
             ViewKind::Calendar => "日历视图",
             ViewKind::Gantt => "甘特视图",
             ViewKind::Form => "表单视图",
+            ViewKind::Gallery => "画廊视图",
         }
     }
     pub fn short(self) -> &'static str {
@@ -604,6 +609,7 @@ impl ViewKind {
             ViewKind::Calendar => "日历",
             ViewKind::Gantt => "甘特图",
             ViewKind::Form => "表单",
+            ViewKind::Gallery => "画廊",
         }
     }
 }
@@ -830,7 +836,8 @@ pub struct ViewOpts {
     pub colors: Vec<ColorRule>,
     /// 看板: the 单选 / 人员 field its columns come from.
     pub stack: Option<FieldId>,
-    /// 看板: the 附件 field whose first image is the card's cover.
+    /// 看板 / 画廊: the field whose first image is the card's cover
+    /// (附件 first image, or a 文本/超链接 image path; None = first 附件 field).
     pub cover: Option<FieldId>,
     /// 日历 / 甘特: start and end 日期 fields.
     pub date: Option<FieldId>,
@@ -854,6 +861,12 @@ pub struct ViewOpts {
     pub form_title: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub form_desc: String,
+    /// 画廊 (ObNote extension): card size "s" | "m" | "l" ("" = m)
+    /// and cover aspect "16:9" | "4:3" | "1:1" | "3:4" ("" = 16:9).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub card_size: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cover_ratio: String,
 }
 
 /// One field on a 表单 view.
