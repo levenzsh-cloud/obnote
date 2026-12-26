@@ -1113,6 +1113,22 @@ impl AppView {
                         view.qbase_demo_panel("项目/项目管理.sqlite", "search", "看板");
                     }
                 }
+                "p2-qbase-stats" | "p2-qbase-stats-light" | "p2-qbase-csv" => {
+                    view.ensure_sample_qbase();
+                    view.layout =
+                        Node::Leaf(Leaf::new(1, vec!["项目/项目管理.sqlite".to_string()]));
+                    view.focused_leaf = 1;
+                    view.next_id = 2;
+                    if demo.ends_with("-light") {
+                        view.settings.theme = ThemeKind::Light;
+                        view.settings.theme_id = "light".into();
+                    }
+                    if demo == "p2-qbase-csv" {
+                        view.qbase_demo_csv("项目/项目管理.sqlite");
+                    } else {
+                        view.qbase_demo_longtail("项目/项目管理.sqlite");
+                    }
+                }
                 "p2-qbase-note" | "p2-qbase-note-light" => {
                     view.ensure_sample_qbase();
                     view.layout =

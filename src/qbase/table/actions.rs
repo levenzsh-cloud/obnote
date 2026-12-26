@@ -736,6 +736,16 @@ impl Doc {
         self.run_in(tid, vec![Op::RemoveView(vid)])
     }
 
+    /// Insert a fully-built table (CSV import): one undo step.
+    pub fn insert_table(&mut self, table: Table) -> TableId {
+        let (id, at) = (table.id, self.base.tables.len());
+        self.run(vec![BaseOp::InsertTable {
+            at,
+            table: Box::new(table),
+        }]);
+        id
+    }
+
     pub fn add_table(&mut self, name: &str) -> TableId {
         let t = self.base.blank_table(
             if name.is_empty() {

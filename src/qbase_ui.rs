@@ -74,6 +74,14 @@ pub struct QBaseState {
     pub form_config: bool,
     /// Note-field picker popover (search + select/clear).
     pub note_pick: Option<QBaseNotePick>,
+    /// CSV import dialog draft (preview + column mapping).
+    pub csv_import: Option<crate::qbase_csv_ui::QBaseCsvImport>,
+    /// Frozen-pane scroll handles (left frozen / right rest),
+    /// created lazily; vertical offsets are kept in sync.
+    pub scroll_l: Option<gpui::ScrollHandle>,
+    pub scroll_r: Option<gpui::ScrollHandle>,
+    /// Last synced vertical offset of the frozen panes.
+    pub scroll_y: f32,
     pub error: Option<String>,
 }
 
@@ -528,7 +536,7 @@ impl AppView {
     }
 
     /// The view shown for table `tid` in the leaf (selection, else first).
-    fn qbase_selected_view<'a>(
+    pub(crate) fn qbase_selected_view<'a>(
         state: &'a QBaseState,
         table: &'a crate::qbase::table_model::Table,
     ) -> Option<&'a View> {
@@ -1300,12 +1308,25 @@ impl AppView {
                     || s.field_edit.is_some()
                     || s.form_focus.is_some()
                     || s.note_pick.is_some()
+                    || (ks.key == "escape" && s.csv_import.is_some())
                     || (ks.key == "escape" && s.cal_pick.is_some())
             })
             .map(|(r, _)| r.clone())
         else {
             return false;
         };
+        if ks.key == "escape"
+            && self
+                .qbase_states
+                .get(&rel)
+                .map(|s| s.csv_import.is_some())
+                .unwrap_or(false)
+        {
+            if let Some(s) = self.qbase_states.get_mut(&rel) {
+                s.csv_import = None;
+            }
+            return true;
+        }
         // Note picker owns the keyboard while open.
         if self
             .qbase_states
@@ -1705,6 +1726,38 @@ impl AppView {
         }
     }
 
+    /// Screenshot staging: 列统计 footer + 冻结前两列 with the
+    /// right pane scrolled sideways (in-memory only, not saved).
+    pub fn qbase_demo_longtail(&mut self, rel: &str) {
+        self.qbase_ensure(rel);
+        if let Some(s) = self.qbase_states.get_mut(rel) {
+            if let Some(doc) = &mut s.doc {
+                if let Some(table) = doc.base.tables.first_mut() {
+                    let stats: Vec<(u64, crate::qbase::table_model::Stat)> = table
+                        .fields
+                        .iter()
+                        .filter_map(|f| {
+                            let st = match f.name.as_str() {
+                                "工时" => Some(crate::qbase::table_model::Stat::Sum),
+                                "状态" => Some(crate::qbase::table_model::Stat::Unique),
+                                "已交付" => Some(crate::qbase::table_model::Stat::Checked),
+                                "截止日期" => Some(crate::qbase::table_model::Stat::Latest),
+                                _ => None,
+                            };
+                            st.map(|st| (f.id, st))
+                        })
+                        .collect();
+                    if let Some(view) = table.views.iter_mut().find(|v| v.kind == ViewKind::Grid) {
+                        view.opts.frozen = 2;
+                        for (fid, st) in stats {
+                            view.opts.stats.insert(fid, st);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Embedded 多维表 (qdoc DataTable block / .md `![[x.sqlite]]`):
     /// header strip + the named view at `height`, rendered by kind —
     /// grid/kanban/calendar/gantt all stay editable/draggable in
@@ -1888,8 +1941,6 @@ impl AppView {
                     .h(px(height.clamp(160., 720.)))
                     .flex()
                     .flex_col()
-                    .overflow_x_scroll()
-                    .overflow_y_scroll()
                     .child(body)
                     .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
                         if let Some(s) = this.qbase_states.get_mut(&rel_move) {
@@ -2160,20 +2211,13 @@ impl AppView {
             }
             Some(v) if v.kind == ViewKind::Gantt => self.qbase_gantt(rel, table_idx, v, false, cx),
             Some(v) if v.kind == ViewKind::Form => self.qbase_form(rel, table_idx, v, false, cx),
-            _ => div()
-                .id(SharedString::from(format!("qbase-grid-{rel}")))
-                .flex_1()
-                .min_h(px(0.))
-                .overflow_x_scroll()
-                .overflow_y_scroll()
-                .child(self.qbase_grid(
-                    rel,
-                    table_idx,
-                    view.as_ref().map(|v| v.name.as_str()),
-                    false,
-                    cx,
-                ))
-                .into_any_element(),
+            _ => self.qbase_grid(
+                rel,
+                table_idx,
+                view.as_ref().map(|v| v.name.as_str()),
+                false,
+                cx,
+            ),
         };
         let rel_move = rel_owned.clone();
         let rel_up = rel_owned.clone();
@@ -2467,6 +2511,14 @@ impl AppView {
                 },
             );
         }
+        a.insert(
+            "csv-import".into(),
+            MenuAction::QBaseCsvImport { rel: rel.clone() },
+        );
+        a.insert(
+            "csv-export".into(),
+            MenuAction::QBaseCsvExport { rel: rel.clone() },
+        );
         a.insert("del-sel".into(), MenuAction::QBaseDeleteSelected { rel });
         self.open_menu(
             x,
@@ -2477,6 +2529,8 @@ impl AppView {
                 M::new("add-cal", "新建日历视图").icon("calendar"),
                 M::new("add-gantt", "新建甘特视图").icon("columns"),
                 M::new("add-form", "新建表单视图").icon("list-checks"),
+                M::new("csv-import", "导入 CSV…").icon("upload").sep(),
+                M::new("csv-export", "导出 CSV（当前视图）").icon("download"),
                 M::new("del-sel", "删除已选记录")
                     .icon("trash")
                     .danger()
@@ -2643,6 +2697,40 @@ impl AppView {
                         }),
                     ),
                 );
+                // 冻结列: freeze the first N visible columns.
+                let frozen = view.opts.frozen;
+                let vis_count = table.visible_fields(view).len();
+                strip = strip.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(icon("pin", 12., c(t.text_faint)))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(c(t.text_muted))
+                                .child("冻结列"),
+                        ),
+                );
+                for n in 0..=vis_count.min(4) {
+                    let rel_fz = rel.to_string();
+                    let label = if n == 0 {
+                        "不冻结".to_string()
+                    } else {
+                        format!("前 {n} 列")
+                    };
+                    strip = strip.child(
+                        chip(label, format!("qbase-frozen-{rel}-{n}"), frozen == n).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                edit(this, &rel_fz, &move |v: &mut View| {
+                                    v.opts.frozen = n;
+                                });
+                                cx.notify();
+                            }),
+                        ),
+                    );
+                }
             }
             "filter" => {
                 let all = view.opts.filter.all;
@@ -5512,6 +5600,17 @@ impl AppView {
     ) -> AnyElement {
         let t = self.theme();
         let rel_owned = rel.to_string();
+        let (scroll_l, scroll_r) = match self.qbase_states.get_mut(rel) {
+            Some(st) => (
+                st.scroll_l
+                    .get_or_insert_with(gpui::ScrollHandle::new)
+                    .clone(),
+                st.scroll_r
+                    .get_or_insert_with(gpui::ScrollHandle::new)
+                    .clone(),
+            ),
+            None => return div().into_any_element(),
+        };
         let Some(state) = self.qbase_states.get(rel) else {
             return div().into_any_element();
         };
@@ -5544,6 +5643,13 @@ impl AppView {
             })
             .collect();
         let total_w: f32 = widths.iter().sum::<f32>() + 64. + 64.;
+        // 冻结列: gutter + first `frozen_n` visible fields stay in
+        // the left pane; the rest scrolls horizontally. Both panes
+        // share vertical scrolling via synced ScrollHandles.
+        let frozen_n = view.opts.frozen.min(fields.len());
+        let frozen_w: f32 = 64. + widths.iter().take(frozen_n).sum::<f32>();
+        let rest_w: f32 = (total_w - frozen_w).max(64.);
+
         let row_h = view.opts.row_height.px();
         let result = query::run(&doc.base, table, &view);
         let selected = state.selected.clone();
@@ -5602,13 +5708,18 @@ impl AppView {
             .iter()
             .map(|&ri| table.records[ri].id)
             .collect();
-        let mut header = div()
-            .flex()
-            .flex_none()
-            .bg(c(t.bg_secondary))
-            .border_b_1()
-            .border_color(c(t.border));
-        header = header.child(
+        let header_style = |d: gpui::Div| {
+            d.flex()
+                .flex_none()
+                .h(px(34.))
+                .overflow_hidden()
+                .bg(c(t.bg_secondary))
+                .border_b_1()
+                .border_color(c(t.border))
+        };
+        let mut header_l = header_style(div());
+        let mut header_r = header_style(div());
+        header_l = header_l.child(
             div()
                 .id(SharedString::from(format!("qbase-selall-{rel}")))
                 .w(px(64.))
@@ -5661,163 +5772,163 @@ impl AppView {
             let accent = t.accent;
             let (ghost_bg, ghost_border, ghost_text, ghost_accent) =
                 (t.modal_bg, t.modal_border, t.text, t.accent_deep);
-            header = header.child(
-                div()
-                    .id(SharedString::from(format!("qbase-h-{rel}-{}", f.id)))
-                    .relative()
-                    .w(px(widths[fi]))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .px(px(10.))
-                    .py(px(7.))
-                    .border_r_1()
-                    .border_color(c(t.border))
-                    .hover(|s| s.bg(c(t.bg_hover)))
-                    .child(icon(field_icon(f.ty), 13., c(t.text_faint)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c(t.text))
-                            .child(renaming.unwrap_or_else(|| f.name.clone())),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("qbase-hmenu-{rel}-{}", f.id)))
-                            .px(px(2.))
-                            .rounded(px(4.))
-                            .hover(|s| s.bg(c(t.bg_active)))
-                            .child(icon("chevron-down", 12., c(t.text_faint)))
-                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.qbase_focus_table(&rel_menu, tid);
-                                let _ = &fname;
-                                let pos = event.position();
-                                this.qbase_open_field_edit(
-                                    &rel_menu,
-                                    fid,
-                                    f32::from(pos.x),
-                                    f32::from(pos.y),
-                                );
-                                cx.notify();
-                            })),
-                    )
-                    // Resize handle on the right edge.
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("qbase-hresize-{rel}-{}", f.id)))
-                            .absolute()
-                            .right(px(-3.))
-                            .top(px(0.))
-                            .bottom(px(0.))
-                            .w(px(6.))
-                            .cursor_col_resize()
-                            .hover(|s| s.bg(c(t.accent)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    let w = this
-                                        .qbase_states
-                                        .get(&rel_resize)
-                                        .and_then(|s| s.doc.as_ref())
-                                        .and_then(|doc| doc.base.table(tid))
-                                        .and_then(|tb| tb.view(vid))
-                                        .map(|v| {
-                                            this.qbase_states
-                                                .get(&rel_resize)
-                                                .and_then(|s| s.doc.as_ref())
-                                                .and_then(|doc| doc.base.table(tid))
-                                                .map(|tb| tb.width(v, fid))
-                                                .unwrap_or(180.)
-                                        })
-                                        .unwrap_or(180.);
-                                    if let Some(s) = this.qbase_states.get_mut(&rel_resize) {
-                                        s.col_resize =
-                                            Some((fid, f32::from(event.position.x), w, w));
-                                    }
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .on_drag(
-                        QBaseColDrag {
-                            rel: rel.to_string(),
-                            fid,
-                            label: f.name.clone(),
-                        },
-                        move |drag, _offset, _window, cx| {
-                            cx.new(|_| QBaseCardGhost {
-                                label: drag.label.clone(),
-                                bg: ghost_bg,
-                                border: ghost_border,
-                                text: ghost_text,
-                                accent: ghost_accent,
-                            })
-                        },
-                    )
-                    .drag_over::<QBaseColDrag>(move |style, drag, _window, _cx| {
-                        if drag.rel == rel_over && drag.fid != fid {
-                            style.border_color(c(accent))
-                        } else {
-                            style
-                        }
-                    })
-                    .on_drop::<QBaseColDrag>(cx.listener(
-                        move |this, drag: &QBaseColDrag, _, cx| {
-                            if drag.rel != rel_drop || drag.fid == fid {
-                                return;
-                            }
-                            // Reorder in the view's field order
-                            // (primary always leads, never moves).
-                            let mut order = ordered_ids.clone();
-                            if let (Some(from), Some(to)) = (
-                                order.iter().position(|id| *id == drag.fid),
-                                order.iter().position(|id| *id == fid),
-                            ) {
-                                if from > 0 && to > 0 {
-                                    let moved = order.remove(from);
-                                    order.insert(to, moved);
-                                    this.qbase_focus_table(&rel_drop, tid);
-                                    if let Some(s) = this.qbase_states.get_mut(&rel_drop) {
-                                        if let Some(doc) = &mut s.doc {
-                                            doc.edit_view(tid, vid, |v| {
-                                                v.opts.order = order.clone();
-                                            });
-                                        }
-                                    }
-                                    this.qbase_save(&rel_drop);
-                                }
-                            }
-                            cx.notify();
-                        },
-                    ))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+            let header_cell = div()
+                .id(SharedString::from(format!("qbase-h-{rel}-{}", f.id)))
+                .relative()
+                .w(px(widths[fi]))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .px(px(10.))
+                .py(px(7.))
+                .border_r_1()
+                .border_color(c(t.border))
+                .hover(|s| s.bg(c(t.bg_hover)))
+                .child(icon(field_icon(f.ty), 13., c(t.text_faint)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(t.text))
+                        .child(renaming.unwrap_or_else(|| f.name.clone())),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("qbase-hmenu-{rel}-{}", f.id)))
+                        .px(px(2.))
+                        .rounded(px(4.))
+                        .hover(|s| s.bg(c(t.bg_active)))
+                        .child(icon("chevron-down", 12., c(t.text_faint)))
+                        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                             cx.stop_propagation();
-                            this.qbase_focus_table(&rel_h, tid);
-                            let _ = is_primary;
-                            this.qbase_field_menu(
-                                rel_h.clone(),
+                            this.qbase_focus_table(&rel_menu, tid);
+                            let _ = &fname;
+                            let pos = event.position();
+                            this.qbase_open_field_edit(
+                                &rel_menu,
                                 fid,
-                                String::new(),
-                                f32::from(event.position.x),
-                                f32::from(event.position.y),
+                                f32::from(pos.x),
+                                f32::from(pos.y),
                             );
                             cx.notify();
-                        }),
-                    ),
-            );
+                        })),
+                )
+                // Resize handle on the right edge.
+                .child(
+                    div()
+                        .id(SharedString::from(format!("qbase-hresize-{rel}-{}", f.id)))
+                        .absolute()
+                        .right(px(-3.))
+                        .top(px(0.))
+                        .bottom(px(0.))
+                        .w(px(6.))
+                        .cursor_col_resize()
+                        .hover(|s| s.bg(c(t.accent)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                let w = this
+                                    .qbase_states
+                                    .get(&rel_resize)
+                                    .and_then(|s| s.doc.as_ref())
+                                    .and_then(|doc| doc.base.table(tid))
+                                    .and_then(|tb| tb.view(vid))
+                                    .map(|v| {
+                                        this.qbase_states
+                                            .get(&rel_resize)
+                                            .and_then(|s| s.doc.as_ref())
+                                            .and_then(|doc| doc.base.table(tid))
+                                            .map(|tb| tb.width(v, fid))
+                                            .unwrap_or(180.)
+                                    })
+                                    .unwrap_or(180.);
+                                if let Some(s) = this.qbase_states.get_mut(&rel_resize) {
+                                    s.col_resize = Some((fid, f32::from(event.position.x), w, w));
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .on_drag(
+                    QBaseColDrag {
+                        rel: rel.to_string(),
+                        fid,
+                        label: f.name.clone(),
+                    },
+                    move |drag, _offset, _window, cx| {
+                        cx.new(|_| QBaseCardGhost {
+                            label: drag.label.clone(),
+                            bg: ghost_bg,
+                            border: ghost_border,
+                            text: ghost_text,
+                            accent: ghost_accent,
+                        })
+                    },
+                )
+                .drag_over::<QBaseColDrag>(move |style, drag, _window, _cx| {
+                    if drag.rel == rel_over && drag.fid != fid {
+                        style.border_color(c(accent))
+                    } else {
+                        style
+                    }
+                })
+                .on_drop::<QBaseColDrag>(cx.listener(move |this, drag: &QBaseColDrag, _, cx| {
+                    if drag.rel != rel_drop || drag.fid == fid {
+                        return;
+                    }
+                    // Reorder in the view's field order
+                    // (primary always leads, never moves).
+                    let mut order = ordered_ids.clone();
+                    if let (Some(from), Some(to)) = (
+                        order.iter().position(|id| *id == drag.fid),
+                        order.iter().position(|id| *id == fid),
+                    ) {
+                        if from > 0 && to > 0 {
+                            let moved = order.remove(from);
+                            order.insert(to, moved);
+                            this.qbase_focus_table(&rel_drop, tid);
+                            if let Some(s) = this.qbase_states.get_mut(&rel_drop) {
+                                if let Some(doc) = &mut s.doc {
+                                    doc.edit_view(tid, vid, |v| {
+                                        v.opts.order = order.clone();
+                                    });
+                                }
+                            }
+                            this.qbase_save(&rel_drop);
+                        }
+                    }
+                    cx.notify();
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.qbase_focus_table(&rel_h, tid);
+                        let _ = is_primary;
+                        this.qbase_field_menu(
+                            rel_h.clone(),
+                            fid,
+                            String::new(),
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                        );
+                        cx.notify();
+                    }),
+                );
+            if fi < frozen_n {
+                header_l = header_l.child(header_cell);
+            } else {
+                header_r = header_r.child(header_cell);
+            }
         }
         let rel_add_field = rel_owned.clone();
-        header = header.child(
+        header_r = header_r.child(
             div()
                 .id(SharedString::from(format!("qbase-add-field-{rel}")))
                 .w(px(64.))
@@ -5843,11 +5954,21 @@ impl AppView {
 
         let editing = state.editing.clone();
         let search = state.search.clone();
-        let mut grid = div()
-            .flex()
-            .flex_col()
-            .w(px(total_w.max(480.)))
-            .child(header);
+        let mut col_l = div().flex().flex_col().w(px(frozen_w)).child(header_l);
+        let mut col_r = div().flex().flex_col().w(px(rest_w)).child(header_r);
+        // Row segment style shared by both panes (same height/bg).
+        let seg_style = |d: gpui::Div, selected: bool, color: Option<u8>| {
+            d.flex()
+                .h(px(row_h))
+                .overflow_hidden()
+                .border_b_1()
+                .border_color(c(t.border))
+                .when(selected, |d| d.bg(c(t.bg_active)))
+                .when(color.is_some() && !selected, |d| {
+                    d.bg(rgb(SELECT_COLORS[(color.unwrap() % 10) as usize]).opacity(0.16))
+                })
+                .hover(|s| s.bg(c(t.bg_hover)))
+        };
         let mut shown_idx = 0usize;
         for row in &result.rows {
             match row {
@@ -5860,9 +5981,25 @@ impl AppView {
                     } else {
                         g.label.clone()
                     };
-                    grid = grid.child(
+                    col_r = col_r.child(
+                        div()
+                            .w(px(rest_w))
+                            .h(px(32.))
+                            .overflow_hidden()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .bg(c(t.bg_secondary))
+                            .border_b_1()
+                            .border_color(c(t.border))
+                            .text_size(px(12.5))
+                            .child(" "),
+                    );
+                    col_l = col_l.child(
                         div()
                             .id(SharedString::from(format!("qbase-group-{rel}-{}", g.key)))
+                            .w(px(frozen_w))
+                            .h(px(32.))
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap(px(6.))
@@ -5915,20 +6052,12 @@ impl AppView {
                     let rec = &table.records[*ri];
                     let row_color = query::row_color(&doc.base, table, rec, &view, field::today());
                     let is_selected = selected.contains(&rec.id);
-                    let mut row_el = div()
-                        .flex()
-                        .border_b_1()
-                        .border_color(c(t.border))
-                        .when(is_selected, |d| d.bg(c(t.bg_active)))
-                        .when(row_color.is_some() && !is_selected, |d| {
-                            d.bg(rgb(SELECT_COLORS[(row_color.unwrap() % 10) as usize])
-                                .opacity(0.16))
-                        })
-                        .hover(|s| s.bg(c(t.bg_hover)));
+                    let mut row_l = seg_style(div(), is_selected, row_color);
+                    let mut row_r = seg_style(div(), is_selected, row_color);
                     let rel_row = rel_owned.clone();
                     let rel_check = rel_owned.clone();
                     let rec_id = rec.id;
-                    row_el = row_el.child(
+                    row_l = row_l.child(
                         div()
                             .id(SharedString::from(format!("qbase-gutter-{rel}-{}", rec.id)))
                             .w(px(64.))
@@ -6000,7 +6129,7 @@ impl AppView {
                         } else {
                             None
                         };
-                        row_el = row_el.child(self.render_qbase_cell(
+                        let cell_el = self.render_qbase_cell(
                             rel,
                             tid,
                             rec.id,
@@ -6015,16 +6144,24 @@ impl AppView {
                             preview,
                             &displayed_ids,
                             cx,
-                        ));
+                        );
+                        if fi < frozen_n {
+                            row_l = row_l.child(cell_el);
+                        } else {
+                            row_r = row_r.child(cell_el);
+                        }
                     }
-                    row_el = row_el.child(div().w(px(64.)).flex_none());
-                    grid = grid.child(row_el);
+                    row_r = row_r.child(div().w(px(64.)).flex_none());
+                    col_l = col_l.child(row_l);
+                    col_r = col_r.child(row_r);
                 }
             }
         }
         if result.records.is_empty() {
-            grid = grid.child(
+            col_l = col_l.child(div().w(px(frozen_w)).h(px(56.)).child(" "));
+            col_r = col_r.child(
                 div()
+                    .h(px(56.))
                     .px(px(14.))
                     .py(px(18.))
                     .text_size(px(self.ui_fs()))
@@ -6038,8 +6175,19 @@ impl AppView {
         }
         // Ghost rows a downward fill past the end will create.
         for ghost in &fill_ghosts {
-            let mut row_el = div().flex().border_b_1().border_color(c(t.border));
-            row_el = row_el.child(
+            let mut row_l = div()
+                .flex()
+                .h(px(row_h))
+                .overflow_hidden()
+                .border_b_1()
+                .border_color(c(t.border));
+            let mut row_r = div()
+                .flex()
+                .h(px(row_h))
+                .overflow_hidden()
+                .border_b_1()
+                .border_color(c(t.border));
+            row_l = row_l.child(
                 div()
                     .w(px(64.))
                     .flex_none()
@@ -6048,40 +6196,58 @@ impl AppView {
             );
             for (fi, f) in fields.iter().enumerate() {
                 let is_fill_col = fill_fid == Some(f.id);
-                row_el = row_el.child(
-                    div()
-                        .w(px(widths[fi]))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .min_h(px(row_h))
-                        .border_r_1()
-                        .border_color(c(t.border))
-                        .when(is_fill_col, |d| {
-                            d.border_1()
-                                .border_dashed()
-                                .border_color(c(t.accent))
-                                .bg(rgb(t.accent).opacity(0.08))
-                        })
-                        .text_size(px(self.ui_fs()))
-                        .text_color(c(t.text_muted))
-                        .child(if is_fill_col {
-                            ghost.clone()
-                        } else {
-                            String::new()
-                        }),
-                );
+                let ghost_cell = div()
+                    .w(px(widths[fi]))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .min_h(px(row_h))
+                    .border_r_1()
+                    .border_color(c(t.border))
+                    .when(is_fill_col, |d| {
+                        d.border_1()
+                            .border_dashed()
+                            .border_color(c(t.accent))
+                            .bg(rgb(t.accent).opacity(0.08))
+                    })
+                    .text_size(px(self.ui_fs()))
+                    .text_color(c(t.text_muted))
+                    .child(if is_fill_col {
+                        ghost.clone()
+                    } else {
+                        String::new()
+                    });
+                if fi < frozen_n {
+                    row_l = row_l.child(ghost_cell);
+                } else {
+                    row_r = row_r.child(ghost_cell);
+                }
             }
-            row_el = row_el.child(div().w(px(64.)).flex_none());
-            grid = grid.child(row_el);
+            row_r = row_r.child(div().w(px(64.)).flex_none());
+            col_l = col_l.child(row_l);
+            col_r = col_r.child(row_r);
         }
-        // Bottom "+ 添加记录" row (Feishu style).
+        // Bottom "+ 添加记录" row (Feishu style), in the right
+        // pane; the left pane gets a same-height blank segment.
         let rel_bottom = rel_owned.clone();
-        grid = grid.child(
+        col_l = col_l.child(
+            div()
+                .w(px(frozen_w))
+                .h(px(34.))
+                .overflow_hidden()
+                .py(px(8.))
+                .border_b_1()
+                .border_color(c(t.border))
+                .text_size(px(12.5))
+                .child(" "),
+        );
+        col_r = col_r.child(
             div()
                 .id(SharedString::from(format!("qbase-bottom-add-{rel}")))
+                .h(px(34.))
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap(px(6.))
@@ -6100,21 +6266,183 @@ impl AppView {
                 })),
         );
 
+        // 列统计 footer row: per-column aggregate over the visible
+        // (filtered) records; click a cell to pick the aggregate.
+        // Stored in the view config (`opts.stats`, Quiet format).
+        {
+            let mut stats_l = div()
+                .flex()
+                .flex_none()
+                .h(px(34.))
+                .overflow_hidden()
+                .bg(c(t.bg_secondary))
+                .border_t_1()
+                .border_color(c(t.border));
+            let mut stats_r = div()
+                .flex()
+                .flex_none()
+                .h(px(34.))
+                .overflow_hidden()
+                .bg(c(t.bg_secondary))
+                .border_t_1()
+                .border_color(c(t.border));
+            stats_l = stats_l.child(
+                div()
+                    .w(px(64.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(3.))
+                    .py(px(7.))
+                    .border_r_1()
+                    .border_color(c(t.border))
+                    .child(icon("sigma", 12., c(t.text_faint)))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(c(t.text_faint))
+                            .child("统计"),
+                    ),
+            );
+            for (fi, f) in fields.iter().enumerate() {
+                let current = view.opts.stats.get(&f.id).copied();
+                let label = match current {
+                    Some(s) => format!(
+                        "{} {}",
+                        s.label(),
+                        query::stat(&doc.base, table, f, &result.records, s)
+                    ),
+                    None => "—".to_string(),
+                };
+                let rel_stat = rel_owned.clone();
+                let (fid, ty) = (f.id, f.ty);
+                let cell = div()
+                    .id(SharedString::from(format!("qbase-stat-{rel}-{fid}")))
+                    .w(px(widths[fi]))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .border_r_1()
+                    .border_color(c(t.border))
+                    .hover(|s| s.bg(c(t.bg_hover)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(12.5))
+                            .when(current.is_some(), |d| {
+                                d.font_weight(FontWeight::SEMIBOLD).text_color(c(t.text))
+                            })
+                            .when(current.is_none(), |d| d.text_color(c(t.text_faint)))
+                            .child(label),
+                    )
+                    .child(icon("chevron-down", 11., c(t.text_faint)))
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        let pos = event.position();
+                        this.qbase_stat_menu(
+                            rel_stat.clone(),
+                            vid,
+                            fid,
+                            ty,
+                            current,
+                            f32::from(pos.x),
+                            f32::from(pos.y),
+                        );
+                        cx.notify();
+                    }));
+                if fi < frozen_n {
+                    stats_l = stats_l.child(cell);
+                } else {
+                    stats_r = stats_r.child(cell);
+                }
+            }
+            stats_r = stats_r.child(div().w(px(64.)).flex_none());
+            col_l = col_l.child(stats_l);
+            col_r = col_r.child(stats_r);
+        }
+
+        // Panes: frozen left (vertical scroll only) + rest
+        // (horizontal + vertical), vertical offsets synced.
         let rel_fill_move = rel_owned.clone();
         let rel_fill_up = rel_owned.clone();
-        grid.on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-            if this.qbase_fill_move(&rel_fill_move, f32::from(event.position.y)) {
-                cx.notify();
-            }
-        }))
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(move |this, _: &MouseUpEvent, _, cx| {
-                this.qbase_fill_up(&rel_fill_up);
-                cx.notify();
-            }),
-        )
-        .into_any_element()
+        let rel_sync_l = rel_owned.clone();
+        let rel_sync_r = rel_owned.clone();
+        let sync = |this: &mut Self, rel: &str, cx: &mut Context<Self>| {
+            let rel = rel.to_string();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(16))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(s) = this.qbase_states.get_mut(&rel) {
+                        if let (Some(l), Some(r)) = (&s.scroll_l, &s.scroll_r) {
+                            let (ly, ry) = (f32::from(l.offset().y), f32::from(r.offset().y));
+                            if (ly - s.scroll_y).abs() > 0.5 {
+                                let x = r.offset().x;
+                                r.set_offset(gpui::point(x, px(ly)));
+                                s.scroll_y = ly;
+                            } else if (ry - s.scroll_y).abs() > 0.5 {
+                                l.set_offset(gpui::point(px(0.), px(ry)));
+                                s.scroll_y = ry;
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            let _ = this;
+        };
+        div()
+            .flex()
+            .flex_1()
+            .min_h(px(0.))
+            .child(
+                div()
+                    .id(SharedString::from(format!("qbase-pane-l-{rel}")))
+                    .w(px(frozen_w))
+                    .flex_none()
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .track_scroll(&scroll_l)
+                    .border_r_1()
+                    .border_color(c(t.border))
+                    .child(col_l)
+                    .on_scroll(cx.listener(move |this, _, _, cx| {
+                        sync(this, &rel_sync_l, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("qbase-pane-r-{rel}")))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_x_scroll()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll_r)
+                    .child(col_r)
+                    .on_scroll(cx.listener(move |this, _, _, cx| {
+                        sync(this, &rel_sync_r, cx);
+                    })),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if this.qbase_fill_move(&rel_fill_move, f32::from(event.position.y)) {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                    this.qbase_fill_up(&rel_fill_up);
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
     }
 
     fn render_qbase_cell(
@@ -6820,17 +7148,23 @@ impl AppView {
         let Some(tid) = self.qbase_table_id(&rel) else {
             return;
         };
-        let (at, is_primary, vid) = {
+        let (at, is_primary, vid, vis_idx, frozen, cur_stat, fty) = {
             let Some(s) = self.qbase_states.get(&rel) else {
                 return;
             };
             let Some(table) = s.doc.as_ref().and_then(|doc| doc.base.table(tid)) else {
                 return;
             };
+            let view = Self::qbase_selected_view(s, table);
             (
                 table.fields.iter().position(|f| f.id == fid).unwrap_or(0),
                 table.fields.first().map(|f| f.id) == Some(fid),
-                Self::qbase_selected_view(s, table).map(|v| v.id),
+                view.map(|v| v.id),
+                view.and_then(|v| table.visible_fields(v).iter().position(|f| f.id == fid))
+                    .unwrap_or(0),
+                view.map(|v| v.opts.frozen).unwrap_or(0),
+                view.and_then(|v| v.opts.stats.get(&fid).copied()),
+                table.field(fid).map(|f| f.ty).unwrap_or(FieldType::Text),
             )
         };
         let types = [
@@ -6910,6 +7244,66 @@ impl AppView {
                 .icon("plus")
                 .submenu(right_items),
         ];
+        if let Some(vid) = vid {
+            // 冻结列: freeze up to and including this column, or clear.
+            let freeze_to = vis_idx + 1;
+            a.insert(
+                "freeze".into(),
+                MenuAction::QBaseFreeze {
+                    rel: rel.clone(),
+                    vid,
+                    count: if frozen == freeze_to { 0 } else { freeze_to },
+                },
+            );
+            items.push(
+                M::new(
+                    "freeze",
+                    if frozen == freeze_to {
+                        "取消冻结列"
+                    } else if vis_idx == 0 {
+                        "冻结首列"
+                    } else {
+                        "冻结到此列"
+                    },
+                )
+                .icon("pin")
+                .checked(frozen >= freeze_to),
+            );
+            // 列统计 submenu.
+            let mut stat_items = Vec::new();
+            a.insert(
+                "stat-none".into(),
+                MenuAction::QBaseStat {
+                    rel: rel.clone(),
+                    vid,
+                    fid,
+                    stat: None,
+                },
+            );
+            stat_items.push(
+                M::new("stat-none", "不统计")
+                    .icon("x")
+                    .checked(cur_stat.is_none()),
+            );
+            for st in query::stats_for(fty) {
+                let id = format!("stat-{st:?}");
+                a.insert(
+                    id.clone(),
+                    MenuAction::QBaseStat {
+                        rel: rel.clone(),
+                        vid,
+                        fid,
+                        stat: Some(*st),
+                    },
+                );
+                stat_items.push(
+                    M::new(&id, st.label())
+                        .icon("sigma")
+                        .checked(cur_stat == Some(*st)),
+                );
+            }
+            items.push(M::new("stat", "列统计").icon("sigma").submenu(stat_items));
+        }
         if !is_primary {
             if let Some(vid) = vid {
                 a.insert(
@@ -7229,6 +7623,49 @@ impl AppView {
                 }
                 true
             }
+            MenuAction::QBaseStat {
+                rel,
+                vid,
+                fid,
+                stat,
+            } => {
+                let Some(tid) = self.qbase_table_id(rel) else {
+                    return true;
+                };
+                let (vid, fid, stat) = (*vid, *fid, *stat);
+                if let Some(s) = self.qbase_states.get_mut(rel) {
+                    if let Some(doc) = &mut s.doc {
+                        doc.edit_view(tid, vid, |v| match stat {
+                            Some(st) => {
+                                v.opts.stats.insert(fid, st);
+                            }
+                            None => {
+                                v.opts.stats.remove(&fid);
+                            }
+                        });
+                    }
+                }
+                self.qbase_save(rel);
+                true
+            }
+            MenuAction::QBaseFreeze { rel, vid, count } => {
+                let Some(tid) = self.qbase_table_id(rel) else {
+                    return true;
+                };
+                let (vid, count) = (*vid, *count);
+                if let Some(s) = self.qbase_states.get_mut(rel) {
+                    if let Some(doc) = &mut s.doc {
+                        doc.edit_view(tid, vid, |v| v.opts.frozen = count);
+                    }
+                }
+                self.qbase_save(rel);
+                true
+            }
+            MenuAction::QBaseCsvExport { rel } => {
+                self.qbase_csv_export(rel);
+                true
+            }
+            MenuAction::QBaseCsvImport { .. } => true, // intercepted in run_menu_action (needs cx)
             _ => false,
         }
     }

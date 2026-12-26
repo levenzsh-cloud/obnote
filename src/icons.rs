@@ -95,6 +95,7 @@ pub const ICON_NAMES: &[&str] = &[
     "sigma",
     "clock",
     "upload",
+    "download",
     "music",
     "video",
     "refresh-cw",
@@ -375,6 +376,7 @@ pub fn icon_paths(name: &str) -> Option<&'static str> {
             r#"<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18"/>"#
         }
         "upload" => r#"<path d="M12 16V4M6 10l6-6 6 6"/><path d="M4 20h16"/>"#,
+        "download" => r#"<path d="M12 4v12M6 10l6 6 6-6"/><path d="M4 20h16"/>"#,
         "music" => {
             r#"<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>"#
         }

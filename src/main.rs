@@ -52,6 +52,7 @@ mod properties;
 // Ported engine: keep upstream API surface for later slices/sync.
 #[allow(dead_code)]
 mod qbase;
+mod qbase_csv_ui;
 mod qbase_field_panel;
 mod qbase_query;
 mod qbase_ui;
@@ -603,6 +604,25 @@ enum MenuAction {
         ty: qbase::table_model::FieldType,
     },
     QBaseDeleteSelected {
+        rel: String,
+    },
+    /// 列统计: set/clear a column's footer aggregate (view config).
+    QBaseStat {
+        rel: String,
+        vid: u64,
+        fid: u64,
+        stat: Option<qbase::table_model::Stat>,
+    },
+    /// 冻结列: freeze the first `count` visible columns (0 = none).
+    QBaseFreeze {
+        rel: String,
+        vid: u64,
+        count: usize,
+    },
+    QBaseCsvExport {
+        rel: String,
+    },
+    QBaseCsvImport {
         rel: String,
     },
     TabLinkTo {

@@ -307,6 +307,11 @@ impl AppView {
     }
 
     pub(crate) fn run_menu_action(&mut self, action: MenuAction, cx: &mut Context<Self>) {
+        if let MenuAction::QBaseCsvImport { rel } = &action {
+            let rel = rel.clone();
+            self.qbase_csv_import_open(&rel, cx);
+            return;
+        }
         if self.qbase_menu_action(&action) {
             return;
         }
@@ -547,7 +552,11 @@ impl AppView {
             | MenuAction::QBaseFieldType { .. }
             | MenuAction::QBaseFieldHide { .. }
             | MenuAction::QBaseFieldInsert { .. }
-            | MenuAction::QBaseDeleteSelected { .. } => {}
+            | MenuAction::QBaseDeleteSelected { .. }
+            | MenuAction::QBaseStat { .. }
+            | MenuAction::QBaseFreeze { .. }
+            | MenuAction::QBaseCsvExport { .. }
+            | MenuAction::QBaseCsvImport { .. } => {}
             MenuAction::TreeNewQBase => self.new_qbase_in(""),
             MenuAction::FolderNewQBase { dir } => self.new_qbase_in(&dir),
             MenuAction::TreeNewQDoc => self.new_qdoc_in(""),
