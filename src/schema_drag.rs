@@ -566,10 +566,12 @@ mod tests {
             !src.contains("on_mouse_down"),
             "no hand-rolled drag start (click would misfire)"
         );
-        let main = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"),
-        )
-        .unwrap();
+        // AppView split into src/app/*.rs; scan main + app modules.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut main = std::fs::read_to_string(root.join("src/main.rs")).unwrap();
+        for e in std::fs::read_dir(root.join("src/app")).unwrap().flatten() {
+            main.push_str(&std::fs::read_to_string(e.path()).unwrap());
+        }
         assert!(main.contains("stop_active_drag"), "Esc must cancel drag");
         assert!(main.contains("take_ended"), "poll must fire onDragEnd");
     }
