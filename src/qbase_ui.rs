@@ -3,8 +3,9 @@
 //! data source beside `.base` — row-is-a-record, data lives in
 //! the .sqlite file; the two never convert or double-write. View
 //! configs live in the file's `_views` (Quiet format; gantt/form
-//! extras are additive keys Quiet ignores). Note-field backlinks
-//! and plugin data.query `source` are later slices (docs/qbase.md).
+//! extras are additive keys Quiet ignores). Note-field linking
+//! (picker/backlinks/rename sync) and plugin data.query `source`
+//! live in `crate::qbase_query` + this file (docs/qbase.md).
 
 use std::collections::HashMap;
 
@@ -71,7 +72,20 @@ pub struct QBaseState {
     pub form_done: Option<ViewId>,
     pub form_error: Option<String>,
     pub form_config: bool,
+    /// Note-field picker popover (search + select/clear).
+    pub note_pick: Option<QBaseNotePick>,
     pub error: Option<String>,
+}
+
+/// Note-field picker state: which cell, search query, highlight.
+#[derive(Clone)]
+pub struct QBaseNotePick {
+    pub rec: RecId,
+    pub fid: u64,
+    pub query: String,
+    pub index: usize,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
 }
 
 /// Which gantt bar part is being dragged.
@@ -441,14 +455,13 @@ pub(crate) fn editable(ty: FieldType) -> bool {
             | FieldType::CreatedTime
             | FieldType::ModifiedTime
             | FieldType::Link
-            | FieldType::Note
             | FieldType::Attachment
     )
 }
 
 impl AppView {
     /// Load (or externally-changed reload) the doc for `rel`.
-    fn qbase_ensure(&mut self, rel: &str) {
+    pub(crate) fn qbase_ensure(&mut self, rel: &str) {
         let path = self.index.root.join(rel);
         let stamp = sqlite::stamp(&path);
         let state = self.qbase_states.entry(rel.to_string()).or_default();
@@ -1269,6 +1282,7 @@ impl AppView {
                 || s.search_active
                 || s.field_edit.is_some()
                 || s.form_focus.is_some()
+                || s.note_pick.is_some()
         })
     }
 
@@ -1285,12 +1299,79 @@ impl AppView {
                     || s.search_active
                     || s.field_edit.is_some()
                     || s.form_focus.is_some()
+                    || s.note_pick.is_some()
                     || (ks.key == "escape" && s.cal_pick.is_some())
             })
             .map(|(r, _)| r.clone())
         else {
             return false;
         };
+        // Note picker owns the keyboard while open.
+        if self
+            .qbase_states
+            .get(&rel)
+            .map(|s| s.note_pick.is_some())
+            .unwrap_or(false)
+        {
+            match ks.key.as_str() {
+                "escape" => {
+                    if let Some(s) = self.qbase_states.get_mut(&rel) {
+                        s.note_pick = None;
+                    }
+                }
+                "enter" => {
+                    let (index, query) = self
+                        .qbase_states
+                        .get(&rel)
+                        .and_then(|s| s.note_pick.as_ref().map(|p| (p.index, p.query.clone())))
+                        .unwrap_or_default();
+                    if let Some(target) = self.qbase_note_candidates(&query).get(index).cloned() {
+                        self.qbase_note_pick_apply(&rel, Some(&target));
+                    }
+                }
+                "up" | "down" => {
+                    let query = self
+                        .qbase_states
+                        .get(&rel)
+                        .and_then(|s| s.note_pick.as_ref().map(|p| p.query.clone()))
+                        .unwrap_or_default();
+                    let count = self.qbase_note_candidates(&query).len();
+                    if let Some(s) = self.qbase_states.get_mut(&rel) {
+                        if let Some(p) = &mut s.note_pick {
+                            if count > 0 {
+                                p.index = if ks.key == "down" {
+                                    (p.index + 1).min(count - 1)
+                                } else {
+                                    p.index.saturating_sub(1)
+                                };
+                            }
+                        }
+                    }
+                }
+                "backspace" => {
+                    if let Some(s) = self.qbase_states.get_mut(&rel) {
+                        if let Some(p) = &mut s.note_pick {
+                            p.query.pop();
+                            p.index = 0;
+                        }
+                    }
+                }
+                _ => {
+                    if !secondary {
+                        if let Some(ch) = &ks.key_char {
+                            if let Some(s) = self.qbase_states.get_mut(&rel) {
+                                if let Some(p) = &mut s.note_pick {
+                                    p.query.push_str(ch);
+                                    p.index = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cx.notify();
+            return true;
+        }
         match ks.key.as_str() {
             "escape" => {
                 // Field editor: Esc first closes the type picker,
@@ -1457,6 +1538,36 @@ impl AppView {
                                 changed = true;
                             }
                         }
+                        // Top up the Note field for demo files
+                        // generated before Note linking landed.
+                        if !table.fields.iter().any(|f| f.ty == FieldType::Note) {
+                            if let Some(note_fid) = doc.add_field(
+                                tid,
+                                None,
+                                "关联笔记",
+                                FieldType::Note,
+                                FieldOpts::default(),
+                            ) {
+                                let hrefs = [
+                                    "GPUI 复刻计划.md",
+                                    "数据层设计.md",
+                                    "插件系统设计.md",
+                                    "日历插件验收.md",
+                                    "富文档演示.xml",
+                                    "已删除的笔记.md",
+                                ];
+                                let recs: Vec<RecId> = table.records.iter().map(|r| r.id).collect();
+                                let cells: Vec<(RecId, u64, Value)> = recs
+                                    .iter()
+                                    .zip(hrefs.iter())
+                                    .map(|(rec, href)| {
+                                        (*rec, note_fid, Value::Text(href.to_string()))
+                                    })
+                                    .collect();
+                                doc.set_cells(tid, cells);
+                                changed = true;
+                            }
+                        }
                         if changed {
                             let _ = sqlite::save(&root.join(rel), &doc.base, &doc.dirty);
                         }
@@ -1467,6 +1578,29 @@ impl AppView {
         }
         if sqlite::create(&root.join(rel), &demo_qbase()).is_ok() {
             self.index.upsert_other_file(rel);
+        }
+    }
+
+    /// Open a 多维表 from a note backlink and locate the record:
+    /// table tab + first grid view + cell selection on the row.
+    pub fn qbase_open_backlink(&mut self, file: &str, table_idx: usize, rec: RecId) {
+        self.open_note(file);
+        self.qbase_ensure(file);
+        if let Some(s) = self.qbase_states.get_mut(file) {
+            s.table_idx = table_idx;
+            if let Some(doc) = &s.doc {
+                if let Some(table) = doc.base.tables.get(table_idx) {
+                    if let Some(view) = table.views.iter().find(|v| v.kind == ViewKind::Grid) {
+                        s.view_sel.insert(table.id, view.id);
+                    }
+                    if let Some(primary) = table.primary() {
+                        s.cell_sel = Some(QBaseCellSel {
+                            fid: primary.id,
+                            recs: vec![rec],
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -1527,6 +1661,24 @@ impl AppView {
                     }
                 }
             }
+        }
+    }
+
+    /// Screenshot staging: Note picker open on the first record's
+    /// 关联笔记 cell.
+    pub fn qbase_demo_note(&mut self, rel: &str) {
+        self.qbase_ensure(rel);
+        let target = self.qbase_states.get(rel).and_then(|s| {
+            s.doc.as_ref().and_then(|doc| {
+                doc.base.tables.first().and_then(|tb| {
+                    let fid = tb.fields.iter().find(|f| f.ty == FieldType::Note)?.id;
+                    let rec = tb.records.first()?.id;
+                    Some((rec, fid))
+                })
+            })
+        });
+        if let Some((rec, fid)) = target {
+            self.qbase_open_note_pick(rel, rec, fid, 980., 210.);
         }
     }
 
@@ -6133,6 +6285,88 @@ impl AppView {
                 }
                 chips.into_any_element()
             }
+            (FieldType::Note, Value::Text(href)) if !href.is_empty() => {
+                // Resolved: title chip, click opens the note.
+                // Unresolved (deleted/renamed outside): greyed
+                // title + 未解析, value kept — never dropped.
+                let target = field::note_rel(rel, href);
+                let resolved = target
+                    .as_ref()
+                    .map(|t| self.index.entries.contains_key(t))
+                    .unwrap_or(false);
+                let title = target
+                    .as_ref()
+                    .and_then(|t| self.index.entries.get(t))
+                    .map(|e| e.title.clone())
+                    .unwrap_or_else(|| field::note_title(href).to_string());
+                let rel_pick = rel.to_string();
+                let mut chip = div()
+                    .id(SharedString::from(format!("qbase-note-{rel}-{rec}-{fid}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(icon(
+                        "file-text",
+                        13.,
+                        c(if resolved { t.accent } else { t.text_faint }),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(self.ui_fs()))
+                            .text_color(c(if resolved { t.accent } else { t.text_faint }))
+                            .child(if resolved {
+                                title
+                            } else {
+                                format!("{title}（未解析）")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "qbase-note-pick-{rel}-{rec}-{fid}"
+                            )))
+                            .flex_none()
+                            .rounded(px(4.))
+                            .px(px(3.))
+                            .hover(|s| s.bg(c(t.bg_hover)))
+                            .child(icon("chevron-down", 12., c(t.text_faint)))
+                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                let pos = event.position();
+                                this.qbase_open_note_pick(
+                                    &rel_pick,
+                                    rec,
+                                    fid,
+                                    f32::from(pos.x),
+                                    f32::from(pos.y),
+                                );
+                                cx.notify();
+                            })),
+                    );
+                if resolved {
+                    let target = target.unwrap();
+                    chip = chip.cursor_pointer().on_click(cx.listener(
+                        move |this, event: &gpui::ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            let mods = event.modifiers();
+                            this.open_note_click(&target, mods.control || mods.platform);
+                            cx.notify();
+                        },
+                    ));
+                }
+                chip.into_any_element()
+            }
+            (FieldType::Note, _) => div()
+                .flex_1()
+                .min_w(px(0.))
+                .text_size(px(12.5))
+                .text_color(c(t.text_faint))
+                .child("+ 选择笔记")
+                .into_any_element(),
             _ => div()
                 .flex_1()
                 .min_w(px(0.))
@@ -6214,6 +6448,16 @@ impl AppView {
                                 }
                                 this.qbase_save(&rel_c);
                             }
+                            FieldType::Note => {
+                                let pos = event.position();
+                                this.qbase_open_note_pick(
+                                    &rel_c,
+                                    rec,
+                                    fid,
+                                    f32::from(pos.x),
+                                    f32::from(pos.y),
+                                );
+                            }
                             FieldType::SingleSelect
                             | FieldType::MultiSelect
                             | FieldType::Person => {
@@ -6250,6 +6494,258 @@ impl AppView {
                 }))
             })
             .into_any_element()
+    }
+
+    /// Note picker candidates: .md/.xml notes matching the query
+    /// (title or path substring), shortest path first, capped.
+    pub fn qbase_note_candidates(&self, query: &str) -> Vec<String> {
+        let q = query.trim().to_lowercase();
+        let mut out: Vec<String> = self
+            .index
+            .entries
+            .values()
+            .filter(|e| e.rel_path.ends_with(".md") || e.rel_path.ends_with(".xml"))
+            .filter(|e| {
+                q.is_empty()
+                    || e.title.to_lowercase().contains(&q)
+                    || e.rel_path.to_lowercase().contains(&q)
+            })
+            .map(|e| e.rel_path.clone())
+            .collect();
+        out.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        out.truncate(50);
+        out
+    }
+
+    fn qbase_open_note_pick(&mut self, rel: &str, rec: RecId, fid: u64, x: f32, y: f32) {
+        self.qbase_commit_edit(rel);
+        if let Some(s) = self.qbase_states.get_mut(rel) {
+            s.note_pick = Some(QBaseNotePick {
+                rec,
+                fid,
+                query: String::new(),
+                index: 0,
+                anchor_x: x,
+                anchor_y: y,
+            });
+        }
+    }
+
+    /// Apply the picker: Some(note) writes its href (relative to
+    /// the table folder, Quiet format), None clears the cell.
+    pub fn qbase_note_pick_apply(&mut self, rel: &str, note: Option<&str>) {
+        let Some(pick) = self
+            .qbase_states
+            .get_mut(rel)
+            .and_then(|s| s.note_pick.take())
+        else {
+            return;
+        };
+        let Some(tid) = self.qbase_table_id(rel) else {
+            return;
+        };
+        let value = match note {
+            Some(note) => Value::Text(field::note_href(rel, note)),
+            None => Value::Empty,
+        };
+        if let Some(s) = self.qbase_states.get_mut(rel) {
+            if let Some(doc) = &mut s.doc {
+                doc.set_cells(tid, vec![(pick.rec, pick.fid, value)]);
+            }
+        }
+        self.qbase_save(rel);
+    }
+
+    /// Note picker overlay (search + list + clear), mounted beside
+    /// the field editor. Scrim and panel both occlude (menu-click
+    /// dispatch lesson).
+    pub fn render_qbase_note_picker(
+        &mut self,
+        win_w: f32,
+        win_h: f32,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let Some((rel, pick)) = self
+            .qbase_states
+            .iter()
+            .find_map(|(rel, s)| s.note_pick.clone().map(|p| (rel.clone(), p)))
+        else {
+            return Vec::new();
+        };
+        let t = self.theme();
+        let candidates = self.qbase_note_candidates(&pick.query);
+        let current = self
+            .qbase_states
+            .get(&rel)
+            .and_then(|s| s.doc.as_ref())
+            .and_then(|doc| {
+                doc.base.tables.iter().find_map(|tb| {
+                    tb.records.iter().find(|r| r.id == pick.rec).and_then(|r| {
+                        match r.get(pick.fid) {
+                            Value::Text(href) => field::note_rel(&rel, href),
+                            _ => None,
+                        }
+                    })
+                })
+            });
+        let (x, y) =
+            crate::menu::place_menu(pick.anchor_x, pick.anchor_y + 8., 320., 380., win_w, win_h);
+        let rel_close = rel.clone();
+        let mut list = div()
+            .id("qbase-note-list")
+            .flex()
+            .flex_col()
+            .max_h(px(280.))
+            .overflow_y_scroll();
+        if candidates.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(12.))
+                    .py(px(14.))
+                    .text_size(px(12.5))
+                    .text_color(c(t.text_faint))
+                    .child("没有匹配的笔记"),
+            );
+        }
+        for (i, cand) in candidates.iter().enumerate() {
+            let entry = self.index.entries.get(cand);
+            let title = entry
+                .map(|e| e.title.clone())
+                .unwrap_or_else(|| cand.clone());
+            let folder = cand
+                .rsplit_once('/')
+                .map(|(d, _)| d.to_string())
+                .unwrap_or_default();
+            let is_current = current.as_deref() == Some(cand.as_str());
+            let rel_pick = rel.clone();
+            let cand_pick = cand.clone();
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("qbase-note-cand-{cand}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .when(i == pick.index, |d| d.bg(c(t.bg_active)))
+                    .hover(|s| s.bg(c(t.bg_hover)))
+                    .child(icon(
+                        if cand.ends_with(".xml") {
+                            "layout-grid"
+                        } else {
+                            "file-text"
+                        },
+                        13.,
+                        c(t.text_faint),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(div().text_size(px(13.)).text_color(c(t.text)).child(title))
+                            .when(!folder.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(c(t.text_faint))
+                                        .child(folder),
+                                )
+                            }),
+                    )
+                    .when(is_current, |d| d.child(icon("check", 13., c(t.accent))))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.qbase_note_pick_apply(&rel_pick, Some(&cand_pick));
+                        cx.notify();
+                    })),
+            );
+        }
+        let rel_clear = rel.clone();
+        vec![
+            overlay_scrim("qbase-note-scrim")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        if let Some(s) = this.qbase_states.get_mut(&rel_close) {
+                            s.note_pick = None;
+                        }
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            overlay_panel(cx)
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(320.))
+                .flex()
+                .flex_col()
+                .rounded(px(10.))
+                .bg(c(t.bg_secondary))
+                .border_1()
+                .border_color(c(t.border))
+                .shadow_lg()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(12.))
+                        .py(px(9.))
+                        .border_b_1()
+                        .border_color(c(t.border))
+                        .child(icon("search", 13., c(t.text_faint)))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(c(if pick.query.is_empty() {
+                                    t.text_faint
+                                } else {
+                                    t.text
+                                }))
+                                .child(if pick.query.is_empty() {
+                                    "搜索笔记…▏".to_string()
+                                } else {
+                                    format!("{}▏", pick.query)
+                                }),
+                        ),
+                )
+                .child(list)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .border_t_1()
+                        .border_color(c(t.border))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(c(t.text_muted))
+                                .child("↑↓ 选择 · Enter 确定 · Esc 关闭"),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .id("qbase-note-clear")
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(6.))
+                                .text_size(px(12.5))
+                                .text_color(c(t.text_muted))
+                                .hover(|s| s.bg(c(t.bg_hover)))
+                                .child("清除")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.qbase_note_pick_apply(&rel_clear, None);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        ]
     }
 
     fn qbase_select_menu(&mut self, rel: String, rec: RecId, fid: u64, x: f32, y: f32) {
@@ -6849,6 +7345,9 @@ pub fn demo_qbase() -> Base {
             FieldOpts::default(),
         )
         .unwrap();
+    let note = doc
+        .add_field(tid, None, "关联笔记", FieldType::Note, FieldOpts::default())
+        .unwrap();
     let _formula = doc
         .add_field(
             tid,
@@ -6877,6 +7376,7 @@ pub fn demo_qbase() -> Base {
             (progress, 110.),
             (hours, 90.),
             (done, 115.),
+            (note, 170.),
         ] {
             view.opts.widths.insert(fid, w);
         }
@@ -6889,8 +7389,10 @@ pub fn demo_qbase() -> Base {
             .map(|o| o.id)
             .unwrap()
     };
-    // (name, status, start, due, progress, hours, delivered)
-    let rows: [(&str, &str, &str, &str, f64, f64, bool); 6] = [
+    // (name, status, start, due, progress, hours, delivered, note href)
+    // Note hrefs are relative to the table folder （项目/); the
+    // last row is deliberately unresolved (deleted-note state).
+    let rows: [(&str, &str, &str, &str, f64, f64, bool, &str); 6] = [
         (
             "GPUI 复刻计划",
             "进行中",
@@ -6899,6 +7401,7 @@ pub fn demo_qbase() -> Base {
             0.65,
             64.,
             false,
+            "GPUI 复刻计划.md",
         ),
         (
             "数据层设计",
@@ -6908,6 +7411,7 @@ pub fn demo_qbase() -> Base {
             0.4,
             40.,
             false,
+            "数据层设计.md",
         ),
         (
             "插件系统设计",
@@ -6917,6 +7421,7 @@ pub fn demo_qbase() -> Base {
             1.,
             32.,
             true,
+            "插件系统设计.md",
         ),
         (
             "日历插件验收",
@@ -6926,6 +7431,7 @@ pub fn demo_qbase() -> Base {
             0.1,
             8.,
             false,
+            "日历插件验收.md",
         ),
         // Milestone: start == due renders as a diamond in gantt.
         (
@@ -6936,14 +7442,24 @@ pub fn demo_qbase() -> Base {
             0.,
             0.,
             false,
+            "富文档演示.xml",
         ),
         // No dates: calendar undated sidebar + gantt undated strip.
-        ("多维表看板与日历", "进行中", "", "", 0.2, 16., false),
+        (
+            "多维表看板与日历",
+            "进行中",
+            "",
+            "",
+            0.2,
+            16.,
+            false,
+            "已删除的笔记.md",
+        ),
     ];
     // Clear blank seeded rows first.
     let seeded: Vec<RecId> = doc.base.tables[0].records.iter().map(|r| r.id).collect();
     doc.remove_records(tid, &seeded);
-    for (name, st, start_s, date, prog, h, d) in rows {
+    for (name, st, start_s, date, prog, h, d, href) in rows {
         let ids = doc.add_records(tid, None, 1, &[]);
         let rec = ids[0];
         let start_v = field::parse_date(start_s)
@@ -6962,6 +7478,7 @@ pub fn demo_qbase() -> Base {
                 (rec, progress, Value::Number(prog)),
                 (rec, hours, Value::Number(h)),
                 (rec, done, Value::Bool(d)),
+                (rec, note, Value::Text(href.into())),
             ],
         );
     }
@@ -7049,6 +7566,7 @@ mod tests {
                 "进度",
                 "工时",
                 "已交付",
+                "关联笔记",
                 "工时天数"
             ]
         );

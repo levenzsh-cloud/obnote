@@ -445,10 +445,35 @@ declare namespace ObNote {
     properties: Record<string, unknown>;
   }
 
-  /** data.query 参数（过滤 / 排序 / 分页字段以宿主版本为准，此处放行任意键）。 */
+  /** data.query 参数：不带 source 查笔记（Bases 式）；带
+   *  source={kind:"sqlite",path,table?} 查多维表记录
+   *  （apiVersion 1.2，fields 投影、where 条件、sort/order、
+   *  limit/offset 分页）。 */
   interface DataQueryParams {
+    filter?: string;
+    folder?: string;
+    tag?: string;
+    computed?: Record<string, string>;
+    source?: { kind: "sqlite"; path: string; table?: string };
+    fields?: string[];
+    where?: Record<string, unknown>;
+    sort?: string;
+    order?: "asc" | "desc";
+    limit?: number;
+    offset?: number;
     [key: string]: unknown;
   }
+
+  /** data.query 结果：笔记查询或多维表查询二选一。 */
+  type DataQueryResult =
+    | { notes: DataNote[]; total: number }
+    | {
+        source: { kind: "sqlite"; path: string };
+        table: string;
+        fields: { name: string; type: string }[];
+        records: { id: number; values: Record<string, unknown> }[];
+        total: number;
+      };
 
   /** 富文档块节点（editor.getBlocks，apiVersion 1.1）。id 为路径 id
    *  （"0" / "0.2"），插入/删除/移动后会移位，写后请重新 getBlocks。
@@ -639,8 +664,8 @@ declare namespace ObNote {
     };
 
     data: {
-      /** 按标签/属性等条件查询笔记（Bases 式数据查询）。 */
-      query(params: DataQueryParams): Promise<{ notes: DataNote[]; total: number }>;
+      /** 按标签/属性等条件查询笔记（Bases 式数据查询）；带 source 时查询多维表（.sqlite）记录。apiVersion 1.2。 */
+      query(params: DataQueryParams): Promise<DataQueryResult>;
       /** 读取笔记 frontmatter 属性表。 */
       getProperties(path: string): Promise<{ properties: Record<string, unknown> }>;
       /** 写单个 frontmatter 属性（null 删除）。 */
@@ -858,6 +883,7 @@ declare module "obnote" {
   export type SearchHit = ObNote.SearchHit;
   export type DataNote = ObNote.DataNote;
   export type DataQueryParams = ObNote.DataQueryParams;
+  export type DataQueryResult = ObNote.DataQueryResult;
   export type ActiveNote = ObNote.ActiveNote;
   export type BlockNode = ObNote.BlockNode;
   export type BlockTree = ObNote.BlockTree;

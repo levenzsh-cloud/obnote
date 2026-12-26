@@ -48,6 +48,7 @@ mod properties;
 #[allow(dead_code)]
 mod qbase;
 mod qbase_field_panel;
+mod qbase_query;
 mod qbase_ui;
 mod qdoc;
 mod qdoc_blocks;
@@ -1216,6 +1217,9 @@ struct AppView {
     prop_edit: Option<data_ui::PropEdit>,
     base_states: HashMap<String, data_ui::BaseUiState>,
     qbase_states: HashMap<String, qbase_ui::QBaseState>,
+    /// (note, index generation, links) cache for the backlink
+    /// panel's 多维表 section (render is &self, hence RefCell).
+    qbase_backlink_cache: RefCell<Option<(String, u64, Vec<crate::qbase_query::QBaseBacklink>)>>,
     qdoc_states: HashMap<String, qdoc_ui::QDocState>,
     base_col_widths: HashMap<String, std::collections::BTreeMap<String, f64>>,
     asset_filter: Option<assets::AssetKind>,
@@ -1777,6 +1781,7 @@ impl AppView {
             prop_edit: None,
             base_states: HashMap::new(),
             qbase_states: HashMap::new(),
+            qbase_backlink_cache: RefCell::new(None),
             qdoc_states: HashMap::new(),
             base_col_widths: HashMap::new(),
             asset_filter: None,
@@ -2664,6 +2669,31 @@ impl AppView {
                         view.qbase_demo_panel("项目/项目管理.sqlite", "filter", "");
                     } else {
                         view.qbase_demo_panel("项目/项目管理.sqlite", "search", "看板");
+                    }
+                }
+                "p2-qbase-note" | "p2-qbase-note-light" => {
+                    view.ensure_sample_qbase();
+                    view.layout =
+                        Node::Leaf(Leaf::new(1, vec!["项目/项目管理.sqlite".to_string()]));
+                    view.focused_leaf = 1;
+                    view.next_id = 2;
+                    if demo.ends_with("-light") {
+                        view.settings.theme = ThemeKind::Light;
+                        view.settings.theme_id = "light".into();
+                    }
+                    view.qbase_demo_note("项目/项目管理.sqlite");
+                }
+                "p2-qbase-backlink" | "p2-qbase-backlink-light" => {
+                    view.ensure_sample_qbase();
+                    view.right_visible = true;
+                    view.right_view = RightView::Links;
+                    view.layout =
+                        Node::Leaf(Leaf::new(1, vec!["项目/GPUI 复刻计划.md".to_string()]));
+                    view.focused_leaf = 1;
+                    view.next_id = 2;
+                    if demo.ends_with("-light") {
+                        view.settings.theme = ThemeKind::Light;
+                        view.settings.theme_id = "light".into();
                     }
                 }
                 "p2-qdoc" | "p2-qdoc-light" => {
@@ -3953,6 +3983,24 @@ impl AppView {
                         self.qdoc_reload(&rel);
                         rewritten += 1;
                     }
+                }
+            }
+            // .sqlite 来源：Note 单元格 href 同步（引擎
+            // rewrite_notes 只写变化的格）；打开中的表重载。
+            let qbase_files: Vec<String> = self.index.qbases.iter().cloned().collect();
+            let changed = crate::qbase_query::rewrite_qbase_note_refs(
+                &self.index.root,
+                &qbase_files,
+                old_rel,
+                new_rel,
+            );
+            if changed > 0 {
+                rewritten += changed;
+                for rel in &qbase_files {
+                    if let Some(state) = self.qbase_states.get_mut(rel) {
+                        state.stamp = None;
+                    }
+                    self.qbase_ensure(rel);
                 }
             }
         }
@@ -15564,7 +15612,91 @@ impl AppView {
                     );
                 }
             }
-            scroll = scroll.child(backlinks).child(outgoing);
+            // 多维表 Note 字段反链：引用当前笔记的记录。
+            let mut qbase_links = div()
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .child(section_title(&self.theme(), "多维表引用"));
+            if let Some(note) = self.active_note() {
+                let generation = self.index.generation;
+                let mut cache = self.qbase_backlink_cache.borrow_mut();
+                let stale = cache
+                    .as_ref()
+                    .map(|(n, g, _)| n != &note.rel_path || *g != generation)
+                    .unwrap_or(true);
+                if stale {
+                    let files: Vec<String> = self.index.qbases.iter().cloned().collect();
+                    let links = crate::qbase_query::qbase_backlinks(
+                        &self.index.root,
+                        &files,
+                        &note.rel_path,
+                    );
+                    *cache = Some((note.rel_path.clone(), generation, links));
+                }
+                let links = cache
+                    .as_ref()
+                    .map(|(_, _, l)| l.clone())
+                    .unwrap_or_default();
+                drop(cache);
+                if links.is_empty() {
+                    qbase_links = qbase_links.child(
+                        div()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .text_size(px(self.ui_fs()))
+                            .text_color(c(self.theme().text_faint))
+                            .child("暂无多维表记录引用"),
+                    );
+                }
+                for link in links {
+                    let file = link.file.clone();
+                    let table_idx = link.table_idx;
+                    let rec = link.rec;
+                    qbase_links = qbase_links.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "qbase-backlink-{}-{rec}",
+                                link.file
+                            )))
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .px(px(6.))
+                            .py(px(4.))
+                            .rounded(px(4.))
+                            .hover(|s| s.bg(c(self.theme().bg_hover)))
+                            .child(icon("table", 13., c(self.theme().accent)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(self.ui_fs()))
+                                            .text_color(c(self.theme().text_muted))
+                                            .child(link.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(c(self.theme().text_faint))
+                                            .child(format!(
+                                                "{} · {} · {}",
+                                                link.file, link.table, link.field
+                                            )),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.qbase_open_backlink(&file, table_idx, rec);
+                                cx.notify();
+                            })),
+                    );
+                }
+            }
+            scroll = scroll.child(backlinks).child(outgoing).child(qbase_links);
         }
 
         let mut chips = div().flex().flex_wrap().gap(px(6.));
@@ -21258,6 +21390,7 @@ impl Render for AppView {
             .children(self.render_vault_switcher(win_w, win_h, cx))
             .children(self.render_menus(win_w, win_h, cx))
             .children(self.render_qbase_field_editor(win_w, win_h, cx))
+            .children(self.render_qbase_note_picker(win_w, win_h, cx))
             .children(self.render_plugin_popover(win_w, win_h, cx))
             .children(self.render_relation_editor(win_w, win_h, cx))
             .when(self.demo_tooltip, |d| {

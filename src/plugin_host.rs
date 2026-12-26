@@ -1094,6 +1094,15 @@ fn dispatch_inner(state: &mut HostState, request: &Value) -> Value {
             }
         }
         "data.query" => {
+            // source: {kind:"sqlite", path, table?} queries a qbase
+            // 多维表 instead of notes (apiVersion 1.2; vault:read
+            // already rechecked by the contract table above).
+            if params.get("source").is_some() {
+                return match crate::qbase_query::query_qbase(&state.vault_root, &params) {
+                    Ok(out) => ok(out),
+                    Err(e) => err_response("invalid_params", e),
+                };
+            }
             // params: {filter?: "<expr>", folder?: "项目", tag?: "x", limit?: 50}
             let mut filters: Vec<Filter> = Vec::new();
             if let Some(expr) = params.get("filter").and_then(|f| f.as_str()) {
@@ -2396,9 +2405,27 @@ mod tests {
                 secrets: std::sync::Arc::new(crate::secrets::MemoryStore::default()),
             }
         };
-        // No permissions: denied.
+        // qbase source fixture for the sqlite data.query path.
+        std::fs::create_dir_all(vault.join("项目")).unwrap();
+        crate::qbase::table::sqlite::create(
+            &vault.join("项目/项目管理.sqlite"),
+            &crate::qbase_ui::demo_qbase(),
+        )
+        .unwrap();
+        let sqlite_params = json!({
+            "source": {"kind": "sqlite", "path": "项目/项目管理.sqlite"},
+            "where": {"状态": "进行中"},
+            "fields": ["项目", "工时"],
+            "sort": "工时", "order": "desc",
+        });
+        // No permissions: denied (notes and sqlite alike).
         let mut state = make_state(Vec::new());
         let resp = dispatch(&mut state, &json!({"method": "data.query", "params": {}}));
+        assert_eq!(resp["error"]["code"], json!("permission_denied"));
+        let resp = dispatch(
+            &mut state,
+            &json!({"method": "data.query", "params": sqlite_params}),
+        );
         assert_eq!(resp["error"]["code"], json!("permission_denied"));
         // Read-only: query + getProperties work, setProperty denied.
         let mut state = make_state(vec![Permission::VaultRead]);
@@ -2411,6 +2438,18 @@ mod tests {
             resp["result"]["notes"][0]["properties"]["priority"],
             json!(1.0)
         );
+        // Read-only sqlite query: filtered/sorted/projected records.
+        let resp = dispatch(
+            &mut state,
+            &json!({"method": "data.query", "params": sqlite_params}),
+        );
+        assert_eq!(resp["ok"], json!(true), "{resp}");
+        assert_eq!(resp["result"]["table"], json!("项目管理"));
+        assert_eq!(
+            resp["result"]["records"][0]["values"]["项目"],
+            json!("GPUI 复刻计划")
+        );
+        assert_eq!(resp["result"]["records"][0]["values"]["工时"], json!(64.0));
         let resp = dispatch(
             &mut state,
             &json!({"method": "data.setProperty", "params": {"path": "项目/甲.md", "key": "status", "value": "已完成"}}),

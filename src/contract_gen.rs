@@ -9,7 +9,7 @@
 use crate::plugin::Permission;
 
 /// 宿主当前实现的插件 API 版本（主, 次）。1.x 只加不改。
-pub const API_VERSION_CURRENT: (u32, u32) = (1, 1);
+pub const API_VERSION_CURRENT: (u32, u32) = (1, 2);
 /// 宿主仍可运行的最低插件 API 版本；manifest 缺省 apiVersion
 /// （旧插件）按此版本处理。低于此版本或主版本不同则拒载。
 pub const API_VERSION_MIN_SUPPORTED: (u32, u32) = (1, 0);

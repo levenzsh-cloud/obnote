@@ -2990,7 +2990,7 @@ mod tests {
         // same runner authors use (`obnote plugin test`).
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/mock-host/example.test.ts");
         let report = run_plugin_test_file(&file).unwrap();
-        assert!(report.contains("5 通过"), "{report}");
+        assert!(report.contains("6 通过"), "{report}");
     }
 
     #[test]

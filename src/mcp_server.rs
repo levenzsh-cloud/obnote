@@ -220,12 +220,22 @@ pub fn tool_definitions() -> Vec<Value> {
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500}
             }), &[])}),
         json!({"name": "data.query",
-            "description": "按属性/标签/文件夹查询结构化数据（Bases 表达式，只读）",
+            "description": "按属性/标签/文件夹查询结构化数据（Bases 表达式，只读）；带 source={kind:\"sqlite\",path,table?} 时查询多维表（fields/where/sort/order/limit/offset）",
             "inputSchema": obj(json!({
                 "filter": {"type": "string", "maxLength": 1000},
                 "folder": {"type": "string", "maxLength": 500},
                 "tag": {"type": "string", "maxLength": 200},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 200}
+                "source": {"type": "object", "properties": {
+                    "kind": {"type": "string", "enum": ["sqlite"]},
+                    "path": {"type": "string", "maxLength": 500},
+                    "table": {"type": "string", "maxLength": 200}
+                }, "required": ["kind", "path"], "additionalProperties": false},
+                "fields": {"type": "array", "items": {"type": "string"}, "maxItems": 64},
+                "where": {"type": "object"},
+                "sort": {"type": "string", "maxLength": 200},
+                "order": {"type": "string", "enum": ["asc", "desc"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                "offset": {"type": "integer", "minimum": 0, "maximum": 100000}
             }), &[])}),
         json!({"name": "graph.neighbors",
             "description": "一篇笔记的出链与反链邻居（只读）",
@@ -629,6 +639,9 @@ impl McpServer {
                 Ok(json!({"notes": notes, "total": self.index.entries.len()}))
             }
             "data.query" => {
+                if args.get("source").is_some() {
+                    return crate::qbase_query::query_qbase(&self.vault_root, args);
+                }
                 self.refresh_index();
                 let mut filters = Vec::new();
                 if !s("filter").trim().is_empty() {

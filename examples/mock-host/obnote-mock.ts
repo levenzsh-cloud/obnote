@@ -23,6 +23,8 @@
  *   不做链接重写（renameNote 只改键）、不校验路径围栏细节。
  * - data.query 只实现 folder/tag/sort(title|path)/limit/offset；
  *   filter 表达式语言不实现（抛错），需要时用 seed.handlers 覆盖。
+ *   source={kind:"sqlite",path} 查 seed.qbase[path] 的内存表
+ *   （fields/where eq|gt|contains/sort/limit/offset，apiVersion 1.2）。
  * - net.fetch / ai.complete 不发真实请求：默认 reject/罐头回复，
  *   用 seed.fetchHandler / seed.aiHandler 注入假响应。
  * - 注册类 API（commands/views/settings/events/codeBlocks）只记录
@@ -115,6 +117,8 @@ export interface MockSeed {
   permissions?: string[];
   fetchHandler?: (url: string, options: any) => any;
   aiHandler?: (options: any) => any;
+  /** 多维表种子：path -> {table, fields:[{name,type}], records:[{id,values}]}。 */
+  qbase?: Record<string, { table: string; fields: { name: string; type: string }[]; records: { id: number; values: Record<string, unknown> }[] }>;
   /** 按 host 方法名覆盖实现（参数为 params 对象）。 */
   handlers?: Record<string, (params: any) => any>;
 }
@@ -249,6 +253,50 @@ export function createMockHost(seed: MockSeed = {}) {
       return { hits };
     },
     "data.query": (p) => {
+      if (p.source) {
+        if (p.source.kind !== "sqlite") throw fail("invalid_params", "source.kind 只支持 sqlite");
+        const t = (seed.qbase || {})[p.source.path];
+        if (!t) throw fail("invalid_params", `多维表文件不存在或不是多维表：${p.source.path}`);
+        let rows = [...t.records];
+        for (const [name, cond] of Object.entries(p.where || {})) {
+          const op = cond && typeof cond === "object" && "op" in (cond as any) ? (cond as any).op : "eq";
+          const want = op === "eq" && !(cond && typeof cond === "object" && "op" in (cond as any)) ? cond : (cond as any).value;
+          rows = rows.filter((r) => {
+            const cell = r.values[name];
+            if (op === "eq") return Array.isArray(cell) ? cell.includes(want) : cell === want;
+            if (op === "ne") return cell !== want;
+            if (op === "contains") return typeof cell === "string" && cell.includes(String(want));
+            if (op === "gt") return (cell as any) > want;
+            if (op === "gte") return (cell as any) >= want;
+            if (op === "lt") return (cell as any) < want;
+            if (op === "lte") return (cell as any) <= want;
+            return false;
+          });
+        }
+        const total = rows.length;
+        if (p.sort) {
+          rows.sort((a, b) => {
+            const [x, y] = [a.values[p.sort], b.values[p.sort]];
+            if (x == null) return 1;
+            if (y == null) return -1;
+            return x < y ? -1 : x > y ? 1 : a.id - b.id;
+          });
+          if (p.order === "desc") rows.reverse();
+        }
+        const offset = p.offset || 0;
+        rows = rows.slice(offset, offset + (p.limit || 100));
+        const fields = p.fields ? t.fields.filter((f) => p.fields.includes(f.name)) : t.fields;
+        return {
+          source: { kind: "sqlite", path: p.source.path },
+          table: t.table,
+          fields,
+          records: rows.map((r) => ({
+            id: r.id,
+            values: Object.fromEntries(fields.map((f) => [f.name, r.values[f.name] ?? null])),
+          })),
+          total,
+        };
+      }
       if (p.filter) throw fail("unavailable", "mock-host 不实现 data.query filter 表达式，请用 seed.handlers 覆盖");
       let rows = [...notes.values()];
       if (p.folder) rows = rows.filter((n) => n.path.startsWith(p.folder));

@@ -237,7 +237,7 @@ contract 再重跑生成器。
 | `vault.deleteNote` | `vault:write` | `{"path"}` | `{"path","queued":true,"trash":true}`；移入 Vault `.trash`（可恢复），关闭相关标签/收藏 |
 | `vault.renameNote` | `vault:write` | `{"from", "to"}`（别名 `path`/`newPath`） | 跨文件夹移动 + 全库链接重写（同 UI 重命名）；目标已存在则宿主报错 |
 | `vault.search` | `vault:read` | `{"query", "limit"?: 20}`（≤100） | `{"hits": [{"path","title","hits","snippet"}]}`；复用常驻索引（标题/标签/全文，`#tag` 按标签） |
-| `data.query` | `vault:read` | `{"filter"?, "folder"?, "tag"?, "sort"?, "order"?: "asc"\|"desc", "limit"?: 100, "offset"?: 0}` | `{"notes": [...], "total": N}`；sort 可为 `title/path/mtime/ctime/size` 或属性名（数字按数值）；filter 为 .base 表达式语言 |
+| `data.query` | `vault:read` | `{"filter"?, "folder"?, "tag"?, "sort"?, "order"?: "asc"\|"desc", "limit"?: 100, "offset"?: 0}`；或多维表 `{"source": {"kind": "sqlite", "path": "项目/项目管理.sqlite", "table"?}, "fields"?: [字段名], "where"?: {字段: 值 \| {op: eq\|ne\|gt\|gte\|lt\|lte\|contains, value}}, "sort"?: 字段名, "order"?, "limit"?, "offset"?}` | 笔记查询 `{"notes": [...], "total": N}`；多维表查询 `{"source", "table", "fields": [{name,type}], "records": [{"id", "values": {字段: 类型化值}}], "total"}`（单选为选项名数组、日期 ISO、Note 为 Vault 相对路径） |
 | `data.getProperties` | `vault:read` | `{"path": "文件夹/笔记.md"}` | `{"path", "properties": {...}}` |
 | `data.setProperty` | `vault:write` | `{"path", "key", "value"}` | `{"path","key","queued": true}`（value 类型决定属性类型，`null` 删除属性；只改该 key 的 frontmatter 行，复杂 YAML 拒绝） |
 | `editor.getActiveNote` | `editor:read` | `{}` | `{"path", "title"}` 或 `null` |
@@ -690,6 +690,26 @@ reject，`error.message` 为宿主错误文案，`error.code` 如
 - `obnote.data.query({filter?,folder?,tag?,sort?,order?,limit?,offset?,computed?})`
   → `{notes:[{path,title,tags,properties}],total}`；
   `getProperties(path)`；`setProperty(path,key,value)`（null 删除）
+- **多维表查询（apiVersion 1.2）**：`data.query` 带
+  `source:{kind:"sqlite",path,table?}` 时查 `.sqlite` 多维表记录
+  （`vault:read` 复检不变）：`fields?` 投影、`where?`
+  `{字段: 值 | {op: eq|ne|gt|gte|lt|lte|contains, value}}`、
+  `sort?` 字段名 + `order?`、`limit?/offset?` 分页 →
+  `{source,table,fields:[{name,type}],records:[{id,values}],total}`。
+  值类型化：数字/布尔原样、日期 ISO、单选/多选为选项名数组、
+  Note 为 Vault 相对路径、公式/查找引用为计算结果。例：
+
+  ```ts
+  const r = await obnote.data.query({
+    source: { kind: "sqlite", path: "项目/项目管理.sqlite" },
+    where: { 状态: "进行中", 工时: { op: "gt", value: 10 } },
+    fields: ["项目", "工时", "关联笔记"],
+    sort: "工时", order: "desc", limit: 20,
+  });
+  // r.records[0].values → { 项目: "GPUI 复刻计划", 工时: 64, 关联笔记: "项目/GPUI 复刻计划.md" }
+  ```
+
+  MCP `data.query` 同参数同步支持。
 - `obnote.editor.getActiveNote()` → `{path,title} | null`；
   `getSelection()` → `{text}`；`insertText(text)`；
   `replaceSelection(text)`；`setCursor({offset} | {line,column})`

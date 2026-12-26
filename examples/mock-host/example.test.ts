@@ -89,3 +89,30 @@ test("secrets 注入/读写/删除 + 权限复检", async () => {
   }
   assertEqual(code, "permission_denied", "未批准 secrets 权限应被拒");
 });
+
+test("data.query source 查多维表（seed.qbase）", async () => {
+  const host = createMockHost({
+    qbase: {
+      "项目/项目管理.sqlite": {
+        table: "项目管理",
+        fields: [
+          { name: "项目", type: "text" },
+          { name: "状态", type: "single-select" },
+          { name: "工时", type: "number" },
+        ],
+        records: [
+          { id: 1, values: { 项目: "甲", 状态: ["进行中"], 工时: 64 } },
+          { id: 2, values: { 项目: "乙", 状态: ["已完成"], 工时: 32 } },
+        ],
+      },
+    },
+  });
+  const r = await host.obnote.data.query({
+    source: { kind: "sqlite", path: "项目/项目管理.sqlite" },
+    where: { 状态: "进行中" },
+    fields: ["项目", "工时"],
+  });
+  assertEqual(r.total, 1);
+  assertEqual(r.records[0].values.项目, "甲");
+  assertEqual(r.records[0].values.工时, 64);
+});
