@@ -3999,6 +3999,18 @@ impl AppView {
             self.qbase_attach_add_paths(&rel, edit.rec, edit.fid, paths);
             return;
         }
+        // Form attachment control focused (leaf or embedded form):
+        // drops elsewhere still draft into it; the control's own
+        // drop handler wins when hit directly.
+        if let Some((rel, vid, fid)) = self
+            .data
+            .qbase_states
+            .iter()
+            .find_map(|(r, s)| s.form_attach_focus.map(|(vid, fid)| (r.clone(), vid, fid)))
+        {
+            self.qbase_form_attach_add_paths(&rel, vid, fid, paths);
+            return;
+        }
         if self
             .active_rel()
             .map(|r| r.ends_with(".sqlite"))
@@ -4006,7 +4018,7 @@ impl AppView {
         {
             // On a 多维表, drops land via the attachment cell/panel
             // handlers; anywhere else is a no-op with a hint.
-            self.core.status_msg = "把文件拖到附件单元格上添加".into();
+            self.core.status_msg = "把文件拖到附件单元格或表单附件控件上添加".into();
             return;
         }
         let qdoc_rel = self.active_rel().filter(|r| r.ends_with(".xml"));

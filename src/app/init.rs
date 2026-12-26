@@ -1207,6 +1207,18 @@ impl AppView {
                         view.qbase_demo_longtail("项目/项目管理.sqlite");
                     }
                 }
+                "p2-qbase-form-attach" | "p2-qbase-form-attach-light" => {
+                    view.ensure_sample_qbase();
+                    view.space.layout =
+                        Node::Leaf(Leaf::new(1, vec!["项目/项目管理.sqlite".to_string()]));
+                    view.space.focused_leaf = 1;
+                    view.space.next_id = 2;
+                    if demo.ends_with("-light") {
+                        view.core.settings.theme = ThemeKind::Light;
+                        view.core.settings.theme_id = "light".into();
+                    }
+                    view.qbase_demo_form_attach("项目/项目管理.sqlite");
+                }
                 "p2-qbase-attach" | "p2-qbase-attach-light" => {
                     view.ensure_sample_qbase();
                     view.space.layout =

@@ -68,6 +68,10 @@ pub struct QBaseState {
     pub form_text: HashMap<(ViewId, u64), String>,
     pub form_checks: HashMap<(ViewId, u64), bool>,
     pub form_selects: HashMap<(ViewId, u64), Vec<u64>>,
+    /// Form attachment drafts (stored to the vault only at submit).
+    pub form_attach: HashMap<(ViewId, u64), Vec<crate::qbase_attach_ui::FormAttachDraft>>,
+    /// Form attachment control owning Cmd+V paste, if clicked.
+    pub form_attach_focus: Option<(ViewId, u64)>,
     pub form_focus: Option<QBaseFormFocus>,
     pub form_done: Option<ViewId>,
     pub form_error: Option<String>,
@@ -154,12 +158,13 @@ pub fn gantt_drag_dates(
 }
 
 /// Names of required form fields left empty (text blank, no
-/// select picked; checkbox never blocks).
+/// select picked, no attachment drafted; checkbox never blocks).
 pub fn form_missing_required(
     config: &[crate::qbase::table_model::FormField],
     fields: &[Field],
     text: &HashMap<(ViewId, u64), String>,
     selects: &HashMap<(ViewId, u64), Vec<u64>>,
+    attach: &HashMap<(ViewId, u64), Vec<crate::qbase_attach_ui::FormAttachDraft>>,
     vid: ViewId,
 ) -> Vec<String> {
     let mut missing = Vec::new();
@@ -169,6 +174,10 @@ pub fn form_missing_required(
         };
         let empty = match f.ty {
             FieldType::SingleSelect | FieldType::MultiSelect | FieldType::Person => selects
+                .get(&(vid, f.id))
+                .map(|v| v.is_empty())
+                .unwrap_or(true),
+            FieldType::Attachment => attach
                 .get(&(vid, f.id))
                 .map(|v| v.is_empty())
                 .unwrap_or(true),
@@ -1210,8 +1219,11 @@ impl AppView {
         self.qbase_save(rel);
     }
 
-    /// Submit a form view: required check, then create the record
-    /// with the draft values (one undo step) and show success.
+    /// Submit a form view: required check (attachments included),
+    /// store attachment drafts into the vault, then create the
+    /// record with the draft values (one undo step) and show
+    /// success. Any failure rolls the stored files back and keeps
+    /// the drafts, so a failed submit leaves no orphan files.
     pub(crate) fn qbase_form_submit(&mut self, rel: &str, tid: TableId, vid: ViewId) {
         self.qbase_form_blur(rel);
         let Some(state) = self.data.qbase_states.get(rel) else {
@@ -1230,6 +1242,7 @@ impl AppView {
             &table.fields,
             &state.form_text,
             &state.form_selects,
+            &state.form_attach,
             vid,
         );
         if !missing.is_empty() {
@@ -1239,6 +1252,43 @@ impl AppView {
             }
             return;
         }
+        // Snapshot drafts; storing attachments needs &mut self.
+        let form_text = state.form_text.clone();
+        let form_checks = state.form_checks.clone();
+        let form_selects = state.form_selects.clone();
+        let form_attach = state.form_attach.clone();
+        let base_ids = doc.base.ids.clone();
+        // Store attachment drafts first; a failure here (or in the
+        // record save below) deletes everything stored so far.
+        let mut attach_values: HashMap<u64, Value> = HashMap::new();
+        let mut stored_all: Vec<String> = Vec::new();
+        for cf in &config {
+            let Some(f) = table.field(cf.field) else {
+                continue;
+            };
+            if f.ty != FieldType::Attachment {
+                continue;
+            }
+            let drafts = form_attach.get(&(vid, f.id)).cloned().unwrap_or_default();
+            if drafts.is_empty() {
+                continue;
+            }
+            match self.qbase_form_attach_store(rel, &drafts) {
+                Ok((files, stored)) => {
+                    stored_all.extend(stored);
+                    attach_values.insert(f.id, crate::qbase_attach_ui::attach_value(files));
+                }
+                Err(e) => {
+                    self.qbase_form_attach_rollback(&stored_all);
+                    if let Some(s) = self.data.qbase_states.get_mut(rel) {
+                        s.form_error =
+                            Some(format!("附件保存失败：{e}（已选附件保留，可移除后重试）"));
+                        s.form_done = None;
+                    }
+                    return;
+                }
+            }
+        }
         // Parse draft values by field type.
         let mut cells: Vec<(u64, Value)> = Vec::new();
         for cf in &config {
@@ -1246,42 +1296,26 @@ impl AppView {
                 continue;
             };
             let value = match f.ty {
+                FieldType::Attachment => attach_values.remove(&f.id).unwrap_or(Value::Empty),
                 FieldType::SingleSelect | FieldType::MultiSelect | FieldType::Person => {
-                    let ids = state
-                        .form_selects
-                        .get(&(vid, f.id))
-                        .cloned()
-                        .unwrap_or_default();
+                    let ids = form_selects.get(&(vid, f.id)).cloned().unwrap_or_default();
                     if ids.is_empty() {
                         Value::Empty
                     } else {
                         Value::Select(ids)
                     }
                 }
-                FieldType::Checkbox => Value::Bool(
-                    state
-                        .form_checks
-                        .get(&(vid, f.id))
-                        .copied()
-                        .unwrap_or(false),
-                ),
+                FieldType::Checkbox => {
+                    Value::Bool(form_checks.get(&(vid, f.id)).copied().unwrap_or(false))
+                }
                 _ => {
-                    let text = state
-                        .form_text
-                        .get(&(vid, f.id))
-                        .cloned()
-                        .unwrap_or_default();
+                    let text = form_text.get(&(vid, f.id)).cloned().unwrap_or_default();
                     if text.trim().is_empty() {
                         Value::Empty
                     } else {
                         let mut f2 = f.clone();
-                        let mut ids = doc.base.ids.clone();
-                        let v = crate::qbase::table_model::field::parse_new(
-                            &mut f2,
-                            text.trim(),
-                            &mut ids,
-                        );
-                        v
+                        let mut ids = base_ids.clone();
+                        crate::qbase::table_model::field::parse_new(&mut f2, text.trim(), &mut ids)
                     }
                 }
             };
@@ -1293,14 +1327,37 @@ impl AppView {
             if let Some(doc) = &mut s.doc {
                 doc.add_records(tid, None, 1, &cells);
             }
+        }
+        self.qbase_save(rel);
+        let save_error = self
+            .data
+            .qbase_states
+            .get(rel)
+            .and_then(|s| s.error.clone());
+        if let Some(e) = save_error {
+            // Record did not land: undo it and delete the stored
+            // attachments; drafts stay so the user can retry.
+            if let Some(s) = self.data.qbase_states.get_mut(rel) {
+                if let Some(doc) = &mut s.doc {
+                    doc.undo();
+                }
+                s.form_error = Some(format!("{e}（附件未保留，可重试提交）"));
+                s.form_done = None;
+            }
+            self.qbase_form_attach_rollback(&stored_all);
+            self.qbase_save(rel);
+            return;
+        }
+        if let Some(s) = self.data.qbase_states.get_mut(rel) {
             s.form_text.retain(|(v, _), _| *v != vid);
             s.form_checks.retain(|(v, _), _| *v != vid);
             s.form_selects.retain(|(v, _), _| *v != vid);
+            s.form_attach.retain(|(v, _), _| *v != vid);
+            s.form_attach_focus = None;
             s.form_error = None;
             s.form_done = Some(vid);
             s.form_focus = None;
         }
-        self.qbase_save(rel);
     }
 
     /// Keyboard for qbase inline edit. Returns true when consumed.
@@ -1319,6 +1376,7 @@ impl AppView {
                 || s.search_active
                 || s.field_edit.is_some()
                 || s.form_focus.is_some()
+                || s.form_attach_focus.is_some()
                 || s.note_pick.is_some()
                 || s.attach_edit.is_some()
         })
@@ -1338,6 +1396,7 @@ impl AppView {
                     || s.search_active
                     || s.field_edit.is_some()
                     || s.form_focus.is_some()
+                    || s.form_attach_focus.is_some()
                     || s.note_pick.is_some()
                     || s.attach_edit.is_some()
                     || (ks.key == "escape" && s.csv_import.is_some())
@@ -1452,6 +1511,27 @@ impl AppView {
                 cx.notify();
                 return true;
             }
+            // Form attachment control focused: paste into the draft.
+            if let Some((vid, fid)) = self
+                .data
+                .qbase_states
+                .get(&rel)
+                .and_then(|s| s.form_attach_focus)
+            {
+                let image = cx.read_from_clipboard().and_then(|item| {
+                    item.entries().iter().find_map(|e| match e {
+                        gpui::ClipboardEntry::Image(img) => Some(img.clone()),
+                        _ => None,
+                    })
+                });
+                if let Some(img) = image {
+                    self.qbase_form_attach_add_image(&rel, vid, fid, &img.bytes);
+                } else {
+                    self.core.status_msg = "剪贴板里没有图片".into();
+                }
+                cx.notify();
+                return true;
+            }
         }
         match ks.key.as_str() {
             "escape" => {
@@ -1485,6 +1565,7 @@ impl AppView {
                     s.search.clear();
                     s.cal_pick = None;
                     s.form_focus = None;
+                    s.form_attach_focus = None;
                     s.attach_edit = None;
                 }
             }
@@ -1693,6 +1774,25 @@ impl AppView {
                                     })
                                     .collect();
                                 doc.set_cells(tid, cells);
+                                // The form view predates the cover
+                                // field; add it so the upload
+                                // control shows in the demo form.
+                                if let Some(form) =
+                                    table.views.iter().find(|v| v.kind == ViewKind::Form)
+                                {
+                                    let form_id = form.id;
+                                    doc.edit_view(tid, form_id, |v| {
+                                        if !v.opts.form.iter().any(|c| c.field == cover_fid) {
+                                            v.opts.form.push(
+                                                crate::qbase::table_model::FormField {
+                                                    field: cover_fid,
+                                                    required: false,
+                                                    help: String::new(),
+                                                },
+                                            );
+                                        }
+                                    });
+                                }
                                 changed = true;
                             }
                         }
@@ -4826,6 +4926,15 @@ impl AppView {
                 }
                 // Control by field type.
                 let control: AnyElement = match f.ty {
+                    FieldType::Attachment => {
+                        let drafts = state
+                            .form_attach
+                            .get(&(vid, f.id))
+                            .cloned()
+                            .unwrap_or_default();
+                        let focused = state.form_attach_focus == Some((vid, f.id));
+                        Self::qbase_form_attach_control(t, rel, vid, f.id, drafts, focused, cx)
+                    }
                     FieldType::Checkbox => {
                         let checked = state
                             .form_checks
@@ -4860,6 +4969,7 @@ impl AppView {
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(s) = this.data.qbase_states.get_mut(&rel_b) {
+                                    s.form_attach_focus = None;
                                     let e = s.form_checks.entry((vid, fid)).or_insert(false);
                                     *e = !*e;
                                 }
@@ -4914,6 +5024,7 @@ impl AppView {
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(s) = this.data.qbase_states.get_mut(&rel_b) {
+                                            s.form_attach_focus = None;
                                             let e = s.form_selects.entry((vid, fid)).or_default();
                                             if multi {
                                                 if let Some(pos) = e.iter().position(|x| *x == oid)
@@ -4984,6 +5095,7 @@ impl AppView {
                                 this.set_active_input(ActiveInput::BaseCell);
                                 if let Some(s) = this.data.qbase_states.get_mut(&rel_b) {
                                     s.form_focus = Some(QBaseFormFocus::Value(vid, fid));
+                                    s.form_attach_focus = None;
                                     s.form_done = None;
                                 }
                                 cx.notify();
@@ -8470,14 +8582,20 @@ mod tests {
         let config = effective_form_config(&table, &form);
         let text: HashMap<(ViewId, u64), String> = HashMap::new();
         let selects: HashMap<(ViewId, u64), Vec<u64>> = HashMap::new();
-        let missing = form_missing_required(&config, &table.fields, &text, &selects, form.id);
+        let attach: HashMap<(ViewId, u64), Vec<crate::qbase_attach_ui::FormAttachDraft>> =
+            HashMap::new();
+        let missing =
+            form_missing_required(&config, &table.fields, &text, &selects, &attach, form.id);
         assert_eq!(missing, ["项目"], "primary is required by default");
         // Fill the required field: no longer missing, submit path
         // (add_records with parsed cells) creates the row.
         let primary = table.fields[0].id;
         let mut text = text;
         text.insert((form.id, primary), "新项目".into());
-        assert!(form_missing_required(&config, &table.fields, &text, &selects, form.id).is_empty());
+        assert!(
+            form_missing_required(&config, &table.fields, &text, &selects, &attach, form.id)
+                .is_empty()
+        );
         let before = doc.base.tables[0].records.len();
         let ids = doc.add_records(
             table.id,
@@ -8491,6 +8609,60 @@ mod tests {
         // Undo removes the submitted record in one step.
         doc.undo();
         assert_eq!(doc.base.tables[0].records.len(), before);
+    }
+
+    #[test]
+    fn form_attachment_required_and_submit_value_roundtrip() {
+        use crate::qbase_attach_ui::{attach_value, FormAttachDraft};
+        let mut doc = Doc::new(demo_qbase());
+        let table = doc.base.tables[0].clone();
+        let form = table
+            .views
+            .iter()
+            .find(|v| v.kind == ViewKind::Form)
+            .unwrap()
+            .clone();
+        let cover = table.field_named("封面").unwrap().id;
+        // Make the attachment field required in the config.
+        let mut config = effective_form_config(&table, &form);
+        for cf in config.iter_mut() {
+            cf.required = cf.field == cover;
+        }
+        let text: HashMap<(ViewId, u64), String> = HashMap::new();
+        let selects: HashMap<(ViewId, u64), Vec<u64>> = HashMap::new();
+        let mut attach: HashMap<(ViewId, u64), Vec<FormAttachDraft>> = HashMap::new();
+        // No draft -> required attachment blocks submit.
+        assert_eq!(
+            form_missing_required(&config, &table.fields, &text, &selects, &attach, form.id),
+            ["封面"]
+        );
+        attach.insert(
+            (form.id, cover),
+            vec![FormAttachDraft::Path("/tmp/封面图.png".into())],
+        );
+        assert!(
+            form_missing_required(&config, &table.fields, &text, &selects, &attach, form.id)
+                .is_empty()
+        );
+        // Submit stores the file and writes Files with the href
+        // relative to the table folder (same as the cell editor).
+        let stored = crate::qbase::table_model::Attachment {
+            path: crate::qbase::table::field::note_href("项目/项目管理.sqlite", "附件/封面图.png"),
+            name: "封面图.png".into(),
+        };
+        assert_eq!(stored.path, "../附件/封面图.png");
+        let before = doc.base.tables[0].records.len();
+        let ids = doc.add_records(
+            table.id,
+            None,
+            1,
+            &[(cover, attach_value(vec![stored.clone()]))],
+        );
+        assert_eq!(doc.base.tables[0].records.len(), before + 1);
+        let rec = doc.base.tables[0].record(ids[0]).unwrap();
+        assert_eq!(rec.get(cover), &Value::Files(vec![stored]));
+        // Empty draft list spells Empty, never an empty Files.
+        assert_eq!(attach_value(Vec::new()), Value::Empty);
     }
 
     #[test]
