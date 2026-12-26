@@ -612,6 +612,17 @@ impl AppView {
                 }
             };
             let can_edit = editable(f.ty);
+            let is_attach = f.ty == FieldType::Attachment;
+            let text = if is_attach && !is_editing {
+                match v {
+                    Value::Files(fs) if !fs.is_empty() => {
+                        format!("{} 个附件（点击管理，首图为封面）", fs.len())
+                    }
+                    _ => "+ 添加附件".to_string(),
+                }
+            } else {
+                text
+            };
             let edit_text = field::display_in(&doc.base, f, v);
             let rel_f = rel.to_string();
             panel = panel.child(
@@ -653,8 +664,20 @@ impl AppView {
                                 d.cursor_pointer().hover(|s| s.border_color(c(t.accent)))
                             })
                             .child(text)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                                 if !can_edit {
+                                    return;
+                                }
+                                if is_attach {
+                                    let pos = event.position();
+                                    this.qbase_open_attach(
+                                        &rel_f,
+                                        rec_id,
+                                        fid,
+                                        f32::from(pos.x),
+                                        f32::from(pos.y),
+                                    );
+                                    cx.notify();
                                     return;
                                 }
                                 this.qbase_commit_edit(&rel_f);

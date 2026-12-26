@@ -987,7 +987,7 @@ impl AppView {
                         .pt(px(10.))
                         .text_size(px(12.5))
                         .text_color(c(t.text_faint))
-                        .child("附件单元格目前只读展示，上传在后续刀"),
+                        .child("点击附件单元格可添加/删除/排序附件（首图为画廊封面）；文件存附件目录，删除只移除引用"),
                 );
             }
             FieldType::Note => {

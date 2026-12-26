@@ -3986,6 +3986,29 @@ impl AppView {
     /// .md is copied into the vault root and opened.
     pub fn handle_dropped_files(&mut self, paths: &[std::path::PathBuf]) {
         const MAX_DROP_BYTES: u64 = 100 * 1024 * 1024;
+        // Attachment editor open: dropped files go into that cell.
+        // (GPUI drop dispatch is innermost-first and consumes the
+        // drag, so panel/cell handlers win when hit; this root
+        // handler only sees drops elsewhere, e.g. on the scrim.)
+        if let Some((rel, edit)) = self
+            .data
+            .qbase_states
+            .iter()
+            .find_map(|(r, s)| s.attach_edit.clone().map(|e| (r.clone(), e)))
+        {
+            self.qbase_attach_add_paths(&rel, edit.rec, edit.fid, paths);
+            return;
+        }
+        if self
+            .active_rel()
+            .map(|r| r.ends_with(".sqlite"))
+            .unwrap_or(false)
+        {
+            // On a 多维表, drops land via the attachment cell/panel
+            // handlers; anywhere else is a no-op with a hint.
+            self.core.status_msg = "把文件拖到附件单元格上添加".into();
+            return;
+        }
         let qdoc_rel = self.active_rel().filter(|r| r.ends_with(".xml"));
         let mut qdoc_blocks: Vec<crate::qdoc::model::Block> = Vec::new();
         let mut inserted = 0;

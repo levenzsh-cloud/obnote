@@ -219,6 +219,7 @@ impl Render for AppView {
             .children(self.render_menus(win_w, win_h, cx))
             .children(self.render_qbase_field_editor(win_w, win_h, cx))
             .children(self.render_qbase_note_picker(win_w, win_h, cx))
+            .children(self.render_qbase_attach_editor(win_w, win_h, cx))
             .children(self.render_qbase_csv_import(win_w, win_h, cx))
             .children(self.render_plugin_popover(win_w, win_h, cx))
             .children(self.render_relation_editor(win_w, win_h, cx))

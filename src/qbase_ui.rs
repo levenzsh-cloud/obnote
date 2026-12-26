@@ -74,6 +74,8 @@ pub struct QBaseState {
     pub form_config: bool,
     /// Note-field picker popover (search + select/clear).
     pub note_pick: Option<QBaseNotePick>,
+    /// Attachment cell editor popover.
+    pub attach_edit: Option<QBaseAttachEdit>,
     /// CSV import dialog draft (preview + column mapping).
     pub csv_import: Option<crate::qbase_csv_ui::QBaseCsvImport>,
     /// Gallery record detail drawer (record id), if open.
@@ -94,6 +96,15 @@ pub struct QBaseNotePick {
     pub fid: u64,
     pub query: String,
     pub index: usize,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+}
+
+/// Attachment editor state: which cell, anchored where.
+#[derive(Clone)]
+pub struct QBaseAttachEdit {
+    pub rec: RecId,
+    pub fid: u64,
     pub anchor_x: f32,
     pub anchor_y: f32,
 }
@@ -466,7 +477,6 @@ pub(crate) fn editable(ty: FieldType) -> bool {
             | FieldType::CreatedTime
             | FieldType::ModifiedTime
             | FieldType::Link
-            | FieldType::Attachment
     )
 }
 
@@ -1310,6 +1320,7 @@ impl AppView {
                 || s.field_edit.is_some()
                 || s.form_focus.is_some()
                 || s.note_pick.is_some()
+                || s.attach_edit.is_some()
         })
     }
 
@@ -1328,6 +1339,7 @@ impl AppView {
                     || s.field_edit.is_some()
                     || s.form_focus.is_some()
                     || s.note_pick.is_some()
+                    || s.attach_edit.is_some()
                     || (ks.key == "escape" && s.csv_import.is_some())
                     || (ks.key == "escape" && s.cal_pick.is_some())
             })
@@ -1417,6 +1429,30 @@ impl AppView {
             cx.notify();
             return true;
         }
+        // Attachment editor: Cmd+V pastes a clipboard image into
+        // the cell; other keys fall through (Esc closes below).
+        if secondary && ks.key == "v" {
+            if let Some(edit) = self
+                .data
+                .qbase_states
+                .get(&rel)
+                .and_then(|s| s.attach_edit.clone())
+            {
+                let image = cx.read_from_clipboard().and_then(|item| {
+                    item.entries().iter().find_map(|e| match e {
+                        gpui::ClipboardEntry::Image(img) => Some(img.clone()),
+                        _ => None,
+                    })
+                });
+                if let Some(img) = image {
+                    self.qbase_attach_add_image(&rel, edit.rec, edit.fid, &img.bytes);
+                } else {
+                    self.core.status_msg = "剪贴板里没有图片".into();
+                }
+                cx.notify();
+                return true;
+            }
+        }
         match ks.key.as_str() {
             "escape" => {
                 // Field editor: Esc first closes the type picker,
@@ -1449,6 +1485,7 @@ impl AppView {
                     s.search.clear();
                     s.cal_pick = None;
                     s.form_focus = None;
+                    s.attach_edit = None;
                 }
             }
             "enter" => {
@@ -6807,6 +6844,69 @@ impl AppView {
                 }
                 chip.into_any_element()
             }
+            (FieldType::Attachment, Value::Files(files)) if !files.is_empty() => {
+                // Thumbnails (first 3) + overflow count; click opens
+                // the attachment editor, drop adds files directly.
+                let root_dir = self.core.index.root.clone();
+                let mut row = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .flex_1()
+                    .min_w(px(0.));
+                for a in files.iter().take(3) {
+                    let thumb = if query::is_image_name(&a.name) || query::is_image_name(&a.path) {
+                        crate::qbase_gallery_ui::gallery_cover_path(&root_dir, rel, &a.path)
+                    } else {
+                        None
+                    };
+                    row = row.child(match thumb {
+                        Some(p) => div()
+                            .flex_none()
+                            .size(px(26.))
+                            .rounded(px(5.))
+                            .overflow_hidden()
+                            .child(img(p).size(px(26.)).object_fit(gpui::ObjectFit::Cover))
+                            .into_any_element(),
+                        None => div()
+                            .flex_none()
+                            .size(px(26.))
+                            .rounded(px(5.))
+                            .bg(c(t.bg_active))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("paperclip", 12., c(t.text_muted)))
+                            .into_any_element(),
+                    });
+                }
+                if files.len() > 3 {
+                    row = row.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(c(t.text_muted))
+                            .child(format!("+{}", files.len() - 3)),
+                    );
+                }
+                row = row.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(c(t.text_faint))
+                        .child(format!("{} 个", files.len())),
+                );
+                row.into_any_element()
+            }
+            (FieldType::Attachment, _) => div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .text_size(px(12.5))
+                .text_color(c(t.text_faint))
+                .child(icon("paperclip", 12., c(t.text_faint)))
+                .child("+ 添加附件")
+                .into_any_element(),
             (FieldType::Note, _) => div()
                 .flex_1()
                 .min_w(px(0.))
@@ -6896,6 +6996,16 @@ impl AppView {
                                 }
                                 this.qbase_save(&rel_c);
                             }
+                            FieldType::Attachment => {
+                                let pos = event.position();
+                                this.qbase_open_attach(
+                                    &rel_c,
+                                    rec,
+                                    fid,
+                                    f32::from(pos.x),
+                                    f32::from(pos.y),
+                                );
+                            }
                             FieldType::Note => {
                                 let pos = event.position();
                                 this.qbase_open_note_pick(
@@ -6928,6 +7038,16 @@ impl AppView {
                         cx.notify();
                     },
                 ))
+            })
+            .when(ty == FieldType::Attachment, |d| {
+                let rel_drop = rel.to_string();
+                d.on_drop(
+                    cx.listener(move |this, paths: &gpui::ExternalPaths, _, cx| {
+                        let paths: Vec<std::path::PathBuf> = paths.paths().to_vec();
+                        this.qbase_attach_add_paths(&rel_drop, rec, fid, &paths);
+                        cx.notify();
+                    }),
+                )
             })
             .when(!editable(ty), |d| {
                 let rel_ro = rel.to_string();

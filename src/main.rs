@@ -56,6 +56,7 @@ mod clip_html;
 mod clipboard_html;
 #[allow(dead_code)]
 mod qbase;
+mod qbase_attach_ui;
 mod qbase_csv_ui;
 mod qbase_field_panel;
 mod qbase_gallery_ui;
