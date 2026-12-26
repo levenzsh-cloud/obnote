@@ -1,10 +1,10 @@
-//! 多维表 (.sqlite) UI: grid / kanban / calendar views over the
-//! ported Quiet engine (`crate::qbase`). Second data source beside
-//! `.base` — row-is-a-record, data lives in the .sqlite file; the
-//! two never convert or double-write. View configs live in the
-//! file's `_views` (Quiet format). Gantt/form views, Note-field
-//! backlinks and plugin data.query `source` are later slices
-//! (see docs/qbase.md).
+//! 多维表 (.sqlite) UI: grid / kanban / calendar / gantt / form
+//! views over the ported Quiet engine (`crate::qbase`). Second
+//! data source beside `.base` — row-is-a-record, data lives in
+//! the .sqlite file; the two never convert or double-write. View
+//! configs live in the file's `_views` (Quiet format; gantt/form
+//! extras are additive keys Quiet ignores). Note-field backlinks
+//! and plugin data.query `source` are later slices (docs/qbase.md).
 
 use std::collections::HashMap;
 
@@ -61,7 +61,93 @@ pub struct QBaseState {
     pub fill_drag: Option<QBaseFillDrag>,
     /// Feishu-style field editor popover draft.
     pub field_edit: Option<QBaseFieldEdit>,
+    /// Gantt bar drag in flight (preview until mouse-up).
+    pub gantt_drag: Option<QBaseGanttDrag>,
+    /// Form view draft values, keyed (view, field).
+    pub form_text: HashMap<(ViewId, u64), String>,
+    pub form_checks: HashMap<(ViewId, u64), bool>,
+    pub form_selects: HashMap<(ViewId, u64), Vec<u64>>,
+    pub form_focus: Option<QBaseFormFocus>,
+    pub form_done: Option<ViewId>,
+    pub form_error: Option<String>,
+    pub form_config: bool,
     pub error: Option<String>,
+}
+
+/// Which gantt bar part is being dragged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum QBaseGanttMode {
+    Move,
+    Start,
+    End,
+}
+
+#[derive(Clone)]
+pub struct QBaseGanttDrag {
+    pub rec: RecId,
+    pub mode: QBaseGanttMode,
+    pub start_x: f32,
+    pub px_per_day: f32,
+    pub delta_days: i64,
+    pub orig_start: i64,
+    pub orig_end: i64,
+}
+
+/// Which form input owns typing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum QBaseFormFocus {
+    Value(ViewId, u64),
+    Help(ViewId, u64),
+    Title(ViewId),
+    Desc(ViewId),
+}
+
+/// Gantt drag result dates (ms): move shifts both, resize clamps
+/// so end never precedes start.
+pub fn gantt_drag_dates(
+    start_ms: i64,
+    end_ms: i64,
+    mode: QBaseGanttMode,
+    delta_days: i64,
+) -> (i64, i64) {
+    let d = delta_days * 86_400_000;
+    match mode {
+        QBaseGanttMode::Move => (start_ms + d, end_ms + d),
+        QBaseGanttMode::Start => ((start_ms + d).min(end_ms), end_ms),
+        QBaseGanttMode::End => (start_ms, (end_ms + d).max(start_ms)),
+    }
+}
+
+/// Names of required form fields left empty (text blank, no
+/// select picked; checkbox never blocks).
+pub fn form_missing_required(
+    config: &[crate::qbase::table_model::FormField],
+    fields: &[Field],
+    text: &HashMap<(ViewId, u64), String>,
+    selects: &HashMap<(ViewId, u64), Vec<u64>>,
+    vid: ViewId,
+) -> Vec<String> {
+    let mut missing = Vec::new();
+    for cf in config.iter().filter(|c| c.required) {
+        let Some(f) = fields.iter().find(|f| f.id == cf.field) else {
+            continue;
+        };
+        let empty = match f.ty {
+            FieldType::SingleSelect | FieldType::MultiSelect | FieldType::Person => selects
+                .get(&(vid, f.id))
+                .map(|v| v.is_empty())
+                .unwrap_or(true),
+            FieldType::Checkbox => false,
+            _ => text
+                .get(&(vid, f.id))
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true),
+        };
+        if empty {
+            missing.push(f.name.clone());
+        }
+    }
+    missing
 }
 
 /// A contiguous run of cells in one column, display order.
@@ -81,6 +167,49 @@ pub struct QBaseFillDrag {
     pub row_h: f32,
     /// Rows dragged: >0 fills below, <0 fills above.
     pub delta: i32,
+}
+
+/// Form fields to show: the view config, or (empty config = a
+/// Quiet-made form) all editable fields, primary required.
+pub fn effective_form_config(
+    table: &crate::qbase::table_model::Table,
+    view: &View,
+) -> Vec<crate::qbase::table_model::FormField> {
+    if !view.opts.form.is_empty() {
+        return view
+            .opts
+            .form
+            .iter()
+            .filter(|cf| table.field(cf.field).is_some())
+            .cloned()
+            .collect();
+    }
+    table
+        .fields
+        .iter()
+        .filter(|f| !f.ty.computed())
+        .enumerate()
+        .map(|(i, f)| crate::qbase::table_model::FormField {
+            field: f.id,
+            required: i == 0,
+            help: String::new(),
+        })
+        .collect()
+}
+
+/// Reserved form_text keys for title/desc/help drafts.
+pub const FORM_TITLE_KEY: u64 = u64::MAX - 1;
+pub const FORM_DESC_KEY: u64 = u64::MAX - 2;
+pub const FORM_HELP_BASE: u64 = u64::MAX / 2;
+
+fn form_focus_buffer(state: &mut QBaseState, focus: QBaseFormFocus) -> Option<&mut String> {
+    let key = match focus {
+        QBaseFormFocus::Value(vid, fid) => (vid, fid),
+        QBaseFormFocus::Help(vid, fid) => (vid, FORM_HELP_BASE + fid),
+        QBaseFormFocus::Title(vid) => (vid, FORM_TITLE_KEY),
+        QBaseFormFocus::Desc(vid) => (vid, FORM_DESC_KEY),
+    };
+    Some(state.form_text.entry(key).or_default())
 }
 
 /// Which text input of the field editor owns typing.
@@ -421,7 +550,7 @@ impl AppView {
         use menu::MenuItem as M;
         let mut a: HashMap<String, MenuAction> = HashMap::new();
         let mut items = Vec::new();
-        for kind in [ViewKind::Grid, ViewKind::Kanban, ViewKind::Calendar] {
+        for kind in ViewKind::ALL.iter().copied() {
             let id = format!("view-{}", kind.short());
             a.insert(
                 id.clone(),
@@ -489,10 +618,13 @@ impl AppView {
         let current = table.view(vid).and_then(|v| match slot {
             "stack" => v.opts.stack,
             "end" => v.opts.end,
+            "progress" => v.opts.progress,
+            "group" => v.opts.group,
             _ => v.opts.date,
         });
         let want = |ty: FieldType| match slot {
-            "stack" => matches!(ty, FieldType::SingleSelect | FieldType::Person),
+            "stack" | "group" => matches!(ty, FieldType::SingleSelect | FieldType::Person),
+            "progress" => matches!(ty, FieldType::Progress | FieldType::Number),
             _ => ty == FieldType::Date,
         };
         let mut a: HashMap<String, MenuAction> = HashMap::new();
@@ -517,14 +649,14 @@ impl AppView {
         if items.is_empty() {
             items.push(M::new(
                 "none",
-                if slot == "stack" {
-                    "还没有单选字段，先在表格加一列单选"
-                } else {
-                    "还没有日期字段，先在表格加一列日期"
+                match slot {
+                    "stack" | "group" => "还没有单选字段，先在表格加一列单选",
+                    "progress" => "还没有进度/数字字段，先在表格加一列",
+                    _ => "还没有日期字段，先在表格加一列日期",
                 },
             ));
         }
-        if slot == "end" {
+        if matches!(slot, "end" | "progress" | "group") {
             a.insert(
                 "vf-none".into(),
                 MenuAction::QBaseViewField {
@@ -534,7 +666,17 @@ impl AppView {
                     fid: None,
                 },
             );
-            items.push(M::new("vf-none", "（无结束日期）").sep());
+            items.push(
+                M::new(
+                    "vf-none",
+                    match slot {
+                        "end" => "（无结束日期）",
+                        "progress" => "（不显示进度）",
+                        _ => "（不分组）",
+                    },
+                )
+                .sep(),
+            );
         }
         self.open_menu(x, y, items, a);
     }
@@ -979,6 +1121,138 @@ impl AppView {
         self.qbase_save(rel);
     }
 
+    /// Leave a form input; title/desc/help drafts commit to the
+    /// view config in `_views`.
+    pub(crate) fn qbase_form_blur(&mut self, rel: &str) {
+        let Some(tid) = self.qbase_table_id(rel) else {
+            return;
+        };
+        let focus = self
+            .qbase_states
+            .get_mut(rel)
+            .and_then(|s| s.form_focus.take());
+        let Some(focus) = focus else { return };
+        let (vid, key) = match focus {
+            QBaseFormFocus::Value(_, _) => return,
+            QBaseFormFocus::Help(vid, fid) => (vid, FORM_HELP_BASE + fid),
+            QBaseFormFocus::Title(vid) => (vid, FORM_TITLE_KEY),
+            QBaseFormFocus::Desc(vid) => (vid, FORM_DESC_KEY),
+        };
+        let draft = self
+            .qbase_states
+            .get_mut(rel)
+            .and_then(|s| s.form_text.remove(&(vid, key)))
+            .unwrap_or_default();
+        if let Some(s) = self.qbase_states.get_mut(rel) {
+            if let Some(doc) = &mut s.doc {
+                doc.edit_view(tid, vid, |v| match focus {
+                    QBaseFormFocus::Title(_) => v.opts.form_title = draft.clone(),
+                    QBaseFormFocus::Desc(_) => v.opts.form_desc = draft.clone(),
+                    QBaseFormFocus::Help(_, fid) => {
+                        if let Some(cf) = v.opts.form.iter_mut().find(|c| c.field == fid) {
+                            cf.help = draft.clone();
+                        }
+                    }
+                    QBaseFormFocus::Value(_, _) => {}
+                });
+            }
+        }
+        self.qbase_save(rel);
+    }
+
+    /// Submit a form view: required check, then create the record
+    /// with the draft values (one undo step) and show success.
+    pub(crate) fn qbase_form_submit(&mut self, rel: &str, tid: TableId, vid: ViewId) {
+        self.qbase_form_blur(rel);
+        let Some(state) = self.qbase_states.get(rel) else {
+            return;
+        };
+        let Some(doc) = &state.doc else { return };
+        let Some(table) = doc.base.table(tid).cloned() else {
+            return;
+        };
+        let Some(view) = table.view(vid).cloned() else {
+            return;
+        };
+        let config = effective_form_config(&table, &view);
+        let missing = form_missing_required(
+            &config,
+            &table.fields,
+            &state.form_text,
+            &state.form_selects,
+            vid,
+        );
+        if !missing.is_empty() {
+            if let Some(s) = self.qbase_states.get_mut(rel) {
+                s.form_error = Some(format!("必填项未填：{}", missing.join("、")));
+                s.form_done = None;
+            }
+            return;
+        }
+        // Parse draft values by field type.
+        let mut cells: Vec<(u64, Value)> = Vec::new();
+        for cf in &config {
+            let Some(f) = table.field(cf.field) else {
+                continue;
+            };
+            let value = match f.ty {
+                FieldType::SingleSelect | FieldType::MultiSelect | FieldType::Person => {
+                    let ids = state
+                        .form_selects
+                        .get(&(vid, f.id))
+                        .cloned()
+                        .unwrap_or_default();
+                    if ids.is_empty() {
+                        Value::Empty
+                    } else {
+                        Value::Select(ids)
+                    }
+                }
+                FieldType::Checkbox => Value::Bool(
+                    state
+                        .form_checks
+                        .get(&(vid, f.id))
+                        .copied()
+                        .unwrap_or(false),
+                ),
+                _ => {
+                    let text = state
+                        .form_text
+                        .get(&(vid, f.id))
+                        .cloned()
+                        .unwrap_or_default();
+                    if text.trim().is_empty() {
+                        Value::Empty
+                    } else {
+                        let mut f2 = f.clone();
+                        let mut ids = doc.base.ids.clone();
+                        let v = crate::qbase::table_model::field::parse_new(
+                            &mut f2,
+                            text.trim(),
+                            &mut ids,
+                        );
+                        v
+                    }
+                }
+            };
+            if !value.is_empty() {
+                cells.push((f.id, value));
+            }
+        }
+        if let Some(s) = self.qbase_states.get_mut(rel) {
+            if let Some(doc) = &mut s.doc {
+                doc.add_records(tid, None, 1, &cells);
+            }
+            s.form_text.retain(|(v, _), _| *v != vid);
+            s.form_checks.retain(|(v, _), _| *v != vid);
+            s.form_selects.retain(|(v, _), _| *v != vid);
+            s.form_error = None;
+            s.form_done = Some(vid);
+            s.form_focus = None;
+        }
+        self.qbase_save(rel);
+    }
+
     /// Keyboard for qbase inline edit. Returns true when consumed.
     /// A qbase inline input (cell edit / rename / filter / search)
     /// owns typing via key_char. While true the platform text-input
@@ -994,6 +1268,7 @@ impl AppView {
                 || s.filter_edit.is_some()
                 || s.search_active
                 || s.field_edit.is_some()
+                || s.form_focus.is_some()
         })
     }
 
@@ -1009,6 +1284,7 @@ impl AppView {
                     || s.filter_edit.is_some()
                     || s.search_active
                     || s.field_edit.is_some()
+                    || s.form_focus.is_some()
                     || (ks.key == "escape" && s.cal_pick.is_some())
             })
             .map(|(r, _)| r.clone())
@@ -1045,6 +1321,7 @@ impl AppView {
                     s.search_active = false;
                     s.search.clear();
                     s.cal_pick = None;
+                    s.form_focus = None;
                 }
             }
             "enter" => {
@@ -1059,7 +1336,9 @@ impl AppView {
                     return true;
                 }
                 let st = self.qbase_states.get(&rel);
-                if st.map(|s| s.renaming_view.is_some()).unwrap_or(false) {
+                if st.map(|s| s.form_focus.is_some()).unwrap_or(false) {
+                    self.qbase_form_blur(&rel);
+                } else if st.map(|s| s.renaming_view.is_some()).unwrap_or(false) {
                     self.qbase_commit_view_rename(&rel);
                 } else if st.map(|s| s.renaming_field.is_some()).unwrap_or(false) {
                     self.qbase_commit_field_rename(&rel);
@@ -1087,6 +1366,10 @@ impl AppView {
                         buf.pop();
                     } else if s.search_active {
                         s.search.pop();
+                    } else if let Some(focus) = s.form_focus {
+                        if let Some(buf) = form_focus_buffer(s, focus) {
+                            buf.pop();
+                        }
                     }
                 }
             }
@@ -1122,6 +1405,10 @@ impl AppView {
                                 buf.push_str(ch);
                             } else if s.search_active {
                                 s.search.push_str(ch);
+                            } else if let Some(focus) = s.form_focus {
+                                if let Some(buf) = form_focus_buffer(s, focus) {
+                                    buf.push_str(ch);
+                                }
                             }
                         }
                     }
@@ -1155,14 +1442,24 @@ impl AppView {
             // board/calendar views (sample vault + demo table only).
             if let Ok(base) = sqlite::load(&root.join(rel)) {
                 let mut doc = Doc::new(base);
-                if let Some(table) = doc.base.tables.first() {
+                if let Some(table) = doc.base.tables.first().cloned() {
                     let tid = table.id;
-                    if table.name == "项目管理"
-                        && !table.views.iter().any(|v| v.kind == ViewKind::Kanban)
-                    {
-                        doc.add_view(tid, ViewKind::Kanban, "看板");
-                        doc.add_view(tid, ViewKind::Calendar, "日历");
-                        let _ = sqlite::save(&root.join(rel), &doc.base, &doc.dirty);
+                    if table.name == "项目管理" {
+                        let mut changed = false;
+                        for (kind, name) in [
+                            (ViewKind::Kanban, "看板"),
+                            (ViewKind::Calendar, "日历"),
+                            (ViewKind::Gantt, "甘特"),
+                            (ViewKind::Form, "表单"),
+                        ] {
+                            if !table.views.iter().any(|v| v.kind == kind) {
+                                doc.add_view(tid, kind, name);
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            let _ = sqlite::save(&root.join(rel), &doc.base, &doc.dirty);
+                        }
                     }
                 }
             }
@@ -1258,10 +1555,11 @@ impl AppView {
 
     /// Embedded 多维表 (qdoc DataTable block / .md `![[x.sqlite]]`):
     /// header strip + the named view at `height`, rendered by kind —
-    /// grid/kanban/calendar all stay editable/draggable in the embed
-    /// (same shared state as the leaf; a read-only embed would fork
-    /// behavior for no safety gain since writes already land in the
-    /// same file). Gantt/form (not built yet) show as grid. A named
+    /// grid/kanban/calendar/gantt all stay editable/draggable in
+    /// the embed and form embeds stay fillable (same shared state
+    /// as the leaf; a read-only embed would fork behavior for no
+    /// safety gain since writes already land in the same file).
+    /// A named
     /// table that no longer exists, a missing file or a non-table
     /// .sqlite renders an explicit placeholder — the referencing
     /// block/embed is never dropped.
@@ -1423,8 +1721,16 @@ impl AppView {
                     Some(v) if v.kind == ViewKind::Calendar => {
                         self.qbase_calendar(rel, table_idx, v, true, cx)
                     }
+                    Some(v) if v.kind == ViewKind::Gantt => {
+                        self.qbase_gantt(rel, table_idx, v, true, cx)
+                    }
+                    Some(v) if v.kind == ViewKind::Form => {
+                        self.qbase_form(rel, table_idx, v, true, cx)
+                    }
                     _ => self.qbase_grid(rel, table_idx, view_name, true, cx),
                 };
+                let rel_move = rel.to_string();
+                let rel_up = rel.to_string();
                 div()
                     .id(SharedString::from(format!("qbase-embed-grid-{rel}")))
                     .h(px(height.clamp(160., 720.)))
@@ -1433,6 +1739,22 @@ impl AppView {
                     .overflow_x_scroll()
                     .overflow_y_scroll()
                     .child(body)
+                    .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                        if let Some(s) = this.qbase_states.get_mut(&rel_move) {
+                            if let Some(drag) = &mut s.gantt_drag {
+                                let dx = f32::from(event.position.x) - drag.start_x;
+                                drag.delta_days = (dx / drag.px_per_day).round() as i64;
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                            this.qbase_gantt_up(&rel_up);
+                            cx.notify();
+                        }),
+                    )
             })
     }
 
@@ -1684,26 +2006,8 @@ impl AppView {
             Some(v) if v.kind == ViewKind::Calendar => {
                 self.qbase_calendar(rel, table_idx, v, false, cx)
             }
-            Some(v) if matches!(v.kind, ViewKind::Gantt | ViewKind::Form) => div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_size(px(13.5))
-                        .text_color(c(t.text_muted))
-                        .child(format!("{}还没做（配置已保存在文件里）", v.kind.label())),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(c(t.text_faint))
-                        .child("先用表格视图看数据"),
-                )
-                .into_any_element(),
+            Some(v) if v.kind == ViewKind::Gantt => self.qbase_gantt(rel, table_idx, v, false, cx),
+            Some(v) if v.kind == ViewKind::Form => self.qbase_form(rel, table_idx, v, false, cx),
             _ => div()
                 .id(SharedString::from(format!("qbase-grid-{rel}")))
                 .flex_1()
@@ -1727,6 +2031,13 @@ impl AppView {
                 if this.qbase_fill_move(&rel_move, f32::from(event.position.y)) {
                     cx.notify();
                 }
+                if let Some(s) = this.qbase_states.get_mut(&rel_move) {
+                    if let Some(drag) = &mut s.gantt_drag {
+                        let dx = f32::from(event.position.x) - drag.start_x;
+                        drag.delta_days = (dx / drag.px_per_day).round() as i64;
+                        cx.notify();
+                    }
+                }
                 let x = f32::from(event.position.x);
                 if let Some(s) = this.qbase_states.get_mut(&rel_move) {
                     if let Some((fid, start_x, start_w, cur)) = &mut s.col_resize {
@@ -1739,6 +2050,7 @@ impl AppView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                    this.qbase_gantt_up(&rel_up);
                     this.qbase_fill_up(&rel_up);
                     let taken = this
                         .qbase_states
@@ -1992,6 +2304,8 @@ impl AppView {
             ("add-grid", ViewKind::Grid),
             ("add-kanban", ViewKind::Kanban),
             ("add-cal", ViewKind::Calendar),
+            ("add-gantt", ViewKind::Gantt),
+            ("add-form", ViewKind::Form),
         ] {
             a.insert(
                 id.into(),
@@ -2009,6 +2323,8 @@ impl AppView {
                 M::new("add-grid", "新建表格视图").icon("table"),
                 M::new("add-kanban", "新建看板视图").icon("layout-dashboard"),
                 M::new("add-cal", "新建日历视图").icon("calendar"),
+                M::new("add-gantt", "新建甘特视图").icon("columns"),
+                M::new("add-form", "新建表单视图").icon("list-checks"),
                 M::new("del-sel", "删除已选记录")
                     .icon("trash")
                     .danger()
@@ -3107,6 +3423,1360 @@ impl AppView {
         }
         root = root.child(board);
         root.into_any_element()
+    }
+
+    /// Commit a gantt bar drag: write start/end dates back.
+    pub(crate) fn qbase_gantt_up(&mut self, rel: &str) {
+        let drag = self
+            .qbase_states
+            .get_mut(rel)
+            .and_then(|s| s.gantt_drag.take());
+        let Some(drag) = drag else { return };
+        if drag.delta_days == 0 {
+            return;
+        }
+        let Some(tid) = self.qbase_table_id(rel) else {
+            return;
+        };
+        let (start, end) =
+            gantt_drag_dates(drag.orig_start, drag.orig_end, drag.mode, drag.delta_days);
+        if let Some(s) = self.qbase_states.get_mut(rel) {
+            if let Some(doc) = &mut s.doc {
+                let view = doc
+                    .base
+                    .table(tid)
+                    .and_then(|tb| {
+                        s.view_sel
+                            .get(&tid)
+                            .and_then(|vid| tb.view(*vid))
+                            .or_else(|| tb.views.iter().find(|v| v.kind == ViewKind::Gantt))
+                    })
+                    .cloned();
+                if let Some(view) = view {
+                    let mut cells = Vec::new();
+                    if let Some(fid) = view.opts.date {
+                        cells.push((drag.rec, fid, Value::Date(start)));
+                    }
+                    if let Some(fid) = view.opts.end {
+                        cells.push((drag.rec, fid, Value::Date(end)));
+                    }
+                    if !cells.is_empty() {
+                        doc.set_cells(tid, cells);
+                    }
+                }
+            }
+        }
+        self.qbase_save(rel);
+    }
+
+    /// 甘特视图：左记录列表 + 右时间轴（日/周/月缩放），条拖拽
+    /// 改期、两端拖拽改起止、里程碑菱形、今日线、周末底纹、
+    /// 无日期记录在底部。配置（起止/进度/分组/缩放）存 `_views`。
+    fn qbase_gantt(
+        &mut self,
+        rel: &str,
+        table_idx: usize,
+        view: &View,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme();
+        let Some(state) = self.qbase_states.get(rel) else {
+            return div().into_any_element();
+        };
+        let Some(doc) = &state.doc else {
+            return div().into_any_element();
+        };
+        let Some(table) = doc.base.tables.get(table_idx) else {
+            return div().into_any_element();
+        };
+        let tid = table.id;
+        let vid = view.id;
+        let date_f = view
+            .opts
+            .date
+            .and_then(|fid| table.field(fid))
+            .filter(|f| f.ty == FieldType::Date)
+            .cloned();
+        let Some(date_f) = date_f else {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(32.))
+                .text_size(px(13.))
+                .text_color(c(t.text_muted))
+                .child("甘特按日期字段排期——这张表还没有日期字段，先在表格视图加一列日期。")
+                .into_any_element();
+        };
+        let end_f = view
+            .opts
+            .end
+            .and_then(|fid| table.field(fid))
+            .filter(|f| f.ty == FieldType::Date)
+            .cloned();
+        let progress_f = view.opts.progress.and_then(|fid| table.field(fid)).cloned();
+        let group_f = view.opts.group.and_then(|fid| table.field(fid)).cloned();
+        let scale = match view.opts.scale.as_str() {
+            "day" => "day",
+            "month" => "month",
+            _ => "week",
+        };
+        let px_per_day: f32 = match scale {
+            "day" => 36.,
+            "month" => 5.,
+            _ => 14.,
+        };
+        let primary = table.fields.first().cloned();
+        let drag = state.gantt_drag.clone();
+        let today_ms = field::today();
+        let today_day = today_ms.div_euclid(86_400_000);
+
+        // Rows in view order (filter/sort respected).
+        let result = query::run(&doc.base, table, view);
+        struct GRow {
+            rec: RecId,
+            title: String,
+            start: Option<i64>,
+            end: Option<i64>,
+            progress: Option<f32>,
+            group: String,
+            color: u32,
+        }
+        let mut rows: Vec<GRow> = Vec::new();
+        for &ri in &result.records {
+            let rec = &table.records[ri];
+            let title = primary
+                .as_ref()
+                .map(|p| field::display_in(&doc.base, p, rec.get(p.id)))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "（无标题）".into());
+            let start = match rec.get(date_f.id) {
+                Value::Date(ms) => Some(*ms),
+                _ => None,
+            };
+            let end = end_f.as_ref().and_then(|f| match rec.get(f.id) {
+                Value::Date(ms) => Some(*ms),
+                _ => None,
+            });
+            let progress = progress_f.as_ref().and_then(|f| match rec.get(f.id) {
+                Value::Number(n) => Some(if *n > 1. {
+                    (*n as f32 / 100.).clamp(0., 1.)
+                } else {
+                    (*n as f32).clamp(0., 1.)
+                }),
+                _ => None,
+            });
+            let (group, color) = match &group_f {
+                Some(gf) => {
+                    let label = field::display_in(&doc.base, gf, rec.get(gf.id));
+                    let color = match rec.get(gf.id) {
+                        Value::Select(ids) => ids
+                            .first()
+                            .and_then(|oid| gf.opts.options.iter().find(|o| o.id == *oid))
+                            .map(|o| SELECT_COLORS[(o.color % 10) as usize])
+                            .unwrap_or(t.accent_deep),
+                        _ => t.accent_deep,
+                    };
+                    (
+                        if label.trim().is_empty() {
+                            "未分组".into()
+                        } else {
+                            label
+                        },
+                        color,
+                    )
+                }
+                None => (String::new(), t.accent_deep),
+            };
+            rows.push(GRow {
+                rec: rec.id,
+                title,
+                start,
+                end,
+                progress,
+                group,
+                color,
+            });
+        }
+        if let Some(gf) = &group_f {
+            let order: Vec<String> = gf.opts.options.iter().map(|o| o.name.clone()).collect();
+            rows.sort_by_key(|r| {
+                order
+                    .iter()
+                    .position(|n| n == &r.group)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        let dated: Vec<&GRow> = rows.iter().filter(|r| r.start.is_some()).collect();
+        let undated: Vec<&GRow> = rows.iter().filter(|r| r.start.is_none()).collect();
+        // Timeline range: data ± padding, today inside.
+        let mut min_day = today_day;
+        let mut max_day = today_day;
+        for r in &dated {
+            let s = r.start.unwrap().div_euclid(86_400_000);
+            let e = r.end.unwrap_or(r.start.unwrap()).div_euclid(86_400_000);
+            min_day = min_day.min(s);
+            max_day = max_day.max(e);
+        }
+        let pad = match scale {
+            "day" => 3,
+            "month" => 20,
+            _ => 7,
+        };
+        min_day -= pad;
+        max_day += pad;
+        let total_days = (max_day - min_day + 1).max(1);
+        let timeline_w = total_days as f32 * px_per_day;
+        let list_w: f32 = if compact { 150. } else { 210. };
+        let row_h: f32 = 34.;
+
+        // Header controls: field pickers + scale segmented.
+        let picker =
+            |label: &str, value: String, slot: &'static str, rel: &str, cx: &mut Context<Self>| {
+                let rel_b = rel.to_string();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(c(t.text_faint))
+                            .child(label.to_string()),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("qbase-gantt-pick-{slot}-{rel}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(6.))
+                            .bg(c(t.bg_secondary))
+                            .border_1()
+                            .border_color(c(t.border))
+                            .text_size(px(12.))
+                            .text_color(c(t.text))
+                            .hover(|s| s.border_color(c(t.accent)))
+                            .child(value)
+                            .child(icon("chevron-down", 11., c(t.text_faint)))
+                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                                this.qbase_focus_table(&rel_b, tid);
+                                let pos = event.position();
+                                this.qbase_view_field_menu(
+                                    rel_b.clone(),
+                                    vid,
+                                    slot,
+                                    f32::from(pos.x),
+                                    f32::from(pos.y),
+                                );
+                                cx.notify();
+                            })),
+                    )
+            };
+        let mut header = div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .px(px(14.))
+            .py(px(6.))
+            .flex_none()
+            .flex_wrap()
+            .child(picker("开始", date_f.name.clone(), "date", rel, cx))
+            .child(picker(
+                "结束",
+                end_f
+                    .as_ref()
+                    .map(|f| f.name.clone())
+                    .unwrap_or_else(|| "（无）".into()),
+                "end",
+                rel,
+                cx,
+            ))
+            .child(picker(
+                "进度",
+                progress_f
+                    .as_ref()
+                    .map(|f| f.name.clone())
+                    .unwrap_or_else(|| "（无）".into()),
+                "progress",
+                rel,
+                cx,
+            ))
+            .child(picker(
+                "分组",
+                group_f
+                    .as_ref()
+                    .map(|f| f.name.clone())
+                    .unwrap_or_else(|| "（无）".into()),
+                "group",
+                rel,
+                cx,
+            ))
+            .child(div().flex_1());
+        let mut seg = div()
+            .flex()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(c(t.border))
+            .overflow_hidden();
+        for (key, label) in [("day", "日"), ("week", "周"), ("month", "月")] {
+            let rel_b = rel.to_string();
+            let active = scale == key;
+            seg = seg.child(
+                div()
+                    .id(SharedString::from(format!("qbase-gantt-scale-{key}-{rel}")))
+                    .px(px(10.))
+                    .py(px(3.))
+                    .text_size(px(12.))
+                    .text_color(c(if active { t.text } else { t.text_muted }))
+                    .when(active, |d| d.bg(c(t.bg_active)))
+                    .hover(|s| s.bg(c(t.bg_hover)))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.qbase_focus_table(&rel_b, tid);
+                        if let Some(s) = this.qbase_states.get_mut(&rel_b) {
+                            if let Some(doc) = &mut s.doc {
+                                doc.edit_view(tid, vid, |v| v.opts.scale = key.to_string());
+                            }
+                        }
+                        this.qbase_save(&rel_b);
+                        cx.notify();
+                    })),
+            );
+        }
+        header = header.child(seg);
+
+        // Timeline header labels.
+        let mut axis = div()
+            .relative()
+            .h(px(26.))
+            .w(px(timeline_w))
+            .flex_none()
+            .border_b_1()
+            .border_color(c(t.border));
+        let mut day = min_day;
+        while day <= max_day {
+            let (y, m, d) = crate::schema_calendar::civil_from_days(day);
+            let show = match scale {
+                "day" => true,
+                "month" => d == 1,
+                _ => crate::schema_calendar::weekday(day) == 1,
+            };
+            if show {
+                let label = match scale {
+                    "month" => format!("{y}年{m}月"),
+                    "day" => format!("{m}/{d}"),
+                    _ => format!("{m}月{d}日"),
+                };
+                axis = axis.child(
+                    div()
+                        .absolute()
+                        .left(px((day - min_day) as f32 * px_per_day + 3.))
+                        .top(px(5.))
+                        .text_size(px(11.))
+                        .whitespace_nowrap()
+                        .text_color(c(t.text_faint))
+                        .child(label),
+                );
+            }
+            day += 1;
+        }
+
+        // Body: left list + timeline, grouped headers interleaved.
+        let mut list = div()
+            .w(px(list_w))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(c(t.border))
+            .bg(c(t.bg_secondary));
+        list = list.child(
+            div()
+                .h(px(26.))
+                .flex_none()
+                .border_b_1()
+                .border_color(c(t.border)),
+        );
+        let mut lanes = div()
+            .relative()
+            .w(px(timeline_w))
+            .flex_none()
+            .flex()
+            .flex_col();
+        lanes = lanes.child(axis);
+        // Weekend shading + today line (absolute over lanes body).
+        let body_h = (dated.len() as f32
+            + if group_f.is_some() {
+                dated
+                    .iter()
+                    .map(|r| r.group.clone())
+                    .collect::<std::collections::HashSet<_>>()
+                    .len() as f32
+            } else {
+                0.
+            })
+            * row_h;
+        let mut day = min_day;
+        while day <= max_day {
+            let wd = crate::schema_calendar::weekday(day);
+            if wd == 0 || wd == 6 {
+                lanes = lanes.child(
+                    div()
+                        .absolute()
+                        .left(px((day - min_day) as f32 * px_per_day))
+                        .top(px(26.))
+                        .w(px(px_per_day))
+                        .h(px(body_h))
+                        .bg(c(t.bg_primary_alt)),
+                );
+            }
+            day += 1;
+        }
+        if today_day >= min_day && today_day <= max_day {
+            lanes = lanes.child(
+                div()
+                    .absolute()
+                    .left(px(
+                        (today_day - min_day) as f32 * px_per_day + px_per_day / 2.
+                    ))
+                    .top(px(26.))
+                    .w(px(1.5))
+                    .h(px(body_h))
+                    .bg(c(0xe5534b)),
+            );
+        }
+
+        let mut last_group = String::new();
+        for r in &dated {
+            if group_f.is_some() && r.group != last_group {
+                last_group = r.group.clone();
+                list = list.child(
+                    div()
+                        .h(px(row_h))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .px(px(10.))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(t.text_muted))
+                        .child(r.group.clone()),
+                );
+                lanes = lanes.child(div().h(px(row_h)).flex_none());
+            }
+            let rel_row = rel.to_string();
+            let rec_id = r.rec;
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "qbase-gantt-row-{rel}-{}",
+                        r.rec
+                    )))
+                    .h(px(row_h))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(10.))
+                    .border_b_1()
+                    .border_color(c(t.border))
+                    .hover(|s| s.bg(c(t.bg_hover)))
+                    .child(div().size(px(7.)).rounded_full().bg(c(r.color)).flex_none())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(12.5))
+                            .text_color(c(t.text))
+                            .child(r.title.clone()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.qbase_gantt_jump(&rel_row, tid, rec_id);
+                        cx.notify();
+                    })),
+            );
+            // Bar (drag preview offsets applied).
+            let (mut start_ms, mut end_ms) = (r.start.unwrap(), r.end.unwrap_or(r.start.unwrap()));
+            if let Some(d) = &drag {
+                if d.rec == r.rec {
+                    let (s2, e2) = gantt_drag_dates(d.orig_start, d.orig_end, d.mode, d.delta_days);
+                    start_ms = s2;
+                    end_ms = e2;
+                }
+            }
+            let s_day = start_ms.div_euclid(86_400_000);
+            let e_day = end_ms.div_euclid(86_400_000);
+            let milestone = s_day == e_day;
+            let left = (s_day - min_day) as f32 * px_per_day;
+            let width = ((e_day - s_day + 1) as f32 * px_per_day).max(10.);
+            let mut lane = div()
+                .relative()
+                .h(px(row_h))
+                .flex_none()
+                .border_b_1()
+                .border_color(c(t.border));
+            if milestone {
+                let rel_bar = rel.to_string();
+                let (orig_start, orig_end) = (r.start.unwrap(), r.end.unwrap_or(r.start.unwrap()));
+                lane = lane.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "qbase-gantt-ms-{rel}-{}",
+                            r.rec
+                        )))
+                        .absolute()
+                        .left(px(left + px_per_day / 2. - 7.))
+                        .top(px(7.))
+                        .text_size(px(15.))
+                        .text_color(c(r.color))
+                        .cursor_grab()
+                        .child("◆")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                this.qbase_focus_table(&rel_bar, tid);
+                                if let Some(s) = this.qbase_states.get_mut(&rel_bar) {
+                                    s.gantt_drag = Some(QBaseGanttDrag {
+                                        rec: rec_id,
+                                        mode: QBaseGanttMode::Move,
+                                        start_x: f32::from(event.position.x),
+                                        px_per_day,
+                                        delta_days: 0,
+                                        orig_start,
+                                        orig_end,
+                                    });
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                );
+            } else {
+                let mut bar = div()
+                    .id(SharedString::from(format!(
+                        "qbase-gantt-bar-{rel}-{}",
+                        r.rec
+                    )))
+                    .absolute()
+                    .left(px(left))
+                    .top(px(7.))
+                    .w(px(width))
+                    .h(px(20.))
+                    .rounded(px(5.))
+                    .bg(rgb(r.color).opacity(0.35))
+                    .border_1()
+                    .border_color(c(r.color))
+                    .overflow_hidden()
+                    .cursor_grab();
+                if let Some(p) = r.progress {
+                    bar = bar.child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .top(px(0.))
+                            .h(px(20.))
+                            .w(px(width * p))
+                            .bg(rgb(r.color).opacity(0.75)),
+                    );
+                }
+                let bar_label = match r.progress {
+                    Some(p) => format!("{} {}%", r.title, (p * 100.).round() as i32),
+                    None => r.title.clone(),
+                };
+                // Drag handles: left edge / body / right edge.
+                for (mode, hl, hw, cursor) in [
+                    (QBaseGanttMode::Start, 0., 8., "ew"),
+                    (QBaseGanttMode::Move, 8., (width - 16.).max(4.), "grab"),
+                    (QBaseGanttMode::End, width - 8., 8., "ew"),
+                ] {
+                    let rel_bar = rel.to_string();
+                    let (orig_start, orig_end) =
+                        (r.start.unwrap(), r.end.unwrap_or(r.start.unwrap()));
+                    let mut handle = div()
+                        .id(SharedString::from(format!(
+                            "qbase-gantt-h-{:?}-{rel}-{}",
+                            mode as u8, r.rec
+                        )))
+                        .absolute()
+                        .left(px(hl))
+                        .top(px(0.))
+                        .w(px(hw))
+                        .h(px(20.));
+                    handle = if cursor == "ew" {
+                        handle.cursor_ew_resize()
+                    } else {
+                        handle.cursor_grab()
+                    };
+                    bar = bar.child(handle.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.qbase_focus_table(&rel_bar, tid);
+                            if let Some(s) = this.qbase_states.get_mut(&rel_bar) {
+                                s.gantt_drag = Some(QBaseGanttDrag {
+                                    rec: rec_id,
+                                    mode,
+                                    start_x: f32::from(event.position.x),
+                                    px_per_day,
+                                    delta_days: 0,
+                                    orig_start,
+                                    orig_end,
+                                });
+                            }
+                            cx.notify();
+                        }),
+                    ));
+                }
+                lane = lane.child(bar).child(
+                    div()
+                        .absolute()
+                        .left(px(left + width + 7.))
+                        .top(px(10.))
+                        .text_size(px(11.))
+                        .whitespace_nowrap()
+                        .text_color(c(t.text_muted))
+                        .child(bar_label),
+                );
+            }
+            lanes = lanes.child(lane);
+        }
+
+        let mut root = div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                div()
+                    .id(SharedString::from(format!("qbase-gantt-{rel}")))
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_x_scroll()
+                    .overflow_y_scroll()
+                    .flex()
+                    .items_start()
+                    .child(list)
+                    .child(lanes),
+            );
+        if !undated.is_empty() {
+            let mut strip = div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(14.))
+                .py(px(7.))
+                .flex_none()
+                .flex_wrap()
+                .border_t_1()
+                .border_color(c(t.border))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(c(t.text_faint))
+                        .child(format!("无日期（{}）", undated.len())),
+                );
+            for r in &undated {
+                let rel_chip = rel.to_string();
+                let rec_id = r.rec;
+                strip = strip.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "qbase-gantt-und-{rel}-{}",
+                            r.rec
+                        )))
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(6.))
+                        .bg(c(t.bg_secondary))
+                        .border_1()
+                        .border_color(c(t.border))
+                        .text_size(px(12.))
+                        .text_color(c(t.text_muted))
+                        .hover(|s| s.border_color(c(t.accent)))
+                        .child(r.title.clone())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.qbase_gantt_jump(&rel_chip, tid, rec_id);
+                            cx.notify();
+                        })),
+                );
+            }
+            root = root.child(strip);
+        }
+        root.into_any_element()
+    }
+
+    /// Gantt row/bar click: jump to the grid view editing the title.
+    fn qbase_gantt_jump(&mut self, rel: &str, tid: TableId, rec: RecId) {
+        self.qbase_commit_edit(rel);
+        self.qbase_focus_table(rel, tid);
+        let (grid_vid, primary) = self
+            .qbase_states
+            .get(rel)
+            .and_then(|s| s.doc.as_ref())
+            .and_then(|doc| doc.base.table(tid))
+            .map(|tb| {
+                (
+                    tb.views
+                        .iter()
+                        .find(|v| v.kind == ViewKind::Grid)
+                        .map(|v| v.id),
+                    tb.fields.first().map(|f| f.id),
+                )
+            })
+            .unwrap_or((None, None));
+        if let Some(s) = self.qbase_states.get_mut(rel) {
+            if let Some(vid) = grid_vid {
+                s.view_sel.insert(tid, vid);
+            }
+            if let Some(pid) = primary {
+                s.editing = Some((rec, pid, String::new()));
+            }
+        }
+        self.set_active_input(ActiveInput::BaseCell);
+    }
+
+    /// 表单视图：配置（显示字段/必填/说明/顺序）+ 填写提交建行。
+    /// 嵌入同样可填（与叶共用状态，提交写同一文件）。
+    fn qbase_form(
+        &mut self,
+        rel: &str,
+        table_idx: usize,
+        view: &View,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme();
+        let Some(state) = self.qbase_states.get(rel) else {
+            return div().into_any_element();
+        };
+        let Some(doc) = &state.doc else {
+            return div().into_any_element();
+        };
+        let Some(table) = doc.base.tables.get(table_idx) else {
+            return div().into_any_element();
+        };
+        let tid = table.id;
+        let vid = view.id;
+        let config = effective_form_config(table, view);
+        let done = state.form_done == Some(vid);
+        let error = state.form_error.clone();
+        let config_open = state.form_config && !compact;
+        let focus = state.form_focus;
+
+        let mut card = div()
+            .w(px(if compact { 460. } else { 560. }))
+            .max_w(px(640.))
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .p(px(22.))
+            .rounded(px(12.))
+            .bg(c(t.bg_primary))
+            .border_1()
+            .border_color(c(t.border));
+        // Title / desc (click to edit in config mode).
+        let title_text = match focus {
+            Some(QBaseFormFocus::Title(v)) if v == vid => format!(
+                "{}▏",
+                state
+                    .form_text
+                    .get(&(vid, FORM_TITLE_KEY))
+                    .cloned()
+                    .unwrap_or_default()
+            ),
+            _ if !view.opts.form_title.is_empty() => view.opts.form_title.clone(),
+            _ => format!("{}登记表", table.name),
+        };
+        let desc_text = match focus {
+            Some(QBaseFormFocus::Desc(v)) if v == vid => format!(
+                "{}▏",
+                state
+                    .form_text
+                    .get(&(vid, FORM_DESC_KEY))
+                    .cloned()
+                    .unwrap_or_default()
+            ),
+            _ => view.opts.form_desc.clone(),
+        };
+        card = card.child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("qbase-form-title-{rel}")))
+                                .text_size(px(19.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(c(t.text))
+                                .child(title_text),
+                        )
+                        .when(!desc_text.is_empty() || config_open, |d| {
+                            d.child(
+                                div()
+                                    .id(SharedString::from(format!("qbase-form-desc-{rel}")))
+                                    .text_size(px(12.5))
+                                    .text_color(c(t.text_muted))
+                                    .child(if desc_text.is_empty() {
+                                        "点击添加表单说明".to_string()
+                                    } else {
+                                        desc_text.clone()
+                                    }),
+                            )
+                        }),
+                )
+                .when(!compact, |d| {
+                    let rel_b = rel.to_string();
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("qbase-form-cfg-{rel}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .text_size(px(12.))
+                            .text_color(c(if config_open { t.accent } else { t.text_muted }))
+                            .hover(|s| s.bg(c(t.bg_hover)))
+                            .child(icon("settings", 13., c(t.text_muted)))
+                            .child("配置")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.qbase_form_blur(&rel_b);
+                                if let Some(s) = this.qbase_states.get_mut(&rel_b) {
+                                    s.form_config = !s.form_config;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                }),
+        );
+
+        if done && !config_open {
+            let rel_b = rel.to_string();
+            card = card
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(8.))
+                        .py(px(18.))
+                        .child(icon("square-check", 34., c(0x3fb950)))
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(t.text))
+                                .child("提交成功"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(c(t.text_muted))
+                                .child("记录已写入多维表，可在表格视图查看。"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("qbase-form-again-{rel}")))
+                        .flex()
+                        .justify_center()
+                        .px(px(16.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(c(t.accent_deep))
+                        .text_size(px(13.))
+                        .text_color(c(0xffffff))
+                        .hover(|s| s.opacity(0.9))
+                        .child("继续填写")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(s) = this.qbase_states.get_mut(&rel_b) {
+                                s.form_done = None;
+                            }
+                            cx.notify();
+                        })),
+                );
+        } else {
+            for (idx, cf) in config.iter().enumerate() {
+                let Some(f) = table.field(cf.field).cloned() else {
+                    continue;
+                };
+                let mut block = div().flex().flex_col().gap(px(5.));
+                let mut label_row = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(icon(field_icon(f.ty), 13., c(t.text_faint)))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c(t.text))
+                            .child(f.name.clone()),
+                    );
+                if cf.required {
+                    label_row = label_row
+                        .child(div().text_size(px(13.)).text_color(c(0xe5534b)).child("*"));
+                }
+                if config_open {
+                    // Required toggle, move up/down, remove.
+                    let rel_b = rel.to_string();
+                    let fid = f.id;
+                    label_row = label_row.child(div().flex_1()).child(
+                        div()
+                            .id(SharedString::from(format!("qbase-form-req-{rel}-{fid}")))
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(5.))
+                            .text_size(px(11.5))
+                            .text_color(c(if cf.required { 0xe5534b } else { t.text_faint }))
+                            .bg(c(t.bg_secondary))
+                            .child(if cf.required { "必填" } else { "选填" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.qbase_form_config_edit(&rel_b, tid, vid, |cfg| {
+                                    if let Some(c) = cfg.iter_mut().find(|c| c.field == fid) {
+                                        c.required = !c.required;
+                                    }
+                                });
+                                cx.notify();
+                            })),
+                    );
+                    for (dir, glyph) in [(-1isize, "chevron-up"), (1isize, "chevron-down")] {
+                        let rel_b = rel.to_string();
+                        label_row = label_row.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "qbase-form-mv-{rel}-{fid}-{dir}"
+                                )))
+                                .px(px(3.))
+                                .py(px(1.))
+                                .rounded(px(5.))
+                                .hover(|s| s.bg(c(t.bg_hover)))
+                                .child(icon(glyph, 12., c(t.text_muted)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.qbase_form_config_edit(&rel_b, tid, vid, |cfg| {
+                                        if let Some(pos) = cfg.iter().position(|c| c.field == fid) {
+                                            let to = pos as isize + dir;
+                                            if to >= 0 && (to as usize) < cfg.len() {
+                                                cfg.swap(pos, to as usize);
+                                            }
+                                        }
+                                    });
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    let rel_b = rel.to_string();
+                    label_row = label_row.child(
+                        div()
+                            .id(SharedString::from(format!("qbase-form-rm-{rel}-{fid}")))
+                            .px(px(3.))
+                            .py(px(1.))
+                            .rounded(px(5.))
+                            .hover(|s| s.bg(c(t.bg_hover)))
+                            .child(icon("x", 12., c(t.text_muted)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.qbase_form_config_edit(&rel_b, tid, vid, |cfg| {
+                                    cfg.retain(|c| c.field != fid);
+                                });
+                                cx.notify();
+                            })),
+                    );
+                    let _ = idx;
+                }
+                block = block.child(label_row);
+                let help_text = match focus {
+                    Some(QBaseFormFocus::Help(v, fid)) if v == vid && fid == f.id => format!(
+                        "{}▏",
+                        state
+                            .form_text
+                            .get(&(vid, FORM_HELP_BASE + f.id))
+                            .cloned()
+                            .unwrap_or_default()
+                    ),
+                    _ => cf.help.clone(),
+                };
+                if !help_text.is_empty() || config_open {
+                    let rel_b = rel.to_string();
+                    let fid = f.id;
+                    let seed = cf.help.clone();
+                    block = block.child(
+                        div()
+                            .id(SharedString::from(format!("qbase-form-help-{rel}-{fid}")))
+                            .text_size(px(12.))
+                            .text_color(c(t.text_faint))
+                            .child(if help_text.is_empty() {
+                                "点击添加填写说明".to_string()
+                            } else {
+                                help_text
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !config_open {
+                                    return;
+                                }
+                                this.qbase_form_blur(&rel_b);
+                                this.set_active_input(ActiveInput::BaseCell);
+                                if let Some(s) = this.qbase_states.get_mut(&rel_b) {
+                                    s.form_text
+                                        .insert((vid, FORM_HELP_BASE + fid), seed.clone());
+                                    s.form_focus = Some(QBaseFormFocus::Help(vid, fid));
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                // Control by field type.
+                let control: AnyElement = match f.ty {
+                    FieldType::Checkbox => {
+                        let checked = state
+                            .form_checks
+                            .get(&(vid, f.id))
+                            .copied()
+                            .unwrap_or(false);
+                        let rel_b = rel.to_string();
+                        let fid = f.id;
+                        div()
+                            .id(SharedString::from(format!("qbase-form-check-{rel}-{fid}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .cursor_pointer()
+                            .child(
+                                div()
+                                    .size(px(17.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(c(if checked { t.accent_deep } else { t.border }))
+                                    .when(checked, |d| d.bg(c(t.accent_deep)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(checked, |d| d.child(icon("check", 12., c(0xffffff)))),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(c(t.text_muted))
+                                    .child(if checked { "是" } else { "否" }),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(s) = this.qbase_states.get_mut(&rel_b) {
+                                    let e = s.form_checks.entry((vid, fid)).or_insert(false);
+                                    *e = !*e;
+                                }
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    }
+                    FieldType::SingleSelect | FieldType::MultiSelect | FieldType::Person => {
+                        let picked = state
+                            .form_selects
+                            .get(&(vid, f.id))
+                            .cloned()
+                            .unwrap_or_default();
+                        let multi = f.ty != FieldType::SingleSelect;
+                        let mut row = div().flex().flex_wrap().gap(px(6.));
+                        for opt in &f.opts.options {
+                            let on = picked.contains(&opt.id);
+                            let rel_b = rel.to_string();
+                            let (fid, oid) = (f.id, opt.id);
+                            row = row.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "qbase-form-opt-{rel}-{fid}-{oid}"
+                                    )))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .px(px(9.))
+                                    .py(px(3.))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(c(if on {
+                                        SELECT_COLORS[(opt.color % 10) as usize]
+                                    } else {
+                                        t.border
+                                    }))
+                                    .when(on, |d| {
+                                        d.bg(rgb(SELECT_COLORS[(opt.color % 10) as usize])
+                                            .opacity(0.18))
+                                    })
+                                    .child(
+                                        div()
+                                            .size(px(7.))
+                                            .rounded_full()
+                                            .bg(c(SELECT_COLORS[(opt.color % 10) as usize])),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(c(t.text))
+                                            .child(opt.name.clone()),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(s) = this.qbase_states.get_mut(&rel_b) {
+                                            let e = s.form_selects.entry((vid, fid)).or_default();
+                                            if multi {
+                                                if let Some(pos) = e.iter().position(|x| *x == oid)
+                                                {
+                                                    e.remove(pos);
+                                                } else {
+                                                    e.push(oid);
+                                                }
+                                            } else if e.contains(&oid) {
+                                                e.clear();
+                                            } else {
+                                                *e = vec![oid];
+                                            }
+                                        }
+                                        cx.notify();
+                                    })),
+                            );
+                        }
+                        if f.opts.options.is_empty() {
+                            row = row.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(c(t.text_faint))
+                                    .child("（还没有选项，先在表格里加）"),
+                            );
+                        }
+                        row.into_any_element()
+                    }
+                    _ => {
+                        let value = state
+                            .form_text
+                            .get(&(vid, f.id))
+                            .cloned()
+                            .unwrap_or_default();
+                        let focused = focus == Some(QBaseFormFocus::Value(vid, f.id));
+                        let placeholder = match f.ty {
+                            FieldType::Date => "YYYY-MM-DD",
+                            FieldType::Number | FieldType::Currency | FieldType::Progress => {
+                                "请输入数字"
+                            }
+                            _ => "请输入",
+                        };
+                        let rel_b = rel.to_string();
+                        let fid = f.id;
+                        div()
+                            .id(SharedString::from(format!("qbase-form-in-{rel}-{fid}")))
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(c(if focused { t.accent } else { t.border }))
+                            .bg(c(t.bg_secondary))
+                            .text_size(px(13.))
+                            .text_color(c(if value.is_empty() && !focused {
+                                t.text_faint
+                            } else {
+                                t.text
+                            }))
+                            .child(if focused {
+                                format!("{value}▏")
+                            } else if value.is_empty() {
+                                placeholder.to_string()
+                            } else {
+                                value
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.qbase_form_blur(&rel_b);
+                                this.set_active_input(ActiveInput::BaseCell);
+                                if let Some(s) = this.qbase_states.get_mut(&rel_b) {
+                                    s.form_focus = Some(QBaseFormFocus::Value(vid, fid));
+                                    s.form_done = None;
+                                }
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    }
+                };
+                block = block.child(control);
+                card = card.child(block);
+            }
+            if config_open {
+                // Add back hidden fields.
+                let shown: std::collections::HashSet<u64> =
+                    config.iter().map(|c| c.field).collect();
+                let hidden: Vec<Field> = table
+                    .fields
+                    .iter()
+                    .filter(|f| !f.ty.computed() && !shown.contains(&f.id))
+                    .cloned()
+                    .collect();
+                if !hidden.is_empty() {
+                    let mut row = div().flex().flex_wrap().gap(px(6.)).child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(c(t.text_faint))
+                            .child("添加字段："),
+                    );
+                    for f in hidden {
+                        let rel_b = rel.to_string();
+                        let fid = f.id;
+                        row = row.child(
+                            div()
+                                .id(SharedString::from(format!("qbase-form-add-{rel}-{fid}")))
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(c(t.border))
+                                .text_size(px(12.))
+                                .text_color(c(t.text_muted))
+                                .hover(|s| s.border_color(c(t.accent)))
+                                .child(format!("+ {}", f.name))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.qbase_form_config_edit(&rel_b, tid, vid, |cfg| {
+                                        cfg.push(crate::qbase::table_model::FormField {
+                                            field: fid,
+                                            required: false,
+                                            help: String::new(),
+                                        });
+                                    });
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    card = card.child(row);
+                }
+                // Title/desc edit entries.
+                let rel_t = rel.to_string();
+                let seed_t = view.opts.form_title.clone();
+                let rel_d = rel.to_string();
+                let seed_d = view.opts.form_desc.clone();
+                card = card.child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("qbase-form-edt-{rel}")))
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(6.))
+                                .bg(c(t.bg_secondary))
+                                .text_size(px(12.))
+                                .text_color(c(t.text_muted))
+                                .child("编辑标题")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.qbase_form_blur(&rel_t);
+                                    this.set_active_input(ActiveInput::BaseCell);
+                                    if let Some(s) = this.qbase_states.get_mut(&rel_t) {
+                                        s.form_text.insert((vid, FORM_TITLE_KEY), seed_t.clone());
+                                        s.form_focus = Some(QBaseFormFocus::Title(vid));
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("qbase-form-edd-{rel}")))
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(6.))
+                                .bg(c(t.bg_secondary))
+                                .text_size(px(12.))
+                                .text_color(c(t.text_muted))
+                                .child("编辑说明")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.qbase_form_blur(&rel_d);
+                                    this.set_active_input(ActiveInput::BaseCell);
+                                    if let Some(s) = this.qbase_states.get_mut(&rel_d) {
+                                        s.form_text.insert((vid, FORM_DESC_KEY), seed_d.clone());
+                                        s.form_focus = Some(QBaseFormFocus::Desc(vid));
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+            if let Some(err) = error {
+                card = card.child(
+                    div()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(7.))
+                        .bg(rgb(0xe5534b).opacity(0.12))
+                        .text_size(px(12.5))
+                        .text_color(c(0xe5534b))
+                        .child(err),
+                );
+            }
+            let rel_b = rel.to_string();
+            card = card.child(
+                div()
+                    .id(SharedString::from(format!("qbase-form-submit-{rel}")))
+                    .flex()
+                    .justify_center()
+                    .px(px(16.))
+                    .py(px(9.))
+                    .rounded(px(8.))
+                    .bg(c(t.accent_deep))
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(0xffffff))
+                    .hover(|s| s.opacity(0.9))
+                    .child("提交")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.qbase_form_submit(&rel_b, tid, vid);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        div()
+            .id(SharedString::from(format!("qbase-form-{rel}")))
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .flex()
+            .justify_center()
+            .items_start()
+            .p(px(18.))
+            .bg(c(t.bg_primary_alt))
+            .child(card)
+            .into_any_element()
+    }
+
+    /// Edit a form view's field config (materializing the default
+    /// config first so Quiet-made forms become explicit).
+    fn qbase_form_config_edit(
+        &mut self,
+        rel: &str,
+        tid: TableId,
+        vid: ViewId,
+        f: impl FnOnce(&mut Vec<crate::qbase::table_model::FormField>),
+    ) {
+        self.qbase_form_blur(rel);
+        self.qbase_focus_table(rel, tid);
+        if let Some(s) = self.qbase_states.get_mut(rel) {
+            if let Some(doc) = &mut s.doc {
+                let table = doc.base.table(tid).cloned();
+                if let Some(table) = table {
+                    doc.edit_view(tid, vid, |v| {
+                        if v.opts.form.is_empty() {
+                            v.opts.form = effective_form_config(&table, v);
+                        }
+                        f(&mut v.opts.form);
+                    });
+                }
+            }
+        }
+        self.qbase_save(rel);
     }
 
     /// 日历视图：按日期字段（起止可选）复用宿主 Calendar 组件，
@@ -4932,6 +6602,8 @@ impl AppView {
                         doc.edit_view(tid, *vid, |v| match slot {
                             "stack" => v.opts.stack = fid,
                             "end" => v.opts.end = fid,
+                            "progress" => v.opts.progress = fid,
+                            "group" => v.opts.group = fid,
                             _ => v.opts.date = fid,
                         });
                     }
@@ -5156,8 +6828,14 @@ pub fn demo_qbase() -> Base {
             },
         )
         .unwrap();
+    let start = doc
+        .add_field(tid, None, "开始日期", FieldType::Date, FieldOpts::default())
+        .unwrap();
     let due = doc
         .add_field(tid, None, "截止日期", FieldType::Date, FieldOpts::default())
+        .unwrap();
+    let progress = doc
+        .add_field(tid, None, "进度", FieldType::Progress, FieldOpts::default())
         .unwrap();
     let hours = doc
         .add_field(tid, None, "工时", FieldType::Number, FieldOpts::default())
@@ -5194,7 +6872,9 @@ pub fn demo_qbase() -> Base {
         for (fid, w) in [
             (primary, 200.),
             (status, 120.),
+            (start, 130.),
             (due, 130.),
+            (progress, 110.),
             (hours, 90.),
             (done, 115.),
         ] {
@@ -5209,20 +6889,66 @@ pub fn demo_qbase() -> Base {
             .map(|o| o.id)
             .unwrap()
     };
-    let rows: [(&str, &str, &str, f64, bool); 5] = [
-        ("GPUI 复刻计划", "进行中", "2026-12-31", 64., false),
-        ("数据层设计", "进行中", "2026-12-29", 40., false),
-        ("插件系统设计", "已完成", "2026-12-26", 32., true),
-        ("日历插件验收", "已暂停", "2027-01-05", 8., false),
-        // No due date: lands in the calendar view's undated sidebar.
-        ("多维表看板与日历", "进行中", "", 16., false),
+    // (name, status, start, due, progress, hours, delivered)
+    let rows: [(&str, &str, &str, &str, f64, f64, bool); 6] = [
+        (
+            "GPUI 复刻计划",
+            "进行中",
+            "2026-12-23",
+            "2026-12-31",
+            0.65,
+            64.,
+            false,
+        ),
+        (
+            "数据层设计",
+            "进行中",
+            "2026-12-24",
+            "2026-12-29",
+            0.4,
+            40.,
+            false,
+        ),
+        (
+            "插件系统设计",
+            "已完成",
+            "2026-12-23",
+            "2026-12-26",
+            1.,
+            32.,
+            true,
+        ),
+        (
+            "日历插件验收",
+            "已暂停",
+            "2026-12-28",
+            "2027-01-05",
+            0.1,
+            8.,
+            false,
+        ),
+        // Milestone: start == due renders as a diamond in gantt.
+        (
+            "里程碑：首个可用版",
+            "进行中",
+            "2027-01-01",
+            "2027-01-01",
+            0.,
+            0.,
+            false,
+        ),
+        // No dates: calendar undated sidebar + gantt undated strip.
+        ("多维表看板与日历", "进行中", "", "", 0.2, 16., false),
     ];
     // Clear blank seeded rows first.
     let seeded: Vec<RecId> = doc.base.tables[0].records.iter().map(|r| r.id).collect();
     doc.remove_records(tid, &seeded);
-    for (name, st, date, h, d) in rows {
+    for (name, st, start_s, date, prog, h, d) in rows {
         let ids = doc.add_records(tid, None, 1, &[]);
         let rec = ids[0];
+        let start_v = field::parse_date(start_s)
+            .map(Value::Date)
+            .unwrap_or(Value::Empty);
         let date_v = field::parse_date(date)
             .map(Value::Date)
             .unwrap_or(Value::Empty);
@@ -5231,16 +6957,39 @@ pub fn demo_qbase() -> Base {
             vec![
                 (rec, primary, Value::Text(name.into())),
                 (rec, status, Value::Select(vec![opt_id(&doc, st)])),
+                (rec, start, start_v),
                 (rec, due, date_v),
+                (rec, progress, Value::Number(prog)),
                 (rec, hours, Value::Number(h)),
                 (rec, done, Value::Bool(d)),
             ],
         );
     }
-    // Board (grouped by 状态) + calendar (by 截止日期) views,
-    // out of the box; configs persist in `_views`.
+    // Board/calendar/gantt/form views out of the box; configs
+    // persist in `_views`. Gantt: 开始→截止 + 进度, grouped by 状态.
     doc.add_view(tid, ViewKind::Kanban, "看板");
-    doc.add_view(tid, ViewKind::Calendar, "日历");
+    if let Some(cid) = doc.add_view(tid, ViewKind::Calendar, "日历") {
+        doc.edit_view(tid, cid, |v| v.opts.date = Some(due));
+    }
+    if let Some(gid) = doc.add_view(tid, ViewKind::Gantt, "甘特") {
+        doc.edit_view(tid, gid, |v| {
+            v.opts.date = Some(start);
+            v.opts.end = Some(due);
+            v.opts.progress = Some(progress);
+            v.opts.group = Some(status);
+        });
+    }
+    if let Some(fid) = doc.add_view(tid, ViewKind::Form, "表单") {
+        doc.edit_view(tid, fid, |v| {
+            v.opts.form_title = "项目登记表".into();
+            v.opts.form_desc = "填写后提交，记录会写入项目管理表。".into();
+            for cf in v.opts.form.iter_mut() {
+                if cf.field == status {
+                    cf.help = "选一个当前状态".into();
+                }
+            }
+        });
+    }
     doc.base
 }
 
@@ -5259,13 +7008,28 @@ mod tests {
         let loaded = Doc::new(sqlite::load(&path).unwrap());
         let table = &loaded.base.tables[0];
         assert_eq!(table.name, "项目管理");
-        assert_eq!(table.records.len(), 5);
-        // Board + calendar views round-trip through `_views`.
+        assert_eq!(table.records.len(), 6);
+        // All five views round-trip through `_views`.
         let kinds: Vec<ViewKind> = table.views.iter().map(|v| v.kind).collect();
         assert_eq!(
             kinds,
-            [ViewKind::Grid, ViewKind::Kanban, ViewKind::Calendar]
+            [
+                ViewKind::Grid,
+                ViewKind::Kanban,
+                ViewKind::Calendar,
+                ViewKind::Gantt,
+                ViewKind::Form
+            ]
         );
+        let gantt = &table.views[3];
+        assert_eq!(gantt.opts.date, table.field_named("开始日期").map(|f| f.id));
+        assert_eq!(gantt.opts.end, table.field_named("截止日期").map(|f| f.id));
+        assert_eq!(gantt.opts.progress, table.field_named("进度").map(|f| f.id));
+        assert_eq!(gantt.opts.group, table.field_named("状态").map(|f| f.id));
+        let form = &table.views[4];
+        assert_eq!(form.opts.form_title, "项目登记表");
+        assert!(form.opts.form.iter().any(|c| c.required));
+        assert!(form.opts.form.iter().any(|c| !c.help.is_empty()));
         let board = &table.views[1];
         assert_eq!(
             board.opts.stack,
@@ -5277,12 +7041,78 @@ mod tests {
         let names: Vec<&str> = table.fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(
             names,
-            ["项目", "状态", "截止日期", "工时", "已交付", "工时天数"]
+            [
+                "项目",
+                "状态",
+                "开始日期",
+                "截止日期",
+                "进度",
+                "工时",
+                "已交付",
+                "工时天数"
+            ]
         );
         // Formula column computed: 64 / 8 = 8.
         let formula = table.field_named("工时天数").unwrap();
         assert_eq!(table.records[0].get(formula.id), &Value::Number(8.));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gantt_drag_dates_move_and_clamp() {
+        let day = 86_400_000i64;
+        let (s, e) = (10 * day, 15 * day);
+        assert_eq!(
+            gantt_drag_dates(s, e, QBaseGanttMode::Move, 3),
+            (13 * day, 18 * day)
+        );
+        assert_eq!(
+            gantt_drag_dates(s, e, QBaseGanttMode::Start, -2),
+            (8 * day, e)
+        );
+        // Resize never crosses: start clamps at end, end at start.
+        assert_eq!(gantt_drag_dates(s, e, QBaseGanttMode::Start, 99), (e, e));
+        assert_eq!(gantt_drag_dates(s, e, QBaseGanttMode::End, -99), (s, s));
+        assert_eq!(
+            gantt_drag_dates(s, e, QBaseGanttMode::End, 2),
+            (s, 17 * day)
+        );
+    }
+
+    #[test]
+    fn form_required_validation_and_submit_creates_record() {
+        let mut doc = Doc::new(demo_qbase());
+        let table = doc.base.tables[0].clone();
+        let form = table
+            .views
+            .iter()
+            .find(|v| v.kind == ViewKind::Form)
+            .unwrap()
+            .clone();
+        let config = effective_form_config(&table, &form);
+        let text: HashMap<(ViewId, u64), String> = HashMap::new();
+        let selects: HashMap<(ViewId, u64), Vec<u64>> = HashMap::new();
+        let missing = form_missing_required(&config, &table.fields, &text, &selects, form.id);
+        assert_eq!(missing, ["项目"], "primary is required by default");
+        // Fill the required field: no longer missing, submit path
+        // (add_records with parsed cells) creates the row.
+        let primary = table.fields[0].id;
+        let mut text = text;
+        text.insert((form.id, primary), "新项目".into());
+        assert!(form_missing_required(&config, &table.fields, &text, &selects, form.id).is_empty());
+        let before = doc.base.tables[0].records.len();
+        let ids = doc.add_records(
+            table.id,
+            None,
+            1,
+            &[(primary, Value::Text("新项目".into()))],
+        );
+        assert_eq!(doc.base.tables[0].records.len(), before + 1);
+        let rec = doc.base.tables[0].record(ids[0]).unwrap();
+        assert_eq!(rec.get(primary), &Value::Text("新项目".into()));
+        // Undo removes the submitted record in one step.
+        doc.undo();
+        assert_eq!(doc.base.tables[0].records.len(), before);
     }
 
     #[test]
@@ -5364,9 +7194,9 @@ mod tests {
         let table = &doc.base.tables[0];
         let board = table.views[1].clone();
         let cols = query::kanban(&doc.base, table, &board);
-        // 未分类 + 进行中/已完成/已暂停; 进行中 has 3 cards.
+        // 未分类 + 进行中/已完成/已暂停; 进行中 has 4 cards.
         assert_eq!(cols.len(), 4);
-        assert_eq!(cols[1].1.len(), 3);
+        assert_eq!(cols[1].1.len(), 4);
         assert_eq!(cols[2].1.len(), 1);
         // Drag GPUI 复刻计划 (record 0) to 已完成.
         let stack = board.opts.stack.unwrap();
@@ -5396,7 +7226,7 @@ mod tests {
         assert_eq!(table.records[0].get(stack), &Value::Select(vec![done_opt]));
         assert_eq!(table.records[0].get(due), &Value::Date(ms));
         let cols = query::kanban(&reloaded.base, table, &table.views[1].clone());
-        assert_eq!(cols[1].1.len(), 2, "进行中 lost the dragged card");
+        assert_eq!(cols[1].1.len(), 3, "进行中 lost the dragged card");
         assert_eq!(cols[2].1.len(), 2, "已完成 gained it");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5465,7 +7295,7 @@ mod tests {
         // Query honors filter+group: only 进行中 rows, grouped.
         let view = doc.base.tables[0].views[0].clone();
         let result = query::run(&doc.base, &doc.base.tables[0], &view);
-        assert_eq!(result.records.len(), 3);
+        assert_eq!(result.records.len(), 4);
         assert!(matches!(result.rows.first(), Some(query::Row::Group(_))));
         // Persist + reload: every opt survives in `_views`.
         let path =
@@ -5500,13 +7330,14 @@ mod tests {
             "duplicate name refused"
         );
         let dup = doc.duplicate_view(tid, board).unwrap();
-        assert_eq!(doc.base.tables[0].views.len(), 4);
+        assert_eq!(doc.base.tables[0].views.len(), 6);
         assert!(doc.remove_view(tid, dup));
-        assert_eq!(doc.base.tables[0].views.len(), 3);
+        assert_eq!(doc.base.tables[0].views.len(), 5);
         // Down to one view: the last one cannot be deleted.
         let ids: Vec<ViewId> = doc.base.tables[0].views.iter().map(|v| v.id).collect();
-        assert!(doc.remove_view(tid, ids[1]));
-        assert!(doc.remove_view(tid, ids[2]));
+        for id in &ids[1..] {
+            assert!(doc.remove_view(tid, *id));
+        }
         assert!(!doc.remove_view(tid, ids[0]), "last view is kept");
         assert_eq!(doc.base.tables[0].views.len(), 1);
     }
@@ -5579,22 +7410,22 @@ mod tests {
         );
         // Overflow: create rows + fill, one undo removes both.
         let n0 = doc.base.tables[0].records.len();
-        let (dst, overflow, up) = fill_targets(&recs, &recs[3..5], 2);
+        let (dst, overflow, up) = fill_targets(&recs, &recs[4..6], 2);
         assert!(dst.is_empty() && overflow == 2);
         let new = doc.add_records(tid, None, overflow, &[]);
         assert!(doc.fill_series_joined(
             tid,
-            &recs[3..5],
+            &recs[4..6],
             &new,
             &[hours],
             up,
             crate::qbase::table_model::fill::Fill::Series,
         ));
         assert_eq!(doc.base.tables[0].records.len(), n0 + 2);
-        // 工时 8, 16 -> 24, 32 in the fresh rows.
+        // 工时 0, 16 -> 32, 48 in the fresh rows.
         let t = &doc.base.tables[0];
-        assert_eq!(t.records[n0].get(hours), &Value::Number(24.));
-        assert_eq!(t.records[n0 + 1].get(hours), &Value::Number(32.));
+        assert_eq!(t.records[n0].get(hours), &Value::Number(32.));
+        assert_eq!(t.records[n0 + 1].get(hours), &Value::Number(48.));
         assert!(doc.undo(), "create+fill is one undo step");
         assert_eq!(doc.base.tables[0].records.len(), n0);
     }

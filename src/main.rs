@@ -2602,7 +2602,11 @@ impl AppView {
                 "p2-qbase-board"
                 | "p2-qbase-board-light"
                 | "p2-qbase-calendar"
-                | "p2-qbase-calendar-light" => {
+                | "p2-qbase-calendar-light"
+                | "p2-qbase-gantt"
+                | "p2-qbase-gantt-light"
+                | "p2-qbase-form"
+                | "p2-qbase-form-light" => {
                     view.ensure_sample_qbase();
                     view.layout =
                         Node::Leaf(Leaf::new(1, vec!["项目/项目管理.sqlite".to_string()]));
@@ -2616,6 +2620,10 @@ impl AppView {
                         "项目/项目管理.sqlite",
                         if demo.contains("board") {
                             qbase::table_model::ViewKind::Kanban
+                        } else if demo.contains("gantt") {
+                            qbase::table_model::ViewKind::Gantt
+                        } else if demo.contains("form") {
+                            qbase::table_model::ViewKind::Form
                         } else {
                             qbase::table_model::ViewKind::Calendar
                         },

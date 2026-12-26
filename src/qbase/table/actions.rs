@@ -651,6 +651,32 @@ impl Doc {
                 } else {
                     None
                 };
+                if kind == ViewKind::Gantt {
+                    opts.progress = t
+                        .fields
+                        .iter()
+                        .find(|f| f.ty == FieldType::Progress)
+                        .map(|f| f.id);
+                    opts.group = t
+                        .fields
+                        .iter()
+                        .find(|f| f.ty == FieldType::SingleSelect)
+                        .map(|f| f.id);
+                }
+            }
+            ViewKind::Form => {
+                // All editable fields, primary required.
+                opts.form = t
+                    .fields
+                    .iter()
+                    .filter(|f| !f.ty.computed())
+                    .enumerate()
+                    .map(|(i, f)| crate::qbase::table_model::FormField {
+                        field: f.id,
+                        required: i == 0,
+                        help: String::new(),
+                    })
+                    .collect();
             }
             _ => {}
         }

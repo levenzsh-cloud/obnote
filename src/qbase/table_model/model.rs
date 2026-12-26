@@ -837,6 +837,32 @@ pub struct ViewOpts {
     pub end: Option<FieldId>,
     /// Group headers folded shut, by their key (`query::Group::key`).
     pub folded: HashSet<String>,
+    /// 甘特 (ObNote extension; Quiet ignores unknown keys):
+    /// 进度 field (Progress/Number, 0–1 or 0–100), 分组 field,
+    /// time scale "day" | "week" | "month" ("" = week).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<FieldId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<FieldId>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scale: String,
+    /// 表单 (ObNote extension): shown fields in order with
+    /// required flags and help text; empty = all editable fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub form: Vec<FormField>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub form_title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub form_desc: String,
+}
+
+/// One field on a 表单 view.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FormField {
+    pub field: FieldId,
+    pub required: bool,
+    pub help: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
