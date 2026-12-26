@@ -1234,6 +1234,14 @@ impl AppView {
                     state.caret_rect = Some((520., 320., 24.));
                 }
             }
+            "paste" => {
+                // 摆态：把一段飞书式 HTML 经真实粘贴路径贴到文首。
+                let anchor = top.first().copied().unwrap_or(TITLE);
+                core.sel = Selection::caret(Pos::new(anchor, 0));
+                let html = "<h2>粘贴进来的标题</h2><p>从<strong>飞书</strong>复制的段落，带<a href=\"https://example.com\">链接</a>与<em>斜体</em>。</p><ul><li>第一项<ul><li>嵌套子项</li></ul></li><li>第二项</li></ul><blockquote><p>引用一句</p></blockquote><table><tr><th>列甲</th><th>列乙</th></tr><tr><td>1</td><td>2</td></tr></table><pre><code class=\"language-rust\">fn main() {}</code></pre>";
+                qdoc_paste_clipboard(core, Some("粘贴进来的标题"), Some(html), false, None);
+                state.scroll.set_offset(point(px(0.), px(0.)));
+            }
             _ => {}
         }
     }
@@ -1637,6 +1645,29 @@ impl AppView {
                 return true;
             }
         }
+        // Clipboard reads/writes for copy/cut/paste happen outside
+        // the state borrow below (the stash lives on AppView).
+        let clip_paste = if secondary && ks.key == "v" {
+            let item = cx.read_from_clipboard();
+            let text = item.as_ref().and_then(|i| i.text());
+            let has_image = item
+                .as_ref()
+                .map(|i| {
+                    i.entries()
+                        .iter()
+                        .any(|e| matches!(e, gpui::ClipboardEntry::Image(_)))
+                })
+                .unwrap_or(false);
+            Some((
+                text,
+                crate::clipboard_html::read_html(),
+                has_image,
+                self.qdoc_clip_stash.clone(),
+            ))
+        } else {
+            None
+        };
+        let mut clip_copy: Option<(String, Vec<Block>)> = None;
         let mut handled = true;
         {
             let Some(state) = self.qdoc_states.get_mut(&rel) else {
@@ -1690,24 +1721,39 @@ impl AppView {
                 "c" if secondary => {
                     let text = core.selected_text();
                     if !text.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        clip_copy = Some((text, core.selected_blocks_content()));
                     }
                 }
                 "x" if secondary => {
                     let text = core.selected_text();
                     if !text.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        clip_copy = Some((text, core.selected_blocks_content()));
                         core.delete_selection();
                     }
                 }
                 "v" if secondary => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                        core.paste_text(&text);
+                    if let Some((text, html, has_image, stash)) = &clip_paste {
+                        qdoc_paste_clipboard(
+                            core,
+                            text.as_deref(),
+                            html.as_deref(),
+                            *has_image,
+                            stash.as_ref(),
+                        );
                     }
                 }
                 "escape" => core.clear_block_sel(),
                 _ => handled = false,
             }
+        }
+        if let Some((text, blocks)) = clip_copy {
+            // Text + HTML flavors for other apps; the stash keeps
+            // the exact blocks for pasting back into a rich document.
+            let page = crate::clip_html::html_page(&crate::clip_html::blocks_to_html(&blocks));
+            if !crate::clipboard_html::write_text_html(&text, &page) {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            }
+            self.qdoc_clip_stash = Some((text, blocks));
         }
         if handled {
             self.qdoc_save(&rel);
@@ -4799,6 +4845,44 @@ fn qdoc_placeholder(t: &Theme, ic: &str, label: &str) -> AnyElement {
 
 // --- caret movement over units ---------------------------------------
 
+/// Paste decision for a rich document, in order: our own copy
+/// (stash text still on the clipboard) restores exact blocks; HTML
+/// from another app (web/Feishu/Word) parses to blocks; spreadsheet
+/// TSV becomes a table; otherwise the text reads as Markdown.
+/// Every path is one undo step (core checkpoint). HTML over the cap
+/// falls back to the text flavor rather than parsing unbounded input.
+fn qdoc_paste_clipboard(
+    core: &mut Core,
+    text: Option<&str>,
+    html: Option<&str>,
+    has_image: bool,
+    stash: Option<&(String, Vec<Block>)>,
+) {
+    const HTML_CAP: usize = 2_000_000;
+    if let (Some(text), Some((stash_text, blocks))) = (text, stash) {
+        if text == stash_text && !blocks.is_empty() {
+            core.paste_blocks(blocks.clone());
+            return;
+        }
+    }
+    if let Some(html) = html.filter(|h| h.len() <= HTML_CAP) {
+        let blocks = crate::qdoc::paste::html_to_blocks(html);
+        if let Some(blocks) = crate::qdoc::paste::rich_paste(Some(blocks), text, has_image) {
+            if !blocks.is_empty() {
+                core.paste_blocks(blocks);
+                return;
+            }
+        }
+    }
+    if let Some(text) = text {
+        if let Some(table) = crate::qdoc::paste::tsv_table(text) {
+            core.paste_blocks(vec![table]);
+            return;
+        }
+        core.paste_markdown(text);
+    }
+}
+
 fn qdoc_move(core: &mut Core, forward: bool, extend: bool) {
     if !extend && !core.sel.is_collapsed() {
         let (lo, hi) = core.ordered();
@@ -4929,6 +5013,71 @@ mod tests {
         assert_eq!(doc.blocks.len(), doc2.blocks.len());
         assert!(out.contains("<future-block"));
         assert!(out.contains("富文档演示"));
+    }
+
+    fn paste_core() -> Core {
+        let mut doc = Document::default();
+        doc.title = RichText::plain("文档");
+        doc.blocks = vec![Block::text("")];
+        Core::new(doc)
+    }
+
+    #[test]
+    fn html_paste_structures_and_undoes_in_one_step() {
+        // Feishu/web-style HTML: heading, nested list, todo, table;
+        // script/style/javascript: links never survive.
+        let mut core = paste_core();
+        let html = "<h2>标题</h2><p>正文 <b>粗</b> <a href=\"javascript:alert(1)\">坏链</a></p>            <script>alert(1)</script><style>p{color:red}</style>            <ul><li>一<ul><li>子</li></ul></li><li><input type=checkbox checked> 已办</li></ul>            <table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>";
+        qdoc_paste_clipboard(&mut core, Some("标题\n正文"), Some(html), false, None);
+        let xml = crate::qdoc::docxml::serialize(&core.doc);
+        assert!(xml.contains("<h2>标题</h2>"), "{xml}");
+        assert!(xml.contains("<b>粗</b>"), "{xml}");
+        assert!(!xml.contains("javascript:"), "{xml}");
+        assert!(!xml.contains("alert"), "{xml}");
+        assert!(xml.contains("子"), "{xml}");
+        assert!(
+            xml.contains("<checkbox done=\"true\">已办</checkbox>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<table"), "{xml}");
+        // One undo step removes the whole paste.
+        assert!(core.undo());
+        let xml = crate::qdoc::docxml::serialize(&core.doc);
+        assert!(!xml.contains("标题"), "{xml}");
+    }
+
+    #[test]
+    fn markdown_text_paste_structures() {
+        let mut core = paste_core();
+        qdoc_paste_clipboard(
+            &mut core,
+            Some("# 标题\n\n- 甲\n- 乙\n\n```rust\nfn x() {}\n```"),
+            None,
+            false,
+            None,
+        );
+        let xml = crate::qdoc::docxml::serialize(&core.doc);
+        assert!(xml.contains("<h1>标题</h1>"), "{xml}");
+        assert!(xml.contains("甲") && xml.contains("乙"), "{xml}");
+        assert!(xml.contains("fn x() {}"), "{xml}");
+        assert!(core.undo());
+        assert!(!crate::qdoc::docxml::serialize(&core.doc).contains("标题"));
+    }
+
+    #[test]
+    fn own_copy_pastes_back_verbatim_via_stash() {
+        let mut core = paste_core();
+        let blocks = vec![Block::text("原样块")];
+        let stash = ("原样块".to_string(), blocks);
+        qdoc_paste_clipboard(
+            &mut core,
+            Some("原样块"),
+            Some("<p>别的</p>"),
+            false,
+            Some(&stash),
+        );
+        let xml = crate::qdoc::docxml::serialize(&core.doc);
+        assert!(xml.contains("原样块") && !xml.contains("别的"), "{xml}");
     }
 
     #[test]

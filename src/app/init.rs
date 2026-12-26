@@ -225,6 +225,7 @@ impl AppView {
             qbase_states: HashMap::new(),
             qbase_backlink_cache: RefCell::new(None),
             qdoc_states: HashMap::new(),
+            qdoc_clip_stash: None,
             base_col_widths: HashMap::new(),
             asset_filter: None,
             asset_selected: None,
@@ -1174,7 +1175,9 @@ impl AppView {
                 | "p2-qdoc-comments"
                 | "p2-qdoc-comments-light"
                 | "p2-qdoc-equation"
-                | "p2-qdoc-equation-light" => {
+                | "p2-qdoc-equation-light"
+                | "p2-qdoc-paste"
+                | "p2-qdoc-paste-light" => {
                     view.layout = Node::Leaf(Leaf::new(1, vec!["项目/富文档演示.xml".to_string()]));
                     view.focused_leaf = 1;
                     view.next_id = 2;
@@ -1182,7 +1185,9 @@ impl AppView {
                         view.settings.theme = ThemeKind::Light;
                         view.settings.theme_id = "light".into();
                     }
-                    let stage = if demo.contains("comments") {
+                    let stage = if demo.contains("paste") {
+                        "paste"
+                    } else if demo.contains("comments") {
                         "comments"
                     } else if demo.contains("equation") {
                         "equation"

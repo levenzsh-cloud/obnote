@@ -40,6 +40,11 @@ rusqlite = { version = "=0.43.0", features = ["bundled"] }
 # already in the tree transitively at these versions; pinned exact
 # like every direct dependency.
 quick-xml = "=0.41.0"
+# Rich paste HTML parser (Quiet paste.rs extraction): html5ever tree
+# construction is not worth reimplementing; both MIT/Apache-2.0.
+html5ever = "=0.27.0"
+markup5ever_rcdom = "=0.3.0"
+unicode-width = "=0.2.2"
 unicode-segmentation = "=1.14.0"
 
 [profile.dev]

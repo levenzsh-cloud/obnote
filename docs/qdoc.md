@@ -28,7 +28,7 @@ THIRD_PARTY.md），UI 为 ObNote 自写（`src/qdoc_ui.rs`）。
   （相对文档或 vault 根路径、围栏不出 vault，远程图片占位不加载）；
   画板/嵌入/HTML/文件/倒计时/未知块占位显示、原样保留；数据表块真渲染（见下）。
 - 编辑：输入、回车分块、退格合并、方向键跨块、Shift 选区、选中删除、
-  undo/redo、Tab 缩进、Cmd+B/I/U、复制/剪切/纯文本粘贴、IME marked text。
+  undo/redo、Tab 缩进、Cmd+B/I/U、复制/剪切/富文本粘贴（见下）、IME marked text。
 - Markdown 快捷输入：`# ` 标题、`- ` 列表、`[] ` 待办、`> ` 引用、
   `---` 分割线、行内 `**粗**` 等（核心行为规格）。
 - 斜杠菜单：块首输入 `/` 弹出（文本/标题1-3/列表/待办/引用/高亮块/
@@ -115,15 +115,34 @@ THIRD_PARTY.md），UI 为 ObNote 自写（`src/qdoc_ui.rs`）。
   `data.setProperty` 同翻译路径；MCP/Agent 文本写工具对 `.xml`
   明确拒绝。
 
+## 富文本粘贴与复制出
+
+- **HTML 粘贴**（macOS/Windows 读剪贴板 HTML flavor；Linux 无此
+  flavor，降级纯文本/Markdown）：网页/飞书/Word 复制的结构转块——
+  标题/段落/嵌套列表/待办/引用/callout/代码/表格/链接/粗斜删
+  下划线/颜色；脚本/样式/危险标签与 `javascript:` 等危险链接
+  剥离；HTML 上限 2MB，超限降级纯文本。远程图片只留地址占位，
+  不自动下载外链。解析器为 Quiet `paste.rs` 整取（html5ever，
+  见 THIRD_PARTY.md），含飞书/Word/Google Docs/表格软件的
+  专用识别（Word 列表层级、飞书 callout emoji、电子表格 TSV）。
+- **纯文本智能粘贴**：Markdown 文本转块（标题/列表/代码围栏/
+  表格/引用），普通多行按段落分块；标题/代码块内粘贴保持纯文本。
+  任何粘贴都是一个 undo 步。
+- **复制出双格式**：选中块复制同时写纯文本 + HTML（自研
+  `clip_html` 序列化 + 平台 FFI 写 flavor），粘到飞书/网页保
+  结构。GPUI 0.3 剪贴板只有文本/图片/路径、无 HTML flavor，
+  故 macOS 走 NSPasteboard `public.html`、Windows 走 CF_HTML
+  自研 FFI；Linux 复制出只有纯文本。自己复制的块另有进程内
+  stash，粘回本应用原样还原（纯文本相同才命中）。
+- 平台 FFI 仅交叉编译验证，Mac/Windows 真复制粘贴待 zhao 实测。
+
 ## 明确不做（后续刀顺序）
 
 1. 粘贴图片、图片裁剪 UI。
-2. 富文本粘贴（HTML 结构解析，现纯文本降级，字符不丢）。
-3. 表格单元格右键菜单、行列拖拽移动、填充柄（核心已有，UI 未接）。
+2. 表格单元格右键菜单、行列拖拽移动、填充柄（核心已有，UI 未接）。
 
 ## 已知限制
 
-- 粘贴 Markdown 不解析结构（纯文本逐行成块）。
 - 中文双击选词为单字（ICU 分词未摘）。
 - 上下方向键按块移动（非视觉行）；大文档无虚拟化（试点量级）。
 - 编辑期间的外部改动会在保存时被覆盖（冲突检测未做）。

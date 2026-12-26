@@ -71,9 +71,17 @@ data): `editor/{vim,vim_tests}` (later slice) and `editor/fuzz_tests`
 (drives vim/board/paste/comments surfaces not ported); `markdown.rs`
 (.md reading/writing is a separate decision; four upstream tests that
 asserted Markdown round-trips were dropped or trimmed, listed in the
-commit); `paste.rs` degraded to plain-text paste in `src/qdoc/paste.rs`
-(characters kept, Markdown structure interpretation missing; the small
-typing-shortcut helpers are upstream verbatim); `board*` replaced by a
+commit); `paste.rs` was a plain-text degradation until the rich-paste slice,
+which took it whole (HTML + Markdown clipboard import, ~3.8k lines
+with its tests) together with `palette.rs` (colour matching);
+`emoji.rs` keeps only the id -> character columns of the 225KB
+emoji-mart TSV (`src/qdoc/emoji_ids.tsv`, 29KB; picker
+names/keywords dropped). New pinned dependencies for the HTML
+parser: `html5ever`, `markup5ever_rcdom`, `unicode-width`
+(MIT/Apache-2.0). Copy-out HTML (`src/clip_html.rs`) and the
+platform clipboard flavours (`src/clipboard_html.rs`) are ObNote's
+own: upstream's depend on image/vfs modules not ported and on a
+vendored GPUI fork with an HTML clipboard field stock GPUI lacks; `board*` replaced by a
 verbatim scene-JSON stub in `src/qdoc/board_model.rs` (board blocks
 round-trip byte for byte, uneditable for now); `comments.rs` reduced
 to the anchor bookkeeping subset in `src/qdoc/comments.rs` (threads

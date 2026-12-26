@@ -51,6 +51,8 @@ mod plugin_api;
 mod plugin_host;
 mod properties;
 // Ported engine: keep upstream API surface for later slices/sync.
+mod clip_html;
+mod clipboard_html;
 #[allow(dead_code)]
 mod qbase;
 mod qbase_csv_ui;
@@ -1248,6 +1250,11 @@ struct AppView {
     /// panel's 多维表 section (render is &self, hence RefCell).
     qbase_backlink_cache: RefCell<Option<(String, u64, Vec<crate::qbase_query::QBaseBacklink>)>>,
     qdoc_states: HashMap<String, qdoc_ui::QDocState>,
+    /// Last rich-document copy (plain text + exact blocks): pasting
+    /// back into a rich document restores the blocks verbatim when
+    /// the clipboard text still matches (GPUI carries no HTML or
+    /// DocxXML flavor of ours; other apps get text + HTML).
+    qdoc_clip_stash: Option<(String, Vec<qdoc::model::Block>)>,
     base_col_widths: HashMap<String, std::collections::BTreeMap<String, f64>>,
     asset_filter: Option<assets::AssetKind>,
     asset_selected: Option<String>,

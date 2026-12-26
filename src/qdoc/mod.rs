@@ -11,8 +11,8 @@
 //! data):
 //! - `board_model`: verbatim scene-JSON stub; board blocks round-trip
 //!   byte for byte, uneditable for now.
-//! - `paste`: plain-text degradation (structure interpretation missing,
-//!   characters kept); small typing-shortcut helpers taken verbatim.
+//! - `paste` + `palette`: taken whole in the rich-paste slice (HTML and
+//!   Markdown clipboard import); `emoji` is a stub (225KB table skipped).
 //! - `comments`: anchor bookkeeping subset; threads round-trip through
 //!   `docxml` in full, quote/merge/sidecar logic dropped.
 //! - `lang`, `spacing`: taken whole (small; round-trip/shortcut
@@ -37,8 +37,10 @@ pub mod board_model;
 pub mod comments;
 pub mod docxml;
 pub mod editor;
+pub mod emoji;
 pub mod lang;
 pub mod model;
+pub mod palette;
 pub mod paste;
 pub mod picture;
 pub mod props;
