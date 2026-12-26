@@ -74,4 +74,13 @@
 <datatable src="项目/项目管理.sqlite" table="项目管理" height="320"/>
 <img path="../附件/架构图.svg" width="420" caption="vault 内图片真渲染（相对文档路径）"/>
 <future-block data-x="1">未知块原样保留</future-block>
+<h2>评论与公式</h2>
+<p><span comment-ids="cdemo0000001">选中这段文字</span>，浮动工具栏点评论按钮即可加评论；块旁有评论标记，右侧面板可回复/解决/删除。行内公式 <latex>E = mc^2</latex> 直接输入 $..$ 生成，斜杠菜单「公式块」插入块公式，点击公式编辑源码。</p>
+<p><latex>\int_0^1 \frac{x^2}{\sqrt{1+x}} dx = \sum_{i=1}^{n} \alpha_i</latex></p>
+<comments>
+  <comment id="cdemo0000001" quote="选中这段文字">
+    <reply id="rdemo0000001" author="zhao" at="2026-12-26T01:00:00.000Z">这一段的表述再确认一下。</reply>
+    <reply id="rdemo0000002" author="Muse" at="2026-12-26T01:05:00.000Z">锚点与回复都存 DocxXML，往返保真。</reply>
+  </comment>
+</comments>
 <p>最后一行，点下方空白处会新建段落。</p>

@@ -21,6 +21,8 @@ pub struct Span {
     /// false for wikilinks / vault-relative markdown links.
     pub external: bool,
     pub tag: bool,
+    /// LaTeX 公式 span（text 为渲染后的 Unicode 形态）。
+    pub math: bool,
 }
 
 impl Span {
@@ -363,6 +365,30 @@ pub fn parse_inline(text: &str) -> Vec<Span> {
                 });
                 i += 2 + end + 2;
                 continue;
+            }
+        }
+        if ch == '$' {
+            let delim = if rest.starts_with("$$") { "$$" } else { "$" };
+            if let Some(end) = find_capped(&rest[delim.len()..], delim) {
+                let inner = &rest[delim.len()..delim.len() + end];
+                // 防货币误判：公式不以空格开头结尾，且含字母/命令/上下标。
+                if !inner.is_empty()
+                    && !inner.starts_with(char::is_whitespace)
+                    && !inner.ends_with(char::is_whitespace)
+                    && inner
+                        .chars()
+                        .any(|c| c.is_alphabetic() || "\\^_{}".contains(c))
+                {
+                    flush!();
+                    spans.push(Span {
+                        text: crate::latex::inline_label(inner),
+                        italic: true,
+                        math: true,
+                        ..Default::default()
+                    });
+                    i += delim.len() + end + delim.len();
+                    continue;
+                }
             }
         }
         if ch == '`' {
@@ -945,5 +971,14 @@ mod tests {
         // Whole-note path: Chinese heading + fenced code with Chinese.
         let md = "# 标题\n\n```rust\nlet 标 = 1; // 注释\n```\n";
         assert!(!parse(md).is_empty());
+    }
+
+    #[test]
+    fn inline_math_span() {
+        let spans = parse_inline(r"质能 $E = mc^2$ 与 $$\frac{a}{b}$$，价格 $5 和 $10 不算");
+        let math: Vec<_> = spans.iter().filter(|s| s.math).collect();
+        assert_eq!(math.len(), 2, "{spans:?}");
+        assert_eq!(math[0].text, "E=mc²");
+        assert_eq!(math[1].text, "(a)/(b)");
     }
 }

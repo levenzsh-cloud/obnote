@@ -112,6 +112,16 @@ pub struct QDocState {
     link_input: Option<String>,
     /// Image block whose caption is being edited inline.
     caption_edit: Option<(BlockId, String)>,
+    /// 评论面板打开（右侧浮层）。
+    pub(crate) comment_panel: bool,
+    /// 面板里聚焦的评论串 id。
+    pub(crate) comment_focus: Option<String>,
+    /// 新评论草稿（选区/块锚点在打开时已定，提交走 core.add_comment）。
+    pub(crate) comment_draft: Option<String>,
+    /// 回复草稿：(thread id, text)。
+    pub(crate) reply_draft: Option<(String, String)>,
+    /// 公式源码编辑：(块, 公式在块内字节偏移, 草稿)。
+    pub(crate) equation_edit: Option<(BlockId, usize, String)>,
 }
 
 #[derive(Clone)]
@@ -162,6 +172,11 @@ impl Default for QDocState {
             sel_toolbar_dismissed: false,
             link_input: None,
             caption_edit: None,
+            comment_panel: false,
+            comment_focus: None,
+            comment_draft: None,
+            reply_draft: None,
+            equation_edit: None,
         }
     }
 }
@@ -236,6 +251,7 @@ enum SlashKind {
     Table,
     Columns,
     DataTable,
+    Equation,
 }
 
 struct SlashItem {
@@ -340,6 +356,13 @@ const SLASH_ITEMS: &[SlashItem] = &[
         keys: "dwb duoweibiao datatable sqlite base",
     },
     SlashItem {
+        kind: SlashKind::Equation,
+        label: "公式块",
+        hint: "LaTeX 块公式",
+        icon: "sigma",
+        keys: "gs gongshi latex equation math formula",
+    },
+    SlashItem {
         kind: SlashKind::Columns,
         label: "分栏",
         hint: "两栏并排布局",
@@ -418,9 +441,11 @@ fn slash_block_kind(kind: SlashKind) -> Option<BlockKind> {
             md: None,
         },
         SlashKind::Code => BlockKind::code(""),
-        SlashKind::Divider | SlashKind::Table | SlashKind::Columns | SlashKind::DataTable => {
-            return None
-        }
+        SlashKind::Divider
+        | SlashKind::Table
+        | SlashKind::Columns
+        | SlashKind::DataTable
+        | SlashKind::Equation => return None,
     })
 }
 
@@ -553,7 +578,7 @@ fn display_text(rt: &RichText) -> (String, Vec<(Range<usize>, Range<usize>)>) {
         let seg = &rt.text[range.clone()];
         if seg.contains('\u{fffc}') {
             let label = match marks.inline.as_ref().map(|i| &i.kind) {
-                Some(model::InlineKind::Equation(src)) => format!("${src}$"),
+                Some(model::InlineKind::Equation(src)) => crate::latex::inline_label(src),
                 Some(model::InlineKind::DocLink(l)) => {
                     if l.title.is_empty() {
                         "文档链接".to_string()
@@ -577,6 +602,18 @@ fn display_text(rt: &RichText) -> (String, Vec<(Range<usize>, Range<usize>)>) {
         map.push((0..0, 0..0));
     }
     (out, map)
+}
+
+/// 块文本是否只含一个公式对象（公式块形态），返回其源码。
+fn sole_equation(rt: &RichText) -> Option<String> {
+    if rt.text != "\u{fffc}" {
+        return None;
+    }
+    rt.runs
+        .first()
+        .and_then(|r| r.marks.inline.as_ref())
+        .and_then(|i| i.equation())
+        .map(str::to_string)
 }
 
 fn display_to_doc(map: &[(Range<usize>, Range<usize>)], at: usize) -> usize {
@@ -869,6 +906,7 @@ impl AppView {
             self.qdoc_save(rel);
             return;
         }
+        let mut equation_open = None;
         match kind {
             SlashKind::Divider => {
                 let id = core.insert_block(Block::new(BlockKind::Divider, RichText::plain("")));
@@ -885,6 +923,15 @@ impl AppView {
                 core.ensure_paragraph_after(id);
                 core.sel = Selection::caret(Pos::new(first_cell, 0));
             }
+            SlashKind::Equation => {
+                // 公式块 = 只含一个公式对象的段落，居中大排版渲染；
+                // 插入后直接开源码编辑浮层。
+                if let Some(pos) = core.insert_equation("E = mc^2") {
+                    core.ensure_paragraph_after(pos.block);
+                    core.sel = Selection::caret(Pos::new(pos.block, 0));
+                    equation_open = Some((pos.block, pos.offset, "E = mc^2".to_string()));
+                }
+            }
             SlashKind::Columns => {
                 let grid = new_columns_block();
                 let first_para = grid.children[0].children[0].id;
@@ -899,6 +946,11 @@ impl AppView {
                     // block; plain conversions keep the block id.
                     core.sel = Selection::caret(Pos::new(slash.block, 0));
                 }
+            }
+        }
+        if let Some(edit) = equation_open {
+            if let Some(s) = self.qdoc_states.get_mut(rel) {
+                s.equation_edit = Some(edit);
             }
         }
         self.qdoc_save(rel);
@@ -1017,7 +1069,7 @@ impl AppView {
                 core.set_block_bg(&[block], name.map(ColorName));
             }
             BlockAction::Comment => {
-                self.status_msg = "评论功能还没做（锚点数据已保留）".into();
+                self.qdoc_comment_start_block(rel, block);
                 return;
             }
             BlockAction::ImageAlign(align) => core.set_align(&[block], align),
@@ -1125,6 +1177,63 @@ impl AppView {
             "datatable" => {
                 state.scroll.set_offset(point(px(0.), px(-1500.)));
             }
+            "comments" => {
+                // 摆态：给一段文字加评论串+回复，开面板聚焦；
+                // 再插一个公式块展示排版。
+                if let Some(b) = core
+                    .doc
+                    .blocks
+                    .iter()
+                    .find(|b| b.text.text.chars().count() > 12)
+                    .map(|b| {
+                        (
+                            b.id,
+                            b.text
+                                .text
+                                .char_indices()
+                                .nth(8)
+                                .map(|(i, _)| i)
+                                .unwrap_or(b.text.text.len()),
+                        )
+                    })
+                {
+                    core.sel = Selection {
+                        anchor: Pos::new(b.0, 0),
+                        head: Pos::new(b.0, b.1),
+                    };
+                    if let Some(id) = core.add_comment(
+                        "zhao",
+                        RichText::plain("这一段的表述再确认一下，和 Quiet 的说法对齐。"),
+                    ) {
+                        core.reply_comment(
+                            &id,
+                            "Muse",
+                            RichText::plain("已对照，锚点与回复都存 DocxXML。"),
+                        );
+                        state.comment_focus = Some(id);
+                    }
+                }
+                let anchor = top.get(2).copied().unwrap_or(TITLE);
+                core.sel = Selection::caret(Pos::new(anchor, 0));
+                let _ = core.insert_equation(
+                    r"\int_0^1 \frac{x^2}{\sqrt{1+x}} dx = \sum_{i=1}^{n} \alpha_i",
+                );
+                state.comment_panel = true;
+            }
+            "equation" => {
+                let anchor = top.get(2).copied().unwrap_or(TITLE);
+                core.sel = Selection::caret(Pos::new(anchor, 0));
+                if let Some(pos) =
+                    core.insert_equation(r"e^{i\pi} + 1 = 0,\quad \frac{-b \pm \sqrt{b^2-4ac}}{2a}")
+                {
+                    state.equation_edit = Some((
+                        pos.block,
+                        pos.offset,
+                        r"e^{i\pi} + 1 = 0,\quad \frac{-b \pm \sqrt{b^2-4ac}}{2a}".into(),
+                    ));
+                    state.caret_rect = Some((520., 320., 24.));
+                }
+            }
             _ => {}
         }
     }
@@ -1133,7 +1242,7 @@ impl AppView {
     /// punctuation, markdown block/inline shortcuts), as the upstream
     /// view does per character.
     fn qdoc_type(&mut self, rel: &str, text: &str) {
-        // Link URL / caption inline inputs own typing.
+        // Link URL / caption / 评论 / 公式草稿 own typing.
         if let Some(st) = self.qdoc_states.get_mut(rel) {
             if let Some(input) = &mut st.link_input {
                 input.push_str(text);
@@ -1141,6 +1250,18 @@ impl AppView {
             }
             if let Some((_, cap)) = &mut st.caption_edit {
                 cap.push_str(text);
+                return;
+            }
+            if let Some(draft) = &mut st.comment_draft {
+                draft.push_str(text);
+                return;
+            }
+            if let Some((_, draft)) = &mut st.reply_draft {
+                draft.push_str(text);
+                return;
+            }
+            if let Some((_, _, draft)) = &mut st.equation_edit {
+                draft.push_str(text);
                 return;
             }
         }
@@ -1236,7 +1357,13 @@ impl AppView {
         let inline_input = self
             .qdoc_states
             .get(&rel)
-            .map(|s| s.link_input.is_some() || s.caption_edit.is_some())
+            .map(|s| {
+                s.link_input.is_some()
+                    || s.caption_edit.is_some()
+                    || s.comment_draft.is_some()
+                    || s.reply_draft.is_some()
+                    || s.equation_edit.is_some()
+            })
             .unwrap_or(false);
         if inline_input && matches!(ks.key.as_str(), "enter" | "backspace") {
             if ks.key == "backspace" {
@@ -1245,8 +1372,35 @@ impl AppView {
                         input.pop();
                     } else if let Some((_, cap)) = &mut st.caption_edit {
                         cap.pop();
+                    } else if let Some(draft) = &mut st.comment_draft {
+                        draft.pop();
+                    } else if let Some((_, draft)) = &mut st.reply_draft {
+                        draft.pop();
+                    } else if let Some((_, _, draft)) = &mut st.equation_edit {
+                        draft.pop();
                     }
                 }
+            } else if self
+                .qdoc_states
+                .get(&rel)
+                .map(|s| s.comment_draft.is_some())
+                .unwrap_or(false)
+            {
+                self.qdoc_comment_submit(&rel);
+            } else if self
+                .qdoc_states
+                .get(&rel)
+                .map(|s| s.reply_draft.is_some())
+                .unwrap_or(false)
+            {
+                self.qdoc_reply_submit(&rel);
+            } else if self
+                .qdoc_states
+                .get(&rel)
+                .map(|s| s.equation_edit.is_some())
+                .unwrap_or(false)
+            {
+                self.qdoc_equation_submit(&rel);
             } else if let Some(st) = self.qdoc_states.get_mut(&rel) {
                 if let Some(url) = st.link_input.take() {
                     if let Some(core) = &mut st.core {
@@ -1362,6 +1516,9 @@ impl AppView {
                 .map(|s| {
                     s.link_input.is_some()
                         || s.caption_edit.is_some()
+                        || s.comment_draft.is_some()
+                        || s.reply_draft.is_some()
+                        || s.equation_edit.is_some()
                         || (s
                             .core
                             .as_ref()
@@ -1374,6 +1531,9 @@ impl AppView {
             if let Some(s) = self.qdoc_states.get_mut(&rel) {
                 s.link_input = None;
                 s.caption_edit = None;
+                s.comment_draft = None;
+                s.reply_draft = None;
+                s.equation_edit = None;
                 s.sel_toolbar_dismissed = true;
             }
             cx.notify();
@@ -1969,6 +2129,25 @@ impl AppView {
                 .unwrap_or((80., 120.));
             outer = outer.child(self.qdoc_datatable_picker(&rel_owned, px0, py0, cx));
         }
+        if self
+            .qdoc_states
+            .get(rel)
+            .map(|s| s.comment_panel)
+            .unwrap_or(false)
+        {
+            outer = outer.child(self.qdoc_comment_panel(&rel_owned, cx));
+        }
+        if self
+            .qdoc_states
+            .get(rel)
+            .map(|s| s.equation_edit.is_some())
+            .unwrap_or(false)
+        {
+            let (ex, ey) = caret_rect
+                .map(|(x, y, h)| (x - rect.0, y - rect.1 + h + 6.))
+                .unwrap_or((120., 140.));
+            outer = outer.child(self.qdoc_equation_editor(&rel_owned, ex, ey, cx));
+        }
         // Register the platform text-input handler while this 富文档
         // is the focused leaf's active tab — exactly like the .md
         // editor and Canvas card editing do. Without this the OS
@@ -2044,7 +2223,7 @@ impl AppView {
                 .into_any_element();
         }
         // (label, icon, action id)
-        let buttons: [(&str, &str); 7] = [
+        let buttons: [(&str, &str); 8] = [
             ("加粗", "bold"),
             ("斜体", "italic"),
             ("下划线", "underline"),
@@ -2052,6 +2231,7 @@ impl AppView {
             ("行内代码", "code"),
             ("链接", "link"),
             ("清除格式", "eraser"),
+            ("评论", "message-square"),
         ];
         for (i, (label, ic)) in buttons.iter().enumerate() {
             let rel_b = rel.to_string();
@@ -2073,6 +2253,11 @@ impl AppView {
                             if let Some(st) = this.qdoc_states.get_mut(&rel_b) {
                                 st.link_input = Some(String::new());
                             }
+                            cx.notify();
+                            return;
+                        }
+                        if i == 7 {
+                            this.qdoc_comment_start(&rel_b);
                             cx.notify();
                             return;
                         }
@@ -2700,7 +2885,7 @@ impl AppView {
         panel = panel.child(div().h(px(1.)).my(px(4.)).bg(c(t.border)));
         panel = add(
             panel,
-            "评论（还没做）",
+            "评论",
             "message-square",
             false,
             BlockAction::Comment,
@@ -3051,6 +3236,47 @@ impl AppView {
             BlockKind::Quote | BlockKind::Callout { .. } | BlockKind::Column { .. } => {
                 div().flex_1().into_any_element()
             }
+            _ if sole_equation(&b.text).is_some() => {
+                // 公式块：只含一个公式对象的段落，居中大排版；
+                // 点击开源码编辑浮层。
+                let src = sole_equation(&b.text).unwrap_or_default();
+                let rel_eq = rel.to_string();
+                div()
+                    .id(SharedString::from(format!(
+                        "qdoc-equation-{}-{}",
+                        rel, bid.0
+                    )))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .justify_center()
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .hover(|st| st.bg(c(t.bg_hover)))
+                    .child(if src.trim().is_empty() {
+                        div()
+                            .text_size(px(13.5))
+                            .text_color(c(t.text_faint))
+                            .child("点击编辑公式")
+                            .into_any_element()
+                    } else {
+                        crate::latex::element(&src, 20., t.text)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(st) = this.qdoc_states.get_mut(&rel_eq) {
+                            let cur = st
+                                .core
+                                .as_ref()
+                                .and_then(|core| core.equation_source(Pos::new(bid, 0)))
+                                .unwrap_or_default();
+                            st.equation_edit = Some((bid, 0, cur));
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }
             _ => self.qdoc_text_row(
                 rel, bid, &b.text, fs, lh, bold, marked, sel_lo, sel_hi, unit_idx, inner_w, window,
                 cx,
@@ -3153,6 +3379,56 @@ impl AppView {
             }));
         if row.handles {
             wrap = wrap.child(plus).child(grip);
+        }
+        // 块旁评论标记：锚在本块的未解决串数，点击开面板定位。
+        let comment_ids = crate::qdoc::comments::ids_on(b);
+        if !comment_ids.is_empty() {
+            let open_n = self
+                .qdoc_states
+                .get(rel)
+                .and_then(|s| s.core.as_ref())
+                .map(|core| {
+                    core.doc
+                        .comments
+                        .iter()
+                        .filter(|th| comment_ids.contains(&th.id) && th.solved.is_none())
+                        .count()
+                })
+                .unwrap_or(0);
+            if open_n > 0 {
+                let rel_mark = rel.to_string();
+                let first_id = comment_ids[0].clone();
+                wrap = wrap.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "qdoc-comment-mark-{}-{}",
+                            rel, bid.0
+                        )))
+                        .absolute()
+                        .right(px(-34.))
+                        .top(px(0.))
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .px(px(5.))
+                        .py(px(2.))
+                        .rounded_full()
+                        .bg(rgb(0xd29922).opacity(0.22))
+                        .cursor_pointer()
+                        .child(icon("message-square", 12., c(0xd29922)))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(c(0xd29922))
+                                .child(open_n.to_string()),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.qdoc_comment_locate(&rel_mark, &first_id);
+                            cx.notify();
+                        })),
+                );
+            }
         }
         // Floating selection toolbar anchored to this row (head
         // block), so it follows scroll/layout exactly.
@@ -4132,16 +4408,20 @@ impl AppView {
                 len,
                 font,
                 color,
-                background_color: marks
-                    .bg_color
-                    .as_ref()
-                    .and_then(|bg| named_color(&bg.0, &t))
-                    .map(c)
-                    .or(if marks.code {
-                        Some(c(t.inline_code_bg))
-                    } else {
-                        None
-                    }),
+                background_color: if !marks.comments.is_empty() {
+                    Some(c(0xd29922).opacity(0.28))
+                } else {
+                    marks
+                        .bg_color
+                        .as_ref()
+                        .and_then(|bg| named_color(&bg.0, &t))
+                        .map(c)
+                        .or(if marks.code {
+                            Some(c(t.inline_code_bg))
+                        } else {
+                            None
+                        })
+                },
                 underline: if marks.underline || marks.link.is_some() {
                     Some(UnderlineStyle {
                         color: Some(color),
@@ -4439,6 +4719,17 @@ impl AppView {
             );
             display_to_doc(&layout.map, disp)
         });
+        // 点中行内公式对象：开源码编辑浮层（同时落光标）。
+        let eq_src = offset.and_then(|off| {
+            state
+                .core
+                .as_ref()
+                .and_then(|core| core.equation_source(Pos::new(bid, off)))
+                .map(|src| (off, src))
+        });
+        if let Some((off, src)) = eq_src {
+            state.equation_edit = Some((bid, off, src));
+        }
         if let Some(core) = &mut state.core {
             let pos = Pos::new(bid, offset.unwrap_or(0));
             if shift {
@@ -4661,6 +4952,57 @@ mod tests {
             view.contains("active_qdoc_rel"),
             "only the focused leaf registers"
         );
+    }
+
+    #[test]
+    fn comments_round_trip_and_lost_anchor() {
+        // 评论串+锚点经 DocxXML 往返保真；删锚点块后串保留、失锚可判。
+        let mut doc = Document::default();
+        doc.blocks = vec![Block::text("需要确认的段落文字"), Block::text("另一段")];
+        let mut core = Core::new(doc);
+        let bid = core.doc.blocks[0].id;
+        core.sel = Selection {
+            anchor: Pos::new(bid, 0),
+            head: Pos::new(bid, 6),
+        };
+        let id = core
+            .add_comment("zhao", RichText::plain("确认一下"))
+            .expect("comment anchored");
+        core.reply_comment(&id, "Muse", RichText::plain("好的"));
+        let xml = crate::qdoc::docxml::serialize(&core.doc);
+        assert!(xml.contains("<comments>"), "{xml}");
+        assert!(xml.contains("comment-ids"), "{xml}");
+        let back = crate::qdoc::docxml::parse(&xml).unwrap();
+        assert_eq!(back.comments.len(), 1);
+        assert_eq!(back.comments[0].replies.len(), 2);
+        assert!(crate::qdoc::comments::anchored(&back).contains(&id));
+        // 删锚点块：串保留，anchored 不再含它（面板显失锚）。
+        let back_bid = back.blocks[0].id;
+        let mut core2 = Core::new(back);
+        core2.delete_block(back_bid);
+        assert_eq!(core2.doc.comments.len(), 1);
+        assert!(!crate::qdoc::comments::anchored(&core2.doc).contains(&id));
+        // 解决/重开与删除。
+        assert!(core2.solve_comment(&id, Some("zhao")));
+        assert!(core2.doc.comments[0].solved.is_some());
+        assert!(core2.delete_comment(&id));
+        assert!(core2.doc.comments.is_empty());
+    }
+
+    #[test]
+    fn equation_block_and_inline_label() {
+        let mut doc = Document::default();
+        doc.blocks = vec![Block::text("")];
+        let mut core = Core::new(doc);
+        let bid = core.doc.blocks[0].id;
+        core.sel = Selection::caret(Pos::new(bid, 0));
+        let pos = core.insert_equation(r"\frac{a}{b}").expect("equation");
+        let block = core.block(pos.block).unwrap();
+        assert_eq!(sole_equation(&block.text).as_deref(), Some(r"\frac{a}{b}"));
+        core.set_equation_source(pos, "x^2");
+        assert_eq!(core.equation_source(pos).as_deref(), Some("x^2"));
+        let xml = crate::qdoc::docxml::serialize(&core.doc);
+        assert!(xml.contains("<latex>x^2</latex>"), "{xml}");
     }
 
     #[test]
