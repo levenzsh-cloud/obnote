@@ -135,7 +135,8 @@ impl AppView {
     // ---------------------------------------------------------------
 
     pub fn note_data_all(&self) -> Vec<NoteData> {
-        self.index
+        self.core
+            .index
             .entries
             .values()
             .map(|n| NoteData {
@@ -152,7 +153,8 @@ impl AppView {
                     .outlinks
                     .iter()
                     .map(|l| {
-                        self.index
+                        self.core
+                            .index
                             .resolve_link(&l.target, Some(&n.rel_path))
                             .unwrap_or_else(|| l.target.clone())
                     })
@@ -170,15 +172,16 @@ impl AppView {
     /// Current content of a note: dirty editor buffer wins, then index,
     /// then disk.
     pub fn note_content(&self, rel: &str) -> Option<String> {
-        for ((_, r), ed) in &self.editors {
+        for ((_, r), ed) in &self.edit.editors {
             if r == rel && ed.dirty {
                 return Some(ed.text.clone());
             }
         }
-        self.index
+        self.core
+            .index
             .note(rel)
             .and_then(|n| n.content.clone())
-            .or_else(|| std::fs::read_to_string(self.index.root.join(rel)).ok())
+            .or_else(|| std::fs::read_to_string(self.core.index.root.join(rel)).ok())
     }
 
     /// Write new full content for a note through vaultfs + index,
@@ -189,13 +192,13 @@ impl AppView {
             // 走 qdoc_index 翻译，正文在富文档编辑器里改。
             return Err("富文档不能以文本形式写回，请在富文档编辑器中修改".into());
         }
-        if self.conflicts.contains_key(rel) {
+        if self.sync.conflicts.contains_key(rel) {
             return Err("该笔记有外部修改冲突，先在横幅中处理".into());
         }
-        vaultfs::atomic_write(&self.index.root, rel, content.as_bytes())?;
+        vaultfs::atomic_write(&self.core.index.root, rel, content.as_bytes())?;
         self.record_self_write(rel, content);
-        self.index.upsert_content(rel, content);
-        for ((_, r), ed) in self.editors.iter_mut() {
+        self.core.index.upsert_content(rel, content);
+        for ((_, r), ed) in self.edit.editors.iter_mut() {
             if r == rel {
                 ed.text = content.to_string();
                 ed.anchor = ed.anchor.min(content.len());
@@ -242,12 +245,12 @@ impl AppView {
         value: Option<crate::qdoc::props::Value>,
     ) -> Result<(), String> {
         self.qdoc_save(rel);
-        let xml = std::fs::read_to_string(self.index.root.join(rel))
+        let xml = std::fs::read_to_string(self.core.index.root.join(rel))
             .map_err(|e| format!("读取富文档失败：{e}"))?;
         let updated = crate::qdoc_index::set_property_xml(&xml, key, value)?;
-        vaultfs::atomic_write(&self.index.root, rel, updated.as_bytes())?;
+        vaultfs::atomic_write(&self.core.index.root, rel, updated.as_bytes())?;
         self.record_self_write(rel, &updated);
-        self.index.upsert_content(rel, &updated);
+        self.core.index.upsert_content(rel, &updated);
         self.qdoc_reload(rel);
         Ok(())
     }
@@ -265,14 +268,14 @@ impl AppView {
 
     /// Effective type of a property: user override > inferred.
     pub fn effective_prop_type(&self, key: &str, inferred: PropType) -> PropType {
-        self.prop_types.get(key).copied().unwrap_or(inferred)
+        self.data.prop_types.get(key).copied().unwrap_or(inferred)
     }
 
     pub fn load_prop_types(&mut self) {
-        let path = self.index.root.join(".obnote/property-types.json");
+        let path = self.core.index.root.join(".obnote/property-types.json");
         if let Ok(text) = std::fs::read_to_string(path) {
             if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&text) {
-                self.prop_types = map
+                self.data.prop_types = map
                     .into_iter()
                     .filter_map(|(k, v)| PropType::from_str(&v).map(|t| (k, t)))
                     .collect();
@@ -282,13 +285,14 @@ impl AppView {
 
     pub fn save_prop_types(&self) {
         let map: BTreeMap<&str, &str> = self
+            .data
             .prop_types
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         if let Ok(text) = serde_json::to_string_pretty(&map) {
             let _ = vaultfs::atomic_write(
-                &self.index.root,
+                &self.core.index.root,
                 ".obnote/property-types.json",
                 text.as_bytes(),
             );
@@ -323,7 +327,7 @@ impl AppView {
 
     pub fn render_properties_panel(&self, rel: &str, cx: &mut Context<Self>) -> Div {
         let t = self.theme();
-        if !self.settings.show_properties {
+        if !self.core.settings.show_properties {
             return div();
         }
         let Some(content) = self.note_content(rel) else {
@@ -347,7 +351,7 @@ impl AppView {
                     .child("添加属性")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_active_input(ActiveInput::Prop);
-                        this.prop_edit = Some(PropEdit {
+                        this.data.prop_edit = Some(PropEdit {
                             rel: rel_owned.clone(),
                             key: String::new(),
                             buffer: String::new(),
@@ -357,7 +361,7 @@ impl AppView {
                     })),
             );
         }
-        let collapsed = self.props_collapsed.contains(rel);
+        let collapsed = self.data.props_collapsed.contains(rel);
         let rel_owned = rel.to_string();
         let mut panel = div()
             .flex()
@@ -390,8 +394,8 @@ impl AppView {
                         .child("属性"),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.props_collapsed.remove(&rel_owned) {
-                        this.props_collapsed.insert(rel_owned.clone());
+                    if !this.data.props_collapsed.remove(&rel_owned) {
+                        this.data.props_collapsed.insert(rel_owned.clone());
                     }
                     cx.notify();
                 })),
@@ -415,7 +419,7 @@ impl AppView {
                     panel.child(self.render_property_row(rel, prop, parsed.error.is_some(), cx));
             }
             // New-property editing row / add affordance.
-            if let Some(edit) = &self.prop_edit {
+            if let Some(edit) = &self.data.prop_edit {
                 if edit.rel == rel && edit.editing_key {
                     panel = panel.child(self.render_prop_edit_row(rel, cx));
                 }
@@ -436,7 +440,7 @@ impl AppView {
                     .child("添加属性")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_active_input(ActiveInput::Prop);
-                        this.prop_edit = Some(PropEdit {
+                        this.data.prop_edit = Some(PropEdit {
                             rel: rel_owned.clone(),
                             key: String::new(),
                             buffer: String::new(),
@@ -451,7 +455,7 @@ impl AppView {
 
     fn render_prop_edit_row(&self, rel: &str, cx: &mut Context<Self>) -> Div {
         let t = self.theme();
-        let edit = self.prop_edit.as_ref().unwrap();
+        let edit = self.data.prop_edit.as_ref().unwrap();
         let _ = cx;
         div()
             .flex()
@@ -493,6 +497,7 @@ impl AppView {
         let ty = self.effective_prop_type(&prop.key, prop.ty);
         let editable = prop.editable && !read_only_all;
         let editing = self
+            .data
             .prop_edit
             .as_ref()
             .map(|e| e.rel == rel && e.key == prop.key && !e.editing_key)
@@ -502,7 +507,7 @@ impl AppView {
         let group = format!("prop-row-{rel}-{}", prop.key);
 
         let value_el: AnyElement = if editing {
-            let buffer = self.prop_edit.as_ref().unwrap().buffer.clone();
+            let buffer = self.data.prop_edit.as_ref().unwrap().buffer.clone();
             div()
                 .flex_1()
                 .min_w(px(0.))
@@ -541,7 +546,7 @@ impl AppView {
                                     if b { "false" } else { "true" },
                                 ) {
                                     Ok(()) => {}
-                                    Err(e) => this.status_msg = e,
+                                    Err(e) => this.core.status_msg = e,
                                 }
                             }
                             cx.notify();
@@ -588,10 +593,10 @@ impl AppView {
                         .hover(|s| s.text_color(c(t.accent_deep)))
                         .child(target.clone())
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(dest) = this.index.resolve_link(&target, Some(&rel2)) {
+                            if let Some(dest) = this.core.index.resolve_link(&target, Some(&rel2)) {
                                 this.open_note(&dest);
                             } else {
-                                this.status_msg = format!("未找到链接目标：{target}");
+                                this.core.status_msg = format!("未找到链接目标：{target}");
                             }
                             cx.notify();
                         }))
@@ -667,9 +672,9 @@ impl AppView {
                     })
                     .child(value_el)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if editable && !matches!(this.prop_edit.as_ref().map(|e| e.key.as_str()), Some(k) if k == key_click) {
+                        if editable && !matches!(this.data.prop_edit.as_ref().map(|e| e.key.as_str()), Some(k) if k == key_click) {
                             this.set_active_input(ActiveInput::Prop);
-                            this.prop_edit = Some(PropEdit {
+                            this.data.prop_edit = Some(PropEdit {
                                 rel: rel_click.clone(),
                                 key: key_click.clone(),
                                 buffer: initial.clone(),
@@ -699,9 +704,9 @@ impl AppView {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             match this.delete_property(&rel_del, &key_del) {
                                 Ok(()) => {
-                                    this.status_msg = format!("已删除属性 {key_del}");
+                                    this.core.status_msg = format!("已删除属性 {key_del}");
                                 }
-                                Err(e) => this.status_msg = e,
+                                Err(e) => this.core.status_msg = e,
                             }
                             cx.notify();
                         })),
@@ -731,7 +736,7 @@ impl AppView {
                 .sep(),
         );
         actions.insert("del".into(), MenuAction::PropDelete { rel, key });
-        self.context_menu = Some(OpenMenu {
+        self.overlays.context_menu = Some(OpenMenu {
             x,
             y,
             items,
@@ -761,7 +766,7 @@ impl AppView {
     // ---------------------------------------------------------------
 
     pub fn load_base_def(&self, rel: &str) -> Result<BaseDef, String> {
-        let text = std::fs::read_to_string(self.index.root.join(rel))
+        let text = std::fs::read_to_string(self.core.index.root.join(rel))
             .map_err(|e| format!("读取 {rel} 失败：{e}"))?;
         base::parse_base(&text)
     }
@@ -823,7 +828,7 @@ impl AppView {
             }
         };
         let view_idx = {
-            let state = self.base_states.entry(rel.to_string()).or_default();
+            let state = self.data.base_states.entry(rel.to_string()).or_default();
             if state.view_idx >= def.views.len() {
                 state.view_idx = 0;
             }
@@ -832,10 +837,10 @@ impl AppView {
         let view = def.views[view_idx].clone();
         let notes = self.note_data_all();
         let rows = {
-            let state = self.base_states.get(rel).unwrap();
+            let state = self.data.base_states.get(rel).unwrap();
             self.base_rows(&def, &view, state, &notes)
         };
-        let state = self.base_states.get(rel).unwrap();
+        let state = self.data.base_states.get(rel).unwrap();
         let rel_owned = rel.to_string();
 
         // Toolbar: view switcher + filter + count + new note.
@@ -879,7 +884,7 @@ impl AppView {
                             .child(v.name.clone()),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(s) = this.base_states.get_mut(&rel2) {
+                        if let Some(s) = this.data.base_states.get_mut(&rel2) {
                             s.view_idx = i;
                             s.editing = None;
                         }
@@ -924,7 +929,7 @@ impl AppView {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_active_input(ActiveInput::BaseCell);
-                        if let Some(s) = this.base_states.get_mut(&rel_filter) {
+                        if let Some(s) = this.data.base_states.get_mut(&rel_filter) {
                             s.filter_focused = true;
                         }
                         cx.notify();
@@ -983,7 +988,7 @@ impl AppView {
                 let x = f32::from(event.position.x);
                 let y = f32::from(event.position.y);
                 let mut changed = false;
-                if let Some(s) = this.base_states.get_mut(&rel_move) {
+                if let Some(s) = this.data.base_states.get_mut(&rel_move) {
                     if s.drag_card.is_some() {
                         s.drag_x = x;
                         s.drag_y = y;
@@ -991,7 +996,8 @@ impl AppView {
                     }
                     if let Some((col, start_x, start_w)) = s.col_drag.clone() {
                         let w = (start_w + x - start_x).clamp(60., 480.);
-                        this.base_col_widths
+                        this.data
+                            .base_col_widths
                             .entry(rel_move.clone())
                             .or_default()
                             .insert(col, w as f64);
@@ -1014,7 +1020,7 @@ impl AppView {
 
     /// Mouse-up after board card drag / column resize: commit.
     pub fn finish_base_drag(&mut self, rel: &str) {
-        let (col_dragging, drag) = match self.base_states.get_mut(rel) {
+        let (col_dragging, drag) = match self.data.base_states.get_mut(rel) {
             Some(state) => (
                 state.col_drag.take().is_some(),
                 state
@@ -1027,15 +1033,15 @@ impl AppView {
         if col_dragging {
             // Persist widths into the .base file (columnWidths).
             if let Ok(mut def) = self.load_base_def(rel) {
-                if let Some(widths) = self.base_col_widths.get(rel) {
+                if let Some(widths) = self.data.base_col_widths.get(rel) {
                     for view in def.views.iter_mut() {
                         for (col, w) in widths {
                             view.column_widths.insert(col.clone(), *w);
                         }
                     }
                     let yaml = base::to_yaml(&def);
-                    if vaultfs::atomic_write(&self.index.root, rel, yaml.as_bytes()).is_ok() {
-                        self.index.upsert_other_file(rel);
+                    if vaultfs::atomic_write(&self.core.index.root, rel, yaml.as_bytes()).is_ok() {
+                        self.core.index.upsert_other_file(rel);
                     }
                 }
             }
@@ -1056,6 +1062,7 @@ impl AppView {
             return;
         };
         let current = self
+            .core
             .index
             .note(&card_rel)
             .and_then(|n| n.props.get(&group_by).cloned());
@@ -1088,14 +1095,20 @@ impl AppView {
         };
         match self.write_property(&card_rel, &group_by, ty, &group) {
             Ok(()) => {
-                self.status_msg = format!("已将 {} 移到「{group}」", index::title_of(&card_rel));
+                self.core.status_msg =
+                    format!("已将 {} 移到「{group}」", index::title_of(&card_rel));
             }
-            Err(e) => self.status_msg = e,
+            Err(e) => self.core.status_msg = e,
         }
     }
 
     fn col_width(&self, rel: &str, view: &BaseView, column: &str) -> f32 {
-        if let Some(w) = self.base_col_widths.get(rel).and_then(|m| m.get(column)) {
+        if let Some(w) = self
+            .data
+            .base_col_widths
+            .get(rel)
+            .and_then(|m| m.get(column))
+        {
             return *w as f32;
         }
         if let Some(w) = view.column_widths.get(column) {
@@ -1120,7 +1133,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme();
-        let state = self.base_states.get(rel);
+        let state = self.data.base_states.get(rel);
         let total_w: f32 = view
             .columns
             .iter()
@@ -1188,7 +1201,7 @@ impl AppView {
                                 ))
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(s) = this.base_states.get_mut(&rel_h) {
+                                if let Some(s) = this.data.base_states.get_mut(&rel_h) {
                                     s.sort_override = match &s.sort_override {
                                         Some((c0, false)) if *c0 == col_h => {
                                             Some((col_h.clone(), true))
@@ -1236,7 +1249,7 @@ impl AppView {
                                             }),
                                         &col_drag,
                                     );
-                                    if let Some(s) = this.base_states.get_mut(&rel_drag) {
+                                    if let Some(s) = this.data.base_states.get_mut(&rel_drag) {
                                         s.col_drag = Some((
                                             col_drag.clone(),
                                             f32::from(event.position.x),
@@ -1347,11 +1360,11 @@ impl AppView {
         let w = self.col_width(rel, view, column);
         // formula 列走单元格缓存（rollup 重算贵）；索引变化即清空
         let value = if column.starts_with("formula.") {
-            match self.base_states.get(rel) {
+            match self.data.base_states.get(rel) {
                 Some(state) => {
-                    if state.cache_generation.get() != self.index.generation {
+                    if state.cache_generation.get() != self.core.index.generation {
                         state.cell_cache.borrow_mut().clear();
-                        state.cache_generation.set(self.index.generation);
+                        state.cache_generation.set(self.core.index.generation);
                     }
                     state.cell_cache.borrow_mut().get(def, note, column, notes)
                 }
@@ -1361,7 +1374,7 @@ impl AppView {
             base::cell_value_in(def, note, column, Some(notes))
         };
         let is_relation = def.relations.contains_key(column);
-        let state = self.base_states.get(rel);
+        let state = self.data.base_states.get(rel);
         let editing = state
             .and_then(|s| s.editing.clone())
             .filter(|e| e.rel == note.rel_path && e.column == column);
@@ -1534,7 +1547,7 @@ impl AppView {
                             .map(|n| base::relation_target_paths(n, &column_owned, &notes))
                             .unwrap_or_default()
                     };
-                    if let Some(s) = this.base_states.get_mut(&base_rel) {
+                    if let Some(s) = this.data.base_states.get_mut(&base_rel) {
                         s.editing = None;
                         s.filter_focused = false;
                         s.relation_edit = Some(RelationEdit {
@@ -1551,13 +1564,15 @@ impl AppView {
                     this.open_note(&note_rel);
                 } else if editable {
                     if matches!(
-                        this.index
+                        this.core
+                            .index
                             .note(&note_rel)
                             .and_then(|n| n.props.get(&column_owned)),
                         Some(PropValue::Bool(_))
                     ) {
                         let cur = matches!(
-                            this.index
+                            this.core
+                                .index
                                 .note(&note_rel)
                                 .and_then(|n| n.props.get(&column_owned)),
                             Some(PropValue::Bool(true))
@@ -1568,11 +1583,11 @@ impl AppView {
                             PropType::Checkbox,
                             if cur { "false" } else { "true" },
                         ) {
-                            this.status_msg = e;
+                            this.core.status_msg = e;
                         }
                     } else {
                         this.set_active_input(ActiveInput::BaseCell);
-                        if let Some(s) = this.base_states.get_mut(&base_rel) {
+                        if let Some(s) = this.data.base_states.get_mut(&base_rel) {
                             s.editing = Some(CellEdit {
                                 rel: note_rel.clone(),
                                 column: column_owned.clone(),
@@ -1597,7 +1612,7 @@ impl AppView {
     ) -> AnyElement {
         let t = self.theme();
         let groups = base::group_notes(def, view, notes, rows);
-        let state = self.base_states.get(rel);
+        let state = self.data.base_states.get(rel);
         let drag_over = state.and_then(|s| s.drag_over.clone());
         let mut board = div()
             .id(SharedString::from(format!("base-board-{rel}")))
@@ -1650,7 +1665,7 @@ impl AppView {
                         ),
                 )
                 .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
-                    if let Some(s) = this.base_states.get_mut(&rel_col) {
+                    if let Some(s) = this.data.base_states.get_mut(&rel_col) {
                         if s.drag_card.is_some() && s.drag_over.as_deref() != Some(&group_col) {
                             s.drag_over = Some(group_col.clone());
                             cx.notify();
@@ -1685,6 +1700,7 @@ impl AppView {
     ) -> Stateful<Div> {
         let t = self.theme();
         let dragging = self
+            .data
             .base_states
             .get(rel)
             .and_then(|s| s.drag_card.clone())
@@ -1799,7 +1815,7 @@ impl AppView {
         card.on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                if let Some(s) = this.base_states.get_mut(&rel_down) {
+                if let Some(s) = this.data.base_states.get_mut(&rel_down) {
                     s.drag_card = Some(note_down.clone());
                     s.drag_over = None;
                     s.drag_x = f32::from(event.position.x);
@@ -1909,7 +1925,7 @@ impl AppView {
                 .into_any_element();
         };
         let (entries, undated) = base::calendar_entries(def, &fields, notes, rows);
-        let state = self.base_states.get(rel);
+        let state = self.data.base_states.get(rel);
         let today = {
             let secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2076,7 +2092,7 @@ impl AppView {
                     .hover(|s| s.border_color(c(t.accent)))
                     .child(note.title.clone())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(s) = this.base_states.get_mut(&rel_pick) {
+                        if let Some(s) = this.data.base_states.get_mut(&rel_pick) {
                             s.cal_schedule_pick = if is_pick {
                                 None
                             } else {
@@ -2135,15 +2151,16 @@ impl AppView {
 
     pub fn base_calendar_undo(&mut self, rel: &str) {
         let undo = self
+            .data
             .base_states
             .get_mut(rel)
             .and_then(|s| s.cal_undo.take());
         if let Some(undo) = undo {
             match self.apply_cal_writes(&undo.note_rel, &undo.writes) {
                 Ok(()) => {
-                    self.status_msg = format!("已撤销：{}", undo.label);
+                    self.core.status_msg = format!("已撤销：{}", undo.label);
                 }
-                Err(e) => self.status_msg = format!("撤销失败：{e}"),
+                Err(e) => self.core.status_msg = format!("撤销失败：{e}"),
             }
         }
     }
@@ -2177,14 +2194,14 @@ impl AppView {
             }
             "navigate" => {
                 if let Some(anchor) = get_str("anchor") {
-                    if let Some(s) = self.base_states.get_mut(rel) {
+                    if let Some(s) = self.data.base_states.get_mut(rel) {
                         s.cal_anchor = Some(anchor);
                     }
                 }
             }
             "view" => {
                 if let Some(mode) = get_str("view") {
-                    if let Some(s) = self.base_states.get_mut(rel) {
+                    if let Some(s) = self.data.base_states.get_mut(rel) {
                         s.cal_mode = Some(mode.clone());
                     }
                     self.persist_base_view_mode(rel, view_idx, &mode);
@@ -2192,7 +2209,7 @@ impl AppView {
             }
             "select" => {
                 let Some(date) = get_str("date") else { return };
-                let pick = self.base_states.get_mut(rel).and_then(|s| {
+                let pick = self.data.base_states.get_mut(rel).and_then(|s| {
                     s.cal_selected = Some(date.clone());
                     s.cal_schedule_pick.take()
                 });
@@ -2264,7 +2281,7 @@ impl AppView {
         let writes = match base::plan_reschedule(&fields, from_start, from_end, to_start, to_end) {
             Ok(w) => w,
             Err(e) => {
-                self.status_msg = e;
+                self.core.status_msg = e;
                 return;
             }
         };
@@ -2282,8 +2299,8 @@ impl AppView {
         match self.apply_cal_writes(note_rel, &writes) {
             Ok(()) => {
                 let label = format!("已将「{}」改期到 {}", index::title_of(note_rel), to_start);
-                self.status_msg = label.clone();
-                if let Some(s) = self.base_states.get_mut(rel) {
+                self.core.status_msg = label.clone();
+                if let Some(s) = self.data.base_states.get_mut(rel) {
                     s.cal_undo = Some(CalUndo {
                         note_rel: note_rel.to_string(),
                         label,
@@ -2291,7 +2308,7 @@ impl AppView {
                     });
                 }
             }
-            Err(e) => self.status_msg = format!("改期写回失败：{e}"),
+            Err(e) => self.core.status_msg = format!("改期写回失败：{e}"),
         }
     }
 
@@ -2302,12 +2319,13 @@ impl AppView {
         let writes = match base::plan_schedule(&fields, day) {
             Ok(w) => w,
             Err(e) => {
-                self.status_msg = e;
+                self.core.status_msg = e;
                 return;
             }
         };
         // 逆写：恢复原原始值（无日期行可能有非法文本），无则删除。
         let old_raw = self
+            .core
             .index
             .note(note_rel)
             .and_then(|n| n.props.get(&fields.date).cloned())
@@ -2317,8 +2335,8 @@ impl AppView {
         match self.apply_cal_writes(note_rel, &writes) {
             Ok(()) => {
                 let label = format!("已将「{}」排期到 {}", index::title_of(note_rel), day);
-                self.status_msg = label.clone();
-                if let Some(s) = self.base_states.get_mut(rel) {
+                self.core.status_msg = label.clone();
+                if let Some(s) = self.data.base_states.get_mut(rel) {
                     s.cal_undo = Some(CalUndo {
                         note_rel: note_rel.to_string(),
                         label,
@@ -2327,7 +2345,7 @@ impl AppView {
                     s.cal_schedule_pick = None;
                 }
             }
-            Err(e) => self.status_msg = format!("排期写回失败：{e}"),
+            Err(e) => self.core.status_msg = format!("排期写回失败：{e}"),
         }
     }
 
@@ -2338,7 +2356,7 @@ impl AppView {
             return;
         };
         if fields.date.starts_with("formula.") {
-            self.status_msg = format!(
+            self.core.status_msg = format!(
                 "dateField「{}」是公式列，不能双击新建带日期的笔记",
                 fields.date
             );
@@ -2356,31 +2374,33 @@ impl AppView {
         };
         let mut n = 1;
         let mut note_rel = format!("{prefix}未命名.md");
-        while self.index.entries.contains_key(&note_rel) || self.index.root.join(&note_rel).exists()
+        while self.core.index.entries.contains_key(&note_rel)
+            || self.core.index.root.join(&note_rel).exists()
         {
             n += 1;
             note_rel = format!("{prefix}未命名 {n}.md");
         }
         let content = self.new_note_content(&index::title_of(&note_rel));
-        if let Err(e) = vaultfs::atomic_write(&self.index.root, &note_rel, content.as_bytes()) {
-            self.status_msg = e;
+        if let Err(e) = vaultfs::atomic_write(&self.core.index.root, &note_rel, content.as_bytes())
+        {
+            self.core.status_msg = e;
             return;
         }
         self.record_self_write(&note_rel, &content);
-        self.index.upsert_content(&note_rel, &content);
+        self.core.index.upsert_content(&note_rel, &content);
         let ty = if date.contains('T') {
             PropType::Datetime
         } else {
             PropType::Date
         };
         if let Err(e) = self.write_property(&note_rel, &fields.date, ty, date) {
-            self.status_msg = format!("新建笔记日期写回失败：{e}");
+            self.core.status_msg = format!("新建笔记日期写回失败：{e}");
             return;
         }
         self.emit_plugin_event("noteCreated", serde_json::json!({"path": note_rel}));
         self.open_note(&note_rel);
         self.start_tree_rename(note_rel.clone(), false);
-        self.status_msg = format!(
+        self.core.status_msg = format!(
             "已新建 {note_rel}（{}: {date}），输入名称后回车",
             fields.date
         );
@@ -2389,7 +2409,7 @@ impl AppView {
     /// 视图模式保守写回 .base（只改该视图 mode 行，未知键/注释保留；
     /// 文件中视图条目数与解析数不一致时跳过，避免写错视图）。
     fn persist_base_view_mode(&mut self, rel: &str, view_idx: usize, mode: &str) {
-        let Ok(text) = std::fs::read_to_string(self.index.root.join(rel)) else {
+        let Ok(text) = std::fs::read_to_string(self.core.index.root.join(rel)) else {
             return;
         };
         let Ok(def) = self.load_base_def(rel) else {
@@ -2410,10 +2430,10 @@ impl AppView {
         }
         if let Some(updated) = base::update_view_scalar(&text, view_idx, "mode", mode) {
             if updated != text
-                && vaultfs::atomic_write(&self.index.root, rel, updated.as_bytes()).is_ok()
+                && vaultfs::atomic_write(&self.core.index.root, rel, updated.as_bytes()).is_ok()
             {
                 self.record_self_write(rel, &updated);
-                self.index.upsert_other_file(rel);
+                self.core.index.upsert_other_file(rel);
             }
         }
     }
@@ -2421,6 +2441,7 @@ impl AppView {
     /// Relation 编辑器候选（已按声明约束 + 查询过滤，排除自身）。
     fn relation_candidate_paths(&self, base_rel: &str) -> Vec<String> {
         let Some(edit) = self
+            .data
             .base_states
             .get(base_rel)
             .and_then(|s| s.relation_edit.clone())
@@ -2455,6 +2476,7 @@ impl AppView {
     /// 点外关闭只是关闭，Esc 不回滚已写内容）。
     pub fn toggle_relation_target(&mut self, base_rel: &str, target_rel: &str) {
         let Some(edit) = self
+            .data
             .base_states
             .get(base_rel)
             .and_then(|s| s.relation_edit.clone())
@@ -2492,14 +2514,14 @@ impl AppView {
         };
         match result {
             Ok(()) => {
-                if let Some(s) = self.base_states.get_mut(base_rel) {
+                if let Some(s) = self.data.base_states.get_mut(base_rel) {
                     if let Some(e) = &mut s.relation_edit {
                         e.selected = selected;
                     }
                     s.cell_cache.borrow_mut().clear();
                 }
             }
-            Err(e) => self.status_msg = e,
+            Err(e) => self.core.status_msg = e,
         }
     }
 
@@ -2512,6 +2534,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let Some((base_rel, edit)) = self
+            .data
             .base_states
             .iter()
             .find_map(|(rel, s)| s.relation_edit.clone().map(|e| (rel.clone(), e)))
@@ -2606,7 +2629,7 @@ impl AppView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                        if let Some(s) = this.base_states.get_mut(&base_close) {
+                        if let Some(s) = this.data.base_states.get_mut(&base_close) {
                             s.relation_edit = None;
                         }
                         cx.notify();
@@ -2679,6 +2702,7 @@ impl AppView {
                                 .child("清空")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let selected = this
+                                        .data
                                         .base_states
                                         .get(&base_clear)
                                         .and_then(|s| s.relation_edit.clone())
@@ -2701,7 +2725,7 @@ impl AppView {
                                 .text_color(c(0xffffff))
                                 .child("完成")
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(s) = this.base_states.get_mut(&base_done) {
+                                    if let Some(s) = this.data.base_states.get_mut(&base_done) {
                                         s.relation_edit = None;
                                     }
                                     cx.notify();
@@ -2733,7 +2757,7 @@ impl AppView {
         let view = def.views[0].clone();
         let notes = self.note_data_all();
         // 嵌入日历需要锚点/模式状态，与主视图共用 base_states。
-        self.base_states.entry(rel.to_string()).or_default();
+        self.data.base_states.entry(rel.to_string()).or_default();
         let state = BaseUiState::default();
         let rows = self.base_rows(&def, &view, &state, &notes);
         let rel_open = rel.to_string();
@@ -2793,12 +2817,14 @@ impl AppView {
 
     pub fn asset_refs(&self) -> BTreeMap<String, Vec<String>> {
         let notes: Vec<(String, String)> = self
+            .core
             .index
             .entries
             .values()
             .filter_map(|n| n.content.clone().map(|c| (n.rel_path.clone(), c)))
             .collect();
         let atts: Vec<String> = self
+            .core
             .index
             .attachments
             .iter()
@@ -2826,7 +2852,7 @@ impl AppView {
             .py(px(8.))
             .flex_none();
         for (kind, label) in kinds {
-            let active = self.asset_filter == kind;
+            let active = self.data.asset_filter == kind;
             chips = chips.child(
                 div()
                     .id(SharedString::from(format!("asset-chip-{label}")))
@@ -2839,16 +2865,17 @@ impl AppView {
                     .text_color(c(if active { 0xffffff } else { t.text_muted }))
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.asset_filter = kind;
+                        this.data.asset_filter = kind;
                         cx.notify();
                     })),
             );
         }
         let filtered: Vec<_> = self
+            .core
             .index
             .attachments
             .iter()
-            .filter(|a| self.asset_filter.map(|k| k == a.kind).unwrap_or(true))
+            .filter(|a| self.data.asset_filter.map(|k| k == a.kind).unwrap_or(true))
             .cloned()
             .collect();
         let mut grid = div()
@@ -2873,10 +2900,10 @@ impl AppView {
         }
         for att in &filtered {
             let ref_count = refs.get(&att.rel_path).map(|v| v.len()).unwrap_or(0);
-            let selected = self.asset_selected.as_deref() == Some(att.rel_path.as_str());
+            let selected = self.data.asset_selected.as_deref() == Some(att.rel_path.as_str());
             let rel_click = att.rel_path.clone();
             let thumb: AnyElement = if att.kind == AssetKind::Image {
-                img(self.index.root.join(&att.rel_path))
+                img(self.core.index.root.join(&att.rel_path))
                     .w(px(104.))
                     .h(px(72.))
                     .rounded(px(6.))
@@ -2949,7 +2976,7 @@ impl AppView {
                             }),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.asset_selected = Some(rel_click.clone());
+                        this.data.asset_selected = Some(rel_click.clone());
                         cx.notify();
                     })),
             );
@@ -2961,8 +2988,9 @@ impl AppView {
             .flex_col()
             .child(chips)
             .child(grid);
-        if let Some(sel) = &self.asset_selected {
+        if let Some(sel) = &self.data.asset_selected {
             if let Some(att) = self
+                .core
                 .index
                 .attachments
                 .iter()
@@ -2995,7 +3023,7 @@ impl AppView {
             .bg(c(t.bg_secondary));
         if att.kind == AssetKind::Image {
             detail = detail.child(
-                img(self.index.root.join(&rel))
+                img(self.core.index.root.join(&rel))
                     .w_full()
                     .h(px(150.))
                     .rounded(px(8.)),
@@ -3050,7 +3078,7 @@ impl AppView {
             }
         }
         // Rename inline editor.
-        if let Some((edit_rel, buffer)) = &self.asset_edit {
+        if let Some((edit_rel, buffer)) = &self.data.asset_edit {
             if edit_rel == &rel {
                 detail = detail.child(
                     div()
@@ -3082,11 +3110,11 @@ impl AppView {
                 }))
                 .child(self.data_button("asset-rename", "重命名", false, cx, move |this, cx| {
                     this.set_active_input(ActiveInput::AssetRename);
-                    this.asset_edit = Some((rel_rename.clone(), name_rename.clone()));
+                    this.data.asset_edit = Some((rel_rename.clone(), name_rename.clone()));
                     cx.notify();
                 }))
                 .child(self.data_button("asset-del", "删除", true, cx, move |this, cx| {
-                    this.confirm = Some(ConfirmState {
+                    this.overlays.confirm = Some(ConfirmState {
                         title: "删除附件？".into(),
                         body: format!(
                             "「{rel_del}」将移入 Vault 的 .trash。当前有 {ref_count} 篇笔记引用它，删除后这些引用会失效。"
@@ -3125,6 +3153,7 @@ impl AppView {
     pub fn render_asset_tab(&self, rel: &str, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme();
         let att = self
+            .core
             .index
             .attachments
             .iter()
@@ -3152,7 +3181,7 @@ impl AppView {
             .gap(px(14.))
             .p(px(28.))
             .child(if att.kind == AssetKind::Image {
-                img(self.index.root.join(rel))
+                img(self.core.index.root.join(rel))
                     .max_w(px(760.))
                     .w_full()
                     .rounded(px(8.))
@@ -3217,7 +3246,7 @@ impl AppView {
     pub fn rename_asset(&mut self, old_rel: &str, new_name: &str) {
         let new_name = new_name.trim();
         if new_name.is_empty() || new_name.contains('/') || new_name.contains('\\') {
-            self.status_msg = "附件名不合法".into();
+            self.core.status_msg = "附件名不合法".into();
             return;
         }
         let dir = old_rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
@@ -3229,18 +3258,18 @@ impl AppView {
         if new_rel == old_rel {
             return;
         }
-        if self.index.contains_file(&new_rel) {
-            self.status_msg = format!("已存在同名文件：{new_rel}");
+        if self.core.index.contains_file(&new_rel) {
+            self.core.status_msg = format!("已存在同名文件：{new_rel}");
             return;
         }
-        let from = self.index.root.join(old_rel);
-        let to = self.index.root.join(&new_rel);
+        let from = self.core.index.root.join(old_rel);
+        let to = self.core.index.root.join(&new_rel);
         if let Err(e) = std::fs::rename(&from, &to) {
-            self.status_msg = format!("重命名失败：{e}");
+            self.core.status_msg = format!("重命名失败：{e}");
             return;
         }
-        self.index.remove_other_file(old_rel);
-        self.index.upsert_other_file(&new_rel);
+        self.core.index.remove_other_file(old_rel);
+        self.core.index.upsert_other_file(&new_rel);
         // Rewrite references (only notes that reference it).
         let refs = self.asset_refs();
         let mut updated = 0;
@@ -3250,7 +3279,7 @@ impl AppView {
                     // 富文档图片源在块树里：按文件名匹配改写，
                     // 保留相对路径形态。
                     self.qdoc_save(&note_rel);
-                    if let Ok(xml) = std::fs::read_to_string(self.index.root.join(&note_rel)) {
+                    if let Ok(xml) = std::fs::read_to_string(self.core.index.root.join(&note_rel)) {
                         let old_name = old_rel.rsplit('/').next().unwrap_or(old_rel).to_string();
                         let new_name = new_rel.rsplit('/').next().unwrap_or(&new_rel).to_string();
                         let map = |src: &str| -> Option<String> {
@@ -3263,14 +3292,14 @@ impl AppView {
                         };
                         if let Some(new_xml) = crate::qdoc_index::rewrite_sources_xml(&xml, &map) {
                             if vaultfs::atomic_write(
-                                &self.index.root,
+                                &self.core.index.root,
                                 &note_rel,
                                 new_xml.as_bytes(),
                             )
                             .is_ok()
                             {
                                 self.record_self_write(&note_rel, &new_xml);
-                                self.index.upsert_content(&note_rel, &new_xml);
+                                self.core.index.upsert_content(&note_rel, &new_xml);
                                 self.qdoc_reload(&note_rel);
                                 updated += 1;
                             }
@@ -3290,31 +3319,31 @@ impl AppView {
         }
         // Tabs + selection follow.
         self.rename_open_refs(old_rel, &new_rel);
-        if self.asset_selected.as_deref() == Some(old_rel) {
-            self.asset_selected = Some(new_rel.clone());
+        if self.data.asset_selected.as_deref() == Some(old_rel) {
+            self.data.asset_selected = Some(new_rel.clone());
         }
         self.persist_workspace();
-        self.status_msg = format!("已重命名为 {new_rel}，更新 {updated} 篇笔记的引用");
+        self.core.status_msg = format!("已重命名为 {new_rel}，更新 {updated} 篇笔记的引用");
     }
 
     pub fn delete_asset(&mut self, rel: &str) {
         let trash_rel = format!(".trash/{}", rel.rsplit('/').next().unwrap_or(rel));
         let mut target = trash_rel.clone();
         let mut n = 1;
-        while self.index.root.join(&target).exists() {
+        while self.core.index.root.join(&target).exists() {
             n += 1;
             target = format!("{trash_rel}.{n}");
         }
-        let _ = vaultfs::create_dir(&self.index.root, ".trash");
-        match vaultfs::rename(&self.index.root, rel, &target) {
+        let _ = vaultfs::create_dir(&self.core.index.root, ".trash");
+        match vaultfs::rename(&self.core.index.root, rel, &target) {
             Ok(()) => {
-                self.index.remove_other_file(rel);
-                if self.asset_selected.as_deref() == Some(rel) {
-                    self.asset_selected = None;
+                self.core.index.remove_other_file(rel);
+                if self.data.asset_selected.as_deref() == Some(rel) {
+                    self.data.asset_selected = None;
                 }
-                self.status_msg = format!("已将 {rel} 移入 .trash");
+                self.core.status_msg = format!("已将 {rel} 移入 .trash");
             }
-            Err(e) => self.status_msg = e,
+            Err(e) => self.core.status_msg = e,
         }
     }
 }
@@ -3325,7 +3354,7 @@ impl AppView {
     // ---------------------------------------------------------------
 
     pub fn open_csv_import(&mut self, cx: &mut Context<Self>) {
-        self.csv = Some(CsvUi::new());
+        self.data.csv = Some(CsvUi::new());
         // Native file picker when the platform offers one; the path
         // input in the dialog is the fallback (and stays editable).
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
@@ -3339,7 +3368,7 @@ impl AppView {
                 if let Some(path) = paths.first() {
                     let path = path.to_string_lossy().into_owned();
                     let _ = this.update(cx, |this, cx| {
-                        if let Some(csv) = &mut this.csv {
+                        if let Some(csv) = &mut this.data.csv {
                             csv.path = path;
                         }
                         this.csv_load_preview();
@@ -3352,7 +3381,9 @@ impl AppView {
     }
 
     pub fn csv_load_preview(&mut self) {
-        let Some(csv) = &mut self.csv else { return };
+        let Some(csv) = &mut self.data.csv else {
+            return;
+        };
         let path = csv.path.trim().to_string();
         if path.is_empty() {
             csv.error = Some("先选择或输入 CSV 文件路径".into());
@@ -3362,7 +3393,7 @@ impl AppView {
         let abs = if std::path::Path::new(&path).is_absolute() {
             std::path::PathBuf::from(&path)
         } else {
-            self.index.root.join(&path)
+            self.core.index.root.join(&path)
         };
         match std::fs::read_to_string(&abs) {
             Ok(text) => match csv_import::parse_csv(&text) {
@@ -3379,7 +3410,7 @@ impl AppView {
     }
 
     pub fn csv_run_import(&mut self) {
-        let Some(csv) = &self.csv else { return };
+        let Some(csv) = &self.data.csv else { return };
         let Some(table) = &csv.table else {
             return;
         };
@@ -3387,15 +3418,21 @@ impl AppView {
             folder: csv.folder.trim().trim_matches('/').to_string(),
             roles: csv.roles.clone(),
         };
-        let existing: BTreeSet<String> = self.index.entries.keys().cloned().collect();
+        let existing: BTreeSet<String> = self.core.index.entries.keys().cloned().collect();
         let (notes, report) = csv_import::plan_import(table, &plan, &existing);
         let mut created = 0;
         let mut failures = Vec::new();
         for note in &notes {
-            match vaultfs::atomic_write(&self.index.root, &note.rel_path, note.content.as_bytes()) {
+            match vaultfs::atomic_write(
+                &self.core.index.root,
+                &note.rel_path,
+                note.content.as_bytes(),
+            ) {
                 Ok(()) => {
                     self.record_self_write(&note.rel_path, &note.content);
-                    self.index.upsert_content(&note.rel_path, &note.content);
+                    self.core
+                        .index
+                        .upsert_content(&note.rel_path, &note.content);
                     created += 1;
                 }
                 Err(e) => failures.push(format!("{}：{e}", note.rel_path)),
@@ -3418,10 +3455,10 @@ impl AppView {
         if !failures.is_empty() {
             text.push_str(&format!("，失败：{}", failures.join("；")));
         }
-        if let Some(csv) = &mut self.csv {
+        if let Some(csv) = &mut self.data.csv {
             csv.report = Some(text.clone());
         }
-        self.status_msg = text;
+        self.core.status_msg = text;
     }
 
     pub fn render_csv_dialog(
@@ -3430,7 +3467,7 @@ impl AppView {
         win_h: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let csv = self.csv.as_ref()?;
+        let csv = self.data.csv.as_ref()?;
         let t = self.theme();
         let mut body =
             div()
@@ -3457,7 +3494,7 @@ impl AppView {
                                 .id("csv-close")
                                 .child(icon("x", 16., c(t.text_muted)))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.csv = None;
+                                    this.data.csv = None;
                                     cx.notify();
                                 })),
                         ),
@@ -3580,7 +3617,7 @@ impl AppView {
                             false,
                             cx,
                             move |this, cx| {
-                                if let Some(csv) = &mut this.csv {
+                                if let Some(csv) = &mut this.data.csv {
                                     if let Some(role) = csv.roles.get_mut(i) {
                                         *role = match role {
                                             ColumnRole::Title => ColumnRole::Property(
@@ -3608,7 +3645,7 @@ impl AppView {
                     .gap(px(8.))
                     .child(
                         self.data_button("csv-cancel", "取消", false, cx, |this, cx| {
-                            this.csv = None;
+                            this.data.csv = None;
                             cx.notify();
                         }),
                     )
@@ -3651,7 +3688,7 @@ impl AppView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                        this.csv = None;
+                        this.data.csv = None;
                         cx.notify();
                     }),
                 )
@@ -3706,7 +3743,7 @@ impl AppView {
                 value.to_string()
             })
             .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(csv) = &mut this.csv {
+                if let Some(csv) = &mut this.data.csv {
                     csv.focus = focus;
                 }
                 cx.notify();
@@ -3735,9 +3772,9 @@ impl AppView {
                 .text_color(c(t.accent))
                 .child(target.to_string());
         }
-        let Some(resolved) = self.index.resolve_asset(target, from_rel) else {
+        let Some(resolved) = self.core.index.resolve_asset(target, from_rel) else {
             // Note embed or missing file.
-            if let Some(note_rel) = self.index.resolve_link(target, from_rel) {
+            if let Some(note_rel) = self.core.index.resolve_link(target, from_rel) {
                 let title = index::title_of(&note_rel);
                 return div()
                     .mb(px(14.))
@@ -3782,7 +3819,7 @@ impl AppView {
         if AssetKind::from_path(&resolved) == AssetKind::Image {
             let w = width.unwrap_or(640.).min(760.);
             return div().mb(px(14.)).child(
-                img(self.index.root.join(&resolved))
+                img(self.core.index.root.join(&resolved))
                     .w(px(w))
                     .max_w_full()
                     .rounded(px(8.)),
@@ -3817,6 +3854,7 @@ impl AppView {
     /// insert the embed link at the cursor. Returns true if handled.
     pub fn insert_attachment_bytes(&mut self, bytes: &[u8], ext: &str) -> bool {
         let folder = self
+            .core
             .settings
             .attachment_folder
             .trim()
@@ -3837,19 +3875,19 @@ impl AppView {
         let file = name.rsplit('/').next().unwrap_or(&name).to_string();
         let mut rel = format!("{folder}/{file}");
         let mut n = 1;
-        while self.index.root.join(&rel).exists() {
+        while self.core.index.root.join(&rel).exists() {
             n += 1;
             let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(&file);
             rel = format!("{folder}/{stem} {n}.{ext}");
         }
-        if let Err(e) = vaultfs::atomic_write(&self.index.root, &rel, bytes) {
-            self.status_msg = format!("保存附件失败：{e}");
+        if let Err(e) = vaultfs::atomic_write(&self.core.index.root, &rel, bytes) {
+            self.core.status_msg = format!("保存附件失败：{e}");
             return false;
         }
-        self.index.upsert_other_file(&rel);
+        self.core.index.upsert_other_file(&rel);
         let link = format!("![[{}]]", rel.rsplit('/').next().unwrap_or(&rel));
         self.insert_text_at_cursor(&link);
-        self.status_msg = format!("已存入附件 {rel}");
+        self.core.status_msg = format!("已存入附件 {rel}");
         true
     }
 
@@ -3858,12 +3896,12 @@ impl AppView {
         if !rel.ends_with(".md") {
             return;
         }
-        let leaf = self.focused_leaf;
+        let leaf = self.space.focused_leaf;
         if self.mode_of(leaf) == EditorMode::Reading {
             self.set_mode(leaf, EditorMode::LivePreview);
         }
         self.ensure_editor(leaf, &rel);
-        if let Some(ed) = self.editors.get_mut(&(leaf, rel.clone())) {
+        if let Some(ed) = self.edit.editors.get_mut(&(leaf, rel.clone())) {
             ed.insert_text(text);
         }
     }
@@ -3878,9 +3916,9 @@ impl AppView {
             if name.ends_with(".md") {
                 // Dropped note: copy into vault root and open.
                 if let Ok(bytes) = std::fs::read(path) {
-                    if vaultfs::atomic_write(&self.index.root, &name, &bytes).is_ok() {
+                    if vaultfs::atomic_write(&self.core.index.root, &name, &bytes).is_ok() {
                         let content = String::from_utf8_lossy(&bytes).into_owned();
-                        self.index.upsert_content(&name, &content);
+                        self.core.index.upsert_content(&name, &content);
                         self.open_note(&name);
                         inserted += 1;
                     }
@@ -3893,6 +3931,7 @@ impl AppView {
                 .unwrap_or_default();
             if let Ok(bytes) = std::fs::read(path) {
                 let folder = self
+                    .core
                     .settings
                     .attachment_folder
                     .trim()
@@ -3905,13 +3944,13 @@ impl AppView {
                 };
                 let mut rel = format!("{folder}/{name}");
                 let mut n = 1;
-                while self.index.root.join(&rel).exists() {
+                while self.core.index.root.join(&rel).exists() {
                     n += 1;
                     let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
                     rel = format!("{folder}/{stem} {n}.{ext}");
                 }
-                if vaultfs::atomic_write(&self.index.root, &rel, &bytes).is_ok() {
-                    self.index.upsert_other_file(&rel);
+                if vaultfs::atomic_write(&self.core.index.root, &rel, &bytes).is_ok() {
+                    self.core.index.upsert_other_file(&rel);
                     let link = format!("![[{}]]", rel.rsplit('/').next().unwrap_or(&rel));
                     self.insert_text_at_cursor(&link);
                     inserted += 1;
@@ -3919,24 +3958,28 @@ impl AppView {
             }
         }
         if inserted > 0 {
-            self.status_msg = format!("已导入 {inserted} 个文件");
+            self.core.status_msg = format!("已导入 {inserted} 个文件");
         }
     }
 
     pub fn new_base(&mut self) {
         let mut n = 1;
         let mut rel = "未命名数据库.base".to_string();
-        while self.index.root.join(&rel).exists() {
+        while self.core.index.root.join(&rel).exists() {
             n += 1;
             rel = format!("未命名数据库 {n}.base");
         }
-        match vaultfs::atomic_write(&self.index.root, &rel, base::sample_base_yaml().as_bytes()) {
+        match vaultfs::atomic_write(
+            &self.core.index.root,
+            &rel,
+            base::sample_base_yaml().as_bytes(),
+        ) {
             Ok(()) => {
-                self.index.upsert_other_file(&rel);
+                self.core.index.upsert_other_file(&rel);
                 self.open_note(&rel);
-                self.status_msg = format!("已新建数据库 {rel}");
+                self.core.status_msg = format!("已新建数据库 {rel}");
             }
-            Err(e) => self.status_msg = e,
+            Err(e) => self.core.status_msg = e,
         }
     }
 
@@ -3958,22 +4001,24 @@ impl AppView {
         // 日历无日期点选排期：Esc 取消
         if ks.key == "escape"
             && self
+                .data
                 .base_states
                 .values()
                 .any(|s| s.cal_schedule_pick.is_some())
         {
-            for s in self.base_states.values_mut() {
+            for s in self.data.base_states.values_mut() {
                 s.cal_schedule_pick = None;
             }
             cx.notify();
             return true;
         }
         // CSV dialog inputs
-        if self.csv.is_some() {
+        if self.data.csv.is_some() {
             match ks.key.as_str() {
-                "escape" => self.csv = None,
+                "escape" => self.data.csv = None,
                 "enter" => {
                     let has_table = self
+                        .data
                         .csv
                         .as_ref()
                         .map(|c| c.table.is_some())
@@ -3985,7 +4030,7 @@ impl AppView {
                     }
                 }
                 "tab" => {
-                    if let Some(csv) = &mut self.csv {
+                    if let Some(csv) = &mut self.data.csv {
                         csv.focus = match csv.focus {
                             CsvFocus::Path => CsvFocus::Folder,
                             CsvFocus::Folder => CsvFocus::Path,
@@ -3993,7 +4038,7 @@ impl AppView {
                     }
                 }
                 "backspace" => {
-                    if let Some(csv) = &mut self.csv {
+                    if let Some(csv) = &mut self.data.csv {
                         match csv.focus {
                             CsvFocus::Path => {
                                 csv.path.pop();
@@ -4007,7 +4052,7 @@ impl AppView {
                 _ => {
                     if !secondary {
                         if let Some(ch) = &ks.key_char {
-                            if let Some(csv) = &mut self.csv {
+                            if let Some(csv) = &mut self.data.csv {
                                 match csv.focus {
                                     CsvFocus::Path => csv.path.push_str(ch),
                                     CsvFocus::Folder => csv.folder.push_str(ch),
@@ -4021,26 +4066,26 @@ impl AppView {
             return true;
         }
         // Attachment rename
-        if self.asset_edit.is_some() {
+        if self.data.asset_edit.is_some() {
             match ks.key.as_str() {
                 "escape" => {
-                    self.asset_edit = None;
-                    self.active_input = ActiveInput::None;
+                    self.data.asset_edit = None;
+                    self.edit.active_input = ActiveInput::None;
                 }
                 "enter" => {
-                    if let Some((rel, buffer)) = self.asset_edit.take() {
+                    if let Some((rel, buffer)) = self.data.asset_edit.take() {
                         self.rename_asset(&rel, &buffer);
                     }
                 }
                 "backspace" => {
-                    if let Some((_, buffer)) = &mut self.asset_edit {
+                    if let Some((_, buffer)) = &mut self.data.asset_edit {
                         buffer.pop();
                     }
                 }
                 _ => {
                     if !secondary {
                         if let Some(ch) = &ks.key_char {
-                            if let Some((_, buffer)) = &mut self.asset_edit {
+                            if let Some((_, buffer)) = &mut self.data.asset_edit {
                                 buffer.push_str(ch);
                             }
                         }
@@ -4051,15 +4096,15 @@ impl AppView {
             return true;
         }
         // Property inline edit
-        if self.prop_edit.is_some() {
+        if self.data.prop_edit.is_some() {
             match ks.key.as_str() {
                 "escape" => {
-                    self.prop_edit = None;
-                    self.active_input = ActiveInput::None;
+                    self.data.prop_edit = None;
+                    self.edit.active_input = ActiveInput::None;
                 }
                 "enter" => self.commit_prop_edit(),
                 "backspace" => {
-                    if let Some(edit) = &mut self.prop_edit {
+                    if let Some(edit) = &mut self.data.prop_edit {
                         if edit.editing_key {
                             edit.key.pop();
                         } else {
@@ -4070,7 +4115,7 @@ impl AppView {
                 _ => {
                     if !secondary {
                         if let Some(ch) = &ks.key_char {
-                            if let Some(edit) = &mut self.prop_edit {
+                            if let Some(edit) = &mut self.data.prop_edit {
                                 if edit.editing_key {
                                     edit.key.push_str(ch);
                                 } else {
@@ -4086,6 +4131,7 @@ impl AppView {
         }
         // Relation editor (search + multi-select)
         let relation_base = self
+            .data
             .base_states
             .iter()
             .find(|(_, s)| s.relation_edit.is_some())
@@ -4093,12 +4139,13 @@ impl AppView {
         if let Some(base_rel) = relation_base {
             match ks.key.as_str() {
                 "escape" | "enter" if ks.key == "escape" => {
-                    if let Some(s) = self.base_states.get_mut(&base_rel) {
+                    if let Some(s) = self.data.base_states.get_mut(&base_rel) {
                         s.relation_edit = None;
                     }
                 }
                 "enter" => {
                     let index = self
+                        .data
                         .base_states
                         .get(&base_rel)
                         .and_then(|s| s.relation_edit.as_ref().map(|e| e.index))
@@ -4110,7 +4157,7 @@ impl AppView {
                 }
                 "up" | "down" => {
                     let count = self.relation_candidate_paths(&base_rel).len();
-                    if let Some(s) = self.base_states.get_mut(&base_rel) {
+                    if let Some(s) = self.data.base_states.get_mut(&base_rel) {
                         if let Some(e) = &mut s.relation_edit {
                             if count > 0 {
                                 e.index = if ks.key == "down" {
@@ -4123,7 +4170,7 @@ impl AppView {
                     }
                 }
                 "backspace" => {
-                    if let Some(s) = self.base_states.get_mut(&base_rel) {
+                    if let Some(s) = self.data.base_states.get_mut(&base_rel) {
                         if let Some(e) = &mut s.relation_edit {
                             e.query.pop();
                             e.index = 0;
@@ -4133,7 +4180,7 @@ impl AppView {
                 _ => {
                     if !secondary {
                         if let Some(ch) = &ks.key_char {
-                            if let Some(s) = self.base_states.get_mut(&base_rel) {
+                            if let Some(s) = self.data.base_states.get_mut(&base_rel) {
                                 if let Some(e) = &mut s.relation_edit {
                                     e.query.push_str(ch);
                                     e.index = 0;
@@ -4148,19 +4195,21 @@ impl AppView {
         }
         // Base cell edit / filter
         let focused_base = self
+            .data
             .base_states
             .iter()
             .find(|(_, s)| s.editing.is_some() || s.filter_focused)
             .map(|(rel, _)| rel.clone());
         if let Some(base_rel) = focused_base {
             let editing = self
+                .data
                 .base_states
                 .get(&base_rel)
                 .map(|s| s.editing.is_some())
                 .unwrap_or(false);
             match ks.key.as_str() {
                 "escape" => {
-                    if let Some(s) = self.base_states.get_mut(&base_rel) {
+                    if let Some(s) = self.data.base_states.get_mut(&base_rel) {
                         s.editing = None;
                         s.filter_focused = false;
                     }
@@ -4168,12 +4217,12 @@ impl AppView {
                 "enter" => {
                     if editing {
                         self.commit_cell_edit(&base_rel);
-                    } else if let Some(s) = self.base_states.get_mut(&base_rel) {
+                    } else if let Some(s) = self.data.base_states.get_mut(&base_rel) {
                         s.filter_focused = false;
                     }
                 }
                 "backspace" => {
-                    if let Some(s) = self.base_states.get_mut(&base_rel) {
+                    if let Some(s) = self.data.base_states.get_mut(&base_rel) {
                         if let Some(edit) = &mut s.editing {
                             edit.buffer.pop();
                         } else {
@@ -4184,7 +4233,7 @@ impl AppView {
                 _ => {
                     if !secondary {
                         if let Some(ch) = &ks.key_char {
-                            if let Some(s) = self.base_states.get_mut(&base_rel) {
+                            if let Some(s) = self.data.base_states.get_mut(&base_rel) {
                                 if let Some(edit) = &mut s.editing {
                                     edit.buffer.push_str(ch);
                                 } else {
@@ -4202,7 +4251,7 @@ impl AppView {
     }
 
     pub(crate) fn commit_prop_edit(&mut self) {
-        let Some(edit) = self.prop_edit.take() else {
+        let Some(edit) = self.data.prop_edit.take() else {
             return;
         };
         if edit.editing_key {
@@ -4220,7 +4269,7 @@ impl AppView {
                         .find(|prop| prop.key == key)
                         .map(|prop| prop.value.display())
                 });
-            self.prop_edit = Some(PropEdit {
+            self.data.prop_edit = Some(PropEdit {
                 rel: edit.rel,
                 key,
                 buffer: existing.unwrap_or_default(),
@@ -4242,22 +4291,24 @@ impl AppView {
             self.effective_prop_type(&edit.key, inferred)
         };
         match self.write_property(&edit.rel, &edit.key, ty, &edit.buffer) {
-            Ok(()) => self.status_msg = format!("已更新属性 {}", edit.key),
+            Ok(()) => self.core.status_msg = format!("已更新属性 {}", edit.key),
             Err(e) => {
-                self.status_msg = e;
-                self.prop_edit = Some(edit);
+                self.core.status_msg = e;
+                self.data.prop_edit = Some(edit);
             }
         }
     }
 
     pub(crate) fn commit_cell_edit(&mut self, base_rel: &str) {
         let edit = self
+            .data
             .base_states
             .get_mut(base_rel)
             .and_then(|s| s.editing.take());
         let Some(edit) = edit else { return };
         let ty = {
             let inferred = self
+                .core
                 .index
                 .note(&edit.rel)
                 .and_then(|n| n.props.get(&edit.column))
@@ -4281,7 +4332,7 @@ impl AppView {
         };
         match self.write_property(&edit.rel, &edit.column, ty, &edit.buffer) {
             Ok(()) => {}
-            Err(e) => self.status_msg = e,
+            Err(e) => self.core.status_msg = e,
         }
     }
 }

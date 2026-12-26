@@ -120,16 +120,17 @@ impl AppView {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) => {
-                self.status_msg = format!("读取 CSV 失败：{e}");
+                self.core.status_msg = format!("读取 CSV 失败：{e}");
                 return;
             }
         };
         let (headers, rows) = csv_preview(&text);
         if headers.is_empty() {
-            self.status_msg = "CSV 是空的，没有可导入的列".into();
+            self.core.status_msg = "CSV 是空的，没有可导入的列".into();
             return;
         }
         let fields: Vec<(u64, String, bool)> = self
+            .data
             .qbase_states
             .get(rel)
             .and_then(|s| s.doc.as_ref())
@@ -142,7 +143,7 @@ impl AppView {
             })
             .unwrap_or_default();
         let mapping = csv_default_mapping(&headers, &fields);
-        if let Some(s) = self.qbase_states.get_mut(rel) {
+        if let Some(s) = self.data.qbase_states.get_mut(rel) {
             s.csv_import = Some(QBaseCsvImport {
                 file_name,
                 text,
@@ -156,7 +157,11 @@ impl AppView {
     }
 
     pub(crate) fn qbase_table_idx(&self, rel: &str) -> usize {
-        self.qbase_states.get(rel).map(|s| s.table_idx).unwrap_or(0)
+        self.data
+            .qbase_states
+            .get(rel)
+            .map(|s| s.table_idx)
+            .unwrap_or(0)
     }
 
     /// Screenshot staging: import dialog open with sample data.
@@ -165,6 +170,7 @@ impl AppView {
         let text = "项目,状态,工时,负责人\n官网改版,进行中,64,阿赵\n移动端适配,未开始,40,小李\n数据迁移,已完成,16,阿赵\n";
         let (headers, rows) = csv_preview(text);
         let fields: Vec<(u64, String, bool)> = self
+            .data
             .qbase_states
             .get(rel)
             .and_then(|s| s.doc.as_ref())
@@ -177,7 +183,7 @@ impl AppView {
             })
             .unwrap_or_default();
         let mapping = csv_default_mapping(&headers, &fields);
-        if let Some(s) = self.qbase_states.get_mut(rel) {
+        if let Some(s) = self.data.qbase_states.get_mut(rel) {
             s.csv_import = Some(QBaseCsvImport {
                 file_name: "项目清单.csv".into(),
                 text: text.into(),
@@ -195,6 +201,7 @@ impl AppView {
             return;
         };
         let Some(draft) = self
+            .data
             .qbase_states
             .get_mut(rel)
             .and_then(|s| s.csv_import.take())
@@ -202,7 +209,7 @@ impl AppView {
             return;
         };
         let mut msg = String::new();
-        if let Some(s) = self.qbase_states.get_mut(rel) {
+        if let Some(s) = self.data.qbase_states.get_mut(rel) {
             if let Some(doc) = &mut s.doc {
                 if draft.new_table {
                     let name = draft
@@ -298,7 +305,7 @@ impl AppView {
         }
         self.qbase_save(rel);
         if !msg.is_empty() {
-            self.status_msg = msg;
+            self.core.status_msg = msg;
         }
     }
 
@@ -310,7 +317,7 @@ impl AppView {
             return;
         };
         let out = {
-            let Some(state) = self.qbase_states.get(rel) else {
+            let Some(state) = self.data.qbase_states.get(rel) else {
                 return;
             };
             let Some(doc) = &state.doc else { return };
@@ -346,16 +353,16 @@ impl AppView {
             Some(d) => format!("{d}/{name}"),
             None => name.to_string(),
         };
-        while self.index.root.join(rel_of(&name)).exists() {
+        while self.core.index.root.join(rel_of(&name)).exists() {
             n += 1;
             name = format!("{base_name}-{n}.csv");
         }
         let target = rel_of(&name);
-        match vaultfs::atomic_write(&self.index.root, &target, text.as_bytes()) {
+        match vaultfs::atomic_write(&self.core.index.root, &target, text.as_bytes()) {
             Ok(()) => {
-                self.status_msg = format!("已导出 {nrows} 行到 {target}");
+                self.core.status_msg = format!("已导出 {nrows} 行到 {target}");
             }
-            Err(e) => self.status_msg = format!("导出 CSV 失败：{e}"),
+            Err(e) => self.core.status_msg = format!("导出 CSV 失败：{e}"),
         }
     }
 
@@ -417,11 +424,13 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let (rel, draft) = self
+            .data
             .qbase_states
             .iter()
             .find_map(|(r, s)| s.csv_import.clone().map(|d| (r.clone(), d)))?;
         let t = self.theme();
         let fields: Vec<(u64, String, FieldType)> = self
+            .data
             .qbase_states
             .get(&rel)
             .and_then(|s| s.doc.as_ref())
@@ -476,7 +485,7 @@ impl AppView {
                                 .id("qbase-csv-close")
                                 .child(icon("x", 16., c(t.text_muted)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(s) = this.qbase_states.get_mut(&rel_cancel) {
+                                    if let Some(s) = this.data.qbase_states.get_mut(&rel_cancel) {
                                         s.csv_import = None;
                                     }
                                     cx.notify();
@@ -495,7 +504,7 @@ impl AppView {
                                 .on_click(cx.listener({
                                     let rel_mode = rel_mode.clone();
                                     move |this, _, _, cx| {
-                                        if let Some(s) = this.qbase_states.get_mut(&rel_mode) {
+                                        if let Some(s) = this.data.qbase_states.get_mut(&rel_mode) {
                                             if let Some(d) = &mut s.csv_import {
                                                 d.new_table = false;
                                             }
@@ -509,7 +518,7 @@ impl AppView {
                                 .id("qbase-csv-mode-new")
                                 .child(chip("新建表（自动推断类型）".into(), draft.new_table))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(s) = this.qbase_states.get_mut(&rel_mode) {
+                                    if let Some(s) = this.data.qbase_states.get_mut(&rel_mode) {
                                         if let Some(d) = &mut s.csv_import {
                                             d.new_table = true;
                                         }
@@ -641,7 +650,7 @@ impl AppView {
                                 .hover(|s| s.border_color(c(t.accent)))
                                 .child(label)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(s) = this.qbase_states.get_mut(&rel_c) {
+                                    if let Some(s) = this.data.qbase_states.get_mut(&rel_c) {
                                         if let Some(d) = &mut s.csv_import {
                                             if let Some(m) = d.mapping.get_mut(ci) {
                                                 *m = match m {
@@ -696,7 +705,7 @@ impl AppView {
                         .on_click(cx.listener({
                             let rel_cancel = rel.clone();
                             move |this, _, _, cx| {
-                                if let Some(s) = this.qbase_states.get_mut(&rel_cancel) {
+                                if let Some(s) = this.data.qbase_states.get_mut(&rel_cancel) {
                                     s.csv_import = None;
                                 }
                                 cx.notify();
@@ -746,7 +755,7 @@ impl AppView {
                         .child(body),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(s) = this.qbase_states.get_mut(&rel_scrim) {
+                    if let Some(s) = this.data.qbase_states.get_mut(&rel_scrim) {
                         s.csv_import = None;
                     }
                     cx.notify();

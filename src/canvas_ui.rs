@@ -167,9 +167,10 @@ impl CanvasState {
 
 impl AppView {
     fn canvas_state(&mut self, rel: &str) -> &mut CanvasState {
-        let root = self.index.root.clone();
+        let root = self.core.index.root.clone();
         let demo = std::env::var("OBNOTE_DEMO").unwrap_or_default() == "canvas";
-        self.canvas_states
+        self.data
+            .canvas_states
             .entry(rel.to_string())
             .or_insert_with(|| CanvasState::load(&root, rel, demo))
     }
@@ -191,22 +192,22 @@ impl AppView {
                 .timer(Duration::from_millis(600))
                 .await;
             let _ = this.update(cx, |this, _cx| {
-                let Some(st) = this.canvas_states.get(&rel) else {
+                let Some(st) = this.data.canvas_states.get(&rel) else {
                     return;
                 };
                 if st.save_gen != gen || st.error.is_some() {
                     return;
                 }
                 let json = st.doc.to_json();
-                let root = this.index.root.clone();
+                let root = this.core.index.root.clone();
                 if let Err(e) = vaultfs::atomic_write(&root, &rel, json.as_bytes()) {
-                    this.status_msg = format!("Canvas 保存失败：{e}");
+                    this.core.status_msg = format!("Canvas 保存失败：{e}");
                 } else {
-                    this.self_writes.insert(
+                    this.sync.self_writes.insert(
                         rel.clone(),
                         (vaultfs::content_hash(json.as_bytes()), Instant::now()),
                     );
-                    this.index.upsert_other_file(&rel);
+                    this.core.index.upsert_other_file(&rel);
                 }
             });
         })
@@ -221,6 +222,7 @@ impl AppView {
 
     pub fn new_canvas(&mut self) {
         let folder = self
+            .core
             .settings
             .new_note_folder
             .trim()
@@ -233,20 +235,20 @@ impl AppView {
         };
         let mut rel = format!("{base}.canvas");
         let mut n = 1;
-        while self.index.root.join(&rel).exists() {
+        while self.core.index.root.join(&rel).exists() {
             n += 1;
             rel = format!("{base} {n}.canvas");
         }
         let mut doc = CanvasDoc::new();
         doc.add_text(-160, -60, 320, 120, "双击编辑这张卡片");
         let json = doc.to_json();
-        match vaultfs::atomic_write(&self.index.root.clone(), &rel, json.as_bytes()) {
+        match vaultfs::atomic_write(&self.core.index.root.clone(), &rel, json.as_bytes()) {
             Ok(()) => {
-                self.index.upsert_other_file(&rel);
+                self.core.index.upsert_other_file(&rel);
                 self.open_note(&rel);
-                self.status_msg = format!("已新建 Canvas：{}", index::title_of(&rel));
+                self.core.status_msg = format!("已新建 Canvas：{}", index::title_of(&rel));
             }
-            Err(e) => self.status_msg = format!("新建 Canvas 失败：{e}"),
+            Err(e) => self.core.status_msg = format!("新建 Canvas 失败：{e}"),
         }
     }
 
@@ -256,11 +258,12 @@ impl AppView {
         };
         self.canvas_push_history(&rel);
         let center_note = self
+            .space
             .recent_notes
             .iter()
             .find(|r| r.ends_with(".md"))
             .cloned()
-            .or_else(|| self.index.entries.keys().next().cloned());
+            .or_else(|| self.core.index.entries.keys().next().cloned());
         let id = {
             let st = self.canvas_state(&rel);
             let (wx, wy) = st.to_world(st.viewport.0 / 2., st.viewport.1 / 2.);
@@ -404,12 +407,14 @@ impl AppView {
         // here, so composition cannot double-insert — same contract
         // as the note editor and the AI input.
         if self
+            .data
             .canvas_states
             .get(&rel)
             .map(|st| st.editing.is_some())
             .unwrap_or(false)
         {
             let composing = self
+                .data
                 .canvas_states
                 .get(&rel)
                 .and_then(|st| st.editing.as_ref())
@@ -635,10 +640,10 @@ impl AppView {
     /// global confirm dialog (Esc cancels, Enter confirms).
     fn canvas_confirm_open_link(&mut self, url: &str) {
         if !canvas::is_openable_link_url(url) {
-            self.status_msg = format!("链接卡 URL 不可打开（仅支持 http/https）：{url}");
+            self.core.status_msg = format!("链接卡 URL 不可打开（仅支持 http/https）：{url}");
             return;
         }
-        self.confirm = Some(ConfirmState {
+        self.overlays.confirm = Some(ConfirmState {
             title: "在浏览器中打开链接？".into(),
             body: format!("将在系统默认浏览器中打开：\n{url}"),
             confirm_label: "打开".into(),
@@ -652,20 +657,21 @@ impl AppView {
     // All platform ranges are UTF-16; EditorState speaks UTF-8.
 
     pub(crate) fn canvas_input_active(&self) -> bool {
-        !self.palette_open
-            && !self.settings_open
-            && self.context_menu.is_none()
-            && self.confirm.is_none()
+        !self.overlays.palette_open
+            && !self.prefs.settings_open
+            && self.overlays.context_menu.is_none()
+            && self.overlays.confirm.is_none()
             && self
                 .active_canvas_rel()
-                .and_then(|rel| self.canvas_states.get(&rel))
+                .and_then(|rel| self.data.canvas_states.get(&rel))
                 .map(|st| st.editing.is_some())
                 .unwrap_or(false)
     }
 
     fn canvas_edit_editor(&self) -> Option<&EditorState> {
         let rel = self.active_canvas_rel()?;
-        self.canvas_states
+        self.data
+            .canvas_states
             .get(&rel)?
             .editing
             .as_ref()
@@ -674,7 +680,8 @@ impl AppView {
 
     fn canvas_edit_editor_mut(&mut self) -> Option<&mut EditorState> {
         let rel = self.active_canvas_rel()?;
-        self.canvas_states
+        self.data
+            .canvas_states
             .get_mut(&rel)?
             .editing
             .as_mut()
@@ -749,7 +756,7 @@ impl AppView {
     /// coordinates (x, y, width, line height), refreshed at render.
     pub(crate) fn canvas_input_caret_bounds(&self) -> Option<(f32, f32, f32, f32)> {
         let rel = self.active_canvas_rel()?;
-        let st = self.canvas_states.get(&rel)?;
+        let st = self.data.canvas_states.get(&rel)?;
         st.editing.as_ref()?;
         let (x, y, line_h) = st.edit_caret;
         Some((x, y, 2., line_h.max(18.)))
@@ -1200,6 +1207,7 @@ impl AppView {
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     let rel = this.active_canvas_rel().unwrap_or_default();
                     let has_selection = this
+                        .data
                         .canvas_states
                         .get(&rel)
                         .map(|st| !st.selection.is_empty() || st.selected_edge.is_some())
@@ -1629,14 +1637,14 @@ impl AppView {
                     let title = index::title_of(&file);
                     let is_image = crate::assets::AssetKind::from_path(&file)
                         == crate::assets::AssetKind::Image;
-                    if is_image && self.index.root.join(&file).exists() {
+                    if is_image && self.core.index.root.join(&file).exists() {
                         div()
                             .flex_1()
                             .min_h(px(0.))
                             .overflow_hidden()
                             .rounded(px(8.))
                             .child(
-                                img(self.index.root.join(&file))
+                                img(self.core.index.root.join(&file))
                                     .w(px(w))
                                     .h(px(h))
                                     .object_fit(gpui::ObjectFit::Cover),
@@ -1644,6 +1652,7 @@ impl AppView {
                             .into_any_element()
                     } else {
                         let summary = self
+                            .core
                             .index
                             .note(&file)
                             .and_then(|n| n.content.clone())
@@ -1881,7 +1890,7 @@ impl AppView {
         // the note editor does for its leaf. Without this the OS
         // never delivers marked text and only key_char would arrive.
         if is_editing {
-            let focus = self.focus.clone();
+            let focus = self.core.focus.clone();
             let entity = cx.entity();
             card = card.child(
                 gpui_canvas(

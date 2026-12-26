@@ -57,7 +57,7 @@ impl AppView {
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.set_active_input(ActiveInput::BaseCell);
-                if let Some(s) = this.qbase_states.get_mut(&rel_c) {
+                if let Some(s) = this.data.qbase_states.get_mut(&rel_c) {
                     if let Some(fe) = &mut s.field_edit {
                         fe.focus = focus;
                         if focus != QBaseFieldFocus::Name {
@@ -108,7 +108,7 @@ impl AppView {
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                if let Some(s) = this.qbase_states.get_mut(&rel_c) {
+                if let Some(s) = this.data.qbase_states.get_mut(&rel_c) {
                     if let Some(fe) = &mut s.field_edit {
                         on_click(fe);
                     }
@@ -125,11 +125,12 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let (rel, fe) = self
+            .data
             .qbase_states
             .iter()
             .find_map(|(r, s)| s.field_edit.clone().map(|fe| (r.clone(), fe)))?;
         let t = self.theme();
-        let state = self.qbase_states.get(&rel)?;
+        let state = self.data.qbase_states.get(&rel)?;
         let doc = state.doc.as_ref()?;
         let table = doc.base.table(fe.tid)?;
         let is_primary = fe
@@ -202,7 +203,7 @@ impl AppView {
                         .hover(|s| s.bg(c(t.bg_hover)))
                         .child(icon("x", 14., c(t.text_muted)))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(s) = this.qbase_states.get_mut(&rel_close) {
+                            if let Some(s) = this.data.qbase_states.get_mut(&rel_close) {
                                 s.field_edit = None;
                             }
                             cx.notify();
@@ -258,7 +259,7 @@ impl AppView {
                 ))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    if let Some(s) = this.qbase_states.get_mut(&rel_ty) {
+                    if let Some(s) = this.data.qbase_states.get_mut(&rel_ty) {
                         if let Some(fe) = &mut s.field_edit {
                             fe.type_open = !fe.type_open;
                         }
@@ -345,7 +346,7 @@ impl AppView {
                             .when(allowed, |d| {
                                 d.on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    if let Some(s) = this.qbase_states.get_mut(&rel_c) {
+                                    if let Some(s) = this.data.qbase_states.get_mut(&rel_c) {
                                         if let Some(fe) = &mut s.field_edit {
                                             fe.draft.ty = cand;
                                             fe.type_open = false;
@@ -459,7 +460,7 @@ impl AppView {
                     .id(SharedString::from(format!("qbase-fe-unique-{rel}")))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        if let Some(s) = this.qbase_states.get_mut(&rel_u) {
+                        if let Some(s) = this.data.qbase_states.get_mut(&rel_u) {
                             if let Some(fe) = &mut s.field_edit {
                                 fe.draft.opts.unique = !fe.draft.opts.unique;
                             }
@@ -492,7 +493,7 @@ impl AppView {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        if let Some(s) = this.qbase_states.get_mut(&rel_dup) {
+                        if let Some(s) = this.data.qbase_states.get_mut(&rel_dup) {
                             let tid = s.field_edit.as_ref().map(|fe| fe.tid);
                             if let (Some(doc), Some(tid)) = (&mut s.doc, tid) {
                                 doc.duplicate_field(tid, fid);
@@ -524,7 +525,7 @@ impl AppView {
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            if let Some(s) = this.qbase_states.get_mut(&rel_del) {
+                            if let Some(s) = this.data.qbase_states.get_mut(&rel_del) {
                                 let tid = s.field_edit.as_ref().map(|fe| fe.tid);
                                 if let (Some(doc), Some(tid)) = (&mut s.doc, tid) {
                                     doc.remove_field(tid, fid);
@@ -555,7 +556,7 @@ impl AppView {
                     .child("取消")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        if let Some(s) = this.qbase_states.get_mut(&rel_cancel) {
+                        if let Some(s) = this.data.qbase_states.get_mut(&rel_cancel) {
                             s.field_edit = None;
                         }
                         cx.notify();
@@ -589,7 +590,7 @@ impl AppView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
-                        if let Some(s) = this.qbase_states.get_mut(&rel_scrim) {
+                        if let Some(s) = this.data.qbase_states.get_mut(&rel_scrim) {
                             s.field_edit = None;
                         }
                         cx.notify();
@@ -663,7 +664,8 @@ impl AppView {
                                     .hover(|s| s.opacity(0.8))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        if let Some(s) = this.qbase_states.get_mut(&rel_color) {
+                                        if let Some(s) = this.data.qbase_states.get_mut(&rel_color)
+                                        {
                                             if let Some(fe) = &mut s.field_edit {
                                                 if let Some(o) = fe.draft.opts.options.get_mut(i) {
                                                     o.color = (o.color + 1) % 10;
@@ -692,7 +694,7 @@ impl AppView {
                                     .child(icon("x", 13., c(t.text_faint)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        if let Some(s) = this.qbase_states.get_mut(&rel_del) {
+                                        if let Some(s) = this.data.qbase_states.get_mut(&rel_del) {
                                             if let Some(fe) = &mut s.field_edit {
                                                 if i < fe.draft.opts.options.len() {
                                                     fe.draft.opts.options.remove(i);
@@ -707,7 +709,7 @@ impl AppView {
                                     if drag.rel != rel_drop || drag.index == i {
                                         return;
                                     }
-                                    if let Some(s) = this.qbase_states.get_mut(&rel_drop) {
+                                    if let Some(s) = this.data.qbase_states.get_mut(&rel_drop) {
                                         if let Some(fe) = &mut s.field_edit {
                                             if drag.index < fe.draft.opts.options.len()
                                                 && i < fe.draft.opts.options.len()

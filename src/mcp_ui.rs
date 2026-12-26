@@ -135,28 +135,28 @@ impl AppView {
     // -----------------------------------------------------------------
     pub fn mcp_poll(&mut self, _cx: &mut Context<Self>) -> bool {
         let mut changed = false;
-        if let Some(rx) = &self.mcp.generate.rx {
+        if let Some(rx) = &self.assist.mcp.generate.rx {
             if let Ok(event) = rx.try_recv() {
                 changed = true;
-                self.mcp.generate.busy = false;
-                self.mcp.generate.rx = None;
+                self.assist.mcp.generate.busy = false;
+                self.assist.mcp.generate.rx = None;
                 match event {
                     GenerateEvent::Base(Ok((yaml, mock))) => {
-                        self.mcp.generate.base_yaml = Some(yaml);
-                        self.mcp.generate.base_mock = mock;
-                        self.mcp.generate.error = None;
+                        self.assist.mcp.generate.base_yaml = Some(yaml);
+                        self.assist.mcp.generate.base_mock = mock;
+                        self.assist.mcp.generate.error = None;
                     }
                     GenerateEvent::Base(Err(err)) => {
-                        self.mcp.generate.error = Some(err);
+                        self.assist.mcp.generate.error = Some(err);
                     }
                 }
             }
         }
         // Review queue: cheap pending-count check; full reload when the
         // review center is open or the count changed (status badge).
-        let pending = changeset_store::pending_count(&self.index.root);
-        if pending != self.mcp.review_seen_pending {
-            self.mcp.review_seen_pending = pending;
+        let pending = changeset_store::pending_count(&self.core.index.root);
+        if pending != self.assist.mcp.review_seen_pending {
+            self.assist.mcp.review_seen_pending = pending;
             self.refresh_review();
             changed = true;
         }
@@ -164,8 +164,9 @@ impl AppView {
     }
 
     pub fn refresh_review(&mut self) {
-        self.mcp.review_items = changeset_store::list(&self.index.root);
-        self.mcp.review_seen_pending = self
+        self.assist.mcp.review_items = changeset_store::list(&self.core.index.root);
+        self.assist.mcp.review_seen_pending = self
+            .assist
             .mcp
             .review_items
             .iter()
@@ -175,42 +176,42 @@ impl AppView {
 
     pub fn open_review_center(&mut self) {
         self.refresh_review();
-        self.right_visible = true;
-        self.right_view = RightView::Review;
-        self.plugin_sidebar = None;
+        self.sidebar.right_visible = true;
+        self.sidebar.right_view = RightView::Review;
+        self.plugins.plugin_sidebar = None;
         self.persist_workspace();
     }
 
     fn review_decide(&mut self, id: &str, approve: bool, cx: &mut Context<Self>) {
         if approve {
-            match changeset_store::approve(&self.index.root, id) {
+            match changeset_store::approve(&self.core.index.root, id) {
                 Ok((item, written)) => {
                     for rel in &written {
                         if let Ok(content) = std::fs::read_to_string(
-                            crate::vaultfs::confined_path(&self.index.root, rel)
+                            crate::vaultfs::confined_path(&self.core.index.root, rel)
                                 .unwrap_or_default(),
                         ) {
                             self.record_self_write(rel, &content);
-                            self.index.upsert_content(rel, &content);
+                            self.core.index.upsert_content(rel, &content);
                             if rel.ends_with(".xml") {
                                 self.qdoc_reload(rel);
                             }
                             if self.is_open(rel) && !self.rel_is_dirty(rel) {
                                 self.refresh_editors(rel, &content);
                             } else if self.is_open(rel) {
-                                self.conflicts.insert(rel.clone(), content);
+                                self.sync.conflicts.insert(rel.clone(), content);
                             }
                         }
                     }
-                    self.status_msg =
+                    self.core.status_msg =
                         format!("已批准 {}（{} 个文件落盘）", item.title, written.len());
                 }
-                Err(err) => self.status_msg = format!("批准失败：{err}"),
+                Err(err) => self.core.status_msg = format!("批准失败：{err}"),
             }
         } else {
-            match changeset_store::reject(&self.index.root, id) {
-                Ok(item) => self.status_msg = format!("已拒绝 {}", item.title),
-                Err(err) => self.status_msg = format!("拒绝失败：{err}"),
+            match changeset_store::reject(&self.core.index.root, id) {
+                Ok(item) => self.core.status_msg = format!("已拒绝 {}", item.title),
+                Err(err) => self.core.status_msg = format!("拒绝失败：{err}"),
             }
         }
         self.refresh_review();
@@ -221,20 +222,20 @@ impl AppView {
     // MCP server settings actions
     // -----------------------------------------------------------------
     fn mcp_save_server(&mut self) {
-        if let Err(err) = self.mcp.server.save() {
-            self.status_msg = format!("保存 MCP 配置失败：{err}");
+        if let Err(err) = self.assist.mcp.server.save() {
+            self.core.status_msg = format!("保存 MCP 配置失败：{err}");
         }
     }
 
     fn mcp_set_enabled(&mut self, enabled: bool) {
-        self.mcp.server.enabled = enabled;
+        self.assist.mcp.server.enabled = enabled;
         if enabled {
-            self.mcp.server.ensure_token();
+            self.assist.mcp.server.ensure_token();
         } else {
             self.mcp_stop_http();
         }
         self.mcp_save_server();
-        self.status_msg = if enabled {
+        self.core.status_msg = if enabled {
             "MCP Server 已开启（stdio 与 HTTP 均受此开关控制）".into()
         } else {
             "MCP Server 已关闭".into()
@@ -242,39 +243,39 @@ impl AppView {
     }
 
     fn mcp_stop_http(&mut self) {
-        if let Some(handle) = self.mcp.http.take() {
+        if let Some(handle) = self.assist.mcp.http.take() {
             handle.stop();
         }
     }
 
     fn mcp_set_http(&mut self, enabled: bool) {
-        self.mcp.server.http_enabled = enabled;
+        self.assist.mcp.server.http_enabled = enabled;
         if enabled {
-            if !self.mcp.server.enabled {
-                self.mcp.server.enabled = true;
+            if !self.assist.mcp.server.enabled {
+                self.assist.mcp.server.enabled = true;
             }
-            self.mcp.server.ensure_token();
+            self.assist.mcp.server.ensure_token();
             self.mcp_stop_http();
             match mcp_server::start_http(
-                self.index.root.clone(),
-                self.mcp.server.http_port,
-                self.mcp.server.token.clone(),
+                self.core.index.root.clone(),
+                self.assist.mcp.server.http_port,
+                self.assist.mcp.server.token.clone(),
             ) {
                 Ok(handle) => {
-                    self.status_msg = format!(
+                    self.core.status_msg = format!(
                         "MCP HTTP 已监听 127.0.0.1:{}（Bearer token 鉴权）",
                         handle.port
                     );
-                    self.mcp.http = Some(handle);
+                    self.assist.mcp.http = Some(handle);
                 }
                 Err(err) => {
-                    self.mcp.server.http_enabled = false;
-                    self.status_msg = err;
+                    self.assist.mcp.server.http_enabled = false;
+                    self.core.status_msg = err;
                 }
             }
         } else {
             self.mcp_stop_http();
-            self.status_msg = "MCP HTTP 已停止".into();
+            self.core.status_msg = "MCP HTTP 已停止".into();
         }
         self.mcp_save_server();
     }
@@ -283,22 +284,24 @@ impl AppView {
         let exe = std::env::current_exe()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "obnote".into());
-        let snippet = mcp_server::client_config_snippet_pretty(&exe, &self.index.root);
+        let snippet = mcp_server::client_config_snippet_pretty(&exe, &self.core.index.root);
         cx.write_to_clipboard(ClipboardItem::new_string(snippet));
-        self.status_msg = "客户端配置已复制（粘贴到 Claude Desktop / Cursor 的 MCP 配置）".into();
+        self.core.status_msg =
+            "客户端配置已复制（粘贴到 Claude Desktop / Cursor 的 MCP 配置）".into();
     }
 
     // -----------------------------------------------------------------
     // MCP client actions
     // -----------------------------------------------------------------
     fn mcp_save_clients(&mut self) {
-        if let Err(err) = self.mcp.clients_file.save() {
-            self.status_msg = format!("保存 MCP 客户端配置失败：{err}");
+        if let Err(err) = self.assist.mcp.clients_file.save() {
+            self.core.status_msg = format!("保存 MCP 客户端配置失败：{err}");
         }
     }
 
     fn mcp_connect(&mut self, name: &str) {
         let Some(config) = self
+            .assist
             .mcp
             .clients_file
             .servers
@@ -308,75 +311,80 @@ impl AppView {
         else {
             return;
         };
-        if let Some(mut old) = self.mcp.connected.remove(name) {
+        if let Some(mut old) = self.assist.mcp.connected.remove(name) {
             old.disconnect();
         }
         match McpClient::connect(config) {
             Ok(client) => {
-                self.status_msg = format!(
+                self.core.status_msg = format!(
                     "已连接 MCP server {name}，发现 {} 个工具（ext.{name}.*）",
                     client.tools.len()
                 );
-                self.mcp.client_errors.remove(name);
-                self.mcp.connected.insert(name.to_string(), client);
+                self.assist.mcp.client_errors.remove(name);
+                self.assist.mcp.connected.insert(name.to_string(), client);
             }
             Err(err) => {
-                self.mcp.client_errors.insert(name.to_string(), err.clone());
-                self.status_msg = format!("连接 {name} 失败：{err}");
+                self.assist
+                    .mcp
+                    .client_errors
+                    .insert(name.to_string(), err.clone());
+                self.core.status_msg = format!("连接 {name} 失败：{err}");
             }
         }
     }
 
     fn mcp_disconnect(&mut self, name: &str) {
-        if let Some(mut client) = self.mcp.connected.remove(name) {
+        if let Some(mut client) = self.assist.mcp.connected.remove(name) {
             client.disconnect();
-            self.status_msg = format!("已断开 {name}，其工具已从 Agent 工具表移除");
+            self.core.status_msg = format!("已断开 {name}，其工具已从 Agent 工具表移除");
         }
     }
 
     fn mcp_add_client(&mut self) {
         let config = McpClientConfig {
-            name: self.mcp.draft_name.trim().to_string(),
-            transport: if self.mcp.draft_transport_http {
+            name: self.assist.mcp.draft_name.trim().to_string(),
+            transport: if self.assist.mcp.draft_transport_http {
                 McpTransport::Http
             } else {
                 McpTransport::Stdio
             },
-            command: self.mcp.draft_command.trim().to_string(),
+            command: self.assist.mcp.draft_command.trim().to_string(),
             args: self
+                .assist
                 .mcp
                 .draft_args
                 .split_whitespace()
                 .map(|s| s.to_string())
                 .collect(),
-            url: self.mcp.draft_url.trim().to_string(),
-            token: self.mcp.draft_token.trim().to_string(),
+            url: self.assist.mcp.draft_url.trim().to_string(),
+            token: self.assist.mcp.draft_token.trim().to_string(),
             trusted: false,
             enabled: true,
             secret_state: Default::default(),
         };
         if let Err(err) = config.validate() {
-            self.status_msg = err;
+            self.core.status_msg = err;
             return;
         }
         if self
+            .assist
             .mcp
             .clients_file
             .servers
             .iter()
             .any(|s| s.name == config.name)
         {
-            self.status_msg = format!("已有同名 server {}", config.name);
+            self.core.status_msg = format!("已有同名 server {}", config.name);
             return;
         }
         let name = config.name.clone();
-        self.mcp.clients_file.servers.push(config);
+        self.assist.mcp.clients_file.servers.push(config);
         self.mcp_save_clients();
-        self.mcp.draft_name.clear();
-        self.mcp.draft_command.clear();
-        self.mcp.draft_args.clear();
-        self.mcp.draft_url.clear();
-        self.mcp.draft_token.clear();
+        self.assist.mcp.draft_name.clear();
+        self.assist.mcp.draft_command.clear();
+        self.assist.mcp.draft_args.clear();
+        self.assist.mcp.draft_url.clear();
+        self.assist.mcp.draft_token.clear();
         self.mcp_connect(&name);
     }
 
@@ -385,24 +393,24 @@ impl AppView {
     // -----------------------------------------------------------------
     pub fn open_generate(&mut self) {
         self.open_ai_sidebar(None);
-        self.mcp.generate_open = true;
+        self.assist.mcp.generate_open = true;
     }
 
     /// Enter in the AI input while the generation panel is open.
     /// Generates a .base database view only (plugin generation was
     /// removed; plugins come from GitHub / the market as TSX source).
     pub fn generate_submit(&mut self, _cx: &mut Context<Self>) {
-        let description = self.ai.input.text.trim().to_string();
-        if description.is_empty() || self.mcp.generate.busy {
+        let description = self.assist.ai.input.text.trim().to_string();
+        if description.is_empty() || self.assist.mcp.generate.busy {
             return;
         }
-        self.ai.input = crate::editor::EditorState::new(String::new());
-        self.mcp.generate.busy = true;
-        self.mcp.generate.error = None;
-        self.mcp.generate.base_yaml = None;
-        let config = self.ai.config.clone();
+        self.assist.ai.input = crate::editor::EditorState::new(String::new());
+        self.assist.mcp.generate.busy = true;
+        self.assist.mcp.generate.error = None;
+        self.assist.mcp.generate.base_yaml = None;
+        let config = self.assist.ai.config.clone();
         let (tx, rx) = channel::<GenerateEvent>();
-        self.mcp.generate.rx = Some(rx);
+        self.assist.mcp.generate.rx = Some(rx);
         std::thread::Builder::new()
             .name("obnote-ai-generate".into())
             .spawn(move || {
@@ -415,25 +423,25 @@ impl AppView {
     }
 
     fn generate_write_base(&mut self, cx: &mut Context<Self>) {
-        let Some(yaml) = self.mcp.generate.base_yaml.clone() else {
+        let Some(yaml) = self.assist.mcp.generate.base_yaml.clone() else {
             return;
         };
         // First free name: AI数据库.base, AI数据库-2.base, …
         let mut rel = "AI数据库.base".to_string();
         let mut n = 2;
-        while self.index.contains_file(&rel) {
+        while self.core.index.contains_file(&rel) {
             rel = format!("AI数据库-{n}.base");
             n += 1;
         }
-        match crate::vaultfs::atomic_write(&self.index.root, &rel, yaml.as_bytes()) {
+        match crate::vaultfs::atomic_write(&self.core.index.root, &rel, yaml.as_bytes()) {
             Ok(()) => {
                 self.record_self_write(&rel, &yaml);
-                self.index.upsert_other_file(&rel);
-                self.status_msg = format!("已写入 {rel} 并打开");
+                self.core.index.upsert_other_file(&rel);
+                self.core.status_msg = format!("已写入 {rel} 并打开");
                 self.open_note(&rel);
-                self.mcp.generate.base_yaml = None;
+                self.assist.mcp.generate.base_yaml = None;
             }
-            Err(err) => self.mcp.generate.error = Some(err),
+            Err(err) => self.assist.mcp.generate.error = Some(err),
         }
         cx.notify();
     }
@@ -443,7 +451,7 @@ impl AppView {
     // -----------------------------------------------------------------
     pub fn mcp_settings_content(&self, cx: &mut Context<Self>) -> (String, Div) {
         let t = self.theme();
-        let server = &self.mcp.server;
+        let server = &self.assist.mcp.server;
         let mut body = div().flex().flex_col();
 
         body = body.child(self.setting_row(
@@ -457,11 +465,11 @@ impl AppView {
         let exe = std::env::current_exe()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "obnote".into());
-        let snippet = mcp_server::client_config_snippet_pretty(&exe, &self.index.root);
+        let snippet = mcp_server::client_config_snippet_pretty(&exe, &self.core.index.root);
         body = body.child(
             self.setting_row(
                 "stdio 客户端配置",
-                &format!("命令：{exe} mcp --vault {}", self.index.root.display()),
+                &format!("命令：{exe} mcp --vault {}", self.core.index.root.display()),
                 small_button(&t, "mcp-copy-snippet".into(), "复制配置片段", true, false)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.mcp_copy_snippet(cx);
@@ -487,7 +495,7 @@ impl AppView {
                 &format!(
                     "POST http://127.0.0.1:{}/mcp，Bearer token 鉴权。{}",
                     server.http_port,
-                    if self.mcp.http.is_some() {
+                    if self.assist.mcp.http.is_some() {
                         "正在监听。"
                     } else {
                         "未监听。"
@@ -515,21 +523,21 @@ impl AppView {
                         small_button(&t, "mcp-copy-token".into(), "复制 token", false, false)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
-                                    this.mcp.server.token.clone(),
+                                    this.assist.mcp.server.token.clone(),
                                 ));
-                                this.status_msg = "token 已复制".into();
+                                this.core.status_msg = "token 已复制".into();
                                 cx.notify();
                             })),
                     )
                     .child(
                         small_button(&t, "mcp-regen-token".into(), "重新生成", false, false)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.mcp.server.token = mcp_server::generate_token();
+                                this.assist.mcp.server.token = mcp_server::generate_token();
                                 this.mcp_save_server();
-                                if this.mcp.server.http_enabled {
+                                if this.assist.mcp.server.http_enabled {
                                     this.mcp_set_http(true);
                                 }
-                                this.status_msg = "token 已重新生成".into();
+                                this.core.status_msg = "token 已重新生成".into();
                                 cx.notify();
                             })),
                     )
@@ -549,11 +557,11 @@ impl AppView {
                 "审核中心",
                 &format!(
                     "{} 个待审核 ChangeSet（MCP/Agent 提议的写操作在此批准）",
-                    self.mcp.review_seen_pending
+                    self.assist.mcp.review_seen_pending
                 ),
                 small_button(&t, "mcp-open-review".into(), "打开审核中心", false, false)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings_open = false;
+                        this.prefs.settings_open = false;
                         this.open_review_center();
                         cx.notify();
                     }))
@@ -581,12 +589,12 @@ impl AppView {
                     "连接后其工具注册进 Agent 工具表为 ext.<名称>.<工具>。未标记信任的 server，每次 Agent 调用前需你逐次确认。配置存在 Vault 之外。",
                 ),
         );
-        for config in &self.mcp.clients_file.servers {
+        for config in &self.assist.mcp.clients_file.servers {
             let name = config.name.clone();
-            let connected = self.mcp.connected.get(&name);
+            let connected = self.assist.mcp.connected.get(&name);
             let status = match connected {
                 Some(client) => format!("已连接 · {} 个工具", client.tools.len()),
-                None => match self.mcp.client_errors.get(&name) {
+                None => match self.assist.mcp.client_errors.get(&name) {
                     Some(err) => format!("连接失败：{err}"),
                     None => "未连接".into(),
                 },
@@ -616,6 +624,7 @@ impl AppView {
                             cx,
                             move |this, on| {
                                 if let Some(cfg) = this
+                                    .assist
                                     .mcp
                                     .clients_file
                                     .servers
@@ -624,7 +633,7 @@ impl AppView {
                                 {
                                     cfg.trusted = on;
                                 }
-                                if let Some(client) = this.mcp.connected.get_mut(&name_t) {
+                                if let Some(client) = this.assist.mcp.connected.get_mut(&name_t) {
                                     client.config.trusted = on;
                                 }
                                 this.mcp_save_clients();
@@ -649,7 +658,11 @@ impl AppView {
                             small_button(&t, format!("mcp-del-{name}"), "删除", false, true)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.mcp_disconnect(&name_x);
-                                    this.mcp.clients_file.servers.retain(|s| s.name != name_x);
+                                    this.assist
+                                        .mcp
+                                        .clients_file
+                                        .servers
+                                        .retain(|s| s.name != name_x);
                                     this.mcp_save_clients();
                                     cx.notify();
                                 })),
@@ -677,7 +690,7 @@ impl AppView {
         }
 
         // Add-client form.
-        let http = self.mcp.draft_transport_http;
+        let http = self.assist.mcp.draft_transport_http;
         body =
             body.child(
                 self.setting_row(
@@ -689,14 +702,14 @@ impl AppView {
                         .child(
                             small_button(&t, "mcp-draft-stdio".into(), "stdio", !http, false)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.mcp.draft_transport_http = false;
+                                    this.assist.mcp.draft_transport_http = false;
                                     cx.notify();
                                 })),
                         )
                         .child(
                             small_button(&t, "mcp-draft-http".into(), "HTTP", http, false)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.mcp.draft_transport_http = true;
+                                    this.assist.mcp.draft_transport_http = true;
                                     cx.notify();
                                 })),
                         )
@@ -709,7 +722,7 @@ impl AppView {
                 "如 weather、github",
                 self.ai_text_field(
                     TextField::McpClientName,
-                    &self.mcp.draft_name,
+                    &self.assist.mcp.draft_name,
                     "名称",
                     false,
                     cx,
@@ -724,7 +737,7 @@ impl AppView {
                     "MCP HTTP 端点，如 http://127.0.0.1:8080/mcp",
                     self.ai_text_field(
                         TextField::McpClientUrl,
-                        &self.mcp.draft_url,
+                        &self.assist.mcp.draft_url,
                         "https://…/mcp",
                         false,
                         cx,
@@ -738,7 +751,7 @@ impl AppView {
                     "Bearer token，存入系统钥匙串（不可用时 Vault 外 0600 文件回退）。",
                     self.ai_text_field(
                         TextField::McpClientToken,
-                        &self.mcp.draft_token,
+                        &self.assist.mcp.draft_token,
                         "token",
                         true,
                         cx,
@@ -753,7 +766,7 @@ impl AppView {
                     "可执行文件，如 npx / uvx / 绝对路径",
                     self.ai_text_field(
                         TextField::McpClientCommand,
-                        &self.mcp.draft_command,
+                        &self.assist.mcp.draft_command,
                         "npx",
                         false,
                         cx,
@@ -767,7 +780,7 @@ impl AppView {
                     "空格分隔，如 -y @modelcontextprotocol/server-filesystem /tmp",
                     self.ai_text_field(
                         TextField::McpClientArgs,
-                        &self.mcp.draft_args,
+                        &self.assist.mcp.draft_args,
                         "-y …",
                         false,
                         cx,
@@ -829,12 +842,14 @@ impl AppView {
     pub fn render_review_center(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme();
         let pending: Vec<&ReviewItem> = self
+            .assist
             .mcp
             .review_items
             .iter()
             .filter(|i| i.status == ReviewStatus::Pending)
             .collect();
         let history: Vec<&ReviewItem> = self
+            .assist
             .mcp
             .review_items
             .iter()
@@ -842,7 +857,7 @@ impl AppView {
             .take(20)
             .collect();
         let mut root = div()
-            .w(px(self.right_width))
+            .w(px(self.sidebar.right_width))
             .flex_none()
             .flex()
             .flex_col()
@@ -959,7 +974,7 @@ impl AppView {
 
     fn render_review_item(&self, item: &ReviewItem, cx: &mut Context<Self>) -> Div {
         let t = self.theme();
-        let expanded = self.mcp.review_expanded.as_deref() == Some(item.id.as_str());
+        let expanded = self.assist.mcp.review_expanded.as_deref() == Some(item.id.as_str());
         let id_toggle = item.id.clone();
         let id_approve = item.id.clone();
         let id_reject = item.id.clone();
@@ -1113,8 +1128,10 @@ impl AppView {
                         false,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.mcp.review_expanded =
-                            if this.mcp.review_expanded.as_deref() == Some(id_toggle.as_str()) {
+                        this.assist.mcp.review_expanded =
+                            if this.assist.mcp.review_expanded.as_deref()
+                                == Some(id_toggle.as_str())
+                            {
                                 None
                             } else {
                                 Some(id_toggle.clone())
@@ -1151,7 +1168,7 @@ impl AppView {
     }
 
     fn review_toggle_hunk(&mut self, id: &str, file_idx: usize, hunk_idx: usize) {
-        if let Some(item) = self.mcp.review_items.iter_mut().find(|i| i.id == id) {
+        if let Some(item) = self.assist.mcp.review_items.iter_mut().find(|i| i.id == id) {
             if let Some(hunk) = item
                 .changeset
                 .files
@@ -1165,7 +1182,7 @@ impl AppView {
                 };
             }
             let item = item.clone();
-            let _ = changeset_store::save_hunk_states(&self.index.root, &item);
+            let _ = changeset_store::save_hunk_states(&self.core.index.root, &item);
         }
     }
 
@@ -1174,7 +1191,7 @@ impl AppView {
     // -----------------------------------------------------------------
     pub fn render_generate_panel(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let t = self.theme();
-        let gen = &self.mcp.generate;
+        let gen = &self.assist.mcp.generate;
         let mut panel = div()
             .mx(px(12.))
             .mt(px(8.))
@@ -1203,7 +1220,7 @@ impl AppView {
                 .child(
                     icon_button(&t, "gen-close", "x", false, "关闭 (Esc)").on_click(cx.listener(
                         |this, _, _, cx| {
-                            this.mcp.generate_open = false;
+                            this.assist.mcp.generate_open = false;
                             cx.notify();
                         },
                     )),
@@ -1272,7 +1289,7 @@ impl AppView {
     /// tools (command = tool, one registry).
     pub fn agent_tool_defs(&self) -> serde_json::Value {
         let mut tools = ai::agent_tools().as_array().cloned().unwrap_or_default();
-        for cmd in &self.registry.commands {
+        for cmd in &self.core.registry.commands {
             if let crate::plugin::CommandAction::PluginCommand {
                 plugin_id,
                 command_id,
@@ -1287,7 +1304,7 @@ impl AppView {
                 }}));
             }
         }
-        for tool in self.mcp.ext_tools() {
+        for tool in self.assist.mcp.ext_tools() {
             tools.push(tool.to_function_def());
         }
         serde_json::Value::Array(tools)

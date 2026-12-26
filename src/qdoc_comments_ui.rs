@@ -22,7 +22,7 @@ fn fmt_time(ms: u64) -> String {
 impl AppView {
     /// 打开新评论草稿：锚点 = 当前选区（块菜单先把选区设到整块）。
     pub(crate) fn qdoc_comment_start(&mut self, rel: &str) {
-        if let Some(s) = self.qdoc_states.get_mut(rel) {
+        if let Some(s) = self.data.qdoc_states.get_mut(rel) {
             s.comment_panel = true;
             s.comment_draft = Some(String::new());
             s.reply_draft = None;
@@ -31,7 +31,7 @@ impl AppView {
 
     /// 块菜单「评论」：选区设为整块后开草稿（整块锚点由核心判定）。
     pub(crate) fn qdoc_comment_start_block(&mut self, rel: &str, block: BlockId) {
-        if let Some(s) = self.qdoc_states.get_mut(rel) {
+        if let Some(s) = self.data.qdoc_states.get_mut(rel) {
             if let Some(core) = &mut s.core {
                 let len = core.len_of(block);
                 core.sel = Selection {
@@ -50,6 +50,7 @@ impl AppView {
 
     pub(crate) fn qdoc_comment_submit(&mut self, rel: &str) {
         let draft = self
+            .data
             .qdoc_states
             .get_mut(rel)
             .and_then(|s| s.comment_draft.take());
@@ -58,12 +59,17 @@ impl AppView {
         };
         let author = system_author();
         let mut new_id = None;
-        if let Some(core) = self.qdoc_states.get_mut(rel).and_then(|s| s.core.as_mut()) {
+        if let Some(core) = self
+            .data
+            .qdoc_states
+            .get_mut(rel)
+            .and_then(|s| s.core.as_mut())
+        {
             new_id = core
                 .add_comment(&author, RichText::plain(&text))
                 .or_else(|| Some(core.add_page_comment(&author, RichText::plain(&text))));
         }
-        if let Some(s) = self.qdoc_states.get_mut(rel) {
+        if let Some(s) = self.data.qdoc_states.get_mut(rel) {
             s.comment_focus = new_id;
             s.comment_panel = true;
         }
@@ -72,13 +78,19 @@ impl AppView {
 
     pub(crate) fn qdoc_reply_submit(&mut self, rel: &str) {
         let draft = self
+            .data
             .qdoc_states
             .get_mut(rel)
             .and_then(|s| s.reply_draft.take());
         let Some((id, text)) = draft.filter(|(_, t)| !t.trim().is_empty()) else {
             return;
         };
-        if let Some(core) = self.qdoc_states.get_mut(rel).and_then(|s| s.core.as_mut()) {
+        if let Some(core) = self
+            .data
+            .qdoc_states
+            .get_mut(rel)
+            .and_then(|s| s.core.as_mut())
+        {
             core.reply_comment(&id, &system_author(), RichText::plain(&text));
         }
         self.qdoc_save(rel);
@@ -86,13 +98,19 @@ impl AppView {
 
     pub(crate) fn qdoc_equation_submit(&mut self, rel: &str) {
         let edit = self
+            .data
             .qdoc_states
             .get_mut(rel)
             .and_then(|s| s.equation_edit.take());
         let Some((block, offset, src)) = edit else {
             return;
         };
-        if let Some(core) = self.qdoc_states.get_mut(rel).and_then(|s| s.core.as_mut()) {
+        if let Some(core) = self
+            .data
+            .qdoc_states
+            .get_mut(rel)
+            .and_then(|s| s.core.as_mut())
+        {
             core.set_equation_source(Pos::new(block, offset), src.trim());
         }
         self.qdoc_save(rel);
@@ -106,7 +124,7 @@ impl AppView {
     ) -> AnyElement {
         let t = self.theme();
         let (threads, anchored_ids, focus, draft, reply_draft) = {
-            let Some(s) = self.qdoc_states.get(rel) else {
+            let Some(s) = self.data.qdoc_states.get(rel) else {
                 return div().into_any_element();
             };
             let Some(core) = &s.core else {
@@ -172,7 +190,7 @@ impl AppView {
                             .child(icon("x", 14., c(t.text_muted)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                if let Some(s) = this.qdoc_states.get_mut(&rel_close) {
+                                if let Some(s) = this.data.qdoc_states.get_mut(&rel_close) {
                                     s.comment_panel = false;
                                     s.comment_draft = None;
                                     s.reply_draft = None;
@@ -243,7 +261,8 @@ impl AppView {
                                     .child("取消")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        if let Some(s) = this.qdoc_states.get_mut(&rel_cancel) {
+                                        if let Some(s) = this.data.qdoc_states.get_mut(&rel_cancel)
+                                        {
                                             s.comment_draft = None;
                                         }
                                         cx.notify();
@@ -366,7 +385,7 @@ impl AppView {
                             .child("回复")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                if let Some(s) = this.qdoc_states.get_mut(&rel_reply) {
+                                if let Some(s) = this.data.qdoc_states.get_mut(&rel_reply) {
                                     s.reply_draft = Some((id_reply.clone(), String::new()));
                                     s.comment_draft = None;
                                     s.comment_focus = Some(id_reply.clone());
@@ -388,6 +407,7 @@ impl AppView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 if let Some(core) = this
+                                    .data
                                     .qdoc_states
                                     .get_mut(&rel_solve)
                                     .and_then(|s| s.core.as_mut())
@@ -416,6 +436,7 @@ impl AppView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 if let Some(core) = this
+                                    .data
                                     .qdoc_states
                                     .get_mut(&rel_del)
                                     .and_then(|s| s.core.as_mut())
@@ -475,11 +496,12 @@ impl AppView {
     /// 点评论卡/块旁标记：聚焦串并把选区移到锚点（失锚只聚焦）。
     pub(crate) fn qdoc_comment_locate(&mut self, rel: &str, id: &str) {
         let span = self
+            .data
             .qdoc_states
             .get(rel)
             .and_then(|s| s.core.as_ref())
             .and_then(|core| spans(&core.doc).into_iter().find(|sp| sp.id == id));
-        if let Some(s) = self.qdoc_states.get_mut(rel) {
+        if let Some(s) = self.data.qdoc_states.get_mut(rel) {
             s.comment_panel = true;
             s.comment_focus = Some(id.to_string());
             if let (Some(sp), Some(core)) = (span, &mut s.core) {
@@ -506,6 +528,7 @@ impl AppView {
     ) -> AnyElement {
         let t = self.theme();
         let draft = self
+            .data
             .qdoc_states
             .get(rel)
             .and_then(|s| s.equation_edit.as_ref().map(|(_, _, d)| d.clone()))
@@ -594,7 +617,7 @@ impl AppView {
                             .child("取消")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                if let Some(s) = this.qdoc_states.get_mut(&rel_cancel) {
+                                if let Some(s) = this.data.qdoc_states.get_mut(&rel_cancel) {
                                     s.equation_edit = None;
                                 }
                                 cx.notify();

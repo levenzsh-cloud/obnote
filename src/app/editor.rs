@@ -5,7 +5,7 @@ use crate::*;
 impl AppView {
     /// Settings default as a TabMode (new tabs start here).
     pub(crate) fn default_tab_mode(&self) -> TabMode {
-        match self.settings.default_mode {
+        match self.core.settings.default_mode {
             DefaultMode::Reading => TabMode::Reading,
             DefaultMode::LivePreview => TabMode::LivePreview,
             DefaultMode::Source => TabMode::Source,
@@ -15,7 +15,8 @@ impl AppView {
     /// Mode of the leaf's active tab; tabs without a recorded mode
     /// (legacy workspace, restored tabs) use the settings default.
     pub(crate) fn mode_of(&self, leaf_id: u64) -> EditorMode {
-        self.layout
+        self.space
+            .layout
             .leaf(leaf_id)
             .and_then(|leaf| leaf.active_mode())
             .map(editor_mode_of)
@@ -28,7 +29,7 @@ impl AppView {
         if mode == EditorMode::Reading {
             self.save_leaf(leaf_id);
         }
-        if let Some(leaf) = self.layout.leaf_mut(leaf_id) {
+        if let Some(leaf) = self.space.layout.leaf_mut(leaf_id) {
             leaf.set_active_mode(tab_mode_of(mode));
             if mode != EditorMode::Reading {
                 leaf.graph = false;
@@ -38,36 +39,38 @@ impl AppView {
     }
 
     pub(crate) fn toggle_edit(&mut self) {
-        let next = match self.mode_of(self.focused_leaf) {
+        let next = match self.mode_of(self.space.focused_leaf) {
             EditorMode::Reading => EditorMode::LivePreview,
             _ => EditorMode::Reading,
         };
-        self.set_mode(self.focused_leaf, next);
+        self.set_mode(self.space.focused_leaf, next);
     }
 
     pub(crate) fn ensure_editor(&mut self, leaf_id: u64, rel: &str) {
         if !rel.ends_with(".md") {
             return; // .xml/.base/.canvas 等有各自的叶，文本编辑器不接
         }
-        if !self.editors.contains_key(&(leaf_id, rel.to_string())) {
+        if !self.edit.editors.contains_key(&(leaf_id, rel.to_string())) {
             let content = self
+                .core
                 .index
                 .note(rel)
                 .and_then(|n| n.content.clone())
                 .or_else(|| {
                     // Stub (index still building) or oversized note:
                     // read the body from disk on open.
-                    std::fs::read_to_string(self.index.root.join(rel)).ok()
+                    std::fs::read_to_string(self.core.index.root.join(rel)).ok()
                 })
                 .unwrap_or_default();
             // Drop persisted fold headers that no longer name a
             // foldable line in the current text.
-            if let Some(set) = self.folds.get_mut(rel) {
+            if let Some(set) = self.edit.folds.get_mut(rel) {
                 if fold::prune_stale(&content, set) {
                     self.save_folds();
                 }
             }
-            self.editors
+            self.edit
+                .editors
                 .insert((leaf_id, rel.to_string()), EditorState::new(content));
         }
     }
@@ -77,9 +80,9 @@ impl AppView {
         if is_empty_tab(&rel) || rel.starts_with("plugin:") || !rel.ends_with(".md") {
             return None;
         }
-        let leaf = self.focused_leaf;
+        let leaf = self.space.focused_leaf;
         self.ensure_editor(leaf, &rel);
-        let ed = self.editors.get_mut(&(leaf, rel.clone()))?;
+        let ed = self.edit.editors.get_mut(&(leaf, rel.clone()))?;
         Some((ed, rel))
     }
 
@@ -89,17 +92,22 @@ impl AppView {
     /// keystroke). Composition (marked text) never autosaves.
     pub(crate) fn after_edit(&mut self, cx: &mut Context<Self>) {
         let Some(rel) = self.active_rel() else { return };
-        let leaf = self.focused_leaf;
-        self.caret_follow.insert(leaf);
-        let Some(ed) = self.editors.get(&(leaf, rel.clone())) else {
+        let leaf = self.space.focused_leaf;
+        self.edit.caret_follow.insert(leaf);
+        let Some(ed) = self.edit.editors.get(&(leaf, rel.clone())) else {
             return;
         };
-        if !self.editors.keys().any(|(l, r)| r == &rel && *l != leaf) {
+        if !self
+            .edit
+            .editors
+            .keys()
+            .any(|(l, r)| r == &rel && *l != leaf)
+        {
             return;
         }
         let text = ed.text.clone();
         let composing = ed.is_composing();
-        for ((l, r), other) in self.editors.iter_mut() {
+        for ((l, r), other) in self.edit.editors.iter_mut() {
             if *r == rel && *l != leaf {
                 other.text = text.clone();
                 other.clamp_cursors();
@@ -113,14 +121,14 @@ impl AppView {
     }
 
     pub(crate) fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
-        self.save_gen += 1;
-        let gen = self.save_gen;
+        self.core.save_gen += 1;
+        let gen = self.core.save_gen;
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(800))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.save_gen == gen {
+                if this.core.save_gen == gen {
                     this.save_all_dirty();
                     cx.notify();
                 }
@@ -131,6 +139,7 @@ impl AppView {
 
     pub(crate) fn save_leaf(&mut self, leaf_id: u64) {
         let rels: Vec<String> = self
+            .edit
             .editors
             .keys()
             .filter(|(l, _)| *l == leaf_id)
@@ -143,6 +152,7 @@ impl AppView {
 
     pub(crate) fn save_all_dirty(&mut self) {
         let rels: Vec<String> = self
+            .edit
             .editors
             .iter()
             .filter(|(_, e)| e.dirty && !e.is_composing())
@@ -166,12 +176,13 @@ impl AppView {
         // A pending external-change conflict (or external deletion)
         // blocks autosave: the banner choice decides what lands on
         // disk, never a silent overwrite/recreate.
-        if self.conflicts.contains_key(rel) || self.deleted_open.contains(rel) {
+        if self.sync.conflicts.contains_key(rel) || self.sync.deleted_open.contains(rel) {
             return;
         }
-        let root = self.index.root.clone();
+        let root = self.core.index.root.clone();
         let result = {
             let Some(text) = self
+                .edit
                 .editors
                 .iter()
                 .find(|((_, r), e)| r == rel && e.dirty)
@@ -181,36 +192,37 @@ impl AppView {
             };
             let result = vaultfs::atomic_write(&root, rel, text.as_bytes());
             if result.is_ok() {
-                self.self_writes.insert(
+                self.sync.self_writes.insert(
                     rel.to_string(),
                     (vaultfs::content_hash(text.as_bytes()), Instant::now()),
                 );
-                self.index.upsert_content(rel, text);
+                self.core.index.upsert_content(rel, text);
             }
             result
         };
         match result {
             Ok(()) => {
-                self.deleted_open.remove(rel);
-                for ((_, r), e) in self.editors.iter_mut() {
+                self.sync.deleted_open.remove(rel);
+                for ((_, r), e) in self.edit.editors.iter_mut() {
                     if r == rel {
                         e.dirty = false;
                     }
                 }
-                self.status_msg = format!("已保存 {rel}");
+                self.core.status_msg = format!("已保存 {rel}");
                 self.emit_plugin_event("noteChanged", serde_json::json!({"path": rel}));
             }
             Err(err) => {
-                self.status_msg = format!("保存失败 {rel}：{err}");
+                self.core.status_msg = format!("保存失败 {rel}：{err}");
             }
         }
     }
 
     /// Caret position in window coordinates from the layout cache.
     pub(crate) fn caret_point(&self, leaf_id: u64, offset: usize) -> Option<(f32, f32, f32)> {
-        let layouts = self.editor_layouts.borrow();
+        let layouts = self.edit.editor_layouts.borrow();
         let layout = layouts.get(&leaf_id)?;
         let scroll_y = self
+            .edit
             .editor_scrolls
             .get(&leaf_id)
             .map(|h| f32::from(h.offset().y))
@@ -241,9 +253,10 @@ impl AppView {
 
     /// Window point -> source offset via the layout cache.
     pub(crate) fn offset_for_point(&self, leaf_id: u64, x: f32, y: f32) -> Option<usize> {
-        let layouts = self.editor_layouts.borrow();
+        let layouts = self.edit.editor_layouts.borrow();
         let layout = layouts.get(&leaf_id)?;
         let scroll_y = self
+            .edit
             .editor_scrolls
             .get(&leaf_id)
             .map(|h| f32::from(h.offset().y))
@@ -273,7 +286,7 @@ impl AppView {
 
     /// Visual-row caret movement (up/down/page) using shaped layouts.
     pub(crate) fn move_visual(&mut self, rows: i32, extend: bool) {
-        let leaf = self.focused_leaf;
+        let leaf = self.space.focused_leaf;
         let Some((ed, _)) = self.focused_editor() else {
             return;
         };
@@ -285,8 +298,8 @@ impl AppView {
             let Some((cx, cy, lh)) = self.caret_point(leaf, head) else {
                 return;
             };
-            let goal = self.goal_x.unwrap_or(cx);
-            self.goal_x = Some(goal);
+            let goal = self.edit.goal_x.unwrap_or(cx);
+            self.edit.goal_x = Some(goal);
             let target_y = cy + rows as f32 * lh + lh / 2.;
             if let Some(offset) = self.offset_for_point(leaf, goal, target_y) {
                 if let Some((ed, _)) = self.focused_editor() {

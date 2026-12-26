@@ -6,11 +6,12 @@ impl AppView {
     /// (title, hint, shortcut label, pick); shortcut is the
     /// command's current binding, right-aligned muted in the list.
     pub(crate) fn palette_items(&self) -> Vec<(String, String, String, PalettePick)> {
-        let q = self.palette_query.trim().to_lowercase();
-        match self.palette_mode {
+        let q = self.overlays.palette_query.trim().to_lowercase();
+        match self.overlays.palette_mode {
             PaletteMode::Commands => {
                 let ctx = self.when_context();
                 let mut scored: Vec<(i32, String, String, String, PalettePick)> = self
+                    .core
                     .registry
                     .commands
                     .iter()
@@ -62,10 +63,11 @@ impl AppView {
             }
             PaletteMode::Rename => Vec::new(),
             PaletteMode::Merge => self
+                .core
                 .index
                 .entries
                 .values()
-                .filter(|n| Some(&n.rel_path) != self.merge_source.as_ref())
+                .filter(|n| Some(&n.rel_path) != self.overlays.merge_source.as_ref())
                 .filter(|n| q.is_empty() || n.title.to_lowercase().contains(&q))
                 .map(|n| {
                     (
@@ -78,20 +80,23 @@ impl AppView {
                 .collect(),
             PaletteMode::Templates => {
                 let mut scored: Vec<(i32, String, String, String, PalettePick)> =
-                    templates::list_templates(&self.index.root, &self.settings.template_folder)
-                        .into_iter()
-                        .filter_map(|tpl| {
-                            fuzzy_score(&q, &tpl.name).map(|score| {
-                                (
-                                    score,
-                                    tpl.name.clone(),
-                                    tpl.rel.clone(),
-                                    String::new(),
-                                    PalettePick::Template(tpl.rel),
-                                )
-                            })
+                    templates::list_templates(
+                        &self.core.index.root,
+                        &self.core.settings.template_folder,
+                    )
+                    .into_iter()
+                    .filter_map(|tpl| {
+                        fuzzy_score(&q, &tpl.name).map(|score| {
+                            (
+                                score,
+                                tpl.name.clone(),
+                                tpl.rel.clone(),
+                                String::new(),
+                                PalettePick::Template(tpl.rel),
+                            )
                         })
-                        .collect();
+                    })
+                    .collect();
                 if !q.is_empty() {
                     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
                 }
@@ -105,13 +110,14 @@ impl AppView {
                 // query lists recently opened notes first, then the
                 // rest by modification time (Obsidian quick switcher).
                 let recent_rank = |rel: &str| {
-                    self.recent_notes
+                    self.space
+                        .recent_notes
                         .iter()
                         .position(|r| r == rel)
                         .map(|i| i as i32)
                 };
                 let mut scored: Vec<(i32, i64, String, String, PalettePick)> = Vec::new();
-                for note in self.index.entries.values() {
+                for note in self.core.index.entries.values() {
                     let alias_hit = note.aliases.iter().filter_map(|a| fuzzy_score(&q, a)).max();
                     let score = [
                         fuzzy_score(&q, &note.title),
@@ -148,7 +154,13 @@ impl AppView {
                         PalettePick::Note(note.rel_path.clone()),
                     ));
                 }
-                for rel in self.index.canvases.iter().chain(self.index.bases.iter()) {
+                for rel in self
+                    .core
+                    .index
+                    .canvases
+                    .iter()
+                    .chain(self.core.index.bases.iter())
+                {
                     let title = index::title_of(rel);
                     let score = [
                         fuzzy_score(&q, &title),
@@ -175,9 +187,10 @@ impl AppView {
                     .map(|(_, _, title, hint, pick)| (title, hint, String::new(), pick))
                     .collect();
                 // No exact title match: offer creating the note.
-                let query_title = self.palette_query.trim();
+                let query_title = self.overlays.palette_query.trim();
                 if !query_title.is_empty()
                     && !self
+                        .core
                         .index
                         .entries
                         .values()
@@ -206,12 +219,12 @@ impl AppView {
         };
         let shift = ks.modifiers.shift;
         let alt = ks.modifiers.alt;
-        let modal_open = self.settings_open
-            || self.confirm.is_some()
-            || self.approval_pending.is_some()
-            || self.market.open
-            || self.market.pending.is_some()
-            || self.csv.is_some();
+        let modal_open = self.prefs.settings_open
+            || self.overlays.confirm.is_some()
+            || self.plugins.approval_pending.is_some()
+            || self.plugins.market.open
+            || self.plugins.market.pending.is_some()
+            || self.data.csv.is_some();
 
         // VirtualList paging keys: route to the plugin list the
         // user last clicked into, but only while a plugin surface
@@ -221,17 +234,18 @@ impl AppView {
             && !secondary
             && !alt
             && !modal_open
-            && !self.palette_open
-            && !self.plugin_input.is_focused()
-            && !self.ai.input_focused
-            && self.find.is_none()
-            && self.context_menu.is_none()
-            && self.plugin_popover.is_none()
+            && !self.overlays.palette_open
+            && !self.plugins.plugin_input.is_focused()
+            && !self.assist.ai.input_focused
+            && self.edit.find.is_none()
+            && self.overlays.context_menu.is_none()
+            && self.plugins.plugin_popover.is_none()
         {
-            let plugin_focused = self.plugin_sidebar.is_some()
+            let plugin_focused = self.plugins.plugin_sidebar.is_some()
                 || self
+                    .space
                     .layout
-                    .leaf(self.focused_leaf)
+                    .leaf(self.space.focused_leaf)
                     .and_then(|leaf| leaf.active_tab())
                     .map(|tab| parse_plugin_tab(tab).is_some())
                     .unwrap_or(false);
@@ -244,28 +258,29 @@ impl AppView {
         // Hotkey recording (settings → 快捷键): the next combination
         // becomes the binding; Esc cancels, plain Backspace/Delete
         // unbinds, modifier-only presses keep waiting.
-        if self.settings_open && self.hotkey_recording.is_some() {
-            let id = self.hotkey_recording.clone().unwrap();
+        if self.prefs.settings_open && self.prefs.hotkey_recording.is_some() {
+            let id = self.prefs.hotkey_recording.clone().unwrap();
             if ks.key == "escape" {
-                self.hotkey_recording = None;
+                self.prefs.hotkey_recording = None;
             } else if (ks.key == "backspace" || ks.key == "delete") && !secondary && !alt {
-                self.hotkey_recording = None;
+                self.prefs.hotkey_recording = None;
                 self.apply_hotkey(&id, None);
             } else if let Some(binding) = hotkeys::record(&ks.key, secondary, shift, alt) {
-                self.hotkey_recording = None;
-                self.hotkey_error = None;
-                match self.hotkeys.conflict(&id, &binding) {
+                self.prefs.hotkey_recording = None;
+                self.prefs.hotkey_error = None;
+                match self.prefs.hotkeys.conflict(&id, &binding) {
                     Some(hotkeys::Conflict::Fixed(label)) => {
-                        self.hotkey_error = Some(format!(
+                        self.prefs.hotkey_error = Some(format!(
                             "{} 是固定快捷键（{label}），不能绑定。",
                             binding.display(cfg!(target_os = "macos"))
                         ));
                     }
                     Some(hotkeys::Conflict::Command(other)) => {
-                        self.hotkey_conflict = Some((
+                        self.prefs.hotkey_conflict = Some((
                             id,
                             binding,
-                            self.hotkeys
+                            self.prefs
+                                .hotkeys
                                 .title_of(&other)
                                 .unwrap_or_else(|| other.clone()),
                         ));
@@ -283,19 +298,21 @@ impl AppView {
         // close their own overlay. A schema input / date-picker
         // popover owns the keyboard outright (typing must never
         // fire a command hotkey).
-        if self.context_menu.is_none()
-            && self.plugin_popover.is_none()
-            && !self.plugin_input.is_focused()
+        if self.overlays.context_menu.is_none()
+            && self.plugins.plugin_popover.is_none()
+            && !self.plugins.plugin_input.is_focused()
         {
             // when-scoped plugin keybindings may share a key:
             // dispatch the first candidate whose context matches.
             let when_ctx = self.when_context();
             let routed = self
+                .prefs
                 .hotkeys
                 .route_all(&ks.key, secondary, shift, alt)
                 .into_iter()
                 .find(|id| {
-                    self.hotkeys
+                    self.prefs
+                        .hotkeys
                         .when_of(id)
                         .map(|w| when::visible(Some(w), &when_ctx))
                         .unwrap_or(true)
@@ -303,44 +320,48 @@ impl AppView {
             if let Some(action) = routed {
                 let allowed = match action.as_str() {
                     "palette" | "quick-switcher" | "settings" => {
-                        !self.welcome
-                            && self.confirm.is_none()
-                            && self.approval_pending.is_none()
-                            && self.market.pending.is_none()
-                            && self.csv.is_none()
+                        !self.shell.welcome
+                            && self.overlays.confirm.is_none()
+                            && self.plugins.approval_pending.is_none()
+                            && self.plugins.market.pending.is_none()
+                            && self.data.csv.is_none()
                     }
-                    _ => !modal_open && !self.palette_open && !self.welcome,
+                    _ => !modal_open && !self.overlays.palette_open && !self.shell.welcome,
                 };
                 if allowed {
                     match action.as_str() {
                         "palette" => {
-                            if self.palette_open && self.palette_mode == PaletteMode::Commands {
+                            if self.overlays.palette_open
+                                && self.overlays.palette_mode == PaletteMode::Commands
+                            {
                                 self.close_palette();
-                            } else if !self.settings_open {
+                            } else if !self.prefs.settings_open {
                                 self.open_palette(PaletteMode::Commands);
                             }
                         }
                         "quick-switcher" => {
-                            if self.palette_open && self.palette_mode == PaletteMode::Notes {
+                            if self.overlays.palette_open
+                                && self.overlays.palette_mode == PaletteMode::Notes
+                            {
                                 self.close_palette();
-                            } else if !self.settings_open {
+                            } else if !self.prefs.settings_open {
                                 self.open_palette(PaletteMode::Notes);
                             }
                         }
                         "settings" => {
-                            self.settings_open = !self.settings_open;
-                            self.editing_field = None;
-                            self.hotkey_recording = None;
-                            if !self.settings_open {
+                            self.prefs.settings_open = !self.prefs.settings_open;
+                            self.edit.editing_field = None;
+                            self.prefs.hotkey_recording = None;
+                            if !self.prefs.settings_open {
                                 self.persist_settings();
                             }
                         }
                         "toggle-left" => {
-                            self.left_visible = !self.left_visible;
+                            self.sidebar.left_visible = !self.sidebar.left_visible;
                             self.persist_workspace();
                         }
                         "toggle-right" => {
-                            self.right_visible = !self.right_visible;
+                            self.sidebar.right_visible = !self.sidebar.right_visible;
                             self.persist_workspace();
                         }
                         "ai-sidebar" => self.open_ai_sidebar(None),
@@ -369,12 +390,12 @@ impl AppView {
                         }
                         "toggle-edit" => self.toggle_edit(),
                         "find" => {
-                            let leaf = self.focused_leaf;
+                            let leaf = self.space.focused_leaf;
                             self.run_menu_action(MenuAction::TabFind { leaf }, cx);
                             return;
                         }
                         "replace" => {
-                            let leaf = self.focused_leaf;
+                            let leaf = self.space.focused_leaf;
                             self.set_focus(leaf);
                             if self.mode_of(leaf) == EditorMode::Reading {
                                 self.set_mode(leaf, EditorMode::LivePreview);
@@ -384,18 +405,18 @@ impl AppView {
                             return;
                         }
                         "global-search" => {
-                            self.left_visible = true;
-                            self.left_view = LeftView::Search;
-                            self.search_index = 0;
+                            self.sidebar.left_visible = true;
+                            self.sidebar.left_view = LeftView::Search;
+                            self.sidebar.search_index = 0;
                             self.set_active_input(ActiveInput::Search);
                             self.persist_workspace();
                         }
                         "history-back" => {
-                            let leaf = self.focused_leaf;
+                            let leaf = self.space.focused_leaf;
                             self.navigate_history(leaf, true);
                         }
                         "history-forward" => {
-                            let leaf = self.focused_leaf;
+                            let leaf = self.space.focused_leaf;
                             self.navigate_history(leaf, false);
                         }
                         "insert-template" => {
@@ -403,8 +424,8 @@ impl AppView {
                             return;
                         }
                         "insert-link" => {
-                            if self.mode_of(self.focused_leaf) == EditorMode::Reading {
-                                self.set_mode(self.focused_leaf, EditorMode::LivePreview);
+                            if self.mode_of(self.space.focused_leaf) == EditorMode::Reading {
+                                self.set_mode(self.space.focused_leaf, EditorMode::LivePreview);
                             }
                             self.run_menu_action(MenuAction::EditorInsertLink, cx);
                             return;
@@ -427,54 +448,62 @@ impl AppView {
                 }
             }
         }
-        if ks.key == "escape" && self.tree_drag.as_ref().map(|d| d.active).unwrap_or(false) {
-            self.tree_drag = None;
-            self.suppress_tree_click = true;
+        if ks.key == "escape"
+            && self
+                .sidebar
+                .tree_drag
+                .as_ref()
+                .map(|d| d.active)
+                .unwrap_or(false)
+        {
+            self.sidebar.tree_drag = None;
+            self.sidebar.suppress_tree_click = true;
             cx.notify();
             return;
         }
-        if self.context_menu.is_some() {
+        if self.overlays.context_menu.is_some() {
             self.menu_key(ks.key.as_str(), cx);
             return;
         }
-        if self.plugin_popover.is_some() {
+        if self.plugins.plugin_popover.is_some() {
             // Date-picker keyboard: arrows move the day cursor,
             // PageUp/PageDown shift month, Enter picks, Esc and
             // click-outside close.
             match ks.key.as_str() {
-                "escape" => self.plugin_popover = None,
+                "escape" => self.plugins.plugin_popover = None,
                 "left" => {
-                    if let Some(pop) = &mut self.plugin_popover {
+                    if let Some(pop) = &mut self.plugins.plugin_popover {
                         pop.state.move_focus(-1);
                     }
                 }
                 "right" => {
-                    if let Some(pop) = &mut self.plugin_popover {
+                    if let Some(pop) = &mut self.plugins.plugin_popover {
                         pop.state.move_focus(1);
                     }
                 }
                 "up" => {
-                    if let Some(pop) = &mut self.plugin_popover {
+                    if let Some(pop) = &mut self.plugins.plugin_popover {
                         pop.state.move_focus(-7);
                     }
                 }
                 "down" => {
-                    if let Some(pop) = &mut self.plugin_popover {
+                    if let Some(pop) = &mut self.plugins.plugin_popover {
                         pop.state.move_focus(7);
                     }
                 }
                 "pageup" => {
-                    if let Some(pop) = &mut self.plugin_popover {
+                    if let Some(pop) = &mut self.plugins.plugin_popover {
                         pop.state.shift_month(-1);
                     }
                 }
                 "pagedown" => {
-                    if let Some(pop) = &mut self.plugin_popover {
+                    if let Some(pop) = &mut self.plugins.plugin_popover {
                         pop.state.shift_month(1);
                     }
                 }
                 "enter" => {
                     let date = self
+                        .plugins
                         .plugin_popover
                         .as_ref()
                         .map(|pop| schema_calendar::format_day(pop.state.focused));
@@ -491,9 +520,9 @@ impl AppView {
             cx.notify();
             return;
         }
-        if self.confirm.is_some() {
+        if self.overlays.confirm.is_some() {
             match ks.key.as_str() {
-                "escape" => self.confirm = None,
+                "escape" => self.overlays.confirm = None,
                 "enter" => {
                     self.run_confirm(cx);
                     return;
@@ -505,72 +534,72 @@ impl AppView {
         }
         // Esc closes the topmost modal layer first.
         if ks.key == "escape" {
-            if self.market.pending.is_some() {
-                self.market.pending = None;
+            if self.plugins.market.pending.is_some() {
+                self.plugins.market.pending = None;
                 cx.notify();
                 return;
             }
-            if self.market.open {
-                self.market.open = false;
+            if self.plugins.market.open {
+                self.plugins.market.open = false;
                 cx.notify();
                 return;
             }
-            if self.csv.is_some() {
-                self.csv = None;
+            if self.data.csv.is_some() {
+                self.data.csv = None;
                 cx.notify();
                 return;
             }
-            if self.approval_pending.is_some() {
-                self.approval_pending = None;
+            if self.plugins.approval_pending.is_some() {
+                self.plugins.approval_pending = None;
                 cx.notify();
                 return;
             }
-            if self.vault_switcher_open {
-                self.vault_switcher_open = false;
+            if self.shell.vault_switcher_open {
+                self.shell.vault_switcher_open = false;
                 cx.notify();
                 return;
             }
         }
         // AI chat input owns the keyboard while focused (text itself
         // arrives via EntityInputHandler for IME; control keys here).
-        if self.ai.input_focused
-            && self.right_visible
-            && self.right_view == RightView::Ai
-            && !self.palette_open
-            && !self.settings_open
-            && !self.ai.input.is_composing()
+        if self.assist.ai.input_focused
+            && self.sidebar.right_visible
+            && self.sidebar.right_view == RightView::Ai
+            && !self.overlays.palette_open
+            && !self.prefs.settings_open
+            && !self.assist.ai.input.is_composing()
         {
             match ks.key.as_str() {
                 "escape" => self.clear_active_input(),
                 "enter" if ks.modifiers.shift => {
-                    self.ai.input.insert_text("\n");
+                    self.assist.ai.input.insert_text("\n");
                 }
                 "enter" => {
                     self.ai_send(cx);
                 }
-                "backspace" => self.ai.input.backspace(),
-                "delete" => self.ai.input.delete_forward(),
-                "left" => self.ai.input.move_left(ks.modifiers.shift),
-                "right" => self.ai.input.move_right(ks.modifiers.shift),
-                "up" => self.ai.input.move_line_start(ks.modifiers.shift),
-                "down" => self.ai.input.move_line_end(ks.modifiers.shift),
-                "a" if secondary => self.ai.input.select_all(),
+                "backspace" => self.assist.ai.input.backspace(),
+                "delete" => self.assist.ai.input.delete_forward(),
+                "left" => self.assist.ai.input.move_left(ks.modifiers.shift),
+                "right" => self.assist.ai.input.move_right(ks.modifiers.shift),
+                "up" => self.assist.ai.input.move_line_start(ks.modifiers.shift),
+                "down" => self.assist.ai.input.move_line_end(ks.modifiers.shift),
+                "a" if secondary => self.assist.ai.input.select_all(),
                 "c" if secondary => {
-                    let text = self.ai.input.selected_text().to_string();
+                    let text = self.assist.ai.input.selected_text().to_string();
                     if !text.is_empty() {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                     }
                 }
                 "v" if secondary => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                        self.ai.input.insert_text(&text);
+                        self.assist.ai.input.insert_text(&text);
                     }
                 }
                 "x" if secondary => {
-                    let text = self.ai.input.selected_text().to_string();
+                    let text = self.assist.ai.input.selected_text().to_string();
                     if !text.is_empty() {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        self.ai.input.insert_text("");
+                        self.assist.ai.input.insert_text("");
                     }
                 }
                 _ => {}
@@ -578,27 +607,27 @@ impl AppView {
             cx.notify();
             return;
         }
-        if !self.palette_open && !self.settings_open && self.data_key(ks, cx) {
+        if !self.overlays.palette_open && !self.prefs.settings_open && self.data_key(ks, cx) {
             return;
         }
-        if !self.palette_open
-            && !self.settings_open
+        if !self.overlays.palette_open
+            && !self.prefs.settings_open
             && (self.canvas_key(ks, secondary, shift, cx) || self.graph_key(ks, secondary, cx))
         {
             return;
         }
-        if self.find.as_ref().map(|f| f.focused).unwrap_or(false)
-            && !self.palette_open
-            && !self.settings_open
+        if self.edit.find.as_ref().map(|f| f.focused).unwrap_or(false)
+            && !self.overlays.palette_open
+            && !self.prefs.settings_open
         {
             match ks.key.as_str() {
                 "escape" => {
-                    self.find = None;
+                    self.edit.find = None;
                     self.clear_active_input();
                 }
                 // Tab switches find/replace field (opens replace row).
                 "tab" => {
-                    if let Some(find) = &mut self.find {
+                    if let Some(find) = &mut self.edit.find {
                         find.replace_open = true;
                         find.focus_replace = !find.focus_replace;
                     }
@@ -607,6 +636,7 @@ impl AppView {
                 // current match in the replace field.
                 "enter" => {
                     let in_replace = self
+                        .edit
                         .find
                         .as_ref()
                         .map(|f| f.replace_open && f.focus_replace)
@@ -630,7 +660,7 @@ impl AppView {
                     self.after_edit(cx);
                 }
                 "backspace" => {
-                    if let Some(find) = &mut self.find {
+                    if let Some(find) = &mut self.edit.find {
                         if find.replace_open && find.focus_replace {
                             find.replacement.pop();
                         } else {
@@ -644,7 +674,7 @@ impl AppView {
                     if let Some(ch) = &ks.key_char {
                         if !secondary && !alt {
                             let mut jump = false;
-                            if let Some(find) = &mut self.find {
+                            if let Some(find) = &mut self.edit.find {
                                 if find.replace_open && find.focus_replace {
                                     find.replacement.push_str(ch);
                                 } else {
@@ -664,10 +694,10 @@ impl AppView {
             cx.notify();
             return;
         }
-        if self.plugin_input.is_focused()
-            && !self.palette_open
-            && self.approval_pending.is_none()
-            && !self.plugin_input.editor.is_composing()
+        if self.plugins.plugin_input.is_focused()
+            && !self.overlays.palette_open
+            && self.plugins.approval_pending.is_none()
+            && !self.plugins.plugin_input.editor.is_composing()
         {
             // Schema input / editable owns the keyboard. Text
             // itself arrives via EntityInputHandler (IME), never
@@ -675,28 +705,31 @@ impl AppView {
             // this branch is control keys only (mirrors AI input).
             match ks.key.as_str() {
                 "escape" => {
-                    let cancel = self.plugin_input.cancel_event.take();
-                    let target = self.plugin_input_target.take();
-                    self.plugin_input.blur();
+                    let cancel = self.plugins.plugin_input.cancel_event.take();
+                    let target = self.plugins.plugin_input_target.take();
+                    self.plugins.plugin_input.blur();
                     self.clear_active_input();
                     if let (Some(cancel), Some((pid, vid))) = (cancel, target) {
                         self.plugin_event(&pid, &vid, &cancel, serde_json::json!({}), cx);
                     }
                 }
-                "enter" if self.plugin_input.mode == schema_ui::SchemaInputMode::Composer => {
+                "enter"
+                    if self.plugins.plugin_input.mode == schema_ui::SchemaInputMode::Composer =>
+                {
                     if shift {
-                        self.plugin_input.editor.insert_text("\n");
+                        self.plugins.plugin_input.editor.insert_text("\n");
                     } else if let (Some(event), Some((pid, vid))) = (
-                        self.plugin_input.focused_event.clone(),
-                        self.plugin_input_target.clone(),
+                        self.plugins.plugin_input.focused_event.clone(),
+                        self.plugins.plugin_input_target.clone(),
                     ) {
                         // Composer submit: clear the buffer but keep
                         // focus so the next message can be typed
                         // immediately (chat behaviour). Empty submit
                         // is a no-op.
-                        let value = self.plugin_input.editor.text.clone();
+                        let value = self.plugins.plugin_input.editor.text.clone();
                         if !value.trim().is_empty() {
-                            self.plugin_input.editor = editor::EditorState::new(String::new());
+                            self.plugins.plugin_input.editor =
+                                editor::EditorState::new(String::new());
                             self.plugin_event(
                                 &pid,
                                 &vid,
@@ -709,11 +742,11 @@ impl AppView {
                 }
                 "enter" => {
                     if let (Some(event), Some((pid, vid))) = (
-                        self.plugin_input.focused_event.take(),
-                        self.plugin_input_target.take(),
+                        self.plugins.plugin_input.focused_event.take(),
+                        self.plugins.plugin_input_target.take(),
                     ) {
-                        let value = self.plugin_input.editor.text.clone();
-                        self.plugin_input.blur();
+                        let value = self.plugins.plugin_input.editor.text.clone();
+                        self.plugins.plugin_input.blur();
                         self.clear_active_input();
                         self.plugin_event(
                             &pid,
@@ -724,37 +757,37 @@ impl AppView {
                         );
                     }
                 }
-                "backspace" if alt => self.plugin_input.editor.backspace_word(),
-                "backspace" => self.plugin_input.editor.backspace(),
-                "delete" => self.plugin_input.editor.delete_forward(),
-                "left" if alt => self.plugin_input.editor.move_word_left(shift),
-                "left" if secondary => self.plugin_input.editor.move_line_start(shift),
-                "left" => self.plugin_input.editor.move_left(shift),
-                "right" if alt => self.plugin_input.editor.move_word_right(shift),
-                "right" if secondary => self.plugin_input.editor.move_line_end(shift),
-                "right" => self.plugin_input.editor.move_right(shift),
-                "home" => self.plugin_input.editor.move_line_start(shift),
-                "end" => self.plugin_input.editor.move_line_end(shift),
-                "a" if secondary => self.plugin_input.editor.select_all(),
-                "z" if secondary && shift => self.plugin_input.editor.redo(),
-                "z" if secondary => self.plugin_input.editor.undo(),
+                "backspace" if alt => self.plugins.plugin_input.editor.backspace_word(),
+                "backspace" => self.plugins.plugin_input.editor.backspace(),
+                "delete" => self.plugins.plugin_input.editor.delete_forward(),
+                "left" if alt => self.plugins.plugin_input.editor.move_word_left(shift),
+                "left" if secondary => self.plugins.plugin_input.editor.move_line_start(shift),
+                "left" => self.plugins.plugin_input.editor.move_left(shift),
+                "right" if alt => self.plugins.plugin_input.editor.move_word_right(shift),
+                "right" if secondary => self.plugins.plugin_input.editor.move_line_end(shift),
+                "right" => self.plugins.plugin_input.editor.move_right(shift),
+                "home" => self.plugins.plugin_input.editor.move_line_start(shift),
+                "end" => self.plugins.plugin_input.editor.move_line_end(shift),
+                "a" if secondary => self.plugins.plugin_input.editor.select_all(),
+                "z" if secondary && shift => self.plugins.plugin_input.editor.redo(),
+                "z" if secondary => self.plugins.plugin_input.editor.undo(),
                 "c" if secondary => {
-                    let text = self.plugin_input.editor.selected_text().to_string();
+                    let text = self.plugins.plugin_input.editor.selected_text().to_string();
                     if !text.is_empty() {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                     }
                 }
                 "x" if secondary => {
-                    let text = self.plugin_input.editor.selected_text().to_string();
+                    let text = self.plugins.plugin_input.editor.selected_text().to_string();
                     if !text.is_empty() {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        self.plugin_input.editor.insert_text("");
+                        self.plugins.plugin_input.editor.insert_text("");
                     }
                 }
                 "v" if secondary => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
                         let text = if matches!(
-                            self.plugin_input.mode,
+                            self.plugins.plugin_input.mode,
                             schema_ui::SchemaInputMode::Textarea
                                 | schema_ui::SchemaInputMode::Composer
                         ) {
@@ -762,7 +795,7 @@ impl AppView {
                         } else {
                             text.replace(['\n', '\r'], " ")
                         };
-                        self.plugin_input.editor.insert_text(&text);
+                        self.plugins.plugin_input.editor.insert_text(&text);
                     }
                 }
                 _ => {}
@@ -770,10 +803,10 @@ impl AppView {
             cx.notify();
             return;
         }
-        if self.welcome {
+        if self.shell.welcome {
             match ks.key.as_str() {
                 "backspace" => self.settings_backspace(),
-                "enter" => match self.editing_field {
+                "enter" => match self.edit.editing_field {
                     Some(TextField::WelcomeNewPath) => self.welcome_create(cx),
                     Some(TextField::WelcomeOpenPath) => self.welcome_open_existing(cx),
                     Some(TextField::VaultNewName) | Some(TextField::VaultNewParent) => {
@@ -793,18 +826,18 @@ impl AppView {
             cx.notify();
             return;
         }
-        if self.settings_open {
+        if self.prefs.settings_open {
             match ks.key.as_str() {
                 "escape" => {
-                    if self.editing_field.take().is_none() {
-                        self.settings_open = false;
-                        self.hotkey_recording = None;
+                    if self.edit.editing_field.take().is_none() {
+                        self.prefs.settings_open = false;
+                        self.prefs.hotkey_recording = None;
                     }
                     self.persist_settings();
                 }
                 "backspace" => self.settings_backspace(),
                 "enter" => {
-                    self.editing_field = None;
+                    self.edit.editing_field = None;
                     self.persist_settings();
                 }
                 _ => {
@@ -818,37 +851,39 @@ impl AppView {
             cx.notify();
             return;
         }
-        if self.palette_open {
+        if self.overlays.palette_open {
             match ks.key.as_str() {
                 "escape" => self.close_palette(),
                 "down" => {
                     let len = self.palette_items().len();
                     if len > 0 {
-                        self.palette_index = (self.palette_index + 1) % len;
-                        *self.palette_scroll_to.borrow_mut() = Some(self.palette_index);
+                        self.overlays.palette_index = (self.overlays.palette_index + 1) % len;
+                        *self.overlays.palette_scroll_to.borrow_mut() =
+                            Some(self.overlays.palette_index);
                     }
                 }
                 "up" => {
                     let len = self.palette_items().len();
                     if len > 0 {
-                        self.palette_index = (self.palette_index + len - 1) % len;
-                        *self.palette_scroll_to.borrow_mut() = Some(self.palette_index);
+                        self.overlays.palette_index = (self.overlays.palette_index + len - 1) % len;
+                        *self.overlays.palette_scroll_to.borrow_mut() =
+                            Some(self.overlays.palette_index);
                     }
                 }
                 "enter" => {
-                    if self.palette_mode == PaletteMode::Rename {
-                        self.palette_open = false;
-                        if let Some(old) = self.rename_target.take() {
-                            let new_title = self.palette_query.clone();
+                    if self.overlays.palette_mode == PaletteMode::Rename {
+                        self.overlays.palette_open = false;
+                        if let Some(old) = self.sync.rename_target.take() {
+                            let new_title = self.overlays.palette_query.clone();
                             self.rename_note(&old, &new_title);
                         }
                         cx.notify();
                         return;
                     }
                     let items = self.palette_items();
-                    if let Some((_, _, _, pick)) = items.get(self.palette_index).cloned() {
-                        self.palette_open = false;
-                        self.rename_target = None;
+                    if let Some((_, _, _, pick)) = items.get(self.overlays.palette_index).cloned() {
+                        self.overlays.palette_open = false;
+                        self.sync.rename_target = None;
                         match pick {
                             PalettePick::Action(a) => self.run_action(a, cx),
                             PalettePick::Template(rel) => self.insert_template(&rel, cx),
@@ -858,6 +893,7 @@ impl AppView {
                             PalettePick::Note(rel) => self.open_note(&rel),
                             PalettePick::CreateNote(title) => {
                                 let folder = self
+                                    .core
                                     .settings
                                     .new_note_folder
                                     .trim()
@@ -870,22 +906,22 @@ impl AppView {
                                 };
                                 let content = self.new_note_content(&title);
                                 match vaultfs::atomic_write(
-                                    &self.index.root,
+                                    &self.core.index.root,
                                     &rel,
                                     content.as_bytes(),
                                 ) {
                                     Ok(()) => {
                                         self.record_self_write(&rel, &content);
-                                        self.index.upsert_content(&rel, &content);
+                                        self.core.index.upsert_content(&rel, &content);
                                         self.open_note(&rel);
-                                        self.status_msg = format!("已创建 {rel}");
+                                        self.core.status_msg = format!("已创建 {rel}");
                                     }
-                                    Err(e) => self.status_msg = e,
+                                    Err(e) => self.core.status_msg = e,
                                 }
                             }
                             PalettePick::MergeTarget(target) => {
-                                if let Some(source) = self.merge_source.take() {
-                                    self.confirm = Some(ConfirmState {
+                                if let Some(source) = self.overlays.merge_source.take() {
+                                    self.overlays.confirm = Some(ConfirmState {
                                         title: "合并文件？".into(),
                                         body: format!(
                                             "「{}」的内容将追加到「{}」，源文件移入 .trash。",
@@ -901,16 +937,16 @@ impl AppView {
                     }
                 }
                 "backspace" => {
-                    self.palette_query.pop();
-                    self.palette_index = 0;
-                    *self.palette_scroll_to.borrow_mut() = Some(0);
+                    self.overlays.palette_query.pop();
+                    self.overlays.palette_index = 0;
+                    *self.overlays.palette_scroll_to.borrow_mut() = Some(0);
                 }
                 _ => {
                     if let Some(ch) = &ks.key_char {
                         if !secondary {
-                            self.palette_query.push_str(ch);
-                            self.palette_index = 0;
-                            *self.palette_scroll_to.borrow_mut() = Some(0);
+                            self.overlays.palette_query.push_str(ch);
+                            self.overlays.palette_index = 0;
+                            *self.overlays.palette_scroll_to.borrow_mut() = Some(0);
                         }
                     }
                 }
@@ -919,22 +955,22 @@ impl AppView {
             return;
         }
         // Inline tree rename owns typing.
-        if self.active_input == ActiveInput::TreeRename && self.tree_rename.is_some() {
+        if self.edit.active_input == ActiveInput::TreeRename && self.sidebar.tree_rename.is_some() {
             match ks.key.as_str() {
                 "escape" => {
-                    self.tree_rename = None;
-                    self.active_input = ActiveInput::None;
+                    self.sidebar.tree_rename = None;
+                    self.edit.active_input = ActiveInput::None;
                 }
                 "enter" => self.commit_tree_rename(),
                 "backspace" => {
-                    if let Some(rename) = &mut self.tree_rename {
+                    if let Some(rename) = &mut self.sidebar.tree_rename {
                         rename.buffer.pop();
                     }
                 }
                 _ => {
                     if let Some(ch) = &ks.key_char {
                         if !secondary && !alt {
-                            if let Some(rename) = &mut self.tree_rename {
+                            if let Some(rename) = &mut self.sidebar.tree_rename {
                                 rename.buffer.push_str(ch);
                             }
                         }
@@ -946,12 +982,12 @@ impl AppView {
         }
         // File-tree keyboard model (arrows/Enter/F2/Delete) while
         // the tree is focused and no input/modal owns the keyboard.
-        if self.tree_focused
-            && self.left_visible
-            && self.left_view == LeftView::Files
-            && self.active_input == ActiveInput::None
-            && !self.palette_open
-            && !self.settings_open
+        if self.sidebar.tree_focused
+            && self.sidebar.left_visible
+            && self.sidebar.left_view == LeftView::Files
+            && self.edit.active_input == ActiveInput::None
+            && !self.overlays.palette_open
+            && !self.prefs.settings_open
             && self.tree_key(ks.key.as_str(), secondary, shift, alt)
         {
             cx.notify();
@@ -969,29 +1005,34 @@ impl AppView {
         }
         // Global search input owns plain typing while focused, in
         // every editor mode (it must not leak into the note).
-        if self.search_focused && self.left_visible && self.left_view == LeftView::Search {
+        if self.sidebar.search_focused
+            && self.sidebar.left_visible
+            && self.sidebar.left_view == LeftView::Search
+        {
             match ks.key.as_str() {
                 "escape" => self.clear_active_input(),
                 "backspace" => {
-                    self.search_query.pop();
-                    self.search_index = 0;
+                    self.sidebar.search_query.pop();
+                    self.sidebar.search_index = 0;
                 }
                 "down" | "up" => {
-                    let hits = self.index.search(&self.search_query, 100);
+                    let hits = self.core.index.search(&self.sidebar.search_query, 100);
                     if !hits.is_empty() {
                         let delta = if ks.key == "down" { 1 } else { -1 };
-                        self.search_index = (self.search_index as i32 + delta)
+                        self.sidebar.search_index = (self.sidebar.search_index as i32 + delta)
                             .rem_euclid(hits.len() as i32)
                             as usize;
-                        self.search_scroll.scroll_to_item(self.search_index);
+                        self.sidebar
+                            .search_scroll
+                            .scroll_to_item(self.sidebar.search_index);
                     }
                 }
                 "enter" => {
-                    if !self.search_query.trim().is_empty() {
-                        let hits = self.index.search(&self.search_query, 100);
-                        if let Some(hit) = hits.get(self.search_index).or(hits.first()) {
+                    if !self.sidebar.search_query.trim().is_empty() {
+                        let hits = self.core.index.search(&self.sidebar.search_query, 100);
+                        if let Some(hit) = hits.get(self.sidebar.search_index).or(hits.first()) {
                             let rel = hit.rel_path.clone();
-                            let query = self.search_query.clone();
+                            let query = self.sidebar.search_query.clone();
                             self.open_search_hit(&rel, &query, secondary);
                         }
                     }
@@ -999,8 +1040,8 @@ impl AppView {
                 _ => {
                     if let Some(ch) = &ks.key_char {
                         if !secondary && !alt {
-                            self.search_query.push_str(ch);
-                            self.search_index = 0;
+                            self.sidebar.search_query.push_str(ch);
+                            self.sidebar.search_index = 0;
                         }
                     }
                 }
@@ -1014,12 +1055,12 @@ impl AppView {
         // clear it (set_active_input).
         if ks.key.as_str() == "c"
             && secondary
-            && self.active_input == ActiveInput::None
-            && !self.plugin_input.is_focused()
+            && self.edit.active_input == ActiveInput::None
+            && !self.plugins.plugin_input.is_focused()
         {
             if let Some(text) = schema_markdown::selection_text() {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
-                self.status_msg = "已复制".into();
+                self.core.status_msg = "已复制".into();
                 cx.notify();
                 return;
             }
@@ -1030,16 +1071,16 @@ impl AppView {
             return;
         }
         // Reading mode: copy / select-all / Esc clears selection.
-        if self.mode_of(self.focused_leaf) == EditorMode::Reading
+        if self.mode_of(self.space.focused_leaf) == EditorMode::Reading
             && !self.graph_open()
-            && self.active_input == ActiveInput::None
+            && self.edit.active_input == ActiveInput::None
         {
             match ks.key.as_str() {
                 "c" if secondary => {
                     if let Some(text) = self.reading_selected_text() {
                         if !text.is_empty() {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            self.status_msg = "已复制".into();
+                            self.core.status_msg = "已复制".into();
                         }
                     }
                     cx.notify();
@@ -1050,8 +1091,8 @@ impl AppView {
                     cx.notify();
                     return;
                 }
-                "escape" if self.reading_sel.is_some() => {
-                    self.reading_sel = None;
+                "escape" if self.edit.reading_sel.is_some() => {
+                    self.edit.reading_sel = None;
                     cx.notify();
                     return;
                 }
@@ -1061,10 +1102,10 @@ impl AppView {
         // Editor keyboard handling. Text insertion itself arrives via
         // EntityInputHandler (platform IME / key_char), never here, so
         // composition cannot double-insert.
-        if self.mode_of(self.focused_leaf) != EditorMode::Reading && !self.graph_open() {
+        if self.mode_of(self.space.focused_leaf) != EditorMode::Reading && !self.graph_open() {
             let composing = self
                 .active_rel()
-                .and_then(|rel| self.editors.get(&(self.focused_leaf, rel)))
+                .and_then(|rel| self.edit.editors.get(&(self.space.focused_leaf, rel)))
                 .map(|e| e.is_composing())
                 .unwrap_or(false);
             if composing {
@@ -1073,10 +1114,10 @@ impl AppView {
             }
             // Snippet completion popup owns navigation keys while
             // open; typing/backspace fall through and refresh it.
-            if self.snippet_popup.is_some() {
+            if self.overlays.snippet_popup.is_some() {
                 match ks.key.as_str() {
                     "down" | "up" => {
-                        if let Some(popup) = &mut self.snippet_popup {
+                        if let Some(popup) = &mut self.overlays.snippet_popup {
                             let len = popup.items.len();
                             if len > 0 {
                                 popup.selected = if ks.key == "down" {
@@ -1096,8 +1137,8 @@ impl AppView {
                         }
                     }
                     "escape" => {
-                        if let Some(popup) = self.snippet_popup.take() {
-                            self.snippet_dismissed = Some(popup.typed);
+                        if let Some(popup) = self.overlays.snippet_popup.take() {
+                            self.overlays.snippet_dismissed = Some(popup.typed);
                         }
                         cx.notify();
                         return;
@@ -1129,7 +1170,7 @@ impl AppView {
                 }
                 "s" if secondary => {
                     self.save_all_dirty();
-                    self.status_msg = "已保存".into();
+                    self.core.status_msg = "已保存".into();
                 }
                 "z" if secondary && shift => {
                     if let Some((ed, _)) = self.focused_editor() {
@@ -1316,7 +1357,7 @@ impl AppView {
                 _ => {}
             }
             if !matches!(ks.key.as_str(), "up" | "down" | "pageup" | "pagedown") {
-                self.goal_x = None;
+                self.edit.goal_x = None;
             }
             if edited {
                 self.after_edit(cx);
@@ -1326,9 +1367,9 @@ impl AppView {
                 }
             } else {
                 if moved {
-                    self.snippet_popup = None;
+                    self.overlays.snippet_popup = None;
                     self.reset_blink();
-                    self.caret_follow.insert(self.focused_leaf);
+                    self.edit.caret_follow.insert(self.space.focused_leaf);
                 }
                 cx.notify();
             }

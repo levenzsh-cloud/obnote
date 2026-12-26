@@ -21,7 +21,7 @@ impl AppView {
     /// Spawn a new ObNote process for `path` and quit this one.
     pub fn open_vault_in_new_process(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if !path.is_dir() {
-            self.welcome_error = Some(format!("文件夹不存在：{}", path.display()));
+            self.shell.welcome_error = Some(format!("文件夹不存在：{}", path.display()));
             cx.notify();
             return;
         }
@@ -30,37 +30,37 @@ impl AppView {
             Ok(exe) => match std::process::Command::new(&exe).arg(&path).spawn() {
                 Ok(_) => cx.quit(),
                 Err(e) => {
-                    self.welcome_error = Some(format!("启动失败：{e}"));
+                    self.shell.welcome_error = Some(format!("启动失败：{e}"));
                     cx.notify();
                 }
             },
             Err(e) => {
-                self.welcome_error = Some(format!("无法定位自身可执行文件：{e}"));
+                self.shell.welcome_error = Some(format!("无法定位自身可执行文件：{e}"));
                 cx.notify();
             }
         }
     }
 
     pub fn welcome_create(&mut self, cx: &mut Context<Self>) {
-        let path = PathBuf::from(self.welcome_new_path.trim());
+        let path = PathBuf::from(self.shell.welcome_new_path.trim());
         if path.as_os_str().is_empty() {
-            self.welcome_error = Some("先填写新 Vault 的路径".into());
+            self.shell.welcome_error = Some("先填写新 Vault 的路径".into());
             cx.notify();
             return;
         }
         match release::create_vault(&path) {
             Ok(created) => self.open_vault_in_new_process(created, cx),
             Err(e) => {
-                self.welcome_error = Some(e);
+                self.shell.welcome_error = Some(e);
                 cx.notify();
             }
         }
     }
 
     pub fn welcome_open_existing(&mut self, cx: &mut Context<Self>) {
-        let path = PathBuf::from(self.welcome_open_path.trim());
+        let path = PathBuf::from(self.shell.welcome_open_path.trim());
         if path.as_os_str().is_empty() {
-            self.welcome_error = Some("先填写或选择已有文件夹路径".into());
+            self.shell.welcome_error = Some("先填写或选择已有文件夹路径".into());
             cx.notify();
             return;
         }
@@ -78,7 +78,7 @@ impl AppView {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(path) = paths.first().cloned() {
                     let _ = this.update(cx, |this, cx| {
-                        this.welcome_open_path = path.to_string_lossy().into_owned();
+                        this.shell.welcome_open_path = path.to_string_lossy().into_owned();
                         this.open_vault_in_new_process(path, cx);
                     });
                 }
@@ -92,20 +92,20 @@ impl AppView {
     // ---------------------------------------------------------------
 
     pub fn start_update_check(&mut self) {
-        if self.update_checking {
+        if self.shell.update_checking {
             return;
         }
-        self.update_checking = true;
-        self.update_status = Some("正在检查更新…".into());
+        self.shell.update_checking = true;
+        self.shell.update_status = Some("正在检查更新…".into());
         let (tx, rx) = channel();
-        self.update_rx = Some(rx);
+        self.shell.update_rx = Some(rx);
         std::thread::spawn(move || {
             let _ = tx.send(release::check_for_update());
         });
     }
 
     pub fn update_poll(&mut self) -> bool {
-        let result = match &self.update_rx {
+        let result = match &self.shell.update_rx {
             Some(rx) => match rx.try_recv() {
                 Ok(result) => Some(result),
                 Err(_) => None,
@@ -113,9 +113,9 @@ impl AppView {
             None => None,
         };
         let Some(result) = result else { return false };
-        self.update_rx = None;
-        self.update_checking = false;
-        self.update_status = Some(match result {
+        self.shell.update_rx = None;
+        self.shell.update_checking = false;
+        self.shell.update_status = Some(match result {
             Ok(UpdateStatus::UpToDate { latest }) => {
                 format!("已是最新版本（当前 {}，最新 {latest}）", release::VERSION)
             }
@@ -140,7 +140,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
         let t = self.theme();
-        let editing = self.editing_field == Some(field);
+        let editing = self.edit.editing_field == Some(field);
         div()
             .id(SharedString::from(format!("welcome-field-{field:?}")))
             .flex_1()
@@ -165,7 +165,7 @@ impl AppView {
                 value.to_string()
             })
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.editing_field = Some(field);
+                this.edit.editing_field = Some(field);
                 cx.notify();
             }))
     }
@@ -377,7 +377,7 @@ impl AppView {
                             .gap(px(8.))
                             .child(self.welcome_input(
                                 TextField::WelcomeNewPath,
-                                &self.welcome_new_path.clone(),
+                                &self.shell.welcome_new_path.clone(),
                                 "/path/to/new-vault",
                                 cx,
                             ))
@@ -408,7 +408,7 @@ impl AppView {
                             .gap(px(8.))
                             .child(self.welcome_input(
                                 TextField::WelcomeOpenPath,
-                                &self.welcome_open_path.clone(),
+                                &self.shell.welcome_open_path.clone(),
                                 "/path/to/vault",
                                 cx,
                             ))
@@ -440,7 +440,7 @@ impl AppView {
             ));
         }
 
-        if let Some(error) = &self.welcome_error {
+        if let Some(error) = &self.shell.welcome_error {
             actions = actions.child(
                 div()
                     .px(px(14.))
@@ -460,7 +460,7 @@ impl AppView {
             .items_center()
             .justify_center()
             .bg(c(t.bg_primary))
-            .track_focus(&self.focus)
+            .track_focus(&self.core.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.on_key(event, cx);
             }))
@@ -491,15 +491,15 @@ impl AppView {
     /// loops are entity-level and keep running (see AppView::new).
     pub fn switch_vault(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if !path.is_dir() {
-            self.vault_switch_error = Some(format!("文件夹不存在：{}", path.display()));
+            self.shell.vault_switch_error = Some(format!("文件夹不存在：{}", path.display()));
             cx.notify();
             return;
         }
         let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        let current =
-            std::fs::canonicalize(&self.index.root).unwrap_or_else(|_| self.index.root.clone());
+        let current = std::fs::canonicalize(&self.core.index.root)
+            .unwrap_or_else(|_| self.core.index.root.clone());
         if canonical == current {
-            self.vault_switcher_open = false;
+            self.shell.vault_switcher_open = false;
             cx.notify();
             return;
         }
@@ -509,11 +509,11 @@ impl AppView {
         release::remember_vault(&canonical);
         std::env::remove_var("OBNOTE_WELCOME");
         let index = crate::index::VaultIndex::scan_paths(&canonical);
-        let focus = self.focus.clone();
+        let focus = self.core.focus.clone();
         let mut next = AppView::new(index, cx);
-        next.focus = focus;
-        next.welcome = false;
-        next.status_msg = format!("已切换到 Vault「{}」", next.index.name);
+        next.core.focus = focus;
+        next.shell.welcome = false;
+        next.core.status_msg = format!("已切换到 Vault「{}」", next.core.index.name);
         *self = next;
         cx.notify();
     }
@@ -538,9 +538,9 @@ impl AppView {
     }
 
     pub fn vault_switcher_open_path(&mut self, cx: &mut Context<Self>) {
-        let path = PathBuf::from(self.vault_open_path.trim());
+        let path = PathBuf::from(self.shell.vault_open_path.trim());
         if path.as_os_str().is_empty() {
-            self.vault_switch_error = Some("先填写已有文件夹路径".into());
+            self.shell.vault_switch_error = Some("先填写已有文件夹路径".into());
             cx.notify();
             return;
         }
@@ -548,22 +548,22 @@ impl AppView {
     }
 
     pub fn vault_switcher_create(&mut self, cx: &mut Context<Self>) {
-        let name = self.vault_new_name.trim().to_string();
+        let name = self.shell.vault_new_name.trim().to_string();
         if name.is_empty() || name.contains('/') || name.contains('\\') {
-            self.vault_switch_error = Some("先填写新 Vault 名称（不能含路径分隔符）".into());
+            self.shell.vault_switch_error = Some("先填写新 Vault 名称（不能含路径分隔符）".into());
             cx.notify();
             return;
         }
-        let parent = PathBuf::from(self.vault_new_parent.trim());
+        let parent = PathBuf::from(self.shell.vault_new_parent.trim());
         if parent.as_os_str().is_empty() {
-            self.vault_switch_error = Some("先填写存放位置".into());
+            self.shell.vault_switch_error = Some("先填写存放位置".into());
             cx.notify();
             return;
         }
         match release::create_vault(&parent.join(&name)) {
             Ok(created) => self.switch_vault(created, cx),
             Err(e) => {
-                self.vault_switch_error = Some(e);
+                self.shell.vault_switch_error = Some(e);
                 cx.notify();
             }
         }
@@ -630,12 +630,12 @@ impl AppView {
         _win_h: f32,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        if !self.vault_switcher_open {
+        if !self.shell.vault_switcher_open {
             return None;
         }
         let t = self.theme();
-        let current =
-            std::fs::canonicalize(&self.index.root).unwrap_or_else(|_| self.index.root.clone());
+        let current = std::fs::canonicalize(&self.core.index.root)
+            .unwrap_or_else(|_| self.core.index.root.clone());
         let mut panel = crate::overlay_panel(cx)
             .absolute()
             .left(px(52.))
@@ -660,7 +660,7 @@ impl AppView {
                     .text_color(c(t.text_faint))
                     .child("切换 Vault"),
             );
-        match self.vault_switcher_mode {
+        match self.shell.vault_switcher_mode {
             "new" => {
                 panel = panel
                     .child(
@@ -672,7 +672,7 @@ impl AppView {
                     )
                     .child(div().px(px(12.)).child(self.welcome_input(
                         TextField::VaultNewName,
-                        &self.vault_new_name.clone(),
+                        &self.shell.vault_new_name.clone(),
                         "我的 Vault",
                         cx,
                     )))
@@ -686,7 +686,7 @@ impl AppView {
                     )
                     .child(div().px(px(12.)).child(self.welcome_input(
                         TextField::VaultNewParent,
-                        &self.vault_new_parent.clone(),
+                        &self.shell.vault_new_parent.clone(),
                         "/path/to/parent",
                         cx,
                     )))
@@ -710,8 +710,8 @@ impl AppView {
                                 false,
                                 cx,
                                 |this, _| {
-                                    this.vault_switcher_mode = "list";
-                                    this.vault_switch_error = None;
+                                    this.shell.vault_switcher_mode = "list";
+                                    this.shell.vault_switch_error = None;
                                 },
                             )),
                     );
@@ -727,7 +727,7 @@ impl AppView {
                     )
                     .child(div().px(px(12.)).child(self.welcome_input(
                         TextField::VaultOpenPath,
-                        &self.vault_open_path.clone(),
+                        &self.shell.vault_open_path.clone(),
                         "/path/to/vault",
                         cx,
                     )))
@@ -758,8 +758,8 @@ impl AppView {
                                 false,
                                 cx,
                                 |this, _| {
-                                    this.vault_switcher_mode = "list";
-                                    this.vault_switch_error = None;
+                                    this.shell.vault_switcher_mode = "list";
+                                    this.shell.vault_switch_error = None;
                                 },
                             )),
                     );
@@ -833,9 +833,9 @@ impl AppView {
                         None,
                         cx,
                         |this, _| {
-                            this.vault_switcher_mode = "open";
-                            this.vault_switch_error = None;
-                            this.editing_field = Some(TextField::VaultOpenPath);
+                            this.shell.vault_switcher_mode = "open";
+                            this.shell.vault_switch_error = None;
+                            this.edit.editing_field = Some(TextField::VaultOpenPath);
                         },
                     ))
                     .child(self.switcher_row(
@@ -846,14 +846,14 @@ impl AppView {
                         None,
                         cx,
                         |this, _| {
-                            this.vault_switcher_mode = "new";
-                            this.vault_switch_error = None;
-                            this.editing_field = Some(TextField::VaultNewName);
+                            this.shell.vault_switcher_mode = "new";
+                            this.shell.vault_switch_error = None;
+                            this.edit.editing_field = Some(TextField::VaultNewName);
                         },
                     ));
             }
         }
-        if let Some(error) = &self.vault_switch_error {
+        if let Some(error) = &self.shell.vault_switch_error {
             panel = panel.child(
                 div()
                     .mx(px(12.))
@@ -870,7 +870,7 @@ impl AppView {
         Some(
             crate::overlay_scrim("vault-switcher-scrim")
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.vault_switcher_open = false;
+                    this.shell.vault_switcher_open = false;
                     cx.notify();
                 }))
                 .child(panel)
@@ -882,7 +882,7 @@ impl AppView {
     /// wraps instead of overflowing the status bar, click dismisses,
     /// auto-expires in poll_external.
     pub fn render_toast(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let (msg, _) = self.toast.as_ref()?;
+        let (msg, _) = self.core.toast.as_ref()?;
         let t = self.theme();
         Some(
             div()
@@ -905,7 +905,7 @@ impl AppView {
                 .text_color(c(t.text))
                 .child(msg.clone())
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.toast = None;
+                    this.core.toast = None;
                     cx.notify();
                 }))
                 .into_any_element(),

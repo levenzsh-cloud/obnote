@@ -13,7 +13,7 @@ impl AppView {
         win_h: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let open = self.context_menu.as_ref()?;
+        let open = self.overlays.context_menu.as_ref()?;
         let t = self.theme();
         let menu_w = 264.;
         let menu_h = menu::menu_height(&open.items);
@@ -114,7 +114,7 @@ impl AppView {
                 if !disabled {
                     row = row
                         .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
-                            if let Some(menu) = &mut this.context_menu {
+                            if let Some(menu) = &mut this.overlays.context_menu {
                                 if in_submenu {
                                     if menu.sub_selected != Some(i) {
                                         menu.sub_selected = Some(i);
@@ -132,7 +132,7 @@ impl AppView {
                         }))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if has_sub {
-                                if let Some(menu) = &mut this.context_menu {
+                                if let Some(menu) = &mut this.overlays.context_menu {
                                     menu.submenu = Some(i);
                                     menu.selected = Some(i);
                                 }
@@ -140,10 +140,11 @@ impl AppView {
                                 return;
                             }
                             let action = this
+                                .overlays
                                 .context_menu
                                 .as_ref()
                                 .and_then(|m| m.actions.get(&id).cloned());
-                            this.context_menu = None;
+                            this.overlays.context_menu = None;
                             if let Some(action) = action {
                                 this.run_menu_action(action, cx);
                             }
@@ -159,14 +160,14 @@ impl AppView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                    this.context_menu = None;
+                    this.overlays.context_menu = None;
                     cx.notify();
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                    this.context_menu = None;
+                    this.overlays.context_menu = None;
                     cx.notify();
                 }),
             )
@@ -225,7 +226,7 @@ impl AppView {
     }
 
     pub(crate) fn render_confirm(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let confirm = self.confirm.as_ref()?;
+        let confirm = self.overlays.confirm.as_ref()?;
         let t = self.theme();
         Some(
             overlay_scrim("confirm-scrim")
@@ -237,7 +238,7 @@ impl AppView {
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseDownEvent, _, cx| {
                         // Click outside a confirm = cancel.
-                        this.confirm = None;
+                        this.overlays.confirm = None;
                         cx.notify();
                     }),
                 )
@@ -283,7 +284,7 @@ impl AppView {
                                         .text_color(c(t.text))
                                         .child("取消")
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.confirm = None;
+                                            this.overlays.confirm = None;
                                             cx.notify();
                                         })),
                                 )
@@ -312,6 +313,7 @@ impl AppView {
     pub(crate) fn index_spinner(&self) -> Div {
         let t = self.theme();
         let phase = self
+            .sidebar
             .index_spin_start
             .map(|at| (at.elapsed().as_millis() / 100) as usize % 8)
             .unwrap_or(0);
@@ -340,10 +342,11 @@ impl AppView {
         let words = self
             .active_rel()
             .and_then(|rel| {
-                self.editors
-                    .get(&(self.focused_leaf, rel.clone()))
+                self.edit
+                    .editors
+                    .get(&(self.space.focused_leaf, rel.clone()))
                     .map(|e| vault::word_count(&e.text))
-                    .or_else(|| self.index.note(&rel).map(|n| n.word_count))
+                    .or_else(|| self.core.index.note(&rel).map(|n| n.word_count))
             })
             .unwrap_or(0);
         let mut bar = div()
@@ -358,15 +361,16 @@ impl AppView {
             .border_color(c(self.theme().border))
             .text_size(px(12.))
             .text_color(c(self.theme().text_muted))
-            .when(!self.index.ready, |d| d.child(self.index_spinner()))
-            .child(div().child(if self.index.ready {
-                format!("{} 篇笔记", self.index.len())
+            .when(!self.core.index.ready, |d| d.child(self.index_spinner()))
+            .child(div().child(if self.core.index.ready {
+                format!("{} 篇笔记", self.core.index.len())
             } else {
-                format!("{} 篇笔记 · 索引构建中…", self.index.len())
+                format!("{} 篇笔记 · 索引构建中…", self.core.index.len())
             }));
         bar = bar.child(div().flex_1());
         let when_ctx = self.when_context();
         for item in self
+            .core
             .registry
             .status
             .clone()
@@ -374,6 +378,7 @@ impl AppView {
             .filter(|item| self.when_visible(item.when.as_deref(), &when_ctx))
         {
             let text = self
+                .plugins
                 .plugin_status
                 .get(&item.plugin_id)
                 .cloned()
@@ -396,7 +401,7 @@ impl AppView {
         }
         let cursor_count = self
             .active_rel()
-            .and_then(|rel| self.editors.get(&(self.focused_leaf, rel)))
+            .and_then(|rel| self.edit.editors.get(&(self.space.focused_leaf, rel)))
             .map(|e| e.cursor_heads().len())
             .unwrap_or(1);
         if cursor_count > 1 {
@@ -410,18 +415,18 @@ impl AppView {
             .child(div().child({
                 let dirty = self
                     .active_rel()
-                    .and_then(|rel| self.editors.get(&(self.focused_leaf, rel)))
+                    .and_then(|rel| self.edit.editors.get(&(self.space.focused_leaf, rel)))
                     .map(|e| e.dirty)
                     .unwrap_or(false);
                 let truncated = self
                     .active_rel()
-                    .and_then(|rel| self.index.note(&rel))
+                    .and_then(|rel| self.core.index.note(&rel))
                     .map(|n| n.truncated)
                     .unwrap_or(false);
                 if truncated {
                     "大文件 · 仅元数据索引".to_string()
                 } else {
-                    match self.mode_of(self.focused_leaf) {
+                    match self.mode_of(self.space.focused_leaf) {
                         EditorMode::Reading => "阅读模式".to_string(),
                         EditorMode::LivePreview if dirty => "实时预览 · 未保存".to_string(),
                         EditorMode::LivePreview => "实时预览".to_string(),

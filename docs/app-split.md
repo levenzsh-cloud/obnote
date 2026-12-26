@@ -41,14 +41,40 @@ Layout:
 Structural guard tests that scan source text now read `src/main.rs`
 plus `src/app/*.rs` concatenated, with the same assertions.
 
-## Remaining monoliths / phase 2 candidates
+## Phase 2: field grouping
 
-- `AppView` still has 174 fields in one struct. Grouping them into
-  per-domain sub-structs (sidebar/editor/overlay/plugin state) is
-  the next step; it touches every field access, so it was kept out
-  of this zero-behavior phase.
+`AppView`'s 175 fields are grouped into 12 per-domain sub-structs;
+the top level now has 12 fields. Accesses were mechanically
+rewritten (`self.x` -> `self.<domain>.x`, ~3,460 sites), zero
+behavior change, test count unchanged.
+
+| field | struct | fields | contents |
+| --- | --- | --- | --- |
+| `core` | `CoreState` | 10 | index, registry, settings, focus, window size, status/toast |
+| `space` | `SpaceState` | 8 | layout tree, focused leaf, nav history, bookmarks |
+| `sidebar` | `SidebarState` | 29 | sidebars, file tree, search, collapse animation |
+| `tabs` | `TabsState` | 6 | tab drag, measured rects, fade |
+| `edit` | `EditState` | 27 | editors, geometry caches, caret, folds, find |
+| `overlays` | `OverlaysState` | 12 | menus, confirm, palette, snippets |
+| `prefs` | `PrefsState` | 18 | settings/market modals, hotkeys, themes |
+| `sync` | `SyncState` | 7 | index channel, watcher, conflicts |
+| `plugins` | `PluginsState` | 29 | plugin runtime, approval, schedules, market |
+| `data` | `DataState` | 15 | properties, .base/qbase/qdoc states, graph, canvas |
+| `assist` | `AssistState` | 2 | AI sidebar, MCP |
+| `shell` | `ShellState` | 12 | welcome, update check, vault switcher |
+
+(`edit`/`space` avoid colliding with the imported `EditorState` /
+settings `WorkspaceState` types.)
+
+Caret blink was re-evaluated: it is already true partial redraw.
+The blink loop toggles shared `CaretState` and notifies only the
+isolated `CaretLayer` entity; the `AppView` tree is not rebuilt
+(`src/app/init.rs`). No root shell is needed for blink; a cached
+main view would only matter for other high-frequency notifies.
+
+## Remaining monoliths
+
 - Largest modules: `render_editor.rs` (~2,000), `init.rs` (~1,780,
   mostly the constructor), `plugin_settings.rs` (~1,560).
-- Caret blink still re-renders the root view; true partial redraw
-  needs a root shell with a cached main view, which this split now
-  makes practical (render surfaces are separate modules).
+- The 12 group structs still live in `src/main.rs`; moving each
+  next to its domain module is cosmetic and deferred.

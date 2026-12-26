@@ -154,7 +154,7 @@ pub(crate) fn overlay_panel(cx: &mut Context<AppView>) -> Div {
 /// on_mouse_up never fire while a modal is open: GPUI hit-testing
 /// stops at the first occluding hitbox (scrim / panel / grip all
 /// occlude), so the root is not hovered and its drag handlers are
-/// unreachable — modal move/resize drags set `this.drag` on
+/// unreachable — modal move/resize drags set `this.edit.drag` on
 /// mouse-down and then never moved (2026-12-24 Mac report:
 /// settings modal could not be resized). Attach move/up to each
 /// occluding layer instead; occlusion guarantees exactly one of
@@ -193,13 +193,13 @@ pub(crate) fn modal_drag_zone(
             cx.stop_propagation();
             if event.click_count >= 2 {
                 match kind {
-                    ModalKind::Settings => this.settings_modal_pos = None,
-                    ModalKind::Market => this.market_modal_pos = None,
+                    ModalKind::Settings => this.prefs.settings_modal_pos = None,
+                    ModalKind::Market => this.prefs.market_modal_pos = None,
                 }
-                this.drag = None;
+                this.edit.drag = None;
                 this.persist_workspace();
             } else {
-                this.drag = Some(Drag::ModalMove {
+                this.edit.drag = Some(Drag::ModalMove {
                     kind,
                     start_x: f32::from(event.position.x),
                     start_y: f32::from(event.position.y),
@@ -273,24 +273,24 @@ pub(crate) fn modal_resize_handle(
                 };
                 match kind {
                     ModalKind::Settings => {
-                        this.settings_modal_w = w;
-                        this.settings_modal_h = h;
-                        this.settings_modal_pos = None;
+                        this.prefs.settings_modal_w = w;
+                        this.prefs.settings_modal_h = h;
+                        this.prefs.settings_modal_pos = None;
                     }
                     ModalKind::Market => {
-                        this.market_modal_w = w;
-                        this.market_modal_h = h;
-                        this.market_modal_pos = None;
+                        this.prefs.market_modal_w = w;
+                        this.prefs.market_modal_h = h;
+                        this.prefs.market_modal_pos = None;
                     }
                 }
-                this.drag = None;
+                this.edit.drag = None;
                 this.persist_workspace();
             } else {
                 match kind {
-                    ModalKind::Settings => this.settings_modal_pos = Some(pos),
-                    ModalKind::Market => this.market_modal_pos = Some(pos),
+                    ModalKind::Settings => this.prefs.settings_modal_pos = Some(pos),
+                    ModalKind::Market => this.prefs.market_modal_pos = Some(pos),
                 }
-                this.drag = Some(Drag::ModalResize {
+                this.edit.drag = Some(Drag::ModalResize {
                     kind,
                     start_x: f32::from(event.position.x),
                     start_y: f32::from(event.position.y),

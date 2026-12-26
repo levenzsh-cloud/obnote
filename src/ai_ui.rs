@@ -130,45 +130,45 @@ pub struct AiJob {
 
 impl AppView {
     pub fn open_ai_sidebar(&mut self, mode: Option<AiMode>) {
-        self.right_visible = true;
-        self.right_view = RightView::Ai;
-        self.plugin_sidebar = None;
+        self.sidebar.right_visible = true;
+        self.sidebar.right_view = RightView::Ai;
+        self.plugins.plugin_sidebar = None;
         if let Some(mode) = mode {
-            self.ai.mode = mode;
+            self.assist.ai.mode = mode;
         }
         self.set_active_input(ActiveInput::Ai);
         self.persist_workspace();
     }
 
     fn ai_ensure_session(&mut self) -> String {
-        if let Some(session) = self.ai.current() {
+        if let Some(session) = self.assist.ai.current() {
             return session.id.clone();
         }
-        let session = AiSession::new(self.ai.mode);
+        let session = AiSession::new(self.assist.ai.mode);
         let id = session.id.clone();
-        self.ai.sessions.insert(0, session);
-        self.ai.current_id = Some(id.clone());
+        self.assist.ai.sessions.insert(0, session);
+        self.assist.ai.current_id = Some(id.clone());
         id
     }
 
     fn ai_save_current(&mut self) {
-        if let Some(session) = self.ai.current().cloned() {
-            ai::save_session(&self.index.root, &session);
+        if let Some(session) = self.assist.ai.current().cloned() {
+            ai::save_session(&self.core.index.root, &session);
         }
     }
 
     fn ai_new_session(&mut self) {
-        let session = AiSession::new(self.ai.mode);
-        self.ai.current_id = Some(session.id.clone());
-        self.ai.sessions.insert(0, session);
-        self.ai.show_sessions = false;
+        let session = AiSession::new(self.assist.ai.mode);
+        self.assist.ai.current_id = Some(session.id.clone());
+        self.assist.ai.sessions.insert(0, session);
+        self.assist.ai.show_sessions = false;
     }
 
     /// Context chips -> (retrieval scope, extra context text).
     fn ai_context(&mut self, query: &str) -> (Vec<Citation>, String) {
         let mut scope: Vec<String> = Vec::new();
         let mut extra = String::new();
-        if self.ai.ctx_selection {
+        if self.assist.ai.ctx_selection {
             if let Some((ed, rel)) = self.focused_editor() {
                 let sel = ed.selected_text().to_string();
                 if !sel.trim().is_empty() {
@@ -180,24 +180,24 @@ impl AppView {
                 }
             }
         }
-        if self.ai.ctx_current {
+        if self.assist.ai.ctx_current {
             if let Some(rel) = self.active_rel() {
-                if self.index.note(&rel).is_some() {
+                if self.core.index.note(&rel).is_some() {
                     scope.push(rel);
                 }
             }
         }
-        if self.ai.ctx_tabs {
+        if self.assist.ai.ctx_tabs {
             for rel in self.all_open_rels() {
-                if self.index.note(&rel).is_some() && !scope.contains(&rel) {
+                if self.core.index.note(&rel).is_some() && !scope.contains(&rel) {
                     scope.push(rel);
                 }
             }
         }
-        let citations = if self.ai.ctx_vault {
-            ai::retrieve(&self.index, query, &[], 6)
+        let citations = if self.assist.ai.ctx_vault {
+            ai::retrieve(&self.core.index, query, &[], 6)
         } else if !scope.is_empty() {
-            ai::retrieve(&self.index, query, &scope, 6)
+            ai::retrieve(&self.core.index, query, &scope, 6)
         } else {
             Vec::new()
         };
@@ -207,20 +207,21 @@ impl AppView {
     }
 
     fn ai_fuse_embeddings(&mut self, query: &str, citations: Vec<Citation>) -> Vec<Citation> {
-        if self.ai.config.embedding_model.trim().is_empty() || citations.is_empty() {
+        if self.assist.ai.config.embedding_model.trim().is_empty() || citations.is_empty() {
             return citations;
         }
         // Refresh stale note embeddings lazily (bounded batch), then fuse.
         // Runs on the UI thread only when the user configured embeddings;
         // failures degrade to pure BM25.
-        let mut emb = ai::EmbeddingIndex::load(&self.index.root);
-        if emb.model != self.ai.config.embedding_model {
+        let mut emb = ai::EmbeddingIndex::load(&self.core.index.root);
+        if emb.model != self.assist.ai.config.embedding_model {
             emb = ai::EmbeddingIndex {
-                model: self.ai.config.embedding_model.clone(),
+                model: self.assist.ai.config.embedding_model.clone(),
                 entries: Default::default(),
             };
         }
         let stale: Vec<(String, u64, String)> = self
+            .core
             .index
             .entries
             .values()
@@ -243,14 +244,14 @@ impl AppView {
             .collect();
         if !stale.is_empty() {
             let texts: Vec<String> = stale.iter().map(|(_, _, t)| t.clone()).collect();
-            if let Ok(vectors) = ai::embed(&self.ai.config, &texts) {
+            if let Ok(vectors) = ai::embed(&self.assist.ai.config, &texts) {
                 for ((rel, hash, _), vec) in stale.into_iter().zip(vectors) {
                     emb.entries.insert(rel, (hash, vec));
                 }
-                emb.save(&self.index.root);
+                emb.save(&self.core.index.root);
             }
         }
-        match ai::embed(&self.ai.config, &[query.to_string()]) {
+        match ai::embed(&self.assist.ai.config, &[query.to_string()]) {
             Ok(mut qv) if !qv.is_empty() => {
                 ai::fuse_vector_scores(citations, &emb.vectors(), &qv.remove(0))
             }
@@ -259,27 +260,27 @@ impl AppView {
     }
 
     pub fn ai_send(&mut self, cx: &mut Context<Self>) {
-        if self.mcp.generate_open {
+        if self.assist.mcp.generate_open {
             self.generate_submit(cx);
             return;
         }
-        if self.ai.streaming {
+        if self.assist.ai.streaming {
             return;
         }
-        let prompt = self.ai.input.text.trim().to_string();
+        let prompt = self.assist.ai.input.text.trim().to_string();
         if prompt.is_empty() {
             return;
         }
-        self.ai.input = EditorState::new(String::new());
+        self.assist.ai.input = EditorState::new(String::new());
         self.ai_send_prompt(prompt, cx);
     }
 
     pub fn ai_send_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
-        if self.ai.streaming {
+        if self.assist.ai.streaming {
             return;
         }
         let session_id = self.ai_ensure_session();
-        let mode = self.ai.mode;
+        let mode = self.assist.ai.mode;
         let (messages, citations, edit_target, title) = match mode {
             AiMode::Ask => {
                 let (citations, extra) = self.ai_context(&prompt);
@@ -307,7 +308,7 @@ impl AppView {
             }
         };
         // Record user + streaming assistant placeholder.
-        if let Some(session) = self.ai.current_mut() {
+        if let Some(session) = self.assist.ai.current_mut() {
             if session.messages.is_empty() {
                 session.title = prompt.chars().take(24).collect();
             }
@@ -317,7 +318,7 @@ impl AppView {
             session.updated = now_secs();
         }
         self.ai_save_current();
-        self.ai.job = Some(AiJob {
+        self.assist.ai.job = Some(AiJob {
             session_id,
             mode,
             citations,
@@ -332,7 +333,7 @@ impl AppView {
     }
 
     fn ai_history(&self, session_id: &str) -> Vec<ChatMessage> {
-        let Some(session) = self.ai.sessions.iter().find(|s| s.id == session_id) else {
+        let Some(session) = self.assist.ai.sessions.iter().find(|s| s.id == session_id) else {
             return Vec::new();
         };
         session
@@ -381,16 +382,19 @@ impl AppView {
                 format!("新建笔记 {rel}"),
             ));
         }
-        let Some(rel) = self.active_rel().filter(|r| self.index.note(r).is_some()) else {
+        let Some(rel) = self
+            .active_rel()
+            .filter(|r| self.core.index.note(r).is_some())
+        else {
             return Err("Edit 模式需要先打开一篇笔记（或用「新建笔记：主题」）".into());
         };
-        let leaf = self.focused_leaf;
+        let leaf = self.space.focused_leaf;
         self.ensure_editor(leaf, &rel);
         let (full, selection) = {
-            let ed = self.editors.get(&(leaf, rel.clone())).unwrap();
+            let ed = self.edit.editors.get(&(leaf, rel.clone())).unwrap();
             (ed.text.clone(), ed.selection())
         };
-        let use_selection = self.ai.ctx_selection && selection.start < selection.end;
+        let use_selection = self.assist.ai.ctx_selection && selection.start < selection.end;
         let (target_text, range) = if use_selection {
             (full[selection.clone()].to_string(), Some(selection))
         } else {
@@ -421,7 +425,7 @@ impl AppView {
 
     fn ai_push_error(&mut self, _session_id: &str, prompt: &str, err: &str) {
         self.ai_ensure_session();
-        if let Some(session) = self.ai.current_mut() {
+        if let Some(session) = self.assist.ai.current_mut() {
             session.messages.push(AiMsg::user(prompt.to_string()));
             let mut msg = AiMsg::assistant(err.to_string());
             msg.role = "error".into();
@@ -431,8 +435,10 @@ impl AppView {
     }
 
     fn ai_spawn_completion(&mut self, _cx: &mut Context<Self>) {
-        let Some(job) = &self.ai.job else { return };
-        let config = self.ai.config.clone();
+        let Some(job) = &self.assist.ai.job else {
+            return;
+        };
+        let config = self.assist.ai.config.clone();
         let messages = job.messages.clone();
         let tools = if job.mode == AiMode::Agent {
             // Unified tool table: built-ins + plugin commands + ext MCP.
@@ -440,11 +446,11 @@ impl AppView {
         } else {
             None
         };
-        self.ai.cancel = Arc::new(AtomicBool::new(false));
-        let cancel = self.ai.cancel.clone();
+        self.assist.ai.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.assist.ai.cancel.clone();
         let (tx, rx) = channel::<AiJobEvent>();
-        self.ai.rx = Some(rx);
-        self.ai.streaming = true;
+        self.assist.ai.rx = Some(rx);
+        self.assist.ai.streaming = true;
         std::thread::Builder::new()
             .name("obnote-ai".into())
             .spawn(move || {
@@ -466,13 +472,13 @@ impl AppView {
     }
 
     pub fn ai_stop(&mut self) {
-        self.ai.cancel.store(true, Ordering::Relaxed);
+        self.assist.ai.cancel.store(true, Ordering::Relaxed);
     }
 
     /// Drain worker events; called from the 120ms poll loop.
     pub fn ai_poll(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
-        let events: Vec<AiJobEvent> = match &self.ai.rx {
+        let events: Vec<AiJobEvent> = match &self.assist.ai.rx {
             Some(rx) => rx.try_iter().collect(),
             None => Vec::new(),
         };
@@ -480,7 +486,7 @@ impl AppView {
             changed = true;
             match event {
                 AiJobEvent::Delta(text) => {
-                    if let Some(session) = self.ai.current_mut() {
+                    if let Some(session) = self.assist.ai.current_mut() {
                         if let Some(last) = session.messages.last_mut() {
                             if last.role == "assistant" {
                                 last.content.push_str(&text);
@@ -489,42 +495,42 @@ impl AppView {
                     }
                 }
                 AiJobEvent::ToolStarted(name) => {
-                    if let Some(job) = &mut self.ai.job {
+                    if let Some(job) = &mut self.assist.ai.job {
                         job.tool_trace.push(format!("调用工具 {name}…"));
                     }
-                    if let Some(session) = self.ai.current_mut() {
+                    if let Some(session) = self.assist.ai.current_mut() {
                         if let Some(last) = session.messages.last_mut() {
                             last.tool_trace.push(format!("调用工具 {name}…"));
                         }
                     }
                 }
                 AiJobEvent::TestDone(result) => {
-                    self.ai.test_result = Some(match result {
+                    self.assist.ai.test_result = Some(match result {
                         Ok(msg) => msg,
                         Err(err) => err.describe(),
                     });
                 }
                 AiJobEvent::Done(result) => {
-                    self.ai.streaming = false;
-                    self.ai.rx = None;
+                    self.assist.ai.streaming = false;
+                    self.assist.ai.rx = None;
                     self.ai_finish(result, cx);
                 }
             }
         }
         if changed {
-            self.ai.scroll.scroll_to_bottom();
+            self.assist.ai.scroll.scroll_to_bottom();
         }
         changed
     }
 
     fn ai_finish(&mut self, result: Result<ChatOutcome, AiError>, cx: &mut Context<Self>) {
-        let Some(mut job) = self.ai.job.take() else {
+        let Some(mut job) = self.assist.ai.job.take() else {
             return;
         };
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(err) => {
-                if let Some(session) = self.ai.current_mut() {
+                if let Some(session) = self.assist.ai.current_mut() {
                     if let Some(last) = session.messages.last_mut() {
                         if last.content.is_empty() {
                             last.content = err.describe();
@@ -541,7 +547,7 @@ impl AppView {
         };
         match job.mode {
             AiMode::Ask => {
-                if let Some(session) = self.ai.current_mut() {
+                if let Some(session) = self.assist.ai.current_mut() {
                     if let Some(last) = session.messages.last_mut() {
                         if last.content.is_empty() {
                             last.content = outcome.text.clone();
@@ -564,7 +570,7 @@ impl AppView {
                 };
                 let changeset =
                     ChangeSet::single(&target.rel, &job.title, &target.before_full, &after_full);
-                if let Some(session) = self.ai.current_mut() {
+                if let Some(session) = self.assist.ai.current_mut() {
                     if let Some(last) = session.messages.last_mut() {
                         last.content = format!(
                             "已生成修改预览（{} 处变更），逐段接受/拒绝后点「应用」落盘：",
@@ -576,7 +582,7 @@ impl AppView {
             }
             AiMode::Agent => {
                 if !outcome.tool_calls.is_empty()
-                    && job.step < self.ai.config.agent_max_steps.max(1)
+                    && job.step < self.assist.ai.config.agent_max_steps.max(1)
                 {
                     let mut assistant = ChatMessage::new("assistant", outcome.text.clone());
                     assistant.tool_calls = outcome.tool_calls.clone();
@@ -585,7 +591,7 @@ impl AppView {
                     self.ai_run_agent_calls(job, calls, cx);
                     return;
                 }
-                if let Some(session) = self.ai.current_mut() {
+                if let Some(session) = self.assist.ai.current_mut() {
                     if let Some(last) = session.messages.last_mut() {
                         if last.content.is_empty() {
                             last.content = outcome.text.clone();
@@ -607,7 +613,7 @@ impl AppView {
                 }
             }
         }
-        if let Some(session) = self.ai.current_mut() {
+        if let Some(session) = self.assist.ai.current_mut() {
             session.updated = now_secs();
         }
         self.ai_save_current();
@@ -626,6 +632,7 @@ impl AppView {
         while let Some(call) = iter.next() {
             if let Some((server, tool)) = self.ext_tool_for_wire(&call.name) {
                 let trusted = self
+                    .assist
                     .mcp
                     .connected
                     .get(&server)
@@ -634,12 +641,12 @@ impl AppView {
                 if !trusted {
                     let trace = format!("等待确认：ext.{server}.{tool}");
                     job.tool_trace.push(trace.clone());
-                    if let Some(session) = self.ai.current_mut() {
+                    if let Some(session) = self.assist.ai.current_mut() {
                         if let Some(last) = session.messages.last_mut() {
                             last.tool_trace.push(trace);
                         }
                     }
-                    self.ai.pending_confirm = Some(PendingConfirm {
+                    self.assist.ai.pending_confirm = Some(PendingConfirm {
                         job,
                         remaining: iter.collect(),
                         call,
@@ -652,7 +659,7 @@ impl AppView {
             }
             let (result_text, trace) = self.ai_exec_tool(&call, &mut job);
             job.tool_trace.push(trace.clone());
-            if let Some(session) = self.ai.current_mut() {
+            if let Some(session) = self.assist.ai.current_mut() {
                 if let Some(last) = session.messages.last_mut() {
                     last.tool_trace.push(trace);
                 }
@@ -662,13 +669,13 @@ impl AppView {
             job.messages.push(tool_msg);
         }
         job.step += 1;
-        self.ai.job = Some(job);
+        self.assist.ai.job = Some(job);
         self.ai_spawn_completion(cx);
     }
 
     /// User approved/denied a paused external tool call.
     pub fn ai_resolve_confirm(&mut self, approved: bool, cx: &mut Context<Self>) {
-        let Some(mut pending) = self.ai.pending_confirm.take() else {
+        let Some(mut pending) = self.assist.ai.pending_confirm.take() else {
             return;
         };
         let (result_text, trace) = if approved {
@@ -680,7 +687,7 @@ impl AppView {
             )
         };
         pending.job.tool_trace.push(trace.clone());
-        if let Some(session) = self.ai.current_mut() {
+        if let Some(session) = self.assist.ai.current_mut() {
             if let Some(last) = session.messages.last_mut() {
                 last.tool_trace.push(trace);
             }
@@ -693,7 +700,8 @@ impl AppView {
     }
 
     fn ext_tool_for_wire(&self, wire_name: &str) -> Option<(String, String)> {
-        self.mcp
+        self.assist
+            .mcp
             .ext_tools()
             .into_iter()
             .find(|t| t.wire_name() == wire_name)
@@ -713,7 +721,7 @@ impl AppView {
         match call.name.as_str() {
             "vault_search" => {
                 let query = arg("query");
-                let hits = ai::retrieve(&self.index, &query, &[], 6);
+                let hits = ai::retrieve(&self.core.index, &query, &[], 6);
                 let text = if hits.is_empty() {
                     "无结果".to_string()
                 } else {
@@ -735,7 +743,7 @@ impl AppView {
             }
             "note_read" => {
                 let path = arg("path");
-                match self.index.note(&path).and_then(|n| n.content.clone()) {
+                match self.core.index.note(&path).and_then(|n| n.content.clone()) {
                     Some(content) => (
                         content.chars().take(8000).collect(),
                         format!("note_read {path}"),
@@ -802,6 +810,7 @@ impl AppView {
                     );
                 }
                 let before = self
+                    .core
                     .index
                     .note(&path)
                     .and_then(|n| n.content.clone())
@@ -814,7 +823,7 @@ impl AppView {
             }
             other if other.starts_with("ext__") => match self.ext_tool_for_wire(other) {
                 Some((server, tool)) => {
-                    let result = match self.mcp.connected.get_mut(&server) {
+                    let result = match self.assist.mcp.connected.get_mut(&server) {
                         Some(client) => client.call_tool(&tool, args.clone()),
                         None => Err(format!("MCP server {server} 未连接")),
                     };
@@ -832,7 +841,7 @@ impl AppView {
                 // Plugin command via the unified registry. Write
                 // effects become proposed ChangeSet files — Agent
                 // invocation never writes directly.
-                let target = self.registry.commands.iter().find_map(|cmd| {
+                let target = self.core.registry.commands.iter().find_map(|cmd| {
                     if let crate::plugin::CommandAction::PluginCommand {
                         plugin_id,
                         command_id,
@@ -855,7 +864,7 @@ impl AppView {
                 });
                 match target {
                     Some((plugin_id, command_id, title)) => {
-                        let mut plugin = match self.loaded_plugins.remove(&plugin_id) {
+                        let mut plugin = match self.plugins.loaded_plugins.remove(&plugin_id) {
                             Some(p) => p,
                             None => {
                                 return (
@@ -874,7 +883,9 @@ impl AppView {
                         plugin.set_agent_dispatch(false);
                         match outcome {
                             Ok((_value, effects)) => {
-                                self.loaded_plugins.insert(plugin_id.clone(), plugin);
+                                self.plugins
+                                    .loaded_plugins
+                                    .insert(plugin_id.clone(), plugin);
                                 let mut notes = Vec::new();
                                 for effect in effects {
                                     match effect {
@@ -887,6 +898,7 @@ impl AppView {
                                             content,
                                         } => {
                                             let before = self
+                                                .core
                                                 .index
                                                 .note(&path)
                                                 .and_then(|n| n.content.clone())
@@ -906,7 +918,7 @@ impl AppView {
                                             // block ChangeSet (projection
                                             // diff + op), never direct.
                                             let before_xml = std::fs::read_to_string(
-                                                self.index.root.join(&path),
+                                                self.core.index.root.join(&path),
                                             )
                                             .unwrap_or_default();
                                             let before = crate::qdoc_index::extract(&before_xml)
@@ -925,7 +937,7 @@ impl AppView {
                                         }
                                         crate::plugin_host::Effect::Notice(m) => notes.push(m),
                                         crate::plugin_host::Effect::SetStatus(t) => {
-                                            self.plugin_status.insert(plugin_id.clone(), t);
+                                            self.plugins.plugin_status.insert(plugin_id.clone(), t);
                                         }
                                         crate::plugin_host::Effect::Log(m) => {
                                             eprintln!("obnote: plugin {plugin_id}: {m}");
@@ -959,7 +971,9 @@ impl AppView {
                                 )
                             }
                             Err(err) => {
-                                self.plugin_errors.insert(plugin_id.clone(), err.clone());
+                                self.plugins
+                                    .plugin_errors
+                                    .insert(plugin_id.clone(), err.clone());
                                 self.rebuild_registry();
                                 (
                                     format!("插件命令失败：{err}"),
@@ -978,7 +992,7 @@ impl AppView {
     /// Apply the accepted hunks of a message's ChangeSet to disk.
     pub fn ai_apply_changeset(&mut self, msg_idx: usize, cx: &mut Context<Self>) {
         let changeset = {
-            let Some(session) = self.ai.current() else {
+            let Some(session) = self.assist.ai.current() else {
                 return;
             };
             let Some(msg) = session.messages.get(msg_idx) else {
@@ -993,7 +1007,8 @@ impl AppView {
         let mut applied_files = 0;
         for file in &changeset.files {
             if file.rel_path.ends_with(".xml") {
-                self.status_msg = "富文档不支持文本 ChangeSet 落盘，请在富文档编辑器中修改".into();
+                self.core.status_msg =
+                    "富文档不支持文本 ChangeSet 落盘，请在富文档编辑器中修改".into();
                 continue;
             }
             let result = ai::apply_file_change(file);
@@ -1002,14 +1017,15 @@ impl AppView {
             }
             // Open + clean editor: replace through the buffer so the
             // change lands in the undo stack.
-            let leaf = self.focused_leaf;
+            let leaf = self.space.focused_leaf;
             let open_clean = self
+                .edit
                 .editors
                 .get(&(leaf, file.rel_path.clone()))
                 .map(|ed| !ed.dirty && !ed.is_composing())
                 .unwrap_or(false);
             if open_clean {
-                if let Some(ed) = self.editors.get_mut(&(leaf, file.rel_path.clone())) {
+                if let Some(ed) = self.edit.editors.get_mut(&(leaf, file.rel_path.clone())) {
                     ed.anchor = 0;
                     ed.head = ed.text.len();
                     ed.insert_text(&result);
@@ -1018,28 +1034,30 @@ impl AppView {
                 self.save_rel(&file.rel_path);
             } else {
                 match crate::vaultfs::atomic_write(
-                    &self.index.root,
+                    &self.core.index.root,
                     &file.rel_path,
                     result.as_bytes(),
                 ) {
                     Ok(()) => {
                         self.record_self_write(&file.rel_path, &result);
-                        self.index.upsert_content(&file.rel_path, &result);
+                        self.core.index.upsert_content(&file.rel_path, &result);
                         if self.is_open(&file.rel_path) && !self.rel_is_dirty(&file.rel_path) {
                             self.refresh_editors(&file.rel_path, &result);
                         } else if self.is_open(&file.rel_path) {
-                            self.conflicts.insert(file.rel_path.clone(), result.clone());
+                            self.sync
+                                .conflicts
+                                .insert(file.rel_path.clone(), result.clone());
                         }
                     }
                     Err(err) => {
-                        self.status_msg = format!("AI 变更落盘失败：{err}");
+                        self.core.status_msg = format!("AI 变更落盘失败：{err}");
                         continue;
                     }
                 }
             }
             applied_files += 1;
         }
-        if let Some(session) = self.ai.current_mut() {
+        if let Some(session) = self.assist.ai.current_mut() {
             if let Some(msg) = session.messages.get_mut(msg_idx) {
                 if let Some(cs) = &mut msg.changeset {
                     cs.applied = true;
@@ -1047,7 +1065,7 @@ impl AppView {
             }
         }
         self.ai_save_current();
-        self.status_msg = if applied_files > 0 {
+        self.core.status_msg = if applied_files > 0 {
             format!("AI 变更已应用（{applied_files} 个文件），可在编辑器撤销")
         } else {
             "没有已接受的变更，未落盘".into()
@@ -1055,22 +1073,22 @@ impl AppView {
     }
 
     pub fn ai_test_connection(&mut self) {
-        if self.ai.streaming {
+        if self.assist.ai.streaming {
             return;
         }
-        let config = self.ai.config.clone();
-        self.ai.test_result = Some("测试中…".into());
+        let config = self.assist.ai.config.clone();
+        self.assist.ai.test_result = Some("测试中…".into());
         let (tx, rx) = channel::<AiJobEvent>();
-        self.ai.rx = Some(rx);
+        self.assist.ai.rx = Some(rx);
         std::thread::spawn(move || {
             let _ = tx.send(AiJobEvent::TestDone(ai::test_connection(&config)));
         });
     }
 
     pub fn ai_save_config(&mut self) {
-        match self.ai.config.save() {
+        match self.assist.ai.config.save() {
             Ok(()) => {}
-            Err(err) => self.status_msg = err,
+            Err(err) => self.core.status_msg = err,
         }
     }
 
@@ -1084,7 +1102,7 @@ impl AppView {
             _ => "改写以下文本",
         };
         self.open_ai_sidebar(Some(AiMode::Edit));
-        self.ai.ctx_selection = true;
+        self.assist.ai.ctx_selection = true;
         self.ai_send_prompt(instruction.to_string(), cx);
     }
 }
@@ -1104,7 +1122,7 @@ impl AppView {
     pub fn render_ai_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme();
         let mut root = div()
-            .w(px(self.right_width))
+            .w(px(self.sidebar.right_width))
             .flex_none()
             .flex()
             .flex_col()
@@ -1128,18 +1146,25 @@ impl AppView {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c(t.text))
                         .child(
-                            self.ai
+                            self.assist
+                                .ai
                                 .current()
                                 .map(|s| s.title.clone())
                                 .unwrap_or_else(|| "AI 助手".into()),
                         ),
                 )
                 .child(
-                    icon_button(&t, "ai-sessions", "list", self.ai.show_sessions, "会话列表")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.ai.show_sessions = !this.ai.show_sessions;
-                            cx.notify();
-                        })),
+                    icon_button(
+                        &t,
+                        "ai-sessions",
+                        "list",
+                        self.assist.ai.show_sessions,
+                        "会话列表",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.assist.ai.show_sessions = !this.assist.ai.show_sessions;
+                        cx.notify();
+                    })),
                 )
                 .child(
                     icon_button(&t, "ai-new", "plus", false, "新建会话").on_click(cx.listener(
@@ -1162,7 +1187,7 @@ impl AppView {
             .border_1()
             .border_color(c(t.border));
         for mode in [AiMode::Ask, AiMode::Edit, AiMode::Agent] {
-            let selected = self.ai.mode == mode;
+            let selected = self.assist.ai.mode == mode;
             modes = modes.child(
                 div()
                     .id(SharedString::from(format!("ai-mode-{}", mode.label())))
@@ -1182,7 +1207,7 @@ impl AppView {
                     .text_color(c(if selected { t.text } else { t.text_muted }))
                     .child(mode.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.ai.mode = mode;
+                        this.assist.ai.mode = mode;
                         cx.notify();
                     })),
             );
@@ -1213,10 +1238,10 @@ impl AppView {
                     })),
             ),
         );
-        if self.mcp.generate_open {
+        if self.assist.mcp.generate_open {
             root = root.child(self.render_generate_panel(cx));
         }
-        if let Some(pending) = &self.ai.pending_confirm {
+        if let Some(pending) = &self.assist.ai.pending_confirm {
             let server = pending.server.clone();
             let tool = pending.tool.clone();
             let args_preview: String = pending.call.arguments.chars().take(200).collect();
@@ -1286,7 +1311,7 @@ impl AppView {
             );
         }
 
-        if self.ai.show_sessions {
+        if self.assist.ai.show_sessions {
             root = root.child(self.render_ai_sessions(cx));
         }
 
@@ -1296,13 +1321,13 @@ impl AppView {
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
-            .track_scroll(&self.ai.scroll)
+            .track_scroll(&self.assist.ai.scroll)
             .px(px(12.))
             .py(px(10.))
             .flex()
             .flex_col()
             .gap(px(12.));
-        let session = self.ai.current().cloned();
+        let session = self.assist.ai.current().cloned();
         match &session {
             None => {
                 scroll = scroll.child(self.render_ai_welcome(cx));
@@ -1314,7 +1339,7 @@ impl AppView {
                 for (idx, msg) in session.messages.iter().enumerate() {
                     scroll = scroll.child(self.render_ai_message(idx, msg, cx));
                 }
-                if self.ai.streaming {
+                if self.assist.ai.streaming {
                     scroll = scroll.child(
                         div()
                             .flex()
@@ -1340,8 +1365,8 @@ impl AppView {
 
     fn render_ai_welcome(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme();
-        let configured = self.ai.config.is_configured();
-        let is_mock = self.ai.config.provider == ProviderKind::Mock;
+        let configured = self.assist.ai.config.is_configured();
+        let is_mock = self.assist.ai.config.provider == ProviderKind::Mock;
         let mut card = div()
             .flex()
             .flex_col()
@@ -1406,8 +1431,8 @@ impl AppView {
                         .text_color(c(0xffffff))
                         .child("去设置配置")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings_open = true;
-                            this.settings_page = SettingsPage::Ai;
+                            this.prefs.settings_open = true;
+                            this.prefs.settings_page = SettingsPage::Ai;
                             cx.notify();
                         })),
                 )
@@ -1423,7 +1448,7 @@ impl AppView {
                             .text_color(c(t.text))
                             .child("先用 Mock 体验")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.ai.config.apply_preset(ProviderKind::Mock);
+                                this.assist.ai.config.apply_preset(ProviderKind::Mock);
                                 this.ai_save_config();
                                 cx.notify();
                             })),
@@ -1446,7 +1471,7 @@ impl AppView {
             .bg(c(t.bg_primary))
             .border_1()
             .border_color(c(t.border));
-        if self.ai.sessions.is_empty() {
+        if self.assist.ai.sessions.is_empty() {
             list = list.child(
                 div()
                     .px(px(8.))
@@ -1456,8 +1481,8 @@ impl AppView {
                     .child("暂无会话"),
             );
         }
-        for session in self.ai.sessions.clone() {
-            let active = Some(&session.id) == self.ai.current_id.as_ref();
+        for session in self.assist.ai.sessions.clone() {
+            let active = Some(&session.id) == self.assist.ai.current_id.as_ref();
             let id = session.id.clone();
             let del_id = session.id.clone();
             list = list.child(
@@ -1488,21 +1513,21 @@ impl AppView {
                             .hover(|s| s.text_color(c(0xe5534b)))
                             .child("×")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                ai::delete_session(&this.index.root, &del_id);
-                                this.ai.sessions.retain(|s| s.id != del_id);
-                                if this.ai.current_id.as_deref() == Some(del_id.as_str()) {
-                                    this.ai.current_id =
-                                        this.ai.sessions.first().map(|s| s.id.clone());
+                                ai::delete_session(&this.core.index.root, &del_id);
+                                this.assist.ai.sessions.retain(|s| s.id != del_id);
+                                if this.assist.ai.current_id.as_deref() == Some(del_id.as_str()) {
+                                    this.assist.ai.current_id =
+                                        this.assist.ai.sessions.first().map(|s| s.id.clone());
                                 }
                                 cx.notify();
                             })),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.ai.current_id = Some(id.clone());
-                        if let Some(s) = this.ai.current() {
-                            this.ai.mode = s.mode;
+                        this.assist.ai.current_id = Some(id.clone());
+                        if let Some(s) = this.assist.ai.current() {
+                            this.assist.ai.mode = s.mode;
                         }
-                        this.ai.show_sessions = false;
+                        this.assist.ai.show_sessions = false;
                         cx.notify();
                     })),
             );
@@ -1530,10 +1555,12 @@ impl AppView {
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     match id {
-                        "chip-current" => this.ai.ctx_current = !this.ai.ctx_current,
-                        "chip-selection" => this.ai.ctx_selection = !this.ai.ctx_selection,
-                        "chip-tabs" => this.ai.ctx_tabs = !this.ai.ctx_tabs,
-                        "chip-vault" => this.ai.ctx_vault = !this.ai.ctx_vault,
+                        "chip-current" => this.assist.ai.ctx_current = !this.assist.ai.ctx_current,
+                        "chip-selection" => {
+                            this.assist.ai.ctx_selection = !this.assist.ai.ctx_selection
+                        }
+                        "chip-tabs" => this.assist.ai.ctx_tabs = !this.assist.ai.ctx_tabs,
+                        "chip-vault" => this.assist.ai.ctx_vault = !this.assist.ai.ctx_vault,
                         _ => {}
                     }
                     cx.notify();
@@ -1549,30 +1576,40 @@ impl AppView {
             .flex()
             .flex_wrap()
             .gap(px(6.))
-            .child(chip("chip-current", current_label, self.ai.ctx_current, cx))
+            .child(chip(
+                "chip-current",
+                current_label,
+                self.assist.ai.ctx_current,
+                cx,
+            ))
             .child(chip(
                 "chip-selection",
                 "选区".into(),
-                self.ai.ctx_selection,
+                self.assist.ai.ctx_selection,
                 cx,
             ))
-            .child(chip("chip-tabs", "打开的 Tab".into(), self.ai.ctx_tabs, cx))
+            .child(chip(
+                "chip-tabs",
+                "打开的 Tab".into(),
+                self.assist.ai.ctx_tabs,
+                cx,
+            ))
             .child(chip(
                 "chip-vault",
                 "整个 Vault 检索".into(),
-                self.ai.ctx_vault,
+                self.assist.ai.ctx_vault,
                 cx,
             ))
     }
 
     fn render_ai_input(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme();
-        let text = self.ai.input.text.clone();
-        let marked = self.ai.input.marked.clone();
-        let placeholder = if self.mcp.generate_open {
+        let text = self.assist.ai.input.text.clone();
+        let marked = self.assist.ai.input.marked.clone();
+        let placeholder = if self.assist.mcp.generate_open {
             "描述数据库视图，如「项目看板按状态分组」…（Enter 生成）"
         } else {
-            match self.ai.mode {
+            match self.assist.ai.mode {
                 AiMode::Ask => "问 Vault 里的任何事…（Enter 发送）",
                 AiMode::Edit => "编辑指令，如「改写得更简洁」或「新建笔记：主题」",
                 AiMode::Agent => "让 Agent 检索/整理，如「查一下插件沙箱设计」",
@@ -1610,8 +1647,8 @@ impl AppView {
             }
             lines
         };
-        let streaming = self.ai.streaming;
-        let this_gen_open = self.mcp.generate_open;
+        let streaming = self.assist.ai.streaming;
+        let this_gen_open = self.assist.mcp.generate_open;
         div().p(px(12.)).child(
             div()
                 .id("ai-input")
@@ -1622,7 +1659,7 @@ impl AppView {
                 .rounded(px(10.))
                 .bg(c(t.bg_primary))
                 .border_1()
-                .border_color(c(if self.ai.input_focused {
+                .border_color(c(if self.assist.ai.input_focused {
                     t.accent
                 } else {
                     t.border
@@ -1641,8 +1678,8 @@ impl AppView {
                                 .text_color(c(t.text_faint))
                                 .child(format!(
                                     "{} · {}",
-                                    self.ai.config.provider.label(),
-                                    self.ai.config.model
+                                    self.assist.ai.config.provider.label(),
+                                    self.assist.ai.config.model
                                 )),
                         )
                         .when(streaming, |d| {
@@ -1688,7 +1725,7 @@ impl AppView {
                         this.set_active_input(ActiveInput::Ai);
                         let x = f32::from(event.position.x);
                         let y = f32::from(event.position.y);
-                        *this.ai.input_rect.borrow_mut() = (x, y, 240., 60.);
+                        *this.assist.ai.input_rect.borrow_mut() = (x, y, 240., 60.);
                         cx.notify();
                     }),
                 ),
@@ -1700,7 +1737,7 @@ impl AppView {
         if msg.role == "user" {
             return div().flex().justify_end().child(
                 div()
-                    .max_w(px(self.right_width - 64.))
+                    .max_w(px(self.sidebar.right_width - 64.))
                     .px(px(12.))
                     .py(px(8.))
                     .rounded(px(12.))
@@ -2238,7 +2275,7 @@ impl AppView {
             .text_color(c(t.text))
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(session) = this.ai.current_mut() {
+                if let Some(session) = this.assist.ai.current_mut() {
                     if let Some(cs) = session
                         .messages
                         .get_mut(msg_idx)
@@ -2255,7 +2292,7 @@ impl AppView {
     }
 
     fn ai_set_hunks(&mut self, msg_idx: usize, state: HunkState) {
-        if let Some(session) = self.ai.current_mut() {
+        if let Some(session) = self.assist.ai.current_mut() {
             if let Some(cs) = session
                 .messages
                 .get_mut(msg_idx)
@@ -2271,7 +2308,7 @@ impl AppView {
 
     pub fn ai_settings_content(&self, cx: &mut Context<Self>) -> (String, Div) {
         let t = self.theme();
-        let config = &self.ai.config;
+        let config = &self.assist.ai.config;
         let mut body = div().flex().flex_col();
 
         // Provider picker (chips).
@@ -2297,8 +2334,8 @@ impl AppView {
                     .text_color(c(if selected { t.accent } else { t.text_muted }))
                     .child(kind.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.ai.config.apply_preset(kind);
-                        this.ai.test_result = None;
+                        this.assist.ai.config.apply_preset(kind);
+                        this.assist.ai.test_result = None;
                         this.ai_save_config();
                         cx.notify();
                     })),
@@ -2408,6 +2445,7 @@ impl AppView {
             ),
         );
         let test_label = self
+            .assist
             .ai
             .test_result
             .clone()
@@ -2445,7 +2483,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
         let t = self.theme();
-        let editing = self.editing_field == Some(field);
+        let editing = self.edit.editing_field == Some(field);
         let shown = if value.is_empty() {
             placeholder.to_string()
         } else if secret && !editing {
@@ -2473,7 +2511,7 @@ impl AppView {
             }))
             .child(shown)
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.editing_field = Some(field);
+                this.edit.editing_field = Some(field);
                 cx.notify();
             }))
     }

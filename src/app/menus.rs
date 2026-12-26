@@ -6,29 +6,29 @@ impl AppView {
     /// Close the palette and clear rename/merge residue so a later
     /// open never inherits a stale target.
     pub(crate) fn close_palette(&mut self) {
-        self.palette_open = false;
-        self.rename_target = None;
-        self.merge_source = None;
-        if self.active_input == ActiveInput::Palette {
-            self.active_input = ActiveInput::None;
+        self.overlays.palette_open = false;
+        self.sync.rename_target = None;
+        self.overlays.merge_source = None;
+        if self.edit.active_input == ActiveInput::Palette {
+            self.edit.active_input = ActiveInput::None;
         }
     }
 
     pub(crate) fn open_palette(&mut self, mode: PaletteMode) {
         self.set_active_input(ActiveInput::Palette);
-        self.palette_open = true;
-        self.palette_mode = mode;
-        self.palette_query.clear();
-        self.palette_index = 0;
-        *self.palette_scroll_to.borrow_mut() = Some(0);
+        self.overlays.palette_open = true;
+        self.overlays.palette_mode = mode;
+        self.overlays.palette_query.clear();
+        self.overlays.palette_index = 0;
+        *self.overlays.palette_scroll_to.borrow_mut() = Some(0);
     }
 
     /// Window blur: transient overlays (menu/palette) close, modals
     /// (settings/confirm/approval/market/csv) stay.
     pub(crate) fn close_transient_overlays(&mut self) {
-        self.context_menu = None;
-        self.plugin_popover = None;
-        if self.palette_open {
+        self.overlays.context_menu = None;
+        self.plugins.plugin_popover = None;
+        if self.overlays.palette_open {
             self.close_palette();
         }
     }
@@ -40,7 +40,7 @@ impl AppView {
         items: Vec<menu::MenuItem>,
         actions: HashMap<String, MenuAction>,
     ) {
-        self.context_menu = Some(OpenMenu {
+        self.overlays.context_menu = Some(OpenMenu {
             x,
             y,
             items,
@@ -52,7 +52,7 @@ impl AppView {
     }
 
     pub(crate) fn tab_context_menu(&mut self, leaf_id: u64, idx: usize, x: f32, y: f32) {
-        let Some(leaf) = self.layout.leaf(leaf_id).cloned() else {
+        let Some(leaf) = self.space.layout.leaf(leaf_id).cloned() else {
             return;
         };
         let Some(rel) = leaf.tabs.get(idx).cloned() else {
@@ -70,7 +70,7 @@ impl AppView {
             .tab_mode(&rel)
             .map(editor_mode_of)
             .unwrap_or_else(|| editor_mode_of(self.default_tab_mode()));
-        let bookmarked = self.bookmarks.iter().any(|b| b == &rel);
+        let bookmarked = self.space.bookmarks.iter().any(|b| b == &rel);
         let mut a: HashMap<String, MenuAction> = HashMap::new();
         let mut reg = |id: &str, action: MenuAction| {
             a.insert(id.to_string(), action);
@@ -190,10 +190,11 @@ impl AppView {
         // Linked-tab selector: one entry per other leaf (named by
         // its active note) plus unlink; checked = current target.
         let mut leaf_ids = Vec::new();
-        self.layout.leaf_ids(&mut leaf_ids);
+        self.space.layout.leaf_ids(&mut leaf_ids);
         let mut link_items: Vec<menu::MenuItem> = Vec::new();
         for other in leaf_ids.iter().filter(|id| **id != leaf_id) {
             let title = self
+                .space
                 .layout
                 .leaf(*other)
                 .and_then(|l| l.active_tab().map(|t| index::title_of(t)))
@@ -472,7 +473,7 @@ impl AppView {
                 MenuAction::RevealOs { rel: rel.clone() },
             );
             a.insert("delete".into(), MenuAction::DeleteNote { rel: rel.clone() });
-            let bookmarked = self.bookmarks.iter().any(|b| b == &rel);
+            let bookmarked = self.space.bookmarks.iter().any(|b| b == &rel);
             let rename_item = M::new("rename", "重命名").icon("pen-line").sep();
             let move_items = self.move_to_items(&[rel.clone()], &mut a);
             vec![
@@ -503,7 +504,7 @@ impl AppView {
                 M::new("delete", "删除").icon("trash").sep().danger(),
             ]
         };
-        let defs = self.registry.file_menu.clone();
+        let defs = self.core.registry.file_menu.clone();
         self.append_plugin_menu_items(
             &defs,
             serde_json::json!({"path": rel, "isDir": is_dir}),

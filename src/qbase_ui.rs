@@ -470,9 +470,9 @@ pub(crate) fn editable(ty: FieldType) -> bool {
 impl AppView {
     /// Load (or externally-changed reload) the doc for `rel`.
     pub(crate) fn qbase_ensure(&mut self, rel: &str) {
-        let path = self.index.root.join(rel);
+        let path = self.core.index.root.join(rel);
         let stamp = sqlite::stamp(&path);
-        let state = self.qbase_states.entry(rel.to_string()).or_default();
+        let state = self.data.qbase_states.entry(rel.to_string()).or_default();
         if state.doc.is_some() && state.stamp == stamp {
             return;
         }
@@ -511,8 +511,8 @@ impl AppView {
     /// Persist dirty ops; update stamp so our own write isn't an
     /// "external change" on the next render/watcher tick.
     pub(crate) fn qbase_save(&mut self, rel: &str) {
-        let path = self.index.root.join(rel);
-        let Some(state) = self.qbase_states.get_mut(rel) else {
+        let path = self.core.index.root.join(rel);
+        let Some(state) = self.data.qbase_states.get_mut(rel) else {
             return;
         };
         let Some(doc) = &mut state.doc else { return };
@@ -530,7 +530,7 @@ impl AppView {
     }
 
     pub(crate) fn qbase_table_id(&self, rel: &str) -> Option<TableId> {
-        let state = self.qbase_states.get(rel)?;
+        let state = self.data.qbase_states.get(rel)?;
         let doc = state.doc.as_ref()?;
         doc.base.tables.get(state.table_idx).map(|t| t.id)
     }
@@ -552,14 +552,15 @@ impl AppView {
             return;
         };
         let taken = self
+            .data
             .qbase_states
             .get_mut(rel)
             .and_then(|s| s.renaming_view.take());
         if let Some((vid, name)) = taken {
-            if let Some(s) = self.qbase_states.get_mut(rel) {
+            if let Some(s) = self.data.qbase_states.get_mut(rel) {
                 if let Some(doc) = &mut s.doc {
                     if !doc.rename_view(tid, vid, &name) {
-                        self.status_msg = "视图名为空或与已有视图重名，未改名".into();
+                        self.core.status_msg = "视图名为空或与已有视图重名，未改名".into();
                     }
                 }
             }
@@ -628,6 +629,7 @@ impl AppView {
             return;
         };
         let Some(table) = self
+            .data
             .qbase_states
             .get(&rel)
             .and_then(|s| s.doc.as_ref())
@@ -707,15 +709,16 @@ impl AppView {
             return;
         };
         let taken = self
+            .data
             .qbase_states
             .get_mut(rel)
             .and_then(|s| s.renaming_field.take());
         if let Some((fid, name)) = taken {
             if name.trim().is_empty() {
-                self.status_msg = "字段名不能为空".into();
+                self.core.status_msg = "字段名不能为空".into();
                 return;
             }
-            if let Some(s) = self.qbase_states.get_mut(rel) {
+            if let Some(s) = self.data.qbase_states.get_mut(rel) {
                 if let Some(doc) = &mut s.doc {
                     if let Some(mut f) = doc.base.table(tid).and_then(|t| t.field(fid)).cloned() {
                         f.name = name.trim().to_string();
@@ -733,6 +736,7 @@ impl AppView {
             return;
         };
         let Some(draft) = self
+            .data
             .qbase_states
             .get(rel)
             .and_then(|s| s.doc.as_ref())
@@ -744,7 +748,7 @@ impl AppView {
         };
         self.qbase_commit_edit(rel);
         self.set_active_input(ActiveInput::BaseCell);
-        if let Some(s) = self.qbase_states.get_mut(rel) {
+        if let Some(s) = self.data.qbase_states.get_mut(rel) {
             s.field_edit = Some(QBaseFieldEdit {
                 tid,
                 fid: Some(fid),
@@ -767,6 +771,7 @@ impl AppView {
             return;
         };
         let name = self
+            .data
             .qbase_states
             .get(rel)
             .and_then(|s| s.doc.as_ref())
@@ -775,7 +780,7 @@ impl AppView {
             .unwrap_or_else(|| "文本".into());
         self.qbase_commit_edit(rel);
         self.set_active_input(ActiveInput::BaseCell);
-        if let Some(s) = self.qbase_states.get_mut(rel) {
+        if let Some(s) = self.data.qbase_states.get_mut(rel) {
             s.field_edit = Some(QBaseFieldEdit {
                 tid,
                 fid: None,
@@ -804,6 +809,7 @@ impl AppView {
     /// their display text; unparseable becomes empty).
     pub(crate) fn qbase_field_edit_confirm(&mut self, rel: &str) -> bool {
         let Some(fe) = self
+            .data
             .qbase_states
             .get(rel)
             .and_then(|s| s.field_edit.clone())
@@ -811,7 +817,7 @@ impl AppView {
             return true;
         };
         if fe.draft.name.trim().is_empty() {
-            self.status_msg = "字段名不能为空".into();
+            self.core.status_msg = "字段名不能为空".into();
             return false;
         }
         let mut draft = fe.draft.clone();
@@ -828,7 +834,7 @@ impl AppView {
                     color,
                 });
         }
-        if let Some(s) = self.qbase_states.get_mut(rel) {
+        if let Some(s) = self.data.qbase_states.get_mut(rel) {
             if let Some(doc) = &mut s.doc {
                 // Fresh option ids for options created in the panel.
                 for o in &mut draft.opts.options {
@@ -868,6 +874,7 @@ impl AppView {
     /// a blank editor (continuous adding); otherwise confirms.
     fn qbase_field_edit_enter(&mut self, rel: &str) {
         let Some(fe) = self
+            .data
             .qbase_states
             .get(rel)
             .and_then(|s| s.field_edit.clone())
@@ -876,7 +883,7 @@ impl AppView {
         };
         if fe.focus == QBaseFieldFocus::NewOption {
             if !fe.new_option.trim().is_empty() {
-                if let Some(s) = self.qbase_states.get_mut(rel) {
+                if let Some(s) = self.data.qbase_states.get_mut(rel) {
                     if let Some(fe) = &mut s.field_edit {
                         let color = (fe.draft.opts.options.len() % 10) as u8;
                         fe.draft
@@ -902,7 +909,7 @@ impl AppView {
 
     /// Fill-handle drag tracking (root/grid mouse-move).
     fn qbase_fill_move(&mut self, rel: &str, y: f32) -> bool {
-        let Some(s) = self.qbase_states.get_mut(rel) else {
+        let Some(s) = self.data.qbase_states.get_mut(rel) else {
             return false;
         };
         let Some(fd) = &mut s.fill_drag else {
@@ -922,6 +929,7 @@ impl AppView {
     /// cover source + filled range.
     fn qbase_fill_up(&mut self, rel: &str) {
         let Some(fd) = self
+            .data
             .qbase_states
             .get_mut(rel)
             .and_then(|s| s.fill_drag.take())
@@ -940,7 +948,7 @@ impl AppView {
         }
         self.qbase_commit_edit(rel);
         let mut filled: Vec<RecId> = vec![];
-        if let Some(s) = self.qbase_states.get_mut(rel) {
+        if let Some(s) = self.data.qbase_states.get_mut(rel) {
             if let Some(doc) = &mut s.doc {
                 let mut all_dst = dst.clone();
                 if overflow > 0 {
@@ -971,7 +979,7 @@ impl AppView {
         }
         self.qbase_save(rel);
         // Selection covers source + filled, in display order.
-        if let Some(s) = self.qbase_states.get_mut(rel) {
+        if let Some(s) = self.data.qbase_states.get_mut(rel) {
             let mut recs: Vec<RecId> = fd.src.clone();
             recs.extend(filled.iter().copied());
             let order: Vec<RecId> = s
@@ -984,7 +992,7 @@ impl AppView {
             recs.dedup();
             s.cell_sel = Some(QBaseCellSel { fid: fd.fid, recs });
         }
-        self.status_msg = "已填充（⌘Z 撤销）".into();
+        self.core.status_msg = "已填充（⌘Z 撤销）".into();
     }
 
     /// Commit a filter/color-rule value edit into the selected view.
@@ -993,7 +1001,7 @@ impl AppView {
             return;
         };
         let (taken, panel, vid) = {
-            let Some(s) = self.qbase_states.get_mut(rel) else {
+            let Some(s) = self.data.qbase_states.get_mut(rel) else {
                 return;
             };
             let vid = s
@@ -1004,7 +1012,7 @@ impl AppView {
             (s.filter_edit.take(), s.panel, vid)
         };
         if let (Some((idx, value)), Some(vid)) = (taken, vid) {
-            if let Some(s) = self.qbase_states.get_mut(rel) {
+            if let Some(s) = self.data.qbase_states.get_mut(rel) {
                 if let Some(doc) = &mut s.doc {
                     doc.edit_view(tid, vid, |v| {
                         if panel == Some("color") {
@@ -1029,7 +1037,7 @@ impl AppView {
         self.qbase_commit_edit(rel);
         self.qbase_focus_table(rel, tid);
         let mut new_rec = None;
-        if let Some(s) = self.qbase_states.get_mut(rel) {
+        if let Some(s) = self.data.qbase_states.get_mut(rel) {
             if let Some(doc) = &mut s.doc {
                 new_rec = doc.add_records(tid, None, 1, &[]).first().copied();
             }
@@ -1037,14 +1045,15 @@ impl AppView {
         self.qbase_save(rel);
         if let (Some(rec), Some(pid)) = (
             new_rec,
-            self.qbase_states
+            self.data
+                .qbase_states
                 .get(rel)
                 .and_then(|s| s.doc.as_ref())
                 .and_then(|doc| doc.base.table(tid))
                 .and_then(|tb| tb.fields.first().map(|f| f.id)),
         ) {
             self.set_active_input(ActiveInput::BaseCell);
-            if let Some(s) = self.qbase_states.get_mut(rel) {
+            if let Some(s) = self.data.qbase_states.get_mut(rel) {
                 s.editing = Some((rec, pid, String::new()));
             }
         }
@@ -1056,7 +1065,7 @@ impl AppView {
     /// through `table_idx`, so interacting with an embed focuses
     /// its table first.
     fn qbase_focus_table(&mut self, rel: &str, tid: TableId) {
-        if let Some(state) = self.qbase_states.get_mut(rel) {
+        if let Some(state) = self.data.qbase_states.get_mut(rel) {
             if let Some(doc) = &state.doc {
                 if let Some(i) = doc.base.tables.iter().position(|t| t.id == tid) {
                     state.table_idx = i;
@@ -1069,7 +1078,8 @@ impl AppView {
     /// Loads the file; empty when missing/not a table file.
     pub(crate) fn qbase_table_views(&mut self, rel: &str) -> Vec<(String, Vec<String>)> {
         self.qbase_ensure(rel);
-        self.qbase_states
+        self.data
+            .qbase_states
             .get(rel)
             .and_then(|s| s.doc.as_ref())
             .map(|doc| {
@@ -1096,25 +1106,25 @@ impl AppView {
         };
         let mut n = 1;
         let mut rel = format!("{prefix}未命名多维表.sqlite");
-        while self.index.root.join(&rel).exists() {
+        while self.core.index.root.join(&rel).exists() {
             n += 1;
             rel = format!("{prefix}未命名多维表 {n}.sqlite");
         }
         let base = Base::blank(field::now());
-        match sqlite::create(&self.index.root.join(&rel), &base) {
+        match sqlite::create(&self.core.index.root.join(&rel), &base) {
             Ok(()) => {
-                self.index.upsert_other_file(&rel);
+                self.core.index.upsert_other_file(&rel);
                 Some(rel)
             }
             Err(e) => {
-                self.status_msg = format!("新建多维表失败：{e:#}");
+                self.core.status_msg = format!("新建多维表失败：{e:#}");
                 None
             }
         }
     }
 
     pub(crate) fn qbase_commit_edit(&mut self, rel: &str) {
-        let Some(state) = self.qbase_states.get_mut(rel) else {
+        let Some(state) = self.data.qbase_states.get_mut(rel) else {
             return;
         };
         let Some((rec, fid, buffer)) = state.editing.take() else {
@@ -1123,7 +1133,7 @@ impl AppView {
         let Some(tid) = self.qbase_table_id(rel) else {
             return;
         };
-        let Some(state) = self.qbase_states.get_mut(rel) else {
+        let Some(state) = self.data.qbase_states.get_mut(rel) else {
             return;
         };
         let Some(doc) = &mut state.doc else { return };
@@ -1149,6 +1159,7 @@ impl AppView {
             return;
         };
         let focus = self
+            .data
             .qbase_states
             .get_mut(rel)
             .and_then(|s| s.form_focus.take());
@@ -1160,11 +1171,12 @@ impl AppView {
             QBaseFormFocus::Desc(vid) => (vid, FORM_DESC_KEY),
         };
         let draft = self
+            .data
             .qbase_states
             .get_mut(rel)
             .and_then(|s| s.form_text.remove(&(vid, key)))
             .unwrap_or_default();
-        if let Some(s) = self.qbase_states.get_mut(rel) {
+        if let Some(s) = self.data.qbase_states.get_mut(rel) {
             if let Some(doc) = &mut s.doc {
                 doc.edit_view(tid, vid, |v| match focus {
                     QBaseFormFocus::Title(_) => v.opts.form_title = draft.clone(),
@@ -1185,7 +1197,7 @@ impl AppView {
     /// with the draft values (one undo step) and show success.
     pub(crate) fn qbase_form_submit(&mut self, rel: &str, tid: TableId, vid: ViewId) {
         self.qbase_form_blur(rel);
-        let Some(state) = self.qbase_states.get(rel) else {
+        let Some(state) = self.data.qbase_states.get(rel) else {
             return;
         };
         let Some(doc) = &state.doc else { return };
@@ -1204,7 +1216,7 @@ impl AppView {
             vid,
         );
         if !missing.is_empty() {
-            if let Some(s) = self.qbase_states.get_mut(rel) {
+            if let Some(s) = self.data.qbase_states.get_mut(rel) {
                 s.form_error = Some(format!("必填项未填：{}", missing.join("、")));
                 s.form_done = None;
             }
@@ -1260,7 +1272,7 @@ impl AppView {
                 cells.push((f.id, value));
             }
         }
-        if let Some(s) = self.qbase_states.get_mut(rel) {
+        if let Some(s) = self.data.qbase_states.get_mut(rel) {
             if let Some(doc) = &mut s.doc {
                 doc.add_records(tid, None, 1, &cells);
             }
@@ -1282,7 +1294,7 @@ impl AppView {
     /// critical inside a qdoc DataTable embed, where the block
     /// editor now registers its handler.
     pub(crate) fn qbase_keyboard_active(&self) -> bool {
-        self.qbase_states.values().any(|s| {
+        self.data.qbase_states.values().any(|s| {
             s.editing.is_some()
                 || s.renaming_view.is_some()
                 || s.renaming_field.is_some()
@@ -1297,6 +1309,7 @@ impl AppView {
     pub fn qbase_key(&mut self, ks: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
         let secondary = ks.modifiers.control || ks.modifiers.platform;
         let Some(rel) = self
+            .data
             .qbase_states
             .iter()
             .find(|(_, s)| {
@@ -1317,18 +1330,20 @@ impl AppView {
         };
         if ks.key == "escape"
             && self
+                .data
                 .qbase_states
                 .get(&rel)
                 .map(|s| s.csv_import.is_some())
                 .unwrap_or(false)
         {
-            if let Some(s) = self.qbase_states.get_mut(&rel) {
+            if let Some(s) = self.data.qbase_states.get_mut(&rel) {
                 s.csv_import = None;
             }
             return true;
         }
         // Note picker owns the keyboard while open.
         if self
+            .data
             .qbase_states
             .get(&rel)
             .map(|s| s.note_pick.is_some())
@@ -1336,12 +1351,13 @@ impl AppView {
         {
             match ks.key.as_str() {
                 "escape" => {
-                    if let Some(s) = self.qbase_states.get_mut(&rel) {
+                    if let Some(s) = self.data.qbase_states.get_mut(&rel) {
                         s.note_pick = None;
                     }
                 }
                 "enter" => {
                     let (index, query) = self
+                        .data
                         .qbase_states
                         .get(&rel)
                         .and_then(|s| s.note_pick.as_ref().map(|p| (p.index, p.query.clone())))
@@ -1352,12 +1368,13 @@ impl AppView {
                 }
                 "up" | "down" => {
                     let query = self
+                        .data
                         .qbase_states
                         .get(&rel)
                         .and_then(|s| s.note_pick.as_ref().map(|p| p.query.clone()))
                         .unwrap_or_default();
                     let count = self.qbase_note_candidates(&query).len();
-                    if let Some(s) = self.qbase_states.get_mut(&rel) {
+                    if let Some(s) = self.data.qbase_states.get_mut(&rel) {
                         if let Some(p) = &mut s.note_pick {
                             if count > 0 {
                                 p.index = if ks.key == "down" {
@@ -1370,7 +1387,7 @@ impl AppView {
                     }
                 }
                 "backspace" => {
-                    if let Some(s) = self.qbase_states.get_mut(&rel) {
+                    if let Some(s) = self.data.qbase_states.get_mut(&rel) {
                         if let Some(p) = &mut s.note_pick {
                             p.query.pop();
                             p.index = 0;
@@ -1380,7 +1397,7 @@ impl AppView {
                 _ => {
                     if !secondary {
                         if let Some(ch) = &ks.key_char {
-                            if let Some(s) = self.qbase_states.get_mut(&rel) {
+                            if let Some(s) = self.data.qbase_states.get_mut(&rel) {
                                 if let Some(p) = &mut s.note_pick {
                                     p.query.push_str(ch);
                                     p.index = 0;
@@ -1398,12 +1415,13 @@ impl AppView {
                 // Field editor: Esc first closes the type picker,
                 // then cancels the whole draft (nothing written).
                 let fe_open = self
+                    .data
                     .qbase_states
                     .get(&rel)
                     .and_then(|s| s.field_edit.as_ref())
                     .map(|fe| fe.type_open);
                 if let Some(type_open) = fe_open {
-                    if let Some(s) = self.qbase_states.get_mut(&rel) {
+                    if let Some(s) = self.data.qbase_states.get_mut(&rel) {
                         if type_open {
                             if let Some(fe) = &mut s.field_edit {
                                 fe.type_open = false;
@@ -1415,7 +1433,7 @@ impl AppView {
                     cx.notify();
                     return true;
                 }
-                if let Some(s) = self.qbase_states.get_mut(&rel) {
+                if let Some(s) = self.data.qbase_states.get_mut(&rel) {
                     s.editing = None;
                     s.renaming_view = None;
                     s.renaming_field = None;
@@ -1428,6 +1446,7 @@ impl AppView {
             }
             "enter" => {
                 if self
+                    .data
                     .qbase_states
                     .get(&rel)
                     .map(|s| s.field_edit.is_some())
@@ -1437,7 +1456,7 @@ impl AppView {
                     cx.notify();
                     return true;
                 }
-                let st = self.qbase_states.get(&rel);
+                let st = self.data.qbase_states.get(&rel);
                 if st.map(|s| s.form_focus.is_some()).unwrap_or(false) {
                     self.qbase_form_blur(&rel);
                 } else if st.map(|s| s.renaming_view.is_some()).unwrap_or(false) {
@@ -1447,7 +1466,7 @@ impl AppView {
                 } else if st.map(|s| s.filter_edit.is_some()).unwrap_or(false) {
                     self.qbase_commit_filter_edit(&rel);
                 } else if st.map(|s| s.search_active).unwrap_or(false) {
-                    if let Some(s) = self.qbase_states.get_mut(&rel) {
+                    if let Some(s) = self.data.qbase_states.get_mut(&rel) {
                         s.search_active = false;
                     }
                 } else {
@@ -1455,7 +1474,7 @@ impl AppView {
                 }
             }
             "backspace" => {
-                if let Some(s) = self.qbase_states.get_mut(&rel) {
+                if let Some(s) = self.data.qbase_states.get_mut(&rel) {
                     if let Some(fe) = &mut s.field_edit {
                         field_edit_backspace(fe);
                     } else if let Some((_, _, buf)) = &mut s.editing {
@@ -1476,7 +1495,7 @@ impl AppView {
                 }
             }
             "z" if secondary && ks.modifiers.shift => {
-                if let Some(s) = self.qbase_states.get_mut(&rel) {
+                if let Some(s) = self.data.qbase_states.get_mut(&rel) {
                     if let Some(doc) = &mut s.doc {
                         doc.redo();
                     }
@@ -1484,7 +1503,7 @@ impl AppView {
                 self.qbase_save(&rel);
             }
             "z" if secondary => {
-                if let Some(s) = self.qbase_states.get_mut(&rel) {
+                if let Some(s) = self.data.qbase_states.get_mut(&rel) {
                     if let Some(doc) = &mut s.doc {
                         doc.undo();
                     }
@@ -1494,7 +1513,7 @@ impl AppView {
             _ => {
                 if !secondary {
                     if let Some(ch) = &ks.key_char {
-                        if let Some(s) = self.qbase_states.get_mut(&rel) {
+                        if let Some(s) = self.data.qbase_states.get_mut(&rel) {
                             if let Some(fe) = &mut s.field_edit {
                                 field_edit_type(fe, ch);
                             } else if let Some((_, _, buf)) = &mut s.editing {
@@ -1525,7 +1544,7 @@ impl AppView {
     pub fn new_qbase_in(&mut self, dir: &str) {
         if let Some(rel) = self.create_qbase_file(dir) {
             self.open_note(&rel);
-            self.status_msg = format!("已新建多维表 {rel}");
+            self.core.status_msg = format!("已新建多维表 {rel}");
         }
     }
 
@@ -1533,7 +1552,7 @@ impl AppView {
     /// cannot ride the snapshot push). Only for the sample vault,
     /// recognized by its marker files; never touches user vaults.
     pub fn ensure_sample_qbase(&mut self) {
-        let root = &self.index.root;
+        let root = &self.core.index.root;
         let rel = "项目/项目管理.sqlite";
         if !root.join("欢迎使用 obnote.md").exists() || !root.join("项目/项目数据库.base").exists()
         {
@@ -1598,7 +1617,7 @@ impl AppView {
             return;
         }
         if sqlite::create(&root.join(rel), &demo_qbase()).is_ok() {
-            self.index.upsert_other_file(rel);
+            self.core.index.upsert_other_file(rel);
         }
     }
 
@@ -1607,7 +1626,7 @@ impl AppView {
     pub fn qbase_open_backlink(&mut self, file: &str, table_idx: usize, rec: RecId) {
         self.open_note(file);
         self.qbase_ensure(file);
-        if let Some(s) = self.qbase_states.get_mut(file) {
+        if let Some(s) = self.data.qbase_states.get_mut(file) {
             s.table_idx = table_idx;
             if let Some(doc) = &s.doc {
                 if let Some(table) = doc.base.tables.get(table_idx) {
@@ -1628,7 +1647,7 @@ impl AppView {
     /// Screenshot staging: open a toolbar panel (+ search text).
     pub fn qbase_demo_panel(&mut self, rel: &str, panel: &'static str, search: &str) {
         self.qbase_ensure(rel);
-        if let Some(s) = self.qbase_states.get_mut(rel) {
+        if let Some(s) = self.data.qbase_states.get_mut(rel) {
             s.panel = Some(panel);
             s.search = search.to_string();
             s.search_active = false;
@@ -1645,7 +1664,7 @@ impl AppView {
     /// the calendar anchor inside the demo data's range.
     pub fn qbase_demo_view(&mut self, rel: &str, kind: ViewKind) {
         self.qbase_ensure(rel);
-        if let Some(s) = self.qbase_states.get_mut(rel) {
+        if let Some(s) = self.data.qbase_states.get_mut(rel) {
             s.cal_anchor = Some("2026-12-24".to_string());
             s.cal_selected = Some("2026-12-24".to_string());
             if let Some(doc) = &s.doc {
@@ -1662,7 +1681,7 @@ impl AppView {
     /// (64, 40 selected, dragged down 3: 16, -8, ghost -32).
     pub fn qbase_demo_fill(&mut self, rel: &str) {
         self.qbase_ensure(rel);
-        if let Some(s) = self.qbase_states.get_mut(rel) {
+        if let Some(s) = self.data.qbase_states.get_mut(rel) {
             if let Some(doc) = &s.doc {
                 if let Some(table) = doc.base.tables.first() {
                     if let Some(hours) = table.field_named("工时") {
@@ -1689,7 +1708,7 @@ impl AppView {
     /// 关联笔记 cell.
     pub fn qbase_demo_note(&mut self, rel: &str) {
         self.qbase_ensure(rel);
-        let target = self.qbase_states.get(rel).and_then(|s| {
+        let target = self.data.qbase_states.get(rel).and_then(|s| {
             s.doc.as_ref().and_then(|doc| {
                 doc.base.tables.first().and_then(|tb| {
                     let fid = tb.fields.iter().find(|f| f.ty == FieldType::Note)?.id;
@@ -1708,6 +1727,7 @@ impl AppView {
     pub fn qbase_demo_field(&mut self, rel: &str, type_open: bool) {
         self.qbase_ensure(rel);
         let fid = self
+            .data
             .qbase_states
             .get(rel)
             .and_then(|s| s.doc.as_ref())
@@ -1717,7 +1737,7 @@ impl AppView {
         if let Some(fid) = fid {
             self.qbase_open_field_edit(rel, fid, 640., 180.);
             if type_open {
-                if let Some(s) = self.qbase_states.get_mut(rel) {
+                if let Some(s) = self.data.qbase_states.get_mut(rel) {
                     if let Some(fe) = &mut s.field_edit {
                         fe.type_open = true;
                     }
@@ -1730,7 +1750,7 @@ impl AppView {
     /// right pane scrolled sideways (in-memory only, not saved).
     pub fn qbase_demo_longtail(&mut self, rel: &str) {
         self.qbase_ensure(rel);
-        if let Some(s) = self.qbase_states.get_mut(rel) {
+        if let Some(s) = self.data.qbase_states.get_mut(rel) {
             if let Some(doc) = &mut s.doc {
                 if let Some(table) = doc.base.tables.first_mut() {
                     let stats: Vec<(u64, crate::qbase::table_model::Stat)> = table
@@ -1794,7 +1814,7 @@ impl AppView {
                 .child(icon("table", 15., c(t.text_faint)))
                 .child(msg)
         };
-        let Some(state) = self.qbase_states.get(rel) else {
+        let Some(state) = self.data.qbase_states.get(rel) else {
             return placeholder(format!("多维表 {rel}（无法打开）"));
         };
         if state.doc.is_none() {
@@ -1908,7 +1928,7 @@ impl AppView {
                                 cx.stop_propagation();
                                 this.qbase_commit_edit(&rel_add);
                                 this.qbase_focus_table(&rel_add, tid);
-                                if let Some(s) = this.qbase_states.get_mut(&rel_add) {
+                                if let Some(s) = this.data.qbase_states.get_mut(&rel_add) {
                                     if let Some(doc) = &mut s.doc {
                                         doc.add_records(tid, None, 1, &[]);
                                     }
@@ -1943,7 +1963,7 @@ impl AppView {
                     .flex_col()
                     .child(body)
                     .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                        if let Some(s) = this.qbase_states.get_mut(&rel_move) {
+                        if let Some(s) = this.data.qbase_states.get_mut(&rel_move) {
                             if let Some(drag) = &mut s.gantt_drag {
                                 let dx = f32::from(event.position.x) - drag.start_x;
                                 drag.delta_days = (dx / drag.px_per_day).round() as i64;
@@ -1964,7 +1984,7 @@ impl AppView {
     pub fn render_qbase_view(&mut self, rel: &str, cx: &mut Context<Self>) -> AnyElement {
         self.qbase_ensure(rel);
         let t = self.theme();
-        let Some(state) = self.qbase_states.get(rel) else {
+        let Some(state) = self.data.qbase_states.get(rel) else {
             return div().into_any_element();
         };
         if let Some(err) = &state.error {
@@ -2040,7 +2060,7 @@ impl AppView {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.qbase_commit_edit(&rel2);
-                        if let Some(s) = this.qbase_states.get_mut(&rel2) {
+                        if let Some(s) = this.data.qbase_states.get_mut(&rel2) {
                             s.table_idx = i;
                         }
                         cx.notify();
@@ -2058,7 +2078,7 @@ impl AppView {
                     .hover(|s| s.bg(c(t.bg_hover)))
                     .child(icon("plus", 14., c(t.text_muted)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(s) = this.qbase_states.get_mut(&rel_add_table) {
+                        if let Some(s) = this.data.qbase_states.get_mut(&rel_add_table) {
                             if let Some(doc) = &mut s.doc {
                                 let name = format!("表 {}", doc.base.tables.len() + 1);
                                 doc.add_table(&name);
@@ -2124,7 +2144,7 @@ impl AppView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.qbase_commit_edit(&rel_v);
                         this.qbase_commit_view_rename(&rel_v);
-                        if let Some(s) = this.qbase_states.get_mut(&rel_v) {
+                        if let Some(s) = this.data.qbase_states.get_mut(&rel_v) {
                             s.view_sel.insert(tid, vid);
                         }
                         cx.notify();
@@ -2227,7 +2247,7 @@ impl AppView {
                 if this.qbase_fill_move(&rel_move, f32::from(event.position.y)) {
                     cx.notify();
                 }
-                if let Some(s) = this.qbase_states.get_mut(&rel_move) {
+                if let Some(s) = this.data.qbase_states.get_mut(&rel_move) {
                     if let Some(drag) = &mut s.gantt_drag {
                         let dx = f32::from(event.position.x) - drag.start_x;
                         drag.delta_days = (dx / drag.px_per_day).round() as i64;
@@ -2235,7 +2255,7 @@ impl AppView {
                     }
                 }
                 let x = f32::from(event.position.x);
-                if let Some(s) = this.qbase_states.get_mut(&rel_move) {
+                if let Some(s) = this.data.qbase_states.get_mut(&rel_move) {
                     if let Some((fid, start_x, start_w, cur)) = &mut s.col_resize {
                         let _ = fid;
                         *cur = (*start_w + x - *start_x).clamp(60., 640.);
@@ -2249,11 +2269,12 @@ impl AppView {
                     this.qbase_gantt_up(&rel_up);
                     this.qbase_fill_up(&rel_up);
                     let taken = this
+                        .data
                         .qbase_states
                         .get_mut(&rel_up)
                         .and_then(|s| s.col_resize.take());
                     if let (Some((fid, _, _, w)), Some(vid)) = (taken, view_id) {
-                        if let Some(s) = this.qbase_states.get_mut(&rel_up) {
+                        if let Some(s) = this.data.qbase_states.get_mut(&rel_up) {
                             if let Some(doc) = &mut s.doc {
                                 doc.edit_view(tid, vid, |v| {
                                     v.opts.widths.insert(fid, w);
@@ -2280,8 +2301,9 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme();
-        let panel = self.qbase_states.get(rel).and_then(|s| s.panel);
+        let panel = self.data.qbase_states.get(rel).and_then(|s| s.panel);
         let selected_n = self
+            .data
             .qbase_states
             .get(rel)
             .map(|s| s.selected.len())
@@ -2353,7 +2375,7 @@ impl AppView {
                         .hover(|s| s.bg(c(t.bg_hover)))
                         .child("取消选择")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(s) = this.qbase_states.get_mut(&rel_clear) {
+                            if let Some(s) = this.data.qbase_states.get_mut(&rel_clear) {
                                 s.selected.clear();
                             }
                             cx.notify();
@@ -2379,7 +2401,7 @@ impl AppView {
                         c(if enabled { t.text_muted } else { t.text_faint }),
                     ))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(s) = this.qbase_states.get_mut(&rel2) {
+                        if let Some(s) = this.data.qbase_states.get_mut(&rel2) {
                             if let Some(doc) = &mut s.doc {
                                 if is_undo {
                                     doc.undo();
@@ -2437,7 +2459,7 @@ impl AppView {
                         ))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.qbase_commit_filter_edit(&rel_p);
-                            if let Some(s) = this.qbase_states.get_mut(&rel_p) {
+                            if let Some(s) = this.data.qbase_states.get_mut(&rel_p) {
                                 s.panel = if s.panel == Some(key) {
                                     None
                                 } else {
@@ -2461,7 +2483,7 @@ impl AppView {
                 .hover(|s| s.bg(c(t.bg_hover)))
                 .child(icon("search", 14., c(t.text_muted)))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(s) = this.qbase_states.get_mut(&rel_search) {
+                    if let Some(s) = this.data.qbase_states.get_mut(&rel_search) {
                         if s.panel == Some("search") {
                             s.panel = None;
                             s.search_active = false;
@@ -2551,7 +2573,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let t = self.theme();
-        let state = self.qbase_states.get(rel)?;
+        let state = self.data.qbase_states.get(rel)?;
         let panel = state.panel?;
         let doc = state.doc.as_ref()?;
         let table = doc.base.tables.get(table_idx)?;
@@ -2586,7 +2608,7 @@ impl AppView {
                 .child(label)
         };
         let edit = move |this: &mut Self, rel: &str, f: &dyn Fn(&mut View)| {
-            if let Some(s) = this.qbase_states.get_mut(rel) {
+            if let Some(s) = this.data.qbase_states.get_mut(rel) {
                 if let Some(doc) = &mut s.doc {
                     doc.edit_view(tid, vid, |v| f(v));
                 }
@@ -2842,6 +2864,7 @@ impl AppView {
                                         move |this, _, _, cx| {
                                             this.qbase_commit_filter_edit(&rel_v);
                                             let cur = this
+                                                .data
                                                 .qbase_states
                                                 .get(&rel_v)
                                                 .and_then(|s| s.doc.as_ref())
@@ -2851,7 +2874,8 @@ impl AppView {
                                                 .map(|c| c.value.clone())
                                                 .unwrap_or_default();
                                             this.set_active_input(ActiveInput::BaseCell);
-                                            if let Some(s) = this.qbase_states.get_mut(&rel_v) {
+                                            if let Some(s) = this.data.qbase_states.get_mut(&rel_v)
+                                            {
                                                 s.filter_edit = Some((i, cur));
                                             }
                                             cx.notify();
@@ -3109,6 +3133,7 @@ impl AppView {
                                 move |this, _, _, cx| {
                                     this.qbase_commit_filter_edit(&rel_v);
                                     let cur = this
+                                        .data
                                         .qbase_states
                                         .get(&rel_v)
                                         .and_then(|s| s.doc.as_ref())
@@ -3119,7 +3144,7 @@ impl AppView {
                                         .map(|c| c.value.clone())
                                         .unwrap_or_default();
                                     this.set_active_input(ActiveInput::BaseCell);
-                                    if let Some(s) = this.qbase_states.get_mut(&rel_v) {
+                                    if let Some(s) = this.data.qbase_states.get_mut(&rel_v) {
                                         s.filter_edit = Some((i, cur));
                                     }
                                     cx.notify();
@@ -3264,7 +3289,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme();
-        let Some(state) = self.qbase_states.get(rel) else {
+        let Some(state) = self.data.qbase_states.get(rel) else {
             return div().into_any_element();
         };
         let Some(doc) = &state.doc else {
@@ -3327,7 +3352,7 @@ impl AppView {
                         .child(f.name.clone())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.qbase_focus_table(&rel_b, tid);
-                            if let Some(s) = this.qbase_states.get_mut(&rel_b) {
+                            if let Some(s) = this.data.qbase_states.get_mut(&rel_b) {
                                 if let Some(doc) = &mut s.doc {
                                     doc.edit_view(tid, vid, |v| v.opts.stack = Some(fid));
                                 }
@@ -3570,7 +3595,7 @@ impl AppView {
                             this.qbase_commit_edit(&rel_card);
                             this.qbase_focus_table(&rel_card, tid);
                             this.set_active_input(ActiveInput::BaseCell);
-                            if let Some(s) = this.qbase_states.get_mut(&rel_card) {
+                            if let Some(s) = this.data.qbase_states.get_mut(&rel_card) {
                                 s.editing = Some((rec_id, pid, title_edit.clone()));
                             }
                             cx.notify();
@@ -3602,7 +3627,7 @@ impl AppView {
                         this.qbase_commit_edit(&rel_new);
                         this.qbase_focus_table(&rel_new, tid);
                         let mut new_rec = None;
-                        if let Some(s) = this.qbase_states.get_mut(&rel_new) {
+                        if let Some(s) = this.data.qbase_states.get_mut(&rel_new) {
                             if let Some(doc) = &mut s.doc {
                                 let with: Vec<(u64, Value)> = match opt_new {
                                     Some(oid) => vec![(stack_id, Value::Select(vec![oid]))],
@@ -3615,14 +3640,15 @@ impl AppView {
                         // Straight into title edit for the new card.
                         if let (Some(rec), Some(pid)) = (
                             new_rec,
-                            this.qbase_states
+                            this.data
+                                .qbase_states
                                 .get(&rel_new)
                                 .and_then(|s| s.doc.as_ref())
                                 .and_then(|doc| doc.base.table(tid))
                                 .and_then(|tb| tb.fields.first().map(|f| f.id)),
                         ) {
                             this.set_active_input(ActiveInput::BaseCell);
-                            if let Some(s) = this.qbase_states.get_mut(&rel_new) {
+                            if let Some(s) = this.data.qbase_states.get_mut(&rel_new) {
                                 s.editing = Some((rec, pid, String::new()));
                             }
                         }
@@ -3647,7 +3673,7 @@ impl AppView {
                         return;
                     }
                     this.qbase_focus_table(&rel_drop, tid);
-                    if let Some(s) = this.qbase_states.get_mut(&rel_drop) {
+                    if let Some(s) = this.data.qbase_states.get_mut(&rel_drop) {
                         if let Some(doc) = &mut s.doc {
                             let value = match opt_drop {
                                 Some(oid) => Value::Select(vec![oid]),
@@ -3668,6 +3694,7 @@ impl AppView {
     /// Commit a gantt bar drag: write start/end dates back.
     pub(crate) fn qbase_gantt_up(&mut self, rel: &str) {
         let drag = self
+            .data
             .qbase_states
             .get_mut(rel)
             .and_then(|s| s.gantt_drag.take());
@@ -3680,7 +3707,7 @@ impl AppView {
         };
         let (start, end) =
             gantt_drag_dates(drag.orig_start, drag.orig_end, drag.mode, drag.delta_days);
-        if let Some(s) = self.qbase_states.get_mut(rel) {
+        if let Some(s) = self.data.qbase_states.get_mut(rel) {
             if let Some(doc) = &mut s.doc {
                 let view = doc
                     .base
@@ -3721,7 +3748,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme();
-        let Some(state) = self.qbase_states.get(rel) else {
+        let Some(state) = self.data.qbase_states.get(rel) else {
             return div().into_any_element();
         };
         let Some(doc) = &state.doc else {
@@ -3978,7 +4005,7 @@ impl AppView {
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.qbase_focus_table(&rel_b, tid);
-                        if let Some(s) = this.qbase_states.get_mut(&rel_b) {
+                        if let Some(s) = this.data.qbase_states.get_mut(&rel_b) {
                             if let Some(doc) = &mut s.doc {
                                 doc.edit_view(tid, vid, |v| v.opts.scale = key.to_string());
                             }
@@ -4180,7 +4207,7 @@ impl AppView {
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                                 this.qbase_focus_table(&rel_bar, tid);
-                                if let Some(s) = this.qbase_states.get_mut(&rel_bar) {
+                                if let Some(s) = this.data.qbase_states.get_mut(&rel_bar) {
                                     s.gantt_drag = Some(QBaseGanttDrag {
                                         rec: rec_id,
                                         mode: QBaseGanttMode::Move,
@@ -4255,7 +4282,7 @@ impl AppView {
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                             this.qbase_focus_table(&rel_bar, tid);
-                            if let Some(s) = this.qbase_states.get_mut(&rel_bar) {
+                            if let Some(s) = this.data.qbase_states.get_mut(&rel_bar) {
                                 s.gantt_drag = Some(QBaseGanttDrag {
                                     rec: rec_id,
                                     mode,
@@ -4354,6 +4381,7 @@ impl AppView {
         self.qbase_commit_edit(rel);
         self.qbase_focus_table(rel, tid);
         let (grid_vid, primary) = self
+            .data
             .qbase_states
             .get(rel)
             .and_then(|s| s.doc.as_ref())
@@ -4368,7 +4396,7 @@ impl AppView {
                 )
             })
             .unwrap_or((None, None));
-        if let Some(s) = self.qbase_states.get_mut(rel) {
+        if let Some(s) = self.data.qbase_states.get_mut(rel) {
             if let Some(vid) = grid_vid {
                 s.view_sel.insert(tid, vid);
             }
@@ -4390,7 +4418,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme();
-        let Some(state) = self.qbase_states.get(rel) else {
+        let Some(state) = self.data.qbase_states.get(rel) else {
             return div().into_any_element();
         };
         let Some(doc) = &state.doc else {
@@ -4494,7 +4522,7 @@ impl AppView {
                             .child("配置")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.qbase_form_blur(&rel_b);
-                                if let Some(s) = this.qbase_states.get_mut(&rel_b) {
+                                if let Some(s) = this.data.qbase_states.get_mut(&rel_b) {
                                     s.form_config = !s.form_config;
                                 }
                                 cx.notify();
@@ -4542,7 +4570,7 @@ impl AppView {
                         .hover(|s| s.opacity(0.9))
                         .child("继续填写")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(s) = this.qbase_states.get_mut(&rel_b) {
+                            if let Some(s) = this.data.qbase_states.get_mut(&rel_b) {
                                 s.form_done = None;
                             }
                             cx.notify();
@@ -4668,7 +4696,7 @@ impl AppView {
                                 }
                                 this.qbase_form_blur(&rel_b);
                                 this.set_active_input(ActiveInput::BaseCell);
-                                if let Some(s) = this.qbase_states.get_mut(&rel_b) {
+                                if let Some(s) = this.data.qbase_states.get_mut(&rel_b) {
                                     s.form_text
                                         .insert((vid, FORM_HELP_BASE + fid), seed.clone());
                                     s.form_focus = Some(QBaseFormFocus::Help(vid, fid));
@@ -4712,7 +4740,7 @@ impl AppView {
                                     .child(if checked { "是" } else { "否" }),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(s) = this.qbase_states.get_mut(&rel_b) {
+                                if let Some(s) = this.data.qbase_states.get_mut(&rel_b) {
                                     let e = s.form_checks.entry((vid, fid)).or_insert(false);
                                     *e = !*e;
                                 }
@@ -4766,7 +4794,7 @@ impl AppView {
                                             .child(opt.name.clone()),
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(s) = this.qbase_states.get_mut(&rel_b) {
+                                        if let Some(s) = this.data.qbase_states.get_mut(&rel_b) {
                                             let e = s.form_selects.entry((vid, fid)).or_default();
                                             if multi {
                                                 if let Some(pos) = e.iter().position(|x| *x == oid)
@@ -4835,7 +4863,7 @@ impl AppView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.qbase_form_blur(&rel_b);
                                 this.set_active_input(ActiveInput::BaseCell);
-                                if let Some(s) = this.qbase_states.get_mut(&rel_b) {
+                                if let Some(s) = this.data.qbase_states.get_mut(&rel_b) {
                                     s.form_focus = Some(QBaseFormFocus::Value(vid, fid));
                                     s.form_done = None;
                                 }
@@ -4915,7 +4943,7 @@ impl AppView {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.qbase_form_blur(&rel_t);
                                     this.set_active_input(ActiveInput::BaseCell);
-                                    if let Some(s) = this.qbase_states.get_mut(&rel_t) {
+                                    if let Some(s) = this.data.qbase_states.get_mut(&rel_t) {
                                         s.form_text.insert((vid, FORM_TITLE_KEY), seed_t.clone());
                                         s.form_focus = Some(QBaseFormFocus::Title(vid));
                                     }
@@ -4935,7 +4963,7 @@ impl AppView {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.qbase_form_blur(&rel_d);
                                     this.set_active_input(ActiveInput::BaseCell);
-                                    if let Some(s) = this.qbase_states.get_mut(&rel_d) {
+                                    if let Some(s) = this.data.qbase_states.get_mut(&rel_d) {
                                         s.form_text.insert((vid, FORM_DESC_KEY), seed_d.clone());
                                         s.form_focus = Some(QBaseFormFocus::Desc(vid));
                                     }
@@ -5003,7 +5031,7 @@ impl AppView {
     ) {
         self.qbase_form_blur(rel);
         self.qbase_focus_table(rel, tid);
-        if let Some(s) = self.qbase_states.get_mut(rel) {
+        if let Some(s) = self.data.qbase_states.get_mut(rel) {
             if let Some(doc) = &mut s.doc {
                 let table = doc.base.table(tid).cloned();
                 if let Some(table) = table {
@@ -5030,7 +5058,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme();
-        let Some(state) = self.qbase_states.get(rel) else {
+        let Some(state) = self.data.qbase_states.get(rel) else {
             return div().into_any_element();
         };
         let Some(doc) = &state.doc else {
@@ -5092,7 +5120,7 @@ impl AppView {
                         .child(f.name.clone())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.qbase_focus_table(&rel_b, tid);
-                            if let Some(s) = this.qbase_states.get_mut(&rel_b) {
+                            if let Some(s) = this.data.qbase_states.get_mut(&rel_b) {
                                 if let Some(doc) = &mut s.doc {
                                     doc.edit_view(tid, vid, |v| v.opts.date = Some(fid));
                                 }
@@ -5338,7 +5366,7 @@ impl AppView {
                     .hover(|s| s.border_color(c(t.accent)))
                     .child(title.clone())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(s) = this.qbase_states.get_mut(&rel_pick) {
+                        if let Some(s) = this.data.qbase_states.get_mut(&rel_pick) {
                             s.cal_pick = if is_pick { None } else { Some(rec_pick) };
                         }
                         cx.notify();
@@ -5399,6 +5427,7 @@ impl AppView {
         };
         let (date_fid, end_fid) = {
             let Some(table) = self
+                .data
                 .qbase_states
                 .get(rel)
                 .and_then(|s| s.doc.as_ref())
@@ -5421,7 +5450,7 @@ impl AppView {
                 }
             }
         }
-        if let Some(s) = self.qbase_states.get_mut(rel) {
+        if let Some(s) = self.data.qbase_states.get_mut(rel) {
             if let Some(doc) = &mut s.doc {
                 doc.set_cells(tid, cells);
             }
@@ -5451,6 +5480,7 @@ impl AppView {
                 if let Some(rec) = get_str("entryId").and_then(|s| s.parse::<RecId>().ok()) {
                     let (grid_vid, primary) = {
                         let table = self
+                            .data
                             .qbase_states
                             .get(rel)
                             .and_then(|s| s.doc.as_ref())
@@ -5471,6 +5501,7 @@ impl AppView {
                                         .map(|r| {
                                             field::display_in(
                                                 &self
+                                                    .data
                                                     .qbase_states
                                                     .get(rel)
                                                     .and_then(|s| s.doc.as_ref())
@@ -5486,7 +5517,7 @@ impl AppView {
                             }),
                         )
                     };
-                    if let Some(s) = self.qbase_states.get_mut(rel) {
+                    if let Some(s) = self.data.qbase_states.get_mut(rel) {
                         if let Some(gv) = grid_vid {
                             s.view_sel.insert(tid, gv);
                         }
@@ -5499,21 +5530,21 @@ impl AppView {
             }
             "navigate" => {
                 if let Some(anchor) = get_str("anchor") {
-                    if let Some(s) = self.qbase_states.get_mut(rel) {
+                    if let Some(s) = self.data.qbase_states.get_mut(rel) {
                         s.cal_anchor = Some(anchor);
                     }
                 }
             }
             "view" => {
                 if let Some(mode) = get_str("view") {
-                    if let Some(s) = self.qbase_states.get_mut(rel) {
+                    if let Some(s) = self.data.qbase_states.get_mut(rel) {
                         s.cal_mode = Some(mode);
                     }
                 }
             }
             "select" => {
                 let Some(date) = get_str("date") else { return };
-                let pick = self.qbase_states.get_mut(rel).and_then(|s| {
+                let pick = self.data.qbase_states.get_mut(rel).and_then(|s| {
                     s.cal_selected = Some(date.clone());
                     s.cal_pick.take()
                 });
@@ -5529,6 +5560,7 @@ impl AppView {
                     return;
                 };
                 let date_fid = self
+                    .data
                     .qbase_states
                     .get(rel)
                     .and_then(|s| s.doc.as_ref())
@@ -5537,7 +5569,7 @@ impl AppView {
                     .and_then(|v| v.opts.date);
                 let Some(date_fid) = date_fid else { return };
                 let mut new_rec = None;
-                if let Some(s) = self.qbase_states.get_mut(rel) {
+                if let Some(s) = self.data.qbase_states.get_mut(rel) {
                     if let Some(doc) = &mut s.doc {
                         new_rec = doc
                             .add_records(tid, None, 1, &[(date_fid, Value::Date(ms))])
@@ -5547,14 +5579,15 @@ impl AppView {
                 }
                 self.qbase_save(rel);
                 if let Some(rec) = new_rec {
-                    self.status_msg = format!("已新建记录（{date}），在表格视图改标题");
+                    self.core.status_msg = format!("已新建记录（{date}），在表格视图改标题");
                     let primary = self
+                        .data
                         .qbase_states
                         .get(rel)
                         .and_then(|s| s.doc.as_ref())
                         .and_then(|doc| doc.base.table(tid))
                         .and_then(|tb| tb.fields.first().map(|f| f.id));
-                    if let Some(s) = self.qbase_states.get_mut(rel) {
+                    if let Some(s) = self.data.qbase_states.get_mut(rel) {
                         if let Some(pid) = primary {
                             s.editing = Some((rec, pid, String::new()));
                         }
@@ -5600,7 +5633,7 @@ impl AppView {
     ) -> AnyElement {
         let t = self.theme();
         let rel_owned = rel.to_string();
-        let (scroll_l, scroll_r) = match self.qbase_states.get_mut(rel) {
+        let (scroll_l, scroll_r) = match self.data.qbase_states.get_mut(rel) {
             Some(st) => (
                 st.scroll_l
                     .get_or_insert_with(gpui::ScrollHandle::new)
@@ -5611,7 +5644,7 @@ impl AppView {
             ),
             None => return div().into_any_element(),
         };
-        let Some(state) = self.qbase_states.get(rel) else {
+        let Some(state) = self.data.qbase_states.get(rel) else {
             return div().into_any_element();
         };
         let Some(doc) = &state.doc else {
@@ -5740,7 +5773,7 @@ impl AppView {
                     c(if all_selected { t.accent } else { t.text_faint }),
                 ))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(s) = this.qbase_states.get_mut(&rel_all) {
+                    if let Some(s) = this.data.qbase_states.get_mut(&rel_all) {
                         if all_selected {
                             for id in &rec_ids {
                                 s.selected.remove(id);
@@ -5834,13 +5867,15 @@ impl AppView {
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
                                 let w = this
+                                    .data
                                     .qbase_states
                                     .get(&rel_resize)
                                     .and_then(|s| s.doc.as_ref())
                                     .and_then(|doc| doc.base.table(tid))
                                     .and_then(|tb| tb.view(vid))
                                     .map(|v| {
-                                        this.qbase_states
+                                        this.data
+                                            .qbase_states
                                             .get(&rel_resize)
                                             .and_then(|s| s.doc.as_ref())
                                             .and_then(|doc| doc.base.table(tid))
@@ -5848,7 +5883,7 @@ impl AppView {
                                             .unwrap_or(180.)
                                     })
                                     .unwrap_or(180.);
-                                if let Some(s) = this.qbase_states.get_mut(&rel_resize) {
+                                if let Some(s) = this.data.qbase_states.get_mut(&rel_resize) {
                                     s.col_resize = Some((fid, f32::from(event.position.x), w, w));
                                 }
                                 cx.notify();
@@ -5893,7 +5928,7 @@ impl AppView {
                             let moved = order.remove(from);
                             order.insert(to, moved);
                             this.qbase_focus_table(&rel_drop, tid);
-                            if let Some(s) = this.qbase_states.get_mut(&rel_drop) {
+                            if let Some(s) = this.data.qbase_states.get_mut(&rel_drop) {
                                 if let Some(doc) = &mut s.doc {
                                     doc.edit_view(tid, vid, |v| {
                                         v.opts.order = order.clone();
@@ -6032,7 +6067,7 @@ impl AppView {
                                     .child(format!("{} 条", g.count)),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(s) = this.qbase_states.get_mut(&rel_g) {
+                                if let Some(s) = this.data.qbase_states.get_mut(&rel_g) {
                                     if let Some(doc) = &mut s.doc {
                                         let key = key.clone();
                                         doc.edit_view(tid, vid, |v| {
@@ -6084,7 +6119,8 @@ impl AppView {
                                     ))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        if let Some(s) = this.qbase_states.get_mut(&rel_check) {
+                                        if let Some(s) = this.data.qbase_states.get_mut(&rel_check)
+                                        {
                                             if !s.selected.remove(&rec_id) {
                                                 s.selected.insert(rec_id);
                                             }
@@ -6379,7 +6415,7 @@ impl AppView {
                     .timer(std::time::Duration::from_millis(16))
                     .await;
                 let _ = this.update(cx, |this, cx| {
-                    if let Some(s) = this.qbase_states.get_mut(&rel) {
+                    if let Some(s) = this.data.qbase_states.get_mut(&rel) {
                         if let (Some(l), Some(r)) = (&s.scroll_l, &s.scroll_r) {
                             let (ly, ry) = (f32::from(l.offset().y), f32::from(r.offset().y));
                             if (ly - s.scroll_y).abs() > 0.5 {
@@ -6517,13 +6553,14 @@ impl AppView {
                             this.qbase_commit_edit(&rel_h);
                             this.qbase_focus_table(&rel_h, tid);
                             let src = this
+                                .data
                                 .qbase_states
                                 .get(&rel_h)
                                 .and_then(|s| s.cell_sel.clone())
                                 .filter(|s| s.fid == fid_h)
                                 .map(|s| s.recs)
                                 .unwrap_or_else(|| vec![rec]);
-                            if let Some(s) = this.qbase_states.get_mut(&rel_h) {
+                            if let Some(s) = this.data.qbase_states.get_mut(&rel_h) {
                                 s.fill_drag = Some(QBaseFillDrag {
                                     fid: fid_h,
                                     src,
@@ -6563,7 +6600,7 @@ impl AppView {
         let fid = f.id;
         let ty = f.ty;
         let display = {
-            let state = self.qbase_states.get(rel);
+            let state = self.data.qbase_states.get(rel);
             match state.and_then(|s| s.doc.as_ref()) {
                 Some(doc) => field::display_in(&doc.base, f, value),
                 None => String::new(),
@@ -6620,11 +6657,11 @@ impl AppView {
                 let target = field::note_rel(rel, href);
                 let resolved = target
                     .as_ref()
-                    .map(|t| self.index.entries.contains_key(t))
+                    .map(|t| self.core.index.entries.contains_key(t))
                     .unwrap_or(false);
                 let title = target
                     .as_ref()
-                    .and_then(|t| self.index.entries.get(t))
+                    .and_then(|t| self.core.index.entries.get(t))
                     .map(|e| e.title.clone())
                     .unwrap_or_else(|| field::note_title(href).to_string());
                 let rel_pick = rel.to_string();
@@ -6733,7 +6770,7 @@ impl AppView {
                         // selects, Shift+click extends the range
                         // in this column (series step source).
                         let shift = event.modifiers().shift;
-                        if let Some(s) = this.qbase_states.get_mut(&rel_c) {
+                        if let Some(s) = this.data.qbase_states.get_mut(&rel_c) {
                             if shift {
                                 if let Some(sel) = &s.cell_sel {
                                     if sel.fid == fid {
@@ -6762,6 +6799,7 @@ impl AppView {
                         match ty {
                             FieldType::Checkbox => {
                                 let cur = this
+                                    .data
                                     .qbase_states
                                     .get(&rel_c)
                                     .and_then(|s| s.doc.as_ref())
@@ -6769,7 +6807,7 @@ impl AppView {
                                     .and_then(|tb| tb.records.iter().find(|r| r.id == rec))
                                     .map(|r| matches!(r.get(fid), Value::Bool(true)))
                                     .unwrap_or(false);
-                                if let Some(s) = this.qbase_states.get_mut(&rel_c) {
+                                if let Some(s) = this.data.qbase_states.get_mut(&rel_c) {
                                     if let Some(doc) = &mut s.doc {
                                         doc.set_cells(tid, vec![(rec, fid, Value::Bool(!cur))]);
                                     }
@@ -6800,7 +6838,7 @@ impl AppView {
                             }
                             _ => {
                                 this.set_active_input(ActiveInput::BaseCell);
-                                if let Some(s) = this.qbase_states.get_mut(&rel_c) {
+                                if let Some(s) = this.data.qbase_states.get_mut(&rel_c) {
                                     s.editing = Some((rec, fid, edit_text.clone()));
                                 }
                             }
@@ -6812,7 +6850,7 @@ impl AppView {
             .when(!editable(ty), |d| {
                 let rel_ro = rel.to_string();
                 d.on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(s) = this.qbase_states.get_mut(&rel_ro) {
+                    if let Some(s) = this.data.qbase_states.get_mut(&rel_ro) {
                         s.cell_sel = Some(QBaseCellSel {
                             fid,
                             recs: vec![rec],
@@ -6829,6 +6867,7 @@ impl AppView {
     pub fn qbase_note_candidates(&self, query: &str) -> Vec<String> {
         let q = query.trim().to_lowercase();
         let mut out: Vec<String> = self
+            .core
             .index
             .entries
             .values()
@@ -6847,7 +6886,7 @@ impl AppView {
 
     fn qbase_open_note_pick(&mut self, rel: &str, rec: RecId, fid: u64, x: f32, y: f32) {
         self.qbase_commit_edit(rel);
-        if let Some(s) = self.qbase_states.get_mut(rel) {
+        if let Some(s) = self.data.qbase_states.get_mut(rel) {
             s.note_pick = Some(QBaseNotePick {
                 rec,
                 fid,
@@ -6863,6 +6902,7 @@ impl AppView {
     /// the table folder, Quiet format), None clears the cell.
     pub fn qbase_note_pick_apply(&mut self, rel: &str, note: Option<&str>) {
         let Some(pick) = self
+            .data
             .qbase_states
             .get_mut(rel)
             .and_then(|s| s.note_pick.take())
@@ -6876,7 +6916,7 @@ impl AppView {
             Some(note) => Value::Text(field::note_href(rel, note)),
             None => Value::Empty,
         };
-        if let Some(s) = self.qbase_states.get_mut(rel) {
+        if let Some(s) = self.data.qbase_states.get_mut(rel) {
             if let Some(doc) = &mut s.doc {
                 doc.set_cells(tid, vec![(pick.rec, pick.fid, value)]);
             }
@@ -6894,6 +6934,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let Some((rel, pick)) = self
+            .data
             .qbase_states
             .iter()
             .find_map(|(rel, s)| s.note_pick.clone().map(|p| (rel.clone(), p)))
@@ -6903,6 +6944,7 @@ impl AppView {
         let t = self.theme();
         let candidates = self.qbase_note_candidates(&pick.query);
         let current = self
+            .data
             .qbase_states
             .get(&rel)
             .and_then(|s| s.doc.as_ref())
@@ -6936,7 +6978,7 @@ impl AppView {
             );
         }
         for (i, cand) in candidates.iter().enumerate() {
-            let entry = self.index.entries.get(cand);
+            let entry = self.core.index.entries.get(cand);
             let title = entry
                 .map(|e| e.title.clone())
                 .unwrap_or_else(|| cand.clone());
@@ -6995,7 +7037,7 @@ impl AppView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                        if let Some(s) = this.qbase_states.get_mut(&rel_close) {
+                        if let Some(s) = this.data.qbase_states.get_mut(&rel_close) {
                             s.note_pick = None;
                         }
                         cx.notify();
@@ -7082,6 +7124,7 @@ impl AppView {
             return;
         };
         let Some(f) = self
+            .data
             .qbase_states
             .get(&rel)
             .and_then(|s| s.doc.as_ref())
@@ -7092,6 +7135,7 @@ impl AppView {
             return;
         };
         let current: Vec<u64> = self
+            .data
             .qbase_states
             .get(&rel)
             .and_then(|s| s.doc.as_ref())
@@ -7149,7 +7193,7 @@ impl AppView {
             return;
         };
         let (at, is_primary, vid, vis_idx, frozen, cur_stat, fty) = {
-            let Some(s) = self.qbase_states.get(&rel) else {
+            let Some(s) = self.data.qbase_states.get(&rel) else {
                 return;
             };
             let Some(table) = s.doc.as_ref().and_then(|doc| doc.base.table(tid)) else {
@@ -7341,7 +7385,7 @@ impl AppView {
                 let Some(tid) = self.qbase_table_id(rel) else {
                     return true;
                 };
-                if let Some(s) = self.qbase_states.get_mut(rel) {
+                if let Some(s) = self.data.qbase_states.get_mut(rel) {
                     if let Some(doc) = &mut s.doc {
                         let multi = doc
                             .base
@@ -7383,7 +7427,7 @@ impl AppView {
             MenuAction::QBaseSelectNew { rel, rec, fid } => {
                 // Inline-edit the cell as text; parse_new adds the option.
                 self.set_active_input(ActiveInput::BaseCell);
-                if let Some(s) = self.qbase_states.get_mut(rel) {
+                if let Some(s) = self.data.qbase_states.get_mut(rel) {
                     s.editing = Some((*rec, *fid, String::new()));
                 }
                 true
@@ -7392,7 +7436,7 @@ impl AppView {
                 let Some(tid) = self.qbase_table_id(rel) else {
                     return true;
                 };
-                if let Some(s) = self.qbase_states.get_mut(rel) {
+                if let Some(s) = self.data.qbase_states.get_mut(rel) {
                     if let Some(doc) = &mut s.doc {
                         doc.remove_field(tid, *fid);
                     }
@@ -7404,7 +7448,7 @@ impl AppView {
                 let Some(tid) = self.qbase_table_id(rel) else {
                     return true;
                 };
-                if let Some(s) = self.qbase_states.get_mut(rel) {
+                if let Some(s) = self.data.qbase_states.get_mut(rel) {
                     if let Some(doc) = &mut s.doc {
                         doc.remove_records(tid, &[*rec]);
                     }
@@ -7416,7 +7460,7 @@ impl AppView {
                 let Some(tid) = self.qbase_table_id(rel) else {
                     return true;
                 };
-                if let Some(s) = self.qbase_states.get_mut(rel) {
+                if let Some(s) = self.data.qbase_states.get_mut(rel) {
                     if let Some(doc) = &mut s.doc {
                         if let Some(vid) = doc.add_view(tid, *kind, "") {
                             s.view_sel.insert(tid, vid);
@@ -7428,6 +7472,7 @@ impl AppView {
             }
             MenuAction::QBaseRenameView { rel, vid } => {
                 let name = self
+                    .data
                     .qbase_states
                     .get(rel)
                     .and_then(|s| s.doc.as_ref())
@@ -7439,7 +7484,7 @@ impl AppView {
                     })
                     .unwrap_or_default();
                 self.set_active_input(ActiveInput::BaseCell);
-                if let Some(s) = self.qbase_states.get_mut(rel) {
+                if let Some(s) = self.data.qbase_states.get_mut(rel) {
                     s.renaming_view = Some((*vid, name));
                 }
                 true
@@ -7448,7 +7493,7 @@ impl AppView {
                 let Some(tid) = self.qbase_table_id(rel) else {
                     return true;
                 };
-                if let Some(s) = self.qbase_states.get_mut(rel) {
+                if let Some(s) = self.data.qbase_states.get_mut(rel) {
                     if let Some(doc) = &mut s.doc {
                         if let Some(new_vid) = doc.duplicate_view(tid, *vid) {
                             s.view_sel.insert(tid, new_vid);
@@ -7462,14 +7507,14 @@ impl AppView {
                 let Some(tid) = self.qbase_table_id(rel) else {
                     return true;
                 };
-                if let Some(s) = self.qbase_states.get_mut(rel) {
+                if let Some(s) = self.data.qbase_states.get_mut(rel) {
                     if let Some(doc) = &mut s.doc {
                         if doc.remove_view(tid, *vid) {
                             if s.view_sel.get(&tid) == Some(vid) {
                                 s.view_sel.remove(&tid);
                             }
                         } else {
-                            self.status_msg = "至少保留一个视图".into();
+                            self.core.status_msg = "至少保留一个视图".into();
                         }
                     }
                 }
@@ -7485,7 +7530,7 @@ impl AppView {
                 let Some(tid) = self.qbase_table_id(rel) else {
                     return true;
                 };
-                if let Some(s) = self.qbase_states.get_mut(rel) {
+                if let Some(s) = self.data.qbase_states.get_mut(rel) {
                     if let Some(doc) = &mut s.doc {
                         let slot = *slot;
                         let fid = *fid;
@@ -7507,6 +7552,7 @@ impl AppView {
             }
             MenuAction::QBaseFieldRename { rel, fid } => {
                 let name = self
+                    .data
                     .qbase_states
                     .get(rel)
                     .and_then(|s| s.doc.as_ref())
@@ -7518,7 +7564,7 @@ impl AppView {
                     })
                     .unwrap_or_default();
                 self.set_active_input(ActiveInput::BaseCell);
-                if let Some(s) = self.qbase_states.get_mut(rel) {
+                if let Some(s) = self.data.qbase_states.get_mut(rel) {
                     s.renaming_field = Some((*fid, name));
                 }
                 true
@@ -7527,7 +7573,7 @@ impl AppView {
                 let Some(tid) = self.qbase_table_id(rel) else {
                     return true;
                 };
-                if let Some(s) = self.qbase_states.get_mut(rel) {
+                if let Some(s) = self.data.qbase_states.get_mut(rel) {
                     if let Some(doc) = &mut s.doc {
                         if let Some(mut f) =
                             doc.base.table(tid).and_then(|t| t.field(*fid)).cloned()
@@ -7560,7 +7606,7 @@ impl AppView {
                 let Some(tid) = self.qbase_table_id(rel) else {
                     return true;
                 };
-                if let Some(s) = self.qbase_states.get_mut(rel) {
+                if let Some(s) = self.data.qbase_states.get_mut(rel) {
                     if let Some(doc) = &mut s.doc {
                         let fid = *fid;
                         doc.edit_view(tid, *vid, |v| {
@@ -7575,7 +7621,7 @@ impl AppView {
                 let Some(tid) = self.qbase_table_id(rel) else {
                     return true;
                 };
-                if let Some(s) = self.qbase_states.get_mut(rel) {
+                if let Some(s) = self.data.qbase_states.get_mut(rel) {
                     if let Some(doc) = &mut s.doc {
                         let name = doc
                             .base
@@ -7608,17 +7654,18 @@ impl AppView {
                     return true;
                 };
                 let ids: Vec<RecId> = self
+                    .data
                     .qbase_states
                     .get_mut(rel)
                     .map(|s| s.selected.drain().collect())
                     .unwrap_or_default();
                 if !ids.is_empty() {
-                    if let Some(s) = self.qbase_states.get_mut(rel) {
+                    if let Some(s) = self.data.qbase_states.get_mut(rel) {
                         if let Some(doc) = &mut s.doc {
                             doc.remove_records(tid, &ids);
                         }
                     }
-                    self.status_msg = format!("已删除 {} 条记录（可撤销）", ids.len());
+                    self.core.status_msg = format!("已删除 {} 条记录（可撤销）", ids.len());
                     self.qbase_save(rel);
                 }
                 true
@@ -7633,7 +7680,7 @@ impl AppView {
                     return true;
                 };
                 let (vid, fid, stat) = (*vid, *fid, *stat);
-                if let Some(s) = self.qbase_states.get_mut(rel) {
+                if let Some(s) = self.data.qbase_states.get_mut(rel) {
                     if let Some(doc) = &mut s.doc {
                         doc.edit_view(tid, vid, |v| match stat {
                             Some(st) => {
@@ -7653,7 +7700,7 @@ impl AppView {
                     return true;
                 };
                 let (vid, count) = (*vid, *count);
-                if let Some(s) = self.qbase_states.get_mut(rel) {
+                if let Some(s) = self.data.qbase_states.get_mut(rel) {
                     if let Some(doc) = &mut s.doc {
                         doc.edit_view(tid, vid, |v| v.opts.frozen = count);
                     }

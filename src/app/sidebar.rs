@@ -44,7 +44,7 @@ impl AppView {
                     } else {
                         PaletteMode::Notes
                     };
-                    if this.palette_open && this.palette_mode == mode {
+                    if this.overlays.palette_open && this.overlays.palette_mode == mode {
                         this.close_palette();
                     } else {
                         this.open_palette(mode);
@@ -55,6 +55,7 @@ impl AppView {
         }
         let when_ctx = self.when_context();
         for item in self
+            .core
             .registry
             .ribbon
             .clone()
@@ -65,6 +66,7 @@ impl AppView {
             let context_action = item.context_action.clone();
             let active = (item.icon == "graph" && self.graph_open())
                 || self
+                    .plugins
                     .plugin_sidebar
                     .as_ref()
                     .map(|(pid, _)| pid == &item.plugin_id)
@@ -97,12 +99,12 @@ impl AppView {
                 &self.theme(),
                 "ribbon-settings",
                 "settings",
-                self.settings_open,
+                self.prefs.settings_open,
                 &format!("设置{}", self.hotkey_suffix("settings")),
             )
             .on_click(cx.listener(|this, _, _, cx| {
-                this.settings_open = true;
-                this.editing_field = None;
+                this.prefs.settings_open = true;
+                this.edit.editing_field = None;
                 cx.notify();
             })),
         )
@@ -119,11 +121,13 @@ impl AppView {
         let t = self.theme();
         // Drag state snapshot for row highlighting.
         let drag_target = self
+            .sidebar
             .tree_drag
             .as_ref()
             .filter(|d| d.active)
             .and_then(|d| d.target.clone());
         let drag_valid = self
+            .sidebar
             .tree_drag
             .as_ref()
             .filter(|d| d.active)
@@ -135,9 +139,9 @@ impl AppView {
             .unwrap_or(false);
         for node in nodes {
             let indent = 8. + depth as f32 * 16.;
-            let selected = self.tree_sel.is_selected(&node.rel_path);
-            let is_cursor = self.tree_focused
-                && self.tree_sel.cursor.as_deref() == Some(node.rel_path.as_str());
+            let selected = self.sidebar.tree_sel.is_selected(&node.rel_path);
+            let is_cursor = self.sidebar.tree_focused
+                && self.sidebar.tree_sel.cursor.as_deref() == Some(node.rel_path.as_str());
             // Selection highlight (Obsidian): selected rows get the
             // active background; the keyboard cursor row is stronger
             // while the tree is focused; a drag drop-target folder
@@ -158,9 +162,10 @@ impl AppView {
                 }
             };
             if node.is_dir {
-                let collapsed = self.collapsed_dirs.contains(&node.rel_path);
+                let collapsed = self.sidebar.collapsed_dirs.contains(&node.rel_path);
                 let rel = node.rel_path.clone();
                 let renaming = self
+                    .sidebar
                     .tree_rename
                     .as_ref()
                     .filter(|r| r.rel == node.rel_path && r.is_dir)
@@ -282,13 +287,14 @@ impl AppView {
                     && !is_canvas
                     && !is_qbase
                     && !is_qdoc
-                    && !self.settings.show_attachments
+                    && !self.core.settings.show_attachments
                 {
                     continue;
                 }
                 let is_active =
                     active.as_deref() == Some(node.rel_path.as_str()) && !self.graph_open();
                 let renaming = self
+                    .sidebar
                     .tree_rename
                     .as_ref()
                     .filter(|r| r.rel == node.rel_path && !r.is_dir)
@@ -416,7 +422,7 @@ impl AppView {
                             cx.listener({
                                 let rel = rel.clone();
                                 move |this, _: &MouseDownEvent, _, cx| {
-                                    this.tree_sel.select_single(&rel);
+                                    this.sidebar.tree_sel.select_single(&rel);
                                     this.open_note_new_tab(&rel);
                                     cx.notify();
                                 }
@@ -435,15 +441,15 @@ impl AppView {
 
     pub(crate) fn all_dirs_collapsed(&self) -> bool {
         let mut dirs = Vec::new();
-        collect_dirs(&self.index.tree, &mut dirs);
-        !dirs.is_empty() && dirs.iter().all(|d| self.collapsed_dirs.contains(d))
+        collect_dirs(&self.core.index.tree, &mut dirs);
+        !dirs.is_empty() && dirs.iter().all(|d| self.sidebar.collapsed_dirs.contains(d))
     }
 
     /// Expand ancestors of the active file and scroll it into view
     /// (Obsidian "Reveal current file in navigation").
     pub(crate) fn reveal_active_in_tree(&mut self) {
-        self.left_visible = true;
-        self.left_view = LeftView::Files;
+        self.sidebar.left_visible = true;
+        self.sidebar.left_view = LeftView::Files;
         if let Some(rel) = self.active_rel() {
             let mut parts: Vec<&str> = rel.split('/').collect();
             parts.pop();
@@ -453,17 +459,18 @@ impl AppView {
                     acc.push('/');
                 }
                 acc.push_str(part);
-                self.collapsed_dirs.remove(&acc);
+                self.sidebar.collapsed_dirs.remove(&acc);
             }
         }
-        *self.tree_locate.borrow_mut() = true;
-        *self.tree_locate_rel.borrow_mut() = self.active_rel();
+        *self.sidebar.tree_locate.borrow_mut() = true;
+        *self.sidebar.tree_locate_rel.borrow_mut() = self.active_rel();
     }
 
     /// Row index of the active file in the flattened visible tree,
     /// mirroring render_tree_nodes order/filtering.
     pub(crate) fn tree_row_index_of_active(&self) -> Option<usize> {
         let active = self
+            .sidebar
             .tree_locate_rel
             .borrow()
             .clone()
@@ -501,11 +508,15 @@ impl AppView {
             }
             None
         }
-        let sorted = sort_tree(&self.index.tree, self.sort_by_mtime, &self.index);
+        let sorted = sort_tree(
+            &self.core.index.tree,
+            self.sidebar.sort_by_mtime,
+            &self.core.index,
+        );
         walk(
             &sorted,
-            &self.collapsed_dirs,
-            self.settings.show_attachments,
+            &self.sidebar.collapsed_dirs,
+            self.core.settings.show_attachments,
             &active,
             &mut 0,
         )
@@ -526,21 +537,22 @@ impl AppView {
         };
         let mut n = 1;
         let mut rel = format!("{prefix}未命名.md");
-        while self.index.entries.contains_key(&rel) || self.index.root.join(&rel).exists() {
+        while self.core.index.entries.contains_key(&rel) || self.core.index.root.join(&rel).exists()
+        {
             n += 1;
             rel = format!("{prefix}未命名 {n}.md");
         }
         let content = self.new_note_content(&index::title_of(&rel));
-        match vaultfs::atomic_write(&self.index.root, &rel, content.as_bytes()) {
+        match vaultfs::atomic_write(&self.core.index.root, &rel, content.as_bytes()) {
             Ok(()) => {
                 self.record_self_write(&rel, &content);
-                self.index.upsert_content(&rel, &content);
+                self.core.index.upsert_content(&rel, &content);
                 self.open_note(&rel);
                 self.start_tree_rename(rel.clone(), false);
-                self.status_msg = format!("已新建 {rel}，输入名称后回车");
+                self.core.status_msg = format!("已新建 {rel}，输入名称后回车");
                 self.emit_plugin_event("noteCreated", serde_json::json!({"path": rel}));
             }
-            Err(err) => self.status_msg = err,
+            Err(err) => self.core.status_msg = err,
         }
     }
 
@@ -550,43 +562,44 @@ impl AppView {
     /// round-trip); an existing sibling copy is opened as-is.
     pub(crate) fn open_active_in_block_editor(&mut self) {
         let Some(rel) = self.active_rel() else {
-            self.status_msg = "没有打开的笔记".into();
+            self.core.status_msg = "没有打开的笔记".into();
             return;
         };
         if rel.ends_with(".xml") {
-            self.status_msg = "当前已是富文档（块编辑器）".into();
+            self.core.status_msg = "当前已是富文档（块编辑器）".into();
             return;
         }
         if !rel.ends_with(".md") {
-            self.status_msg = "只有 Markdown 笔记可以转换到块编辑器".into();
+            self.core.status_msg = "只有 Markdown 笔记可以转换到块编辑器".into();
             return;
         }
         let xml_rel = format!("{}.xml", rel.trim_end_matches(".md"));
-        if self.index.root.join(&xml_rel).exists() {
+        if self.core.index.root.join(&xml_rel).exists() {
             self.open_note(&xml_rel);
-            self.status_msg = format!(
+            self.core.status_msg = format!(
                 "已打开同名富文档副本 {xml_rel}（原 {rel} 未改动；需重新转换请先改名或删除副本）"
             );
             return;
         }
         // Prefer the live buffer (unsaved edits included) over disk.
         let md = self
+            .edit
             .editors
-            .get(&(self.focused_leaf, rel.clone()))
+            .get(&(self.space.focused_leaf, rel.clone()))
             .map(|ed| ed.text.clone())
-            .or_else(|| std::fs::read_to_string(self.index.root.join(&rel)).ok());
+            .or_else(|| std::fs::read_to_string(self.core.index.root.join(&rel)).ok());
         let Some(md) = md else {
-            self.status_msg = format!("读取 {rel} 失败");
+            self.core.status_msg = format!("读取 {rel} 失败");
             return;
         };
         let converted = md_convert::markdown_to_document(&md, &index::title_of(&rel));
         let xml = qdoc::docxml::serialize(&converted.doc);
-        match vaultfs::atomic_write(&self.index.root, &xml_rel, xml.as_bytes()) {
+        match vaultfs::atomic_write(&self.core.index.root, &xml_rel, xml.as_bytes()) {
             Ok(()) => {
                 self.record_self_write(&xml_rel, &xml);
-                self.index.upsert_from_disk(&xml_rel);
+                self.core.index.upsert_from_disk(&xml_rel);
                 self.open_note(&xml_rel);
-                self.status_msg = if converted.warnings.is_empty() {
+                self.core.status_msg = if converted.warnings.is_empty() {
                     format!("已生成块编辑副本 {xml_rel}，原 {rel} 未改动")
                 } else {
                     format!(
@@ -595,7 +608,7 @@ impl AppView {
                     )
                 };
             }
-            Err(e) => self.status_msg = format!("生成富文档副本失败：{e}"),
+            Err(e) => self.core.status_msg = format!("生成富文档副本失败：{e}"),
         }
     }
 
@@ -607,24 +620,24 @@ impl AppView {
         };
         let mut n = 1;
         let mut rel = format!("{prefix}未命名文件夹");
-        while self.index.root.join(&rel).exists() {
+        while self.core.index.root.join(&rel).exists() {
             n += 1;
             rel = format!("{prefix}未命名文件夹 {n}");
         }
-        match vaultfs::create_dir(&self.index.root, &rel) {
+        match vaultfs::create_dir(&self.core.index.root, &rel) {
             Ok(()) => {
-                self.index.add_dir(&rel);
+                self.core.index.add_dir(&rel);
                 self.expand_tree_ancestors(&format!("{rel}/x"));
                 self.start_tree_rename(rel.clone(), true);
-                self.status_msg = format!("已新建文件夹 {rel}，输入名称后回车");
+                self.core.status_msg = format!("已新建文件夹 {rel}，输入名称后回车");
             }
-            Err(err) => self.status_msg = err,
+            Err(err) => self.core.status_msg = err,
         }
     }
 
     pub(crate) fn start_tree_rename(&mut self, rel: String, is_dir: bool) {
-        self.left_visible = true;
-        self.left_view = LeftView::Files;
+        self.sidebar.left_visible = true;
+        self.sidebar.left_view = LeftView::Files;
         self.expand_tree_ancestors(&rel);
         let buffer = if is_dir {
             rel.rsplit('/').next().unwrap_or(&rel).to_string()
@@ -633,7 +646,7 @@ impl AppView {
         };
         // Commit any previous inline rename, then take ownership.
         self.set_active_input(ActiveInput::TreeRename);
-        self.tree_rename = Some(TreeRename {
+        self.sidebar.tree_rename = Some(TreeRename {
             rel,
             buffer,
             is_dir,
@@ -642,11 +655,11 @@ impl AppView {
     }
 
     pub(crate) fn commit_tree_rename(&mut self) {
-        let Some(rename) = self.tree_rename.take() else {
+        let Some(rename) = self.sidebar.tree_rename.take() else {
             return;
         };
-        if self.active_input == ActiveInput::TreeRename {
-            self.active_input = ActiveInput::None;
+        if self.edit.active_input == ActiveInput::TreeRename {
+            self.edit.active_input = ActiveInput::None;
         }
         let name = rename.buffer.trim().to_string();
         if name.is_empty() || name.contains('/') || name.contains('\\') {
@@ -667,12 +680,13 @@ impl AppView {
         if new_rel == old_rel {
             return;
         }
-        if self.index.root.join(&new_rel).exists() {
-            self.status_msg = format!("已存在同名文件夹：{new_rel}");
+        if self.core.index.root.join(&new_rel).exists() {
+            self.core.status_msg = format!("已存在同名文件夹：{new_rel}");
             return;
         }
         // Flush unsaved edits inside the folder first.
         let inside: Vec<String> = self
+            .core
             .index
             .entries
             .keys()
@@ -682,15 +696,16 @@ impl AppView {
         for rel in &inside {
             self.save_rel(rel);
         }
-        if let Err(err) = vaultfs::rename(&self.index.root, old_rel, &new_rel) {
-            self.status_msg = err;
+        if let Err(err) = vaultfs::rename(&self.core.index.root, old_rel, &new_rel) {
+            self.core.status_msg = err;
             return;
         }
-        let pairs = self.index.rename_prefix(old_rel, &new_rel);
+        let pairs = self.core.index.rename_prefix(old_rel, &new_rel);
         self.apply_renamed_pairs(&pairs);
-        self.tree_sel.remap_prefix(old_rel, &new_rel);
+        self.sidebar.tree_sel.remap_prefix(old_rel, &new_rel);
         self.rewrite_links_for_pairs(&pairs);
-        self.collapsed_dirs = self
+        self.sidebar.collapsed_dirs = self
+            .sidebar
             .collapsed_dirs
             .iter()
             .map(|d| {
@@ -703,13 +718,14 @@ impl AppView {
                 }
             })
             .collect();
-        self.status_msg = format!("已重命名文件夹为 {new_name}");
+        self.core.status_msg = format!("已重命名文件夹为 {new_name}");
         self.persist_workspace();
     }
 
     /// Move a whole folder to vault .trash (recoverable).
     pub(crate) fn delete_folder(&mut self, rel: &str) {
         let inside: Vec<String> = self
+            .core
             .index
             .entries
             .keys()
@@ -722,21 +738,21 @@ impl AppView {
         let name = rel.rsplit('/').next().unwrap_or(rel);
         let mut target = format!(".trash/{name}");
         let mut n = 1;
-        while self.index.root.join(&target).exists() {
+        while self.core.index.root.join(&target).exists() {
             n += 1;
             target = format!(".trash/{name}.{n}");
         }
         // .trash may not exist yet for a folder move.
-        let _ = vaultfs::create_dir(&self.index.root, ".trash");
-        match vaultfs::rename(&self.index.root, rel, &target) {
+        let _ = vaultfs::create_dir(&self.core.index.root, ".trash");
+        match vaultfs::rename(&self.core.index.root, rel, &target) {
             Ok(()) => {
-                let removed = self.index.remove_prefix(rel);
+                let removed = self.core.index.remove_prefix(rel);
                 for note in &removed {
-                    self.bookmarks.retain(|b| b != note);
-                    for hist in self.histories.values_mut() {
+                    self.space.bookmarks.retain(|b| b != note);
+                    for hist in self.space.histories.values_mut() {
                         hist.remove(note);
                     }
-                    self.editors.retain(|(_, r), _| r != note);
+                    self.edit.editors.retain(|(_, r), _| r != note);
                     fn strip(node: &mut Node, rel: &str) {
                         match node {
                             Node::Leaf(l) => {
@@ -752,36 +768,40 @@ impl AppView {
                             }
                         }
                     }
-                    strip(&mut self.layout, note);
+                    strip(&mut self.space.layout, note);
                 }
-                self.tree_sel
+                self.sidebar
+                    .tree_sel
                     .selected
                     .retain(|r| !tree_select::is_within(r, rel));
                 if self
+                    .sidebar
                     .tree_sel
                     .cursor
                     .as_deref()
                     .map(|c| tree_select::is_within(c, rel))
                     .unwrap_or(false)
                 {
-                    self.tree_sel.cursor = None;
+                    self.sidebar.tree_sel.cursor = None;
                 }
                 if self
+                    .sidebar
                     .tree_sel
                     .anchor
                     .as_deref()
                     .map(|c| tree_select::is_within(c, rel))
                     .unwrap_or(false)
                 {
-                    self.tree_sel.anchor = None;
+                    self.sidebar.tree_sel.anchor = None;
                 }
-                self.collapsed_dirs
+                self.sidebar
+                    .collapsed_dirs
                     .retain(|d| !tree_select::is_within(d, rel));
                 self.save_bookmarks();
-                self.status_msg = format!("已将文件夹 {rel} 移入 .trash");
+                self.core.status_msg = format!("已将文件夹 {rel} 移入 .trash");
                 self.persist_workspace();
             }
-            Err(err) => self.status_msg = err,
+            Err(err) => self.core.status_msg = err,
         }
     }
 
@@ -839,12 +859,12 @@ impl AppView {
                     &t,
                     "tool-sort",
                     "arrow-up-narrow-wide",
-                    self.sort_by_mtime,
+                    self.sidebar.sort_by_mtime,
                     "排序（名称/修改时间）",
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.sort_by_mtime = !this.sort_by_mtime;
-                    this.status_msg = if this.sort_by_mtime {
+                    this.sidebar.sort_by_mtime = !this.sidebar.sort_by_mtime;
+                    this.core.status_msg = if this.sidebar.sort_by_mtime {
                         "按修改时间排序".into()
                     } else {
                         "按名称排序".into()
@@ -871,11 +891,11 @@ impl AppView {
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     let mut dirs = Vec::new();
-                    collect_dirs(&this.index.tree, &mut dirs);
-                    if dirs.iter().all(|d| this.collapsed_dirs.contains(d)) {
-                        this.collapsed_dirs.clear();
+                    collect_dirs(&this.core.index.tree, &mut dirs);
+                    if dirs.iter().all(|d| this.sidebar.collapsed_dirs.contains(d)) {
+                        this.sidebar.collapsed_dirs.clear();
                     } else {
-                        this.collapsed_dirs.extend(dirs);
+                        this.sidebar.collapsed_dirs.extend(dirs);
                     }
                     this.persist_workspace();
                     cx.notify();
@@ -890,15 +910,16 @@ impl AppView {
                 ),
             );
 
-        let body = match self.left_view {
+        let body = match self.sidebar.left_view {
             LeftView::Files => {
-                if *self.tree_locate.borrow() {
-                    *self.tree_locate.borrow_mut() = false;
+                if *self.sidebar.tree_locate.borrow() {
+                    *self.sidebar.tree_locate.borrow_mut() = false;
                     if let Some(idx) = self.tree_row_index_of_active() {
-                        self.tree_scroll.scroll_to_item(idx);
+                        self.sidebar.tree_scroll.scroll_to_item(idx);
                     }
                 }
                 let root_drop = self
+                    .sidebar
                     .tree_drag
                     .as_ref()
                     .filter(|d| d.active && d.target.as_deref() == Some(""))
@@ -908,7 +929,7 @@ impl AppView {
                     .flex_1()
                     .min_h(px(0.))
                     .overflow_y_scroll()
-                    .track_scroll(&self.tree_scroll)
+                    .track_scroll(&self.sidebar.tree_scroll)
                     .px(px(4.))
                     .pb(px(12.))
                     .when_some(root_drop, |d, valid| {
@@ -931,7 +952,7 @@ impl AppView {
                         cx.listener(|this, event: &MouseDownEvent, _, cx| {
                             // Rows stop propagation via their own menu;
                             // reaching here means blank tree area.
-                            if this.context_menu.is_none() {
+                            if this.overlays.context_menu.is_none() {
                                 this.tree_blank_menu(
                                     f32::from(event.position.x),
                                     f32::from(event.position.y),
@@ -941,11 +962,15 @@ impl AppView {
                         }),
                     )
                     .children(self.render_tree_nodes(
-                        &sort_tree(&self.index.tree, self.sort_by_mtime, &self.index),
+                        &sort_tree(
+                            &self.core.index.tree,
+                            self.sidebar.sort_by_mtime,
+                            &self.core.index,
+                        ),
                         0,
                         cx,
                     ));
-                if self.index.tree.is_empty() {
+                if self.core.index.tree.is_empty() {
                     tree = tree.child(
                         div()
                             .px(px(12.))
@@ -970,14 +995,14 @@ impl AppView {
                             ),
                     );
                 }
-                let handle = self.tree_scroll.clone();
+                let handle = self.sidebar.tree_scroll.clone();
                 self.scroll_wrap("file-tree", &handle, tree.into_any_element(), cx)
             }
             LeftView::Search => {
                 // Title + full-text search over the resident index.
                 // Empty query shows a hint, never the whole vault.
                 let mut results: Vec<Stateful<Div>> = Vec::new();
-                if self.search_query.trim().is_empty() {
+                if self.sidebar.search_query.trim().is_empty() {
                     results.push(
                         div()
                             .id("search-hint")
@@ -992,26 +1017,27 @@ impl AppView {
                     );
                 } else {
                     let hits = {
-                        let mut cache = self.search_cache.borrow_mut();
+                        let mut cache = self.sidebar.search_cache.borrow_mut();
                         let stale = cache
                             .as_ref()
                             .map(|(q, gen, _)| {
-                                q != &self.search_query || *gen != self.index.generation
+                                q != &self.sidebar.search_query
+                                    || *gen != self.core.index.generation
                             })
                             .unwrap_or(true);
                         if stale {
                             *cache = Some((
-                                self.search_query.clone(),
-                                self.index.generation,
-                                self.index.search(&self.search_query, 100),
+                                self.sidebar.search_query.clone(),
+                                self.core.index.generation,
+                                self.core.index.search(&self.sidebar.search_query, 100),
                             ));
                         }
                         cache.as_ref().unwrap().2.clone()
                     };
                     for (i, hit) in hits.iter().enumerate() {
                         let rel = hit.rel_path.clone();
-                        let query = self.search_query.clone();
-                        let selected = i == self.search_index;
+                        let query = self.sidebar.search_query.clone();
+                        let selected = i == self.sidebar.search_index;
                         let meta = if hit.hits > 0 {
                             format!("{} · {} 处匹配", hit.rel_path, hit.hits)
                         } else {
@@ -1031,7 +1057,7 @@ impl AppView {
                                         .text_color(c(self.theme().text))
                                         .child(highlighted_text(
                                             &hit.title,
-                                            &self.search_query,
+                                            &self.sidebar.search_query,
                                             &self.theme(),
                                         )),
                                 )
@@ -1049,15 +1075,15 @@ impl AppView {
                                             .text_color(c(self.theme().text_muted))
                                             .child(highlighted_text(
                                                 &hit.snippet,
-                                                &self.search_query,
+                                                &self.sidebar.search_query,
                                                 &self.theme(),
                                             )),
                                     )
                                 })
                                 .on_mouse_move(cx.listener(
                                     move |this, _: &MouseMoveEvent, _, cx| {
-                                        if this.search_index != i {
-                                            this.search_index = i;
+                                        if this.sidebar.search_index != i {
+                                            this.sidebar.search_index = i;
                                             cx.notify();
                                         }
                                     },
@@ -1092,7 +1118,7 @@ impl AppView {
                                 .py(px(6.))
                                 .text_size(px(self.ui_fs()))
                                 .text_color(c(self.theme().text_faint))
-                                .child(if self.index.ready {
+                                .child(if self.core.index.ready {
                                     "无匹配结果".to_string()
                                 } else {
                                     "索引构建中…".to_string()
@@ -1115,24 +1141,24 @@ impl AppView {
                             .rounded(px(6.))
                             .bg(c(self.theme().bg_primary))
                             .border_1()
-                            .border_color(c(if self.search_focused {
+                            .border_color(c(if self.sidebar.search_focused {
                                 self.theme().accent
                             } else {
                                 self.theme().border
                             }))
                             .cursor(CursorStyle::IBeam)
                             .text_size(px(self.ui_fs()))
-                            .text_color(c(if self.search_query.is_empty() {
+                            .text_color(c(if self.sidebar.search_query.is_empty() {
                                 self.theme().text_faint
                             } else {
                                 self.theme().text
                             }))
-                            .child(if self.search_query.is_empty() {
+                            .child(if self.sidebar.search_query.is_empty() {
                                 "搜索…".to_string()
-                            } else if self.search_focused {
-                                format!("{}▏", self.search_query)
+                            } else if self.sidebar.search_focused {
+                                format!("{}▏", self.sidebar.search_query)
                             } else {
-                                self.search_query.clone()
+                                self.sidebar.search_query.clone()
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -1144,7 +1170,7 @@ impl AppView {
                             ),
                     )
                     .child({
-                        let handle = self.search_scroll.clone();
+                        let handle = self.sidebar.search_scroll.clone();
                         self.scroll_wrap(
                             "search-results",
                             &handle,
@@ -1165,7 +1191,7 @@ impl AppView {
             LeftView::Assets => self.render_assets_panel(cx),
             LeftView::Bookmarks => {
                 let mut items = Vec::new();
-                if self.bookmarks.is_empty() {
+                if self.space.bookmarks.is_empty() {
                     items.push(
                         div()
                             .id("bookmarks-empty")
@@ -1176,8 +1202,9 @@ impl AppView {
                             .child("暂无收藏（右键标签页 → 收藏）"),
                     );
                 }
-                for rel in self.bookmarks.clone() {
+                for rel in self.space.bookmarks.clone() {
                     let title = self
+                        .core
                         .index
                         .entries
                         .get(&rel)
@@ -1221,7 +1248,7 @@ impl AppView {
                             })),
                     );
                 }
-                let handle = self.bookmarks_scroll.clone();
+                let handle = self.sidebar.bookmarks_scroll.clone();
                 self.scroll_wrap(
                     "bookmarks",
                     &handle,
@@ -1240,7 +1267,7 @@ impl AppView {
         };
 
         div()
-            .w(px(self.left_width))
+            .w(px(self.sidebar.left_width))
             .flex_none()
             .flex()
             .flex_col()
@@ -1248,8 +1275,10 @@ impl AppView {
             // No border_r here: the full-height resize overlay draws
             // the single 1px divider; a root border next to it read
             // as a double/thick line (Mac feedback 2026-12-24).
-            .when(self.left_view == LeftView::Files, |d| d.child(tool_row))
-            .when(self.left_view != LeftView::Files, |d| {
+            .when(self.sidebar.left_view == LeftView::Files, |d| {
+                d.child(tool_row)
+            })
+            .when(self.sidebar.left_view != LeftView::Files, |d| {
                 d.child(div().h(px(8.)).flex_none())
             })
             .child(body)
@@ -1275,13 +1304,13 @@ impl AppView {
                             .text_size(px(self.ui_fs()))
                             .text_color(c(self.theme().text))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(self.index.name.clone()),
+                            .child(self.core.index.name.clone()),
                     )
                     .child(icon("chevrons-up-down", 14., c(self.theme().text_faint)))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.vault_switcher_open = !this.vault_switcher_open;
-                        this.vault_switcher_mode = "list";
-                        this.vault_switch_error = None;
+                        this.shell.vault_switcher_open = !this.shell.vault_switcher_open;
+                        this.shell.vault_switcher_mode = "list";
+                        this.shell.vault_switch_error = None;
                         cx.notify();
                     })),
             )

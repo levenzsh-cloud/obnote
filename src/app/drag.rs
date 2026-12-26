@@ -4,7 +4,7 @@ use crate::*;
 
 impl AppView {
     pub(crate) fn menu_key(&mut self, key: &str, cx: &mut Context<Self>) {
-        let Some(menu) = &mut self.context_menu else {
+        let Some(menu) = &mut self.overlays.context_menu else {
             return;
         };
         match key {
@@ -12,7 +12,7 @@ impl AppView {
                 if menu.submenu.take().is_some() {
                     menu.sub_selected = None;
                 } else {
-                    self.context_menu = None;
+                    self.overlays.context_menu = None;
                 }
             }
             "down" | "up" => {
@@ -71,11 +71,12 @@ impl AppView {
                     }
                 }
                 let action = item_id.and_then(|id| {
-                    self.context_menu
+                    self.overlays
+                        .context_menu
                         .as_ref()
                         .and_then(|m| m.actions.get(&id).cloned())
                 });
-                self.context_menu = None;
+                self.overlays.context_menu = None;
                 if let Some(action) = action {
                     self.run_menu_action(action, cx);
                     return;
@@ -89,9 +90,10 @@ impl AppView {
     /// Where would a tab dropped at (x, y) land? Tab bars win
     /// (reorder / move across leaves); leaf edges mean split-open.
     pub(crate) fn compute_tab_drop(&self, x: f32, y: f32) -> Option<TabDrop> {
-        for (leaf_id, (bx, by, bw, tab_w)) in self.tab_bar_rects.borrow().iter() {
+        for (leaf_id, (bx, by, bw, tab_w)) in self.tabs.tab_bar_rects.borrow().iter() {
             if x >= *bx && x <= bx + bw && y >= *by && y <= by + 32. {
                 let n = self
+                    .space
                     .layout
                     .leaf(*leaf_id)
                     .map(|l| l.tabs.len())
@@ -104,7 +106,7 @@ impl AppView {
                 });
             }
         }
-        for (leaf_id, (lx, ly, lw, lh)) in self.leaf_rects.borrow().iter() {
+        for (leaf_id, (lx, ly, lw, lh)) in self.tabs.leaf_rects.borrow().iter() {
             if x >= *lx && x <= lx + lw && y >= *ly && y <= ly + lh {
                 let fx = (x - lx) / lw.max(1.);
                 let fy = (y - ly) / lh.max(1.);
@@ -128,6 +130,7 @@ impl AppView {
                 }
                 // Centre of a leaf: move the tab into it (append).
                 let n = self
+                    .space
                     .layout
                     .leaf(*leaf_id)
                     .map(|l| l.tabs.len())
@@ -142,7 +145,7 @@ impl AppView {
     }
 
     pub(crate) fn on_tab_drag_move(&mut self, x: f32, y: f32) -> bool {
-        let Some(drag) = &mut self.tab_drag else {
+        let Some(drag) = &mut self.tabs.tab_drag else {
             return false;
         };
         drag.x = x;
@@ -152,7 +155,7 @@ impl AppView {
         }
         if drag.active {
             let target = self.compute_tab_drop(x, y);
-            if let Some(drag) = &mut self.tab_drag {
+            if let Some(drag) = &mut self.tabs.tab_drag {
                 drag.target = target;
             }
             return true;
@@ -161,13 +164,13 @@ impl AppView {
     }
 
     pub(crate) fn on_tab_drag_end(&mut self, cx: &mut Context<Self>) {
-        let Some(drag) = self.tab_drag.take() else {
+        let Some(drag) = self.tabs.tab_drag.take() else {
             return;
         };
         if !drag.active {
             return;
         }
-        self.suppress_tab_click = true;
+        self.tabs.suppress_tab_click = true;
         let Some(target) = drag.target else {
             cx.notify();
             return;
@@ -183,26 +186,29 @@ impl AppView {
                     } else {
                         insert
                     };
-                    if let Some(l) = self.layout.leaf_mut(drag.leaf) {
+                    if let Some(l) = self.space.layout.leaf_mut(drag.leaf) {
                         l.move_tab(drag.idx, to.min(l.tabs.len().saturating_sub(1)));
                     }
                 } else {
                     // Move across leaves (mode travels with the tab).
                     let drag_mode = self
+                        .space
                         .layout
                         .leaf(drag.leaf)
                         .and_then(|l| l.tab_mode(&drag.rel));
-                    if let Some(l) = self.layout.leaf_mut(drag.leaf) {
+                    if let Some(l) = self.space.layout.leaf_mut(drag.leaf) {
                         l.tabs.retain(|t| t != &drag.rel);
                         l.modes.remove(&drag.rel);
                         if l.active >= l.tabs.len() {
                             l.active = l.tabs.len().saturating_sub(1);
                         }
                     }
-                    if let Some(ed) = self.editors.remove(&(drag.leaf, drag.rel.clone())) {
-                        self.editors.insert((target_leaf, drag.rel.clone()), ed);
+                    if let Some(ed) = self.edit.editors.remove(&(drag.leaf, drag.rel.clone())) {
+                        self.edit
+                            .editors
+                            .insert((target_leaf, drag.rel.clone()), ed);
                     }
-                    if let Some(l) = self.layout.leaf_mut(target_leaf) {
+                    if let Some(l) = self.space.layout.leaf_mut(target_leaf) {
                         let at = insert.min(l.tabs.len());
                         if !l.tabs.contains(&drag.rel) {
                             l.tabs.insert(at, drag.rel.clone());
@@ -213,7 +219,7 @@ impl AppView {
                         l.active = l.tabs.iter().position(|t| t == &drag.rel).unwrap_or(0);
                         l.graph = false;
                     }
-                    self.focused_leaf = target_leaf;
+                    self.space.focused_leaf = target_leaf;
                     self.after_tabs_changed(drag.leaf);
                 }
             }
@@ -224,40 +230,42 @@ impl AppView {
             } => {
                 let same_leaf = target_leaf == drag.leaf;
                 let lone = self
+                    .space
                     .layout
                     .leaf(drag.leaf)
                     .map(|l| l.tabs.len() <= 1)
                     .unwrap_or(true);
-                let mut next = self.next_id;
-                if let Some(new_leaf) = self.layout.split_leaf_side(
+                let mut next = self.space.next_id;
+                if let Some(new_leaf) = self.space.layout.split_leaf_side(
                     target_leaf,
                     dir,
                     Some(drag.rel.clone()),
                     before,
                     &mut next,
                 ) {
-                    self.next_id = next;
+                    self.space.next_id = next;
                     if !(same_leaf && lone) {
-                        if let Some(l) = self.layout.leaf_mut(drag.leaf) {
+                        if let Some(l) = self.space.layout.leaf_mut(drag.leaf) {
                             l.tabs.retain(|t| t != &drag.rel);
                             if l.active >= l.tabs.len() {
                                 l.active = l.tabs.len().saturating_sub(1);
                             }
                         }
-                        if let Some(ed) = self.editors.remove(&(drag.leaf, drag.rel.clone())) {
-                            self.editors.insert((new_leaf, drag.rel.clone()), ed);
+                        if let Some(ed) = self.edit.editors.remove(&(drag.leaf, drag.rel.clone())) {
+                            self.edit.editors.insert((new_leaf, drag.rel.clone()), ed);
                         }
                         self.after_tabs_changed(drag.leaf);
                     }
                     let mode = self
+                        .space
                         .layout
                         .leaf(drag.leaf)
                         .and_then(|l| l.tab_mode(&drag.rel))
                         .unwrap_or_else(|| tab_mode_of(self.mode_of(drag.leaf)));
-                    if let Some(l) = self.layout.leaf_mut(new_leaf) {
+                    if let Some(l) = self.space.layout.leaf_mut(new_leaf) {
                         l.set_active_mode(mode);
                     }
-                    self.focused_leaf = new_leaf;
+                    self.space.focused_leaf = new_leaf;
                 }
             }
         }
@@ -269,23 +277,24 @@ impl AppView {
     /// the whole selection when the row is part of it, else just
     /// the row (selection itself changes on click, not press).
     pub(crate) fn tree_drag_start(&mut self, rel: &str, x: f32, y: f32) {
-        self.suppress_tree_click = false;
+        self.sidebar.suppress_tree_click = false;
         if self
+            .sidebar
             .tree_rename
             .as_ref()
             .map(|r| r.rel == rel)
             .unwrap_or(false)
         {
-            self.tree_drag = None;
+            self.sidebar.tree_drag = None;
             return;
         }
-        let sources = if self.tree_sel.is_selected(rel) && self.tree_sel.len() > 1 {
+        let sources = if self.sidebar.tree_sel.is_selected(rel) && self.sidebar.tree_sel.len() > 1 {
             let rows = self.visible_tree_rows();
-            self.tree_sel.ordered(&rows)
+            self.sidebar.tree_sel.ordered(&rows)
         } else {
             vec![rel.to_string()]
         };
-        self.tree_drag = Some(TreeDrag {
+        self.sidebar.tree_drag = Some(TreeDrag {
             sources,
             start_x: x,
             start_y: y,
@@ -300,7 +309,7 @@ impl AppView {
     /// Pointer over a row (folder itself, or a file's parent):
     /// claim the drop target. Returns true when the target changed.
     pub(crate) fn tree_drag_hover(&mut self, target: String, x: f32, y: f32) -> bool {
-        let Some(drag) = &mut self.tree_drag else {
+        let Some(drag) = &mut self.sidebar.tree_drag else {
             return false;
         };
         if !drag.active {
@@ -317,7 +326,7 @@ impl AppView {
     /// Pointer over blank tree area: drop target is the vault root,
     /// unless a row already claimed this exact move event.
     pub(crate) fn tree_drag_hover_root(&mut self, x: f32, y: f32) -> bool {
-        let Some(drag) = &mut self.tree_drag else {
+        let Some(drag) = &mut self.sidebar.tree_drag else {
             return false;
         };
         if !drag.active || drag.hover_pos == Some((x, y)) {
@@ -333,7 +342,7 @@ impl AppView {
     /// Root mouse-move: activate the drag past a threshold, track
     /// the ghost, and clear the target outside the left dock.
     pub(crate) fn tree_drag_move(&mut self, x: f32, y: f32, dock: (f32, f32)) -> bool {
-        let Some(drag) = &mut self.tree_drag else {
+        let Some(drag) = &mut self.sidebar.tree_drag else {
             return false;
         };
         drag.x = x;
@@ -352,14 +361,14 @@ impl AppView {
     }
 
     pub(crate) fn tree_drag_end(&mut self, cx: &mut Context<Self>) {
-        let Some(drag) = self.tree_drag.take() else {
+        let Some(drag) = self.sidebar.tree_drag.take() else {
             return;
         };
         if !drag.active {
             return;
         }
         // The release click must not also open/toggle the source row.
-        self.suppress_tree_click = true;
+        self.sidebar.suppress_tree_click = true;
         if let Some(target) = drag.target {
             self.move_tree_items(&drag.sources, &target);
         }
@@ -367,7 +376,7 @@ impl AppView {
     }
 
     pub(crate) fn render_tree_drag_ghost(&self) -> Option<AnyElement> {
-        let drag = self.tree_drag.as_ref()?;
+        let drag = self.sidebar.tree_drag.as_ref()?;
         if !drag.active {
             return None;
         }
@@ -422,7 +431,7 @@ impl AppView {
     }
 
     pub(crate) fn render_tab_drag_ghost(&self) -> Option<AnyElement> {
-        let drag = self.tab_drag.as_ref()?;
+        let drag = self.tabs.tab_drag.as_ref()?;
         if !drag.active {
             return None;
         }
@@ -430,7 +439,7 @@ impl AppView {
         let mut root = div().absolute().inset_0();
         // Split drop zone highlight.
         if let Some(TabDrop::Split { leaf, dir, before }) = drag.target {
-            if let Some((lx, ly, lw, lh)) = self.leaf_rects.borrow().get(&leaf).copied() {
+            if let Some((lx, ly, lw, lh)) = self.tabs.leaf_rects.borrow().get(&leaf).copied() {
                 let (zx, zy, zw, zh) = match (dir, before) {
                     (SplitDir::Vertical, true) => (lx, ly, lw / 2., lh),
                     (SplitDir::Vertical, false) => (lx + lw / 2., ly, lw / 2., lh),
@@ -488,21 +497,28 @@ impl AppView {
         leaf_id: u64,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let find = self.find.as_ref()?;
+        let find = self.edit.find.as_ref()?;
         if find.leaf != leaf_id {
             return None;
         }
         let t = self.theme();
         let rel = self
+            .space
             .layout
             .leaf(leaf_id)
             .and_then(|l| l.active_tab().map(|s| s.to_string()))?;
         let (total, error) = match {
             let text = self
+                .edit
                 .editors
                 .get(&(leaf_id, rel.clone()))
                 .map(|e| e.text.as_str())
-                .or_else(|| self.index.note(&rel).and_then(|e| e.content.as_deref()))
+                .or_else(|| {
+                    self.core
+                        .index
+                        .note(&rel)
+                        .and_then(|e| e.content.as_deref())
+                })
                 .unwrap_or_default();
             self.find_matches_cached(leaf_id, &rel, text)
         } {
@@ -568,7 +584,7 @@ impl AppView {
                     cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
                         this.set_active_input(ActiveInput::Find);
-                        if let Some(find) = &mut this.find {
+                        if let Some(find) = &mut this.edit.find {
                             find.focused = true;
                             if to_replace {
                                 find.replace_open = true;
@@ -603,7 +619,7 @@ impl AppView {
                 tip.to_string(),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(find) = &mut this.find {
+                if let Some(find) = &mut this.edit.find {
                     f(find);
                     find.current = 0;
                     find.message = None;
@@ -654,7 +670,7 @@ impl AppView {
                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     this.set_active_input(ActiveInput::Find);
-                    if let Some(find) = &mut this.find {
+                    if let Some(find) = &mut this.edit.find {
                         find.focused = true;
                     }
                     cx.notify();
@@ -728,7 +744,7 @@ impl AppView {
                             &format!("替换{}", self.hotkey_suffix("replace")),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(find) = &mut this.find {
+                            if let Some(find) = &mut this.edit.find {
                                 find.replace_open = !find.replace_open;
                                 find.focus_replace = find.replace_open;
                                 find.focused = true;
@@ -740,7 +756,7 @@ impl AppView {
                     .child(
                         icon_button(&t, "find-close", "x", false, "关闭查找 (Esc)").on_click(
                             cx.listener(|this, _, _, cx| {
-                                this.find = None;
+                                this.edit.find = None;
                                 this.clear_active_input();
                                 cx.notify();
                             }),

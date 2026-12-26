@@ -5,17 +5,18 @@ use crate::*;
 impl AppView {
     pub(crate) fn rebuild_registry(&mut self) {
         let manifests: Vec<plugin::Manifest> = self
+            .plugins
             .loaded_plugins
             .values()
             .map(|p| p.manifest().clone())
             .collect();
-        self.registry = plugin::build_registry_with(
+        self.core.registry = plugin::build_registry_with(
             PluginOptions {
-                inspiration: self.settings.inspiration_enabled,
-                graph: self.settings.core_graph_enabled,
-                canvas: self.settings.core_canvas_enabled,
-                daily: self.settings.core_daily_enabled,
-                templates: self.settings.core_templates_enabled,
+                inspiration: self.core.settings.inspiration_enabled,
+                graph: self.core.settings.core_graph_enabled,
+                canvas: self.core.settings.core_canvas_enabled,
+                daily: self.core.settings.core_daily_enabled,
+                templates: self.core.settings.core_templates_enabled,
             },
             &manifests,
         );
@@ -38,7 +39,7 @@ impl AppView {
         // command coexist in the rebind table; dispatch strips
         // it. Same-key bindings with different `when` clauses
         // share the key (hotkeys.rs), collisions never steal.
-        for (n, binding) in self.registry.keybindings.iter().enumerate() {
+        for (n, binding) in self.core.registry.keybindings.iter().enumerate() {
             let manifest = manifests.iter().find(|m| m.id == binding.plugin_id);
             let title = manifest
                 .and_then(|m| {
@@ -61,187 +62,187 @@ impl AppView {
                 when: binding.when.clone(),
             });
         }
-        self.hotkeys.set_dynamic(dynamic);
+        self.prefs.hotkeys.set_dynamic(dynamic);
     }
 
     pub(crate) fn settings_type(&mut self, ch: &str) {
-        match self.editing_field {
-            Some(TextField::NewNoteFolder) => self.settings.new_note_folder.push_str(ch),
-            Some(TextField::AttachmentFolder) => self.settings.attachment_folder.push_str(ch),
-            Some(TextField::HotkeySearch) => self.hotkey_query.push_str(ch),
-            Some(TextField::TemplateFolder) => self.settings.template_folder.push_str(ch),
-            Some(TextField::DefaultTemplate) => self.settings.default_template.push_str(ch),
+        match self.edit.editing_field {
+            Some(TextField::NewNoteFolder) => self.core.settings.new_note_folder.push_str(ch),
+            Some(TextField::AttachmentFolder) => self.core.settings.attachment_folder.push_str(ch),
+            Some(TextField::HotkeySearch) => self.prefs.hotkey_query.push_str(ch),
+            Some(TextField::TemplateFolder) => self.core.settings.template_folder.push_str(ch),
+            Some(TextField::DefaultTemplate) => self.core.settings.default_template.push_str(ch),
             Some(TextField::AiBaseUrl) => {
-                self.ai.config.base_url.push_str(ch);
+                self.assist.ai.config.base_url.push_str(ch);
                 self.ai_save_config();
             }
             Some(TextField::AiModel) => {
-                self.ai.config.model.push_str(ch);
+                self.assist.ai.config.model.push_str(ch);
                 self.ai_save_config();
             }
             Some(TextField::AiApiKey) => {
-                self.ai.config.api_key.push_str(ch);
+                self.assist.ai.config.api_key.push_str(ch);
                 self.ai_save_config();
             }
             Some(TextField::AiEmbedding) => {
-                self.ai.config.embedding_model.push_str(ch);
+                self.assist.ai.config.embedding_model.push_str(ch);
                 self.ai_save_config();
             }
             Some(TextField::AiTemperature) => {
-                let mut v = format!("{}", self.ai.config.temperature);
+                let mut v = format!("{}", self.assist.ai.config.temperature);
                 v.push_str(ch);
                 if let Ok(parsed) = v.parse::<f32>() {
-                    self.ai.config.temperature = parsed.clamp(0., 2.);
+                    self.assist.ai.config.temperature = parsed.clamp(0., 2.);
                     self.ai_save_config();
                 }
             }
             Some(TextField::AiMaxTokens) => {
-                let mut v = format!("{}", self.ai.config.max_tokens);
+                let mut v = format!("{}", self.assist.ai.config.max_tokens);
                 v.push_str(ch);
                 if let Ok(parsed) = v.parse::<u32>() {
-                    self.ai.config.max_tokens = parsed.clamp(64, 128000);
+                    self.assist.ai.config.max_tokens = parsed.clamp(64, 128000);
                     self.ai_save_config();
                 }
             }
             Some(TextField::AiAgentSteps) => {
-                let mut v = format!("{}", self.ai.config.agent_max_steps);
+                let mut v = format!("{}", self.assist.ai.config.agent_max_steps);
                 v.push_str(ch);
                 if let Ok(parsed) = v.parse::<usize>() {
-                    self.ai.config.agent_max_steps = parsed.clamp(1, 30);
+                    self.assist.ai.config.agent_max_steps = parsed.clamp(1, 30);
                     self.ai_save_config();
                 }
             }
-            Some(TextField::McpClientName) => self.mcp.draft_name.push_str(ch),
-            Some(TextField::McpClientCommand) => self.mcp.draft_command.push_str(ch),
-            Some(TextField::McpClientArgs) => self.mcp.draft_args.push_str(ch),
-            Some(TextField::McpClientUrl) => self.mcp.draft_url.push_str(ch),
-            Some(TextField::McpClientToken) => self.mcp.draft_token.push_str(ch),
-            Some(TextField::MarketSearch) => self.market.query.push_str(ch),
+            Some(TextField::McpClientName) => self.assist.mcp.draft_name.push_str(ch),
+            Some(TextField::McpClientCommand) => self.assist.mcp.draft_command.push_str(ch),
+            Some(TextField::McpClientArgs) => self.assist.mcp.draft_args.push_str(ch),
+            Some(TextField::McpClientUrl) => self.assist.mcp.draft_url.push_str(ch),
+            Some(TextField::McpClientToken) => self.assist.mcp.draft_token.push_str(ch),
+            Some(TextField::MarketSearch) => self.plugins.market.query.push_str(ch),
             Some(TextField::RegistryUrl) => {
-                self.settings.market_registry_url.push_str(ch);
+                self.core.settings.market_registry_url.push_str(ch);
                 self.persist_settings();
             }
-            Some(TextField::GithubRepo) => self.market.github_repo.push_str(ch),
-            Some(TextField::GithubTag) => self.market.github_tag.push_str(ch),
-            Some(TextField::ThemeImportPath) => self.market.theme_import_path.push_str(ch),
-            Some(TextField::WelcomeNewPath) => self.welcome_new_path.push_str(ch),
-            Some(TextField::WelcomeOpenPath) => self.welcome_open_path.push_str(ch),
-            Some(TextField::VaultNewName) => self.vault_new_name.push_str(ch),
-            Some(TextField::VaultNewParent) => self.vault_new_parent.push_str(ch),
-            Some(TextField::VaultOpenPath) => self.vault_open_path.push_str(ch),
+            Some(TextField::GithubRepo) => self.plugins.market.github_repo.push_str(ch),
+            Some(TextField::GithubTag) => self.plugins.market.github_tag.push_str(ch),
+            Some(TextField::ThemeImportPath) => self.plugins.market.theme_import_path.push_str(ch),
+            Some(TextField::WelcomeNewPath) => self.shell.welcome_new_path.push_str(ch),
+            Some(TextField::WelcomeOpenPath) => self.shell.welcome_open_path.push_str(ch),
+            Some(TextField::VaultNewName) => self.shell.vault_new_name.push_str(ch),
+            Some(TextField::VaultNewParent) => self.shell.vault_new_parent.push_str(ch),
+            Some(TextField::VaultOpenPath) => self.shell.vault_open_path.push_str(ch),
             None => {
-                if self.settings_page == SettingsPage::Hotkeys {
-                    self.hotkey_query.push_str(ch);
+                if self.prefs.settings_page == SettingsPage::Hotkeys {
+                    self.prefs.hotkey_query.push_str(ch);
                 }
             }
         }
     }
 
     pub(crate) fn settings_backspace(&mut self) {
-        match self.editing_field {
+        match self.edit.editing_field {
             Some(TextField::NewNoteFolder) => {
-                self.settings.new_note_folder.pop();
+                self.core.settings.new_note_folder.pop();
             }
             Some(TextField::AttachmentFolder) => {
-                self.settings.attachment_folder.pop();
+                self.core.settings.attachment_folder.pop();
             }
             Some(TextField::HotkeySearch) => {
-                self.hotkey_query.pop();
+                self.prefs.hotkey_query.pop();
             }
             Some(TextField::TemplateFolder) => {
-                self.settings.template_folder.pop();
+                self.core.settings.template_folder.pop();
             }
             Some(TextField::DefaultTemplate) => {
-                self.settings.default_template.pop();
+                self.core.settings.default_template.pop();
             }
             Some(TextField::AiBaseUrl) => {
-                self.ai.config.base_url.pop();
+                self.assist.ai.config.base_url.pop();
                 self.ai_save_config();
             }
             Some(TextField::AiModel) => {
-                self.ai.config.model.pop();
+                self.assist.ai.config.model.pop();
                 self.ai_save_config();
             }
             Some(TextField::AiApiKey) => {
-                self.ai.config.api_key.pop();
+                self.assist.ai.config.api_key.pop();
                 self.ai_save_config();
             }
             Some(TextField::AiEmbedding) => {
-                self.ai.config.embedding_model.pop();
+                self.assist.ai.config.embedding_model.pop();
                 self.ai_save_config();
             }
             Some(TextField::AiTemperature) => {
-                self.ai.config.temperature = 0.7;
+                self.assist.ai.config.temperature = 0.7;
                 self.ai_save_config();
             }
             Some(TextField::AiMaxTokens) => {
-                let mut v = format!("{}", self.ai.config.max_tokens);
+                let mut v = format!("{}", self.assist.ai.config.max_tokens);
                 v.pop();
-                self.ai.config.max_tokens = v.parse().unwrap_or(2048);
+                self.assist.ai.config.max_tokens = v.parse().unwrap_or(2048);
                 self.ai_save_config();
             }
             Some(TextField::AiAgentSteps) => {
-                let mut v = format!("{}", self.ai.config.agent_max_steps);
+                let mut v = format!("{}", self.assist.ai.config.agent_max_steps);
                 v.pop();
-                self.ai.config.agent_max_steps = v.parse().unwrap_or(6).clamp(1, 30);
+                self.assist.ai.config.agent_max_steps = v.parse().unwrap_or(6).clamp(1, 30);
                 self.ai_save_config();
             }
             Some(TextField::McpClientName) => {
-                self.mcp.draft_name.pop();
+                self.assist.mcp.draft_name.pop();
             }
             Some(TextField::McpClientCommand) => {
-                self.mcp.draft_command.pop();
+                self.assist.mcp.draft_command.pop();
             }
             Some(TextField::McpClientArgs) => {
-                self.mcp.draft_args.pop();
+                self.assist.mcp.draft_args.pop();
             }
             Some(TextField::McpClientUrl) => {
-                self.mcp.draft_url.pop();
+                self.assist.mcp.draft_url.pop();
             }
             Some(TextField::McpClientToken) => {
-                self.mcp.draft_token.pop();
+                self.assist.mcp.draft_token.pop();
             }
             Some(TextField::MarketSearch) => {
-                self.market.query.pop();
+                self.plugins.market.query.pop();
             }
             Some(TextField::RegistryUrl) => {
-                self.settings.market_registry_url.pop();
+                self.core.settings.market_registry_url.pop();
                 self.persist_settings();
             }
             Some(TextField::GithubRepo) => {
-                self.market.github_repo.pop();
+                self.plugins.market.github_repo.pop();
             }
             Some(TextField::GithubTag) => {
-                self.market.github_tag.pop();
+                self.plugins.market.github_tag.pop();
             }
             Some(TextField::ThemeImportPath) => {
-                self.market.theme_import_path.pop();
+                self.plugins.market.theme_import_path.pop();
             }
             Some(TextField::WelcomeNewPath) => {
-                self.welcome_new_path.pop();
+                self.shell.welcome_new_path.pop();
             }
             Some(TextField::WelcomeOpenPath) => {
-                self.welcome_open_path.pop();
+                self.shell.welcome_open_path.pop();
             }
             Some(TextField::VaultNewName) => {
-                self.vault_new_name.pop();
+                self.shell.vault_new_name.pop();
             }
             Some(TextField::VaultNewParent) => {
-                self.vault_new_parent.pop();
+                self.shell.vault_new_parent.pop();
             }
             Some(TextField::VaultOpenPath) => {
-                self.vault_open_path.pop();
+                self.shell.vault_open_path.pop();
             }
             None => {
-                if self.settings_page == SettingsPage::Hotkeys {
-                    self.hotkey_query.pop();
+                if self.prefs.settings_page == SettingsPage::Hotkeys {
+                    self.prefs.hotkey_query.pop();
                 }
             }
         }
     }
 
     pub(crate) fn on_drag_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(drag) = self.drag else { return };
+        let Some(drag) = self.edit.drag else { return };
         let x = f32::from(event.position.x);
         let y = f32::from(event.position.y);
         match drag {
@@ -249,24 +250,32 @@ impl AppView {
                 // No fixed cap: drag until the divider meets the
                 // right sidebar (or the window edge when it is
                 // collapsed), squeezing the center away (Obsidian).
-                let ribbon_w = if self.settings.show_ribbon { 44. } else { 0. };
-                let other = if self.right_visible {
-                    self.right_width
+                let ribbon_w = if self.core.settings.show_ribbon {
+                    44.
                 } else {
                     0.
                 };
-                let max = settings::sidebar_max_width(self.win_w, ribbon_w, other);
-                self.left_width = settings::sidebar_drag_width(start_w, x - start_x, max);
+                let other = if self.sidebar.right_visible {
+                    self.sidebar.right_width
+                } else {
+                    0.
+                };
+                let max = settings::sidebar_max_width(self.core.win_w, ribbon_w, other);
+                self.sidebar.left_width = settings::sidebar_drag_width(start_w, x - start_x, max);
             }
             Drag::RightSidebar { start_x, start_w } => {
-                let ribbon_w = if self.settings.show_ribbon { 44. } else { 0. };
-                let other = if self.left_visible {
-                    self.left_width
+                let ribbon_w = if self.core.settings.show_ribbon {
+                    44.
                 } else {
                     0.
                 };
-                let max = settings::sidebar_max_width(self.win_w, ribbon_w, other);
-                self.right_width = settings::sidebar_drag_width(start_w, start_x - x, max);
+                let other = if self.sidebar.left_visible {
+                    self.sidebar.left_width
+                } else {
+                    0.
+                };
+                let max = settings::sidebar_max_width(self.core.win_w, ribbon_w, other);
+                self.sidebar.right_width = settings::sidebar_drag_width(start_w, start_x - x, max);
             }
             Drag::Split {
                 id,
@@ -280,7 +289,7 @@ impl AppView {
                         SplitDir::Horizontal => y,
                     };
                     let ratio = (pos - origin) / extent;
-                    self.layout.set_ratio(id, ratio);
+                    self.space.layout.set_ratio(id, ratio);
                 }
             }
             Drag::Slider { kind, x0, width } => {
@@ -305,12 +314,12 @@ impl AppView {
                     (start_h + (y - start_y)).clamp(settings::MODAL_MIN_H, settings::MODAL_MAX_H);
                 match kind {
                     ModalKind::Settings => {
-                        self.settings_modal_w = w;
-                        self.settings_modal_h = h;
+                        self.prefs.settings_modal_w = w;
+                        self.prefs.settings_modal_h = h;
                     }
                     ModalKind::Market => {
-                        self.market_modal_w = w;
-                        self.market_modal_h = h;
+                        self.prefs.market_modal_w = w;
+                        self.prefs.market_modal_h = h;
                     }
                 }
             }
@@ -333,8 +342,8 @@ impl AppView {
                     win_h,
                 );
                 match kind {
-                    ModalKind::Settings => self.settings_modal_pos = Some(pos),
-                    ModalKind::Market => self.market_modal_pos = Some(pos),
+                    ModalKind::Settings => self.prefs.settings_modal_pos = Some(pos),
+                    ModalKind::Market => self.prefs.market_modal_pos = Some(pos),
                 }
             }
         }
@@ -344,36 +353,36 @@ impl AppView {
     pub(crate) fn apply_slider(&mut self, kind: SliderKind, frac: f32) {
         match kind {
             SliderKind::EditorFontSize => {
-                self.settings.editor_font_size = (13. + frac * 9.).round();
+                self.core.settings.editor_font_size = (13. + frac * 9.).round();
             }
             SliderKind::LineWidth => {
-                self.settings.line_width = ((480. + frac * 520.) / 10.).round() * 10.;
+                self.core.settings.line_width = ((480. + frac * 520.) / 10.).round() * 10.;
             }
             SliderKind::UiFontSize => {
-                self.settings.ui_font_size = (12. + frac * 3.).round();
+                self.core.settings.ui_font_size = (12. + frac * 3.).round();
             }
         }
     }
 
     pub(crate) fn on_drag_end(&mut self, cx: &mut Context<Self>) {
-        if let Some(drag) = self.drag.take() {
+        if let Some(drag) = self.edit.drag.take() {
             match drag {
                 Drag::Slider { .. } => self.persist_settings(),
                 Drag::LeftSidebar { start_w, .. } => {
-                    if settings::sidebar_collapses_at(self.left_width) {
+                    if settings::sidebar_collapses_at(self.sidebar.left_width) {
                         // Dragged shut: hide, keep pre-drag width so
                         // the toggle/drag-back restores it (Obsidian).
-                        self.left_visible = false;
-                        self.left_width = settings::clamp_sidebar(start_w);
-                        self.left_shown_w = 0.;
+                        self.sidebar.left_visible = false;
+                        self.sidebar.left_width = settings::clamp_sidebar(start_w);
+                        self.sidebar.left_shown_w = 0.;
                     }
                     self.persist_workspace();
                 }
                 Drag::RightSidebar { start_w, .. } => {
-                    if settings::sidebar_collapses_at(self.right_width) {
-                        self.right_visible = false;
-                        self.right_width = settings::clamp_sidebar(start_w);
-                        self.right_shown_w = 0.;
+                    if settings::sidebar_collapses_at(self.sidebar.right_width) {
+                        self.sidebar.right_visible = false;
+                        self.sidebar.right_width = settings::clamp_sidebar(start_w);
+                        self.sidebar.right_shown_w = 0.;
                     }
                     self.persist_workspace();
                 }

@@ -17,28 +17,33 @@ impl Render for AppView {
             let n = RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             eprintln!("[perf] app_render #{n}");
         }
-        if self.activation_sub.is_none() {
-            self.activation_sub = Some(cx.observe_window_activation(window, |this, window, cx| {
-                if !window.is_window_active() {
-                    this.close_transient_overlays();
-                    cx.notify();
-                }
-            }));
+        if self.sync.activation_sub.is_none() {
+            self.sync.activation_sub =
+                Some(cx.observe_window_activation(window, |this, window, cx| {
+                    if !window.is_window_active() {
+                        this.close_transient_overlays();
+                        cx.notify();
+                    }
+                }));
         }
-        if !self.focus.is_focused(window) {
-            window.focus(&self.focus, cx);
+        if !self.core.focus.is_focused(window) {
+            window.focus(&self.core.focus, cx);
         }
-        if self.welcome {
+        if self.shell.welcome {
             return self.render_welcome(cx);
         }
         let win = window.bounds().size;
         let win_w = f32::from(win.width);
         let win_h = f32::from(win.height);
-        self.win_w = win_w;
-        self.win_h = win_h;
-        let ribbon_w = if self.settings.show_ribbon { 44. } else { 0. };
+        self.core.win_w = win_w;
+        self.core.win_h = win_h;
+        let ribbon_w = if self.core.settings.show_ribbon {
+            44.
+        } else {
+            0.
+        };
         let (left_w, right_w) = self.sidebar_widths(win_w, cx);
-        let status_h = if self.settings.show_status_bar {
+        let status_h = if self.core.settings.show_status_bar {
             26.
         } else {
             0.
@@ -52,11 +57,11 @@ impl Render for AppView {
             (win_w - ribbon_w - left_w - right_w).max(0.),
             (win_h - status_h - 32.).max(0.),
         );
-        let layout = self.layout.clone();
+        let layout = self.space.layout.clone();
         div()
             .id("root")
             .relative()
-            .track_focus(&self.focus)
+            .track_focus(&self.core.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 // Esc cancels an in-flight plugin drag before any
                 // other Esc handling (menus, palette, …).
@@ -82,22 +87,23 @@ impl Render for AppView {
                     // focus an input releases the keyboard owner
                     // (committing inline edits). Modal inputs
                     // (palette/settings) manage their own layers.
-                    if this.active_input != ActiveInput::None
-                        && this.active_input != ActiveInput::Palette
-                        && this.active_input_at.elapsed() > Duration::from_millis(80)
+                    if this.edit.active_input != ActiveInput::None
+                        && this.edit.active_input != ActiveInput::Palette
+                        && this.edit.active_input_at.elapsed() > Duration::from_millis(80)
                     {
                         // Editable commits on blur when changed
                         // (Enter commits, Esc cancels); other
                         // schema inputs just lose focus.
-                        if this.plugin_input.mode == schema_ui::SchemaInputMode::Editable
-                            && this.plugin_input.editor.text != this.plugin_input.original
+                        if this.plugins.plugin_input.mode == schema_ui::SchemaInputMode::Editable
+                            && this.plugins.plugin_input.editor.text
+                                != this.plugins.plugin_input.original
                         {
                             if let (Some(event), Some((pid, vid))) = (
-                                this.plugin_input.focused_event.take(),
-                                this.plugin_input_target.take(),
+                                this.plugins.plugin_input.focused_event.take(),
+                                this.plugins.plugin_input_target.take(),
                             ) {
-                                let value = this.plugin_input.editor.text.clone();
-                                this.plugin_input.blur();
+                                let value = this.plugins.plugin_input.editor.text.clone();
+                                this.plugins.plugin_input.blur();
                                 this.plugin_event(
                                     &pid,
                                     &vid,
@@ -113,10 +119,10 @@ impl Render for AppView {
                     // Clicking outside the tree (editor etc.) hands
                     // arrow/Delete keys back to the editor. Tree row
                     // clicks re-focus in on_click, after this runs.
-                    if this.tree_focused
-                        && this.tree_focused_at.elapsed() > Duration::from_millis(80)
+                    if this.sidebar.tree_focused
+                        && this.sidebar.tree_focused_at.elapsed() > Duration::from_millis(80)
                     {
-                        this.tree_focused = false;
+                        this.sidebar.tree_focused = false;
                         cx.notify();
                     }
                 }),
@@ -124,16 +130,16 @@ impl Render for AppView {
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
                 let x = f32::from(event.position.x);
                 let y = f32::from(event.position.y);
-                if this.tab_drag.is_some() && this.on_tab_drag_move(x, y) {
+                if this.tabs.tab_drag.is_some() && this.on_tab_drag_move(x, y) {
                     cx.notify();
                 }
-                if this.tree_drag.is_some() {
+                if this.sidebar.tree_drag.is_some() {
                     let dock = (ribbon_w, ribbon_w + left_w);
                     if this.tree_drag_move(x, y, dock) {
                         cx.notify();
                     }
                 }
-                if this.scrollbar_drag.is_some() && this.scrollbar_drag_move(y) {
+                if this.edit.scrollbar_drag.is_some() && this.scrollbar_drag_move(y) {
                     cx.notify();
                 }
                 this.on_drag_move(event, cx);
@@ -141,8 +147,8 @@ impl Render for AppView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    this.editor_drag = None;
-                    this.scrollbar_drag = None;
+                    this.edit.editor_drag = None;
+                    this.edit.scrollbar_drag = None;
                     this.tree_drag_end(cx);
                     this.on_tab_drag_end(cx);
                     this.on_drag_end(cx);
@@ -162,7 +168,7 @@ impl Render for AppView {
                     .flex_1()
                     .min_h(px(0.))
                     .flex()
-                    .when(self.settings.show_ribbon, |d| {
+                    .when(self.core.settings.show_ribbon, |d| {
                         d.child(self.render_ribbon(cx))
                     })
                     .when(left_w > 0.5, |d| {
@@ -197,7 +203,7 @@ impl Render for AppView {
                         )
                     }),
             )
-            .when(self.settings.show_status_bar, |d| {
+            .when(self.core.settings.show_status_bar, |d| {
                 d.child(self.render_status_bar(cx))
             })
             // Full-height sidebar dividers: over topbar, middle row
@@ -216,7 +222,7 @@ impl Render for AppView {
             .children(self.render_qbase_csv_import(win_w, win_h, cx))
             .children(self.render_plugin_popover(win_w, win_h, cx))
             .children(self.render_relation_editor(win_w, win_h, cx))
-            .when(self.demo_tooltip, |d| {
+            .when(self.overlays.demo_tooltip, |d| {
                 // OBNOTE_DEMO=tooltip: forced tooltip bubble next to
                 // the ribbon command-palette button (screenshot).
                 let t = self.theme();
@@ -241,16 +247,18 @@ impl Render for AppView {
             .children(self.render_tab_drag_ghost())
             .children(self.render_tree_drag_ghost())
             .children(self.render_snippet_popup(cx))
-            .when(self.palette_open, |d| d.child(self.render_palette(cx)))
-            .when(self.settings_open, |d| {
+            .when(self.overlays.palette_open, |d| {
+                d.child(self.render_palette(cx))
+            })
+            .when(self.prefs.settings_open, |d| {
                 d.child(self.render_settings(win_w, win_h, cx))
             })
             .children(self.render_approval_modal(cx))
             .children(self.render_market_overlay(win_w, win_h, cx))
             .children(self.render_install_confirm(cx))
             .children(self.render_csv_dialog(win_w, win_h, cx))
-            .when(self.plugin_input.is_focused(), |d| {
-                let focus = self.focus.clone();
+            .when(self.plugins.plugin_input.is_focused(), |d| {
+                let focus = self.core.focus.clone();
                 let entity = cx.entity();
                 d.child(
                     canvas(

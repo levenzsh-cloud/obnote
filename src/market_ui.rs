@@ -105,18 +105,18 @@ impl AppView {
     // -----------------------------------------------------------------
 
     pub fn open_market(&mut self) {
-        self.market.open = true;
-        self.market.detail_id = None;
-        self.market.message = None;
-        if self.market.entries.is_empty() {
-            self.market.entries = market::builtin_catalog();
-            self.market.source_note = "内置示例目录（离线可用）".into();
+        self.plugins.market.open = true;
+        self.plugins.market.detail_id = None;
+        self.plugins.market.message = None;
+        if self.plugins.market.entries.is_empty() {
+            self.plugins.market.entries = market::builtin_catalog();
+            self.plugins.market.source_note = "内置示例目录（离线可用）".into();
         }
-        let url = self.settings.market_registry_url.trim().to_string();
-        if !url.is_empty() && !self.market.busy {
-            self.market.busy = true;
+        let url = self.core.settings.market_registry_url.trim().to_string();
+        if !url.is_empty() && !self.plugins.market.busy {
+            self.plugins.market.busy = true;
             let (tx, rx) = channel();
-            self.market.rx = Some(rx);
+            self.plugins.market.rx = Some(rx);
             std::thread::spawn(move || {
                 let _ = tx.send(MarketEvent::Registry(market::fetch_registry(&url)));
             });
@@ -125,7 +125,7 @@ impl AppView {
 
     pub fn market_poll(&mut self) -> bool {
         let mut changed = false;
-        let events: Vec<MarketEvent> = match &self.market.rx {
+        let events: Vec<MarketEvent> = match &self.plugins.market.rx {
             Some(rx) => {
                 let mut out = Vec::new();
                 while let Ok(event) = rx.try_recv() {
@@ -137,12 +137,12 @@ impl AppView {
         };
         for event in events {
             changed = true;
-            self.market.busy = false;
+            self.plugins.market.busy = false;
             match event {
                 MarketEvent::Registry(Ok(registry)) => {
                     market::save_revocations(&registry.revoked);
-                    self.market.revoked = registry.revoked.clone();
-                    self.market.revocation_known = true;
+                    self.plugins.market.revoked = registry.revoked.clone();
+                    self.plugins.market.revocation_known = true;
                     // Remote entries merge over the built-in catalog;
                     // built-in ids keep offline install capability.
                     let mut entries = market::builtin_catalog();
@@ -155,13 +155,13 @@ impl AppView {
                             entries.push(remote);
                         }
                     }
-                    self.market.entries = entries;
-                    self.market.source_note = if self.market.revoked.is_empty() {
+                    self.plugins.market.entries = entries;
+                    self.plugins.market.source_note = if self.plugins.market.revoked.is_empty() {
                         "远程注册表 + 内置目录".into()
                     } else {
                         format!(
                             "远程注册表 + 内置目录 · 吊销 {} 条",
-                            self.market.revoked.len()
+                            self.plugins.market.revoked.len()
                         )
                     };
                 }
@@ -169,17 +169,17 @@ impl AppView {
                     eprintln!("obnote: market registry fetch failed: {err}");
                     // Degradation: keep enforcing the cached list,
                     // but installs must warn the status is unchecked.
-                    self.market.revocation_known = false;
-                    self.market.source_note =
+                    self.plugins.market.revocation_known = false;
+                    self.plugins.market.source_note =
                         "远程注册表不可用，显示内置示例目录（离线）；吊销状态无法核对".into();
                 }
                 MarketEvent::Package(Ok(package)) => {
                     let trust = market::trust_level(
                         package.signer.as_deref(),
                         market::OFFICIAL_PUBLIC_KEYS,
-                        &self.author_trust.keys(),
+                        &self.plugins.author_trust.keys(),
                     );
-                    self.market.pending = Some(PendingInstall {
+                    self.plugins.market.pending = Some(PendingInstall {
                         package,
                         trust,
                         source: None,
@@ -188,7 +188,7 @@ impl AppView {
                     });
                 }
                 MarketEvent::Package(Err(err)) => {
-                    self.market.message = Some(format!("下载/校验失败：{err}"));
+                    self.plugins.market.message = Some(format!("下载/校验失败：{err}"));
                 }
                 MarketEvent::Github(Ok((package, source))) => {
                     // 吊销先拦（确认时还会复检）。
@@ -196,7 +196,7 @@ impl AppView {
                         .revocation(&package.manifest.id, &package.manifest.version)
                         .cloned()
                     {
-                        self.market.github_message = Some(format!(
+                        self.plugins.market.github_message = Some(format!(
                             "⛔「{}」v{} 已被吊销，拒绝安装{}",
                             package.manifest.name,
                             package.manifest.version,
@@ -210,9 +210,9 @@ impl AppView {
                         let trust = market::trust_level(
                             package.signer.as_deref(),
                             market::OFFICIAL_PUBLIC_KEYS,
-                            &self.author_trust.keys(),
+                            &self.plugins.author_trust.keys(),
                         );
-                        self.market.pending = Some(PendingInstall {
+                        self.plugins.market.pending = Some(PendingInstall {
                             package,
                             trust,
                             source: Some(source),
@@ -222,13 +222,14 @@ impl AppView {
                     }
                 }
                 MarketEvent::Github(Err(err)) => {
-                    self.market.github_message = Some(format!("GitHub 安装失败：{err}"));
+                    self.plugins.market.github_message = Some(format!("GitHub 安装失败：{err}"));
                 }
                 MarketEvent::GithubUpdate(plugin_id, Ok(tag)) => {
-                    self.market.github_updates.insert(plugin_id, tag);
+                    self.plugins.market.github_updates.insert(plugin_id, tag);
                 }
                 MarketEvent::GithubUpdate(plugin_id, Err(err)) => {
-                    self.market.github_message = Some(format!("检查 {plugin_id} 更新失败：{err}"));
+                    self.plugins.market.github_message =
+                        Some(format!("检查 {plugin_id} 更新失败：{err}"));
                 }
             }
         }
@@ -236,18 +237,19 @@ impl AppView {
     }
 
     fn installed_version(&self, plugin_id: &str) -> Option<String> {
-        self.discovered_plugins
+        self.plugins
+            .discovered_plugins
             .iter()
             .find(|d| d.id() == plugin_id)
             .and_then(|d| d.manifest.as_ref().map(|m| m.version.clone()))
     }
 
     pub fn revocation(&self, id: &str, version: &str) -> Option<&market::RevokedEntry> {
-        market::revocation_for(&self.market.revoked, id, version)
+        market::revocation_for(&self.plugins.market.revoked, id, version)
     }
 
     fn revocation_warning(&self) -> Option<String> {
-        if self.market.revocation_known {
+        if self.plugins.market.revocation_known {
             None
         } else {
             Some(
@@ -258,22 +260,22 @@ impl AppView {
     }
 
     pub fn market_install(&mut self, entry: CatalogEntry) {
-        self.market.message = None;
+        self.plugins.market.message = None;
         // Track gate (defense in depth behind the catalog filter):
         // WASM refused with migration guidance; declarative is a
         // compatibility track, no new installs.
         if entry.kind == PluginKind::Wasm {
-            self.market.message = Some(crate::plugin::WASM_MIGRATION_MSG.into());
+            self.plugins.market.message = Some(crate::plugin::WASM_MIGRATION_MSG.into());
             return;
         }
         if entry.kind == PluginKind::Declarative && self.installed_version(&entry.id).is_none() {
-            self.market.message = Some(
+            self.plugins.market.message = Some(
                 "声明式为内部兼容轨道，已退出公开面，不再提供新安装；请改用 TSX 版本。".into(),
             );
             return;
         }
         if let Some(revoked) = self.revocation(&entry.id, &entry.version).cloned() {
-            self.market.message = Some(format!(
+            self.plugins.market.message = Some(format!(
                 "⛔「{}」v{} 已被吊销，拒绝安装{}",
                 entry.name,
                 entry.version,
@@ -286,7 +288,7 @@ impl AppView {
             return;
         }
         if let Err(err) = market::check_commit_pin(&entry) {
-            self.market.message = Some(format!("拒绝安装：{err}"));
+            self.plugins.market.message = Some(format!("拒绝安装：{err}"));
             return;
         }
         if entry.builtin {
@@ -294,7 +296,7 @@ impl AppView {
                 Some(files) => match market::verify_package(&market::tar_write(&files)) {
                     Ok(package) => {
                         // Bundled with the app = official trust level.
-                        self.market.pending = Some(PendingInstall {
+                        self.plugins.market.pending = Some(PendingInstall {
                             package,
                             trust: TrustLevel::Official,
                             source: None,
@@ -303,22 +305,22 @@ impl AppView {
                         });
                     }
                     Err(err) => {
-                        self.market.message = Some(format!("内置包校验失败：{err}"));
+                        self.plugins.market.message = Some(format!("内置包校验失败：{err}"));
                     }
                 },
                 None => {
-                    self.market.message = Some("内置包文件缺失".into());
+                    self.plugins.market.message = Some("内置包文件缺失".into());
                 }
             }
             return;
         }
         let Some(url) = entry.package_url.clone() else {
-            self.market.message = Some("该条目没有 packageUrl，无法下载".into());
+            self.plugins.market.message = Some("该条目没有 packageUrl，无法下载".into());
             return;
         };
-        self.market.busy = true;
+        self.plugins.market.busy = true;
         let (tx, rx) = channel();
-        self.market.rx = Some(rx);
+        self.plugins.market.rx = Some(rx);
         std::thread::spawn(move || {
             let result = market::download_package(&url).and_then(|bytes| {
                 market::check_entry_digest(&entry, &bytes)?;
@@ -330,31 +332,31 @@ impl AppView {
 
     /// 从 GitHub Release 安装：解析输入 → 后台拉取校验 → 确认页。
     pub fn github_install_start(&mut self) {
-        self.market.github_message = None;
-        let repo = match crate::github_install::parse_repo_input(&self.market.github_repo) {
+        self.plugins.market.github_message = None;
+        let repo = match crate::github_install::parse_repo_input(&self.plugins.market.github_repo) {
             Ok(repo) => repo,
             Err(err) => {
-                self.market.github_message = Some(err);
+                self.plugins.market.github_message = Some(err);
                 return;
             }
         };
         let tag = {
-            let t = self.market.github_tag.trim().to_string();
+            let t = self.plugins.market.github_tag.trim().to_string();
             if t.is_empty() {
                 None
             } else {
                 Some(t)
             }
         };
-        self.market.busy = true;
-        self.market.github_message = Some(format!(
+        self.plugins.market.busy = true;
+        self.plugins.market.github_message = Some(format!(
             "正在从 GitHub 拉取 {}/{} {}…",
             repo.owner,
             repo.repo,
             tag.as_deref().unwrap_or("latest release")
         ));
         let (tx, rx) = channel();
-        self.market.rx = Some(rx);
+        self.plugins.market.rx = Some(rx);
         std::thread::spawn(move || {
             let result = crate::github_install::fetch_package(&repo, tag.as_deref());
             let _ = tx.send(MarketEvent::Github(result));
@@ -363,17 +365,18 @@ impl AppView {
 
     /// 检查所有 GitHub 来源插件的更新（latest release tag 对比）。
     pub fn github_check_updates(&mut self) {
-        let sources = crate::github_install::load_sources(&self.index.root);
+        let sources = crate::github_install::load_sources(&self.core.index.root);
         if sources.is_empty() {
-            self.market.github_message =
+            self.plugins.market.github_message =
                 Some("尚无从 GitHub 安装的插件（安装后这里可检查更新）".into());
             return;
         }
-        self.market.busy = true;
-        self.market.github_message = Some("正在检查 GitHub 更新…".into());
+        self.plugins.market.busy = true;
+        self.plugins.market.github_message = Some("正在检查 GitHub 更新…".into());
         let (tx, rx) = channel();
-        self.market.rx = Some(rx);
+        self.plugins.market.rx = Some(rx);
         let installed: std::collections::HashMap<String, String> = self
+            .plugins
             .discovered_plugins
             .iter()
             .filter_map(|d| {
@@ -382,7 +385,7 @@ impl AppView {
                     .map(|m| (d.id().to_string(), m.version.clone()))
             })
             .collect();
-        let revoked = self.market.revoked.clone();
+        let revoked = self.plugins.market.revoked.clone();
         std::thread::spawn(move || {
             for (plugin_id, source) in sources {
                 let result = (|| -> Result<String, String> {
@@ -411,19 +414,19 @@ impl AppView {
 
     /// 更新某个 GitHub 来源插件到指定 tag（走同一确认管线）。
     pub fn github_update_plugin(&mut self, plugin_id: &str, tag: &str) {
-        let sources = crate::github_install::load_sources(&self.index.root);
+        let sources = crate::github_install::load_sources(&self.core.index.root);
         let Some(source) = sources.get(plugin_id) else {
             return;
         };
-        self.market.github_repo = source.repo.clone();
-        self.market.github_tag = tag.to_string();
+        self.plugins.market.github_repo = source.repo.clone();
+        self.plugins.market.github_tag = tag.to_string();
         self.github_install_start();
     }
 
     /// Confirm a pending install. `trust_author` records the signer
     /// key (unknown-signer flow) before installing.
     pub fn market_confirm_install(&mut self, trust_author: bool) {
-        let Some(pending) = self.market.pending.take() else {
+        let Some(pending) = self.plugins.market.pending.take() else {
             return;
         };
         // Re-check revocation at confirm time (list may have
@@ -435,7 +438,7 @@ impl AppView {
             )
             .cloned()
         {
-            self.market.message = Some(format!(
+            self.plugins.market.message = Some(format!(
                 "⛔「{}」v{} 已被吊销，拒绝安装{}",
                 pending.package.manifest.name,
                 pending.package.manifest.version,
@@ -449,11 +452,12 @@ impl AppView {
         }
         if trust_author {
             if let Some(signer) = &pending.package.signer {
-                self.author_trust
+                self.plugins
+                    .author_trust
                     .trust(signer, &pending.package.manifest.author);
             }
         }
-        match market::install_package(&self.index.root, &pending.package) {
+        match market::install_package(&self.core.index.root, &pending.package) {
             Ok(outcome) => {
                 let mut message = format!(
                     "已{}「{}」v{}（未启用，在第三方插件页启用并审批权限）",
@@ -484,20 +488,23 @@ impl AppView {
                 }
                 if let Some(source) = pending.source.clone() {
                     crate::github_install::record_source(
-                        &self.index.root,
+                        &self.core.index.root,
                         &outcome.manifest.id,
                         source,
                     );
-                    self.market.github_updates.remove(&outcome.manifest.id);
+                    self.plugins
+                        .market
+                        .github_updates
+                        .remove(&outcome.manifest.id);
                 }
-                self.market.message = Some(message.clone());
-                self.market.github_message = Some(message);
-                self.status_msg = format!("插件 {} 已安装（未启用）", outcome.manifest.id);
+                self.plugins.market.message = Some(message.clone());
+                self.plugins.market.github_message = Some(message);
+                self.core.status_msg = format!("插件 {} 已安装（未启用）", outcome.manifest.id);
                 self.reload_plugins();
                 self.snapshot_plugin_mtimes();
             }
             Err(err) => {
-                self.market.message = Some(format!("安装失败：{err}"));
+                self.plugins.market.message = Some(format!("安装失败：{err}"));
             }
         }
     }
@@ -507,40 +514,40 @@ impl AppView {
     // -----------------------------------------------------------------
 
     pub fn snapshot_plugin_mtimes(&mut self) {
-        self.plugin_mtimes = plugin_file_mtimes(&self.index.root);
+        self.plugins.plugin_mtimes = plugin_file_mtimes(&self.core.index.root);
     }
 
     /// Dev mode: poll enabled plugins' files; on change, reload.
     /// A broken edit keeps the previously loaded runtime and reports
     /// the error instead of unloading a working plugin.
     pub fn hot_reload_check(&mut self) -> bool {
-        if !self.settings.plugin_dev_hot_reload {
+        if !self.core.settings.plugin_dev_hot_reload {
             return false;
         }
-        if self.last_hot_reload_check.elapsed() < std::time::Duration::from_millis(800) {
+        if self.plugins.last_hot_reload_check.elapsed() < std::time::Duration::from_millis(800) {
             return false;
         }
-        self.last_hot_reload_check = Instant::now();
-        let current = plugin_file_mtimes(&self.index.root);
-        if current == self.plugin_mtimes {
+        self.plugins.last_hot_reload_check = Instant::now();
+        let current = plugin_file_mtimes(&self.core.index.root);
+        if current == self.plugins.plugin_mtimes {
             return false;
         }
         let changed_ids: Vec<String> = current
             .iter()
-            .filter(|(id, mtime)| self.plugin_mtimes.get(*id) != Some(mtime))
+            .filter(|(id, mtime)| self.plugins.plugin_mtimes.get(*id) != Some(mtime))
             .map(|(id, _)| id.clone())
             .collect();
-        self.plugin_mtimes = current;
+        self.plugins.plugin_mtimes = current;
         let relevant: Vec<String> = changed_ids
             .into_iter()
-            .filter(|id| self.settings.enabled_plugins.contains(id))
+            .filter(|id| self.core.settings.enabled_plugins.contains(id))
             .collect();
         if relevant.is_empty() {
             return false;
         }
         // Validate first: only reload when every changed plugin still
         // discovers cleanly; otherwise keep the old runtime running.
-        let discovered = crate::plugin_host::discover(&self.index.root);
+        let discovered = crate::plugin_host::discover(&self.core.index.root);
         let broken: Vec<String> = relevant
             .iter()
             .filter(|id| {
@@ -559,35 +566,37 @@ impl AppView {
                     .find(|d| d.id() == id.as_str())
                     .and_then(|d| d.error.clone())
                     .unwrap_or_else(|| "插件目录已移除".into());
-                self.plugin_errors
+                self.plugins
+                    .plugin_errors
                     .insert(id.clone(), format!("热重载失败，保留旧版：{reason}"));
                 self.push_plugin_log(id, &format!("热重载失败，保留旧版：{reason}"));
             }
-            self.status_msg = format!("插件热重载失败（保留旧版）：{}", broken.join(", "));
+            self.core.status_msg = format!("插件热重载失败（保留旧版）：{}", broken.join(", "));
             return true;
         }
         self.reload_plugins();
         for id in &relevant {
             self.push_plugin_log(id, "已热重载");
             // Re-render open views against the new code right away.
-            if let Some((pid, view_id)) = self.plugin_sidebar.clone() {
+            if let Some((pid, view_id)) = self.plugins.plugin_sidebar.clone() {
                 if &pid == id {
                     self.refresh_plugin_view(&pid, &view_id);
                 }
             }
-            if self.plugin_settings_cache.contains_key(id) {
+            if self.plugins.plugin_settings_cache.contains_key(id) {
                 self.refresh_plugin_settings(id);
             }
         }
-        self.status_msg = format!("插件已热重载：{}", relevant.join(", "));
+        self.core.status_msg = format!("插件已热重载：{}", relevant.join(", "));
         true
     }
 
     pub fn push_plugin_log(&mut self, plugin_id: &str, message: &str) {
-        self.plugin_logs
+        self.plugins
+            .plugin_logs
             .push((plugin_id.to_string(), message.to_string()));
-        if self.plugin_logs.len() > 500 {
-            self.plugin_logs.drain(..100);
+        if self.plugins.plugin_logs.len() > 500 {
+            self.plugins.plugin_logs.drain(..100);
         }
     }
 
@@ -597,7 +606,7 @@ impl AppView {
 
     pub fn all_themes(&self) -> Vec<ThemePack> {
         let mut themes = theme::builtin_themes();
-        for custom in &self.custom_themes {
+        for custom in &self.prefs.custom_themes {
             if let Some(existing) = themes.iter_mut().find(|t| t.id == custom.id) {
                 *existing = custom.clone();
             } else {
@@ -610,12 +619,12 @@ impl AppView {
     pub fn active_theme_pack(&self) -> ThemePack {
         self.all_themes()
             .into_iter()
-            .find(|t| t.id == self.settings.theme_id)
+            .find(|t| t.id == self.core.settings.theme_id)
             .unwrap_or_else(|| {
                 theme::builtin_themes()
                     .into_iter()
                     .find(|t| {
-                        t.id == match self.settings.theme {
+                        t.id == match self.core.settings.theme {
                             ThemeKind::Dark => "dark",
                             ThemeKind::Light => "light",
                         }
@@ -625,24 +634,24 @@ impl AppView {
     }
 
     pub fn select_theme(&mut self, pack: &ThemePack) {
-        self.settings.theme_id = pack.id.clone();
-        self.settings.theme = pack.base;
+        self.core.settings.theme_id = pack.id.clone();
+        self.core.settings.theme = pack.base;
         // The pack's own accent shows until the user picks one.
-        self.settings.accent_override = false;
+        self.core.settings.accent_override = false;
         self.persist_settings();
     }
 
     fn import_theme_from_path(&mut self) {
-        let path = self.market.theme_import_path.trim().to_string();
+        let path = self.plugins.market.theme_import_path.trim().to_string();
         if path.is_empty() {
-            self.market.message =
+            self.plugins.market.message =
                 Some("先填写主题文件路径（.json 主题包或 Obsidian theme.css）".into());
             return;
         }
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(err) => {
-                self.market.message = Some(format!("读取主题文件失败：{err}"));
+                self.plugins.market.message = Some(format!("读取主题文件失败：{err}"));
                 return;
             }
         };
@@ -670,29 +679,29 @@ impl AppView {
         };
         match result {
             Ok((pack, note)) => {
-                self.market.theme_preview = Some((pack, note));
-                self.market.message = None;
+                self.plugins.market.theme_preview = Some((pack, note));
+                self.plugins.market.message = None;
             }
             Err(err) => {
-                self.market.message = Some(err);
+                self.plugins.market.message = Some(err);
             }
         }
     }
 
     fn confirm_theme_import(&mut self) {
-        let Some((pack, _)) = self.market.theme_preview.take() else {
+        let Some((pack, _)) = self.plugins.market.theme_preview.take() else {
             return;
         };
         let rel = format!(".obnote/themes/{}.json", pack.id);
         let json = serde_json::to_string_pretty(&pack).unwrap_or_default();
-        match crate::vaultfs::atomic_write(&self.index.root, &rel, json.as_bytes()) {
+        match crate::vaultfs::atomic_write(&self.core.index.root, &rel, json.as_bytes()) {
             Ok(()) => {
-                self.custom_themes = theme::load_custom_themes(&self.index.root);
+                self.prefs.custom_themes = theme::load_custom_themes(&self.core.index.root);
                 self.select_theme(&pack);
-                self.market.message = Some(format!("主题「{}」已导入并启用", pack.name));
+                self.plugins.market.message = Some(format!("主题「{}」已导入并启用", pack.name));
             }
             Err(err) => {
-                self.market.message = Some(format!("保存主题失败：{err}"));
+                self.plugins.market.message = Some(format!("保存主题失败：{err}"));
             }
         }
     }
@@ -726,7 +735,7 @@ impl AppView {
         let mut grid = div().flex().flex_wrap().gap(px(10.));
         for pack in self.all_themes() {
             let resolved = theme::resolve(&pack, None, &[]);
-            let selected = self.settings.theme_id == pack.id;
+            let selected = self.core.settings.theme_id == pack.id;
             let pack_click = pack.clone();
             grid = grid.child(
                 div()
@@ -817,7 +826,7 @@ impl AppView {
 
         // Snippets.
         let mut snippets = theme::builtin_snippets();
-        for custom in &self.custom_snippets {
+        for custom in &self.prefs.custom_snippets {
             if !snippets.iter().any(|s| s.id == custom.id) {
                 snippets.push(custom.clone());
             }
@@ -829,7 +838,7 @@ impl AppView {
                 .child("Snippets（token 覆盖片段）"),
         );
         for snippet in snippets {
-            let enabled = self.settings.enabled_snippets.contains(&snippet.id);
+            let enabled = self.core.settings.enabled_snippets.contains(&snippet.id);
             let sid = snippet.id.clone();
             snippet_row = snippet_row.child(
                 div()
@@ -853,10 +862,10 @@ impl AppView {
                     .hover(|s| s.opacity(0.85))
                     .child(snippet.name.clone())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.settings.enabled_snippets.contains(&sid) {
-                            this.settings.enabled_snippets.retain(|id| id != &sid);
+                        if this.core.settings.enabled_snippets.contains(&sid) {
+                            this.core.settings.enabled_snippets.retain(|id| id != &sid);
                         } else {
-                            this.settings.enabled_snippets.push(sid.clone());
+                            this.core.settings.enabled_snippets.push(sid.clone());
                         }
                         this.persist_settings();
                         cx.notify();
@@ -885,7 +894,7 @@ impl AppView {
                         .gap(px(8.))
                         .child(self.text_field_control(
                             TextField::ThemeImportPath,
-                            &self.market.theme_import_path.clone(),
+                            &self.plugins.market.theme_import_path.clone(),
                             "/path/to/theme.css",
                             cx,
                         ))
@@ -898,7 +907,7 @@ impl AppView {
                         )),
                 ),
         );
-        if let Some((pack, note)) = &self.market.theme_preview {
+        if let Some((pack, note)) = &self.plugins.market.theme_preview {
             let resolved = theme::resolve(pack, None, &[]);
             section = section.child(
                 div()
@@ -941,7 +950,7 @@ impl AppView {
                         "取消",
                         false,
                         cx,
-                        |this, _cx| this.market.theme_preview = None,
+                        |this, _cx| this.plugins.market.theme_preview = None,
                     ))
                     .child(self.small_button(
                         "theme-import-confirm".into(),
@@ -952,7 +961,7 @@ impl AppView {
                     )),
             );
         }
-        if let Some(message) = &self.market.message {
+        if let Some(message) = &self.plugins.market.message {
             section = section.child(
                 div()
                     .text_size(px(12.))
@@ -991,33 +1000,33 @@ impl AppView {
                 )
                 .child(self.small_button(
                     "plugin-logs-toggle".into(),
-                    if self.market.show_logs {
+                    if self.plugins.market.show_logs {
                         "收起"
                     } else {
                         "展开"
                     },
                     false,
                     cx,
-                    |this, _cx| this.market.show_logs = !this.market.show_logs,
+                    |this, _cx| this.plugins.market.show_logs = !this.plugins.market.show_logs,
                 ))
                 .child(self.small_button(
                     "plugin-logs-clear".into(),
                     "清空",
                     false,
                     cx,
-                    |this, _cx| this.plugin_logs.clear(),
+                    |this, _cx| this.plugins.plugin_logs.clear(),
                 )),
         );
-        if self.market.show_logs {
+        if self.plugins.market.show_logs {
             // Filter chips: all + plugins that have logged.
             let mut ids: Vec<String> = Vec::new();
-            for (id, _) in &self.plugin_logs {
+            for (id, _) in &self.plugins.plugin_logs {
                 if !ids.contains(id) {
                     ids.push(id.clone());
                 }
             }
             let mut chips = div().flex().flex_wrap().gap(px(6.));
-            let all_selected = self.market.log_filter.is_none();
+            let all_selected = self.plugins.market.log_filter.is_none();
             chips = chips.child(
                 div()
                     .id("log-filter-all")
@@ -1033,12 +1042,12 @@ impl AppView {
                     .text_color(c(t.text))
                     .child("全部")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.market.log_filter = None;
+                        this.plugins.market.log_filter = None;
                         cx.notify();
                     })),
             );
             for id in ids {
-                let selected = self.market.log_filter.as_deref() == Some(id.as_str());
+                let selected = self.plugins.market.log_filter.as_deref() == Some(id.as_str());
                 let id_click = id.clone();
                 chips = chips.child(
                     div()
@@ -1051,17 +1060,19 @@ impl AppView {
                         .text_color(c(t.text))
                         .child(id)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.market.log_filter = Some(id_click.clone());
+                            this.plugins.market.log_filter = Some(id_click.clone());
                             cx.notify();
                         })),
                 );
             }
             section = section.child(chips);
             let lines: Vec<&(String, String)> = self
+                .plugins
                 .plugin_logs
                 .iter()
                 .filter(|(id, _)| {
-                    self.market
+                    self.plugins
+                        .market
                         .log_filter
                         .as_deref()
                         .map(|f| f == id)
@@ -1127,15 +1138,16 @@ impl AppView {
         win_h: f32,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        if !self.market.open {
+        if !self.plugins.market.open {
             return None;
         }
         let t = self.theme();
-        let query = self.market.query.to_lowercase();
+        let query = self.plugins.market.query.to_lowercase();
         let mut body = div().flex().flex_col().gap(px(12.));
 
-        if let Some(detail_id) = &self.market.detail_id {
+        if let Some(detail_id) = &self.plugins.market.detail_id {
             if let Some(entry) = self
+                .plugins
                 .market
                 .entries
                 .iter()
@@ -1146,7 +1158,7 @@ impl AppView {
             }
         } else {
             let mut grid = div().flex().flex_wrap().gap(px(12.));
-            for entry in self.market.entries.iter().filter(|e| {
+            for entry in self.plugins.market.entries.iter().filter(|e| {
                 // TSX is the only public track: non-TSX entries are
                 // not offered for new install. Already-installed
                 // declarative plugins still see their entry so updates
@@ -1163,13 +1175,13 @@ impl AppView {
         }
 
         let (modal_w, modal_h) = crate::settings::clamp_modal_size(
-            self.market_modal_w,
-            self.market_modal_h,
+            self.prefs.market_modal_w,
+            self.prefs.market_modal_h,
             win_w,
             win_h,
         );
         let modal_pos =
-            crate::settings::modal_pos(self.market_modal_pos, modal_w, modal_h, win_w, win_h);
+            crate::settings::modal_pos(self.prefs.market_modal_pos, modal_w, modal_h, win_w, win_h);
         let modal = modal_drag_surface(
             overlay_panel(cx)
                 .id("market-modal")
@@ -1219,8 +1231,8 @@ impl AppView {
                                                 .text_color(c(t.text_faint))
                                                 .child(format!(
                                                     "{}{}",
-                                                    self.market.source_note,
-                                                    if self.market.busy {
+                                                    self.plugins.market.source_note,
+                                                    if self.plugins.market.busy {
                                                         " · 加载中…"
                                                     } else {
                                                         ""
@@ -1248,7 +1260,7 @@ impl AppView {
                         ))
                         .child(self.text_field_control(
                             TextField::MarketSearch,
-                            &self.market.query.clone(),
+                            &self.plugins.market.query.clone(),
                             "搜索插件…",
                             cx,
                         ))
@@ -1263,12 +1275,12 @@ impl AppView {
                                 .hover(|s| s.bg(c(t.bg_hover)))
                                 .child(icon("x", 15., c(t.text_muted)))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.market.open = false;
+                                    this.plugins.market.open = false;
                                     cx.notify();
                                 })),
                         ),
                 )
-                .when_some(self.market.message.clone(), |d, message| {
+                .when_some(self.plugins.market.message.clone(), |d, message| {
                     d.child(
                         div()
                             .mx(px(24.))
@@ -1310,7 +1322,7 @@ impl AppView {
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
-                            this.market.open = false;
+                            this.plugins.market.open = false;
                             cx.notify();
                         }),
                     ),
@@ -1327,7 +1339,7 @@ impl AppView {
         let revoked = self.revocation(&entry.id, &entry.version).cloned();
         let has_update = installed
             .as_ref()
-            .map(|v| market::update_available(entry, v, &self.market.revoked))
+            .map(|v| market::update_available(entry, v, &self.plugins.market.revoked))
             .unwrap_or(false);
         let (badge, badge_color) = if revoked.is_some() {
             ("已吊销", 0xe06a5a)
@@ -1430,7 +1442,7 @@ impl AppView {
                         false,
                         cx,
                         move |this, _cx| {
-                            this.market.detail_id = Some(entry_detail.id.clone());
+                            this.plugins.market.detail_id = Some(entry_detail.id.clone());
                         },
                     ))
                     .child(if revoked.is_some() {
@@ -1475,7 +1487,7 @@ impl AppView {
         let revoked = self.revocation(&entry.id, &entry.version).cloned();
         let has_update = installed
             .as_ref()
-            .map(|v| market::update_available(entry, v, &self.market.revoked))
+            .map(|v| market::update_available(entry, v, &self.plugins.market.revoked))
             .unwrap_or(false);
         let (badge, badge_color) = if revoked.is_some() {
             ("已吊销", 0xe06a5a)
@@ -1520,7 +1532,7 @@ impl AppView {
                         "← 返回列表",
                         false,
                         cx,
-                        |this, _cx| this.market.detail_id = None,
+                        |this, _cx| this.plugins.market.detail_id = None,
                     ))
                     .child(icon("puzzle", 20., c(t.accent)))
                     .child(
@@ -1672,7 +1684,7 @@ impl AppView {
     }
 
     pub fn render_install_confirm(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let pending = self.market.pending.as_ref()?;
+        let pending = self.plugins.market.pending.as_ref()?;
         let t = self.theme();
         let manifest = &pending.package.manifest;
         let (banner, banner_color) = match pending.trust {
@@ -1827,7 +1839,7 @@ impl AppView {
                             false,
                             cx,
                             |this, _cx| {
-                                if let Some(p) = this.market.pending.as_mut() {
+                                if let Some(p) = this.plugins.market.pending.as_mut() {
                                     p.show_source = !p.show_source;
                                 }
                             },
@@ -1868,7 +1880,7 @@ impl AppView {
                         "取消",
                         false,
                         cx,
-                        |this, _cx| this.market.pending = None,
+                        |this, _cx| this.plugins.market.pending = None,
                     ))
                     .when(pending.trust == TrustLevel::UnknownSigner, |d| {
                         d.child(self.small_button(
@@ -1901,7 +1913,7 @@ impl AppView {
                     gpui::MouseButton::Left,
                     cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                         // Click outside an install confirm = cancel.
-                        this.market.pending = None;
+                        this.plugins.market.pending = None;
                         cx.notify();
                     }),
                 )

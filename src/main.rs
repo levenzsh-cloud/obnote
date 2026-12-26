@@ -1022,13 +1022,38 @@ impl Render for CaretLayer {
     }
 }
 
-struct AppView {
+struct CoreState {
     index: VaultIndex,
     registry: Registry,
     settings: Settings,
+    focus: FocusHandle,
+    /// Last rendered window size; drag geometry (sidebar maximum)
+    /// is computed from it outside render.
+    win_w: f32,
+    win_h: f32,
+    status_msg: String,
+    /// Bottom-right toast (Obsidian notice): mirrors status_msg
+    /// changes, auto-expires; status bar no longer carries it inline.
+    toast: Option<(String, Instant)>,
+    toast_seen: String,
+    save_gen: u64,
+}
+
+struct SpaceState {
     layout: Node,
     focused_leaf: u64,
     next_id: u64,
+    /// Per-leaf back/forward navigation history.
+    histories: HashMap<u64, NavHistory>,
+    nav_suppress: bool,
+    /// Recently opened notes, most recent first (quick switcher).
+    recent_notes: Vec<String>,
+    /// Last active note seen by poll (activeNoteChanged source).
+    last_active_rel: Option<String>,
+    bookmarks: Vec<String>,
+}
+
+struct SidebarState {
     left_width: f32,
     right_width: f32,
     collapsed_dirs: HashSet<String>,
@@ -1037,52 +1062,19 @@ struct AppView {
     left_view: LeftView,
     right_view: RightView,
     sort_by_mtime: bool,
-    context_menu: Option<OpenMenu>,
-    confirm: Option<ConfirmState>,
-    find: Option<FindState>,
-    bookmarks: Vec<String>,
-    merge_source: Option<String>,
-    tab_drag: Option<TabDrag>,
-    suppress_tab_click: bool,
-    /// leaf id -> window rect, refreshed each render (tab drop zones).
-    leaf_rects: RefCell<HashMap<u64, (f32, f32, f32, f32)>>,
-    /// leaf id -> measured bottom y of the LP properties panel
-    /// wrapper (canvas paint callback). content_y must include the
-    /// panel or caret_point/offset_for_point (click mapping, IME
-    /// candidate anchor, snippet popup) drift by the panel height.
-    props_panel_bottom: Rc<RefCell<HashMap<u64, f32>>>,
-    /// leaf id -> (x, y, width, tab width) of its tab bar.
-    tab_bar_rects: RefCell<HashMap<u64, (f32, f32, f32, f32)>>,
-    search_query: String,
     /// File-tree scroll + one-shot "reveal active file" request.
     tree_scroll: ScrollHandle,
     tree_locate: RefCell<bool>,
     tree_locate_rel: RefCell<Option<String>>,
+    search_query: String,
     /// Global search input owns plain typing while focused.
     search_focused: bool,
-    /// Unified keyboard-owner model (see ActiveInput).
-    active_input: ActiveInput,
-    /// When the active input was set; the root click-outside
-    /// handler ignores the same click that focused an input.
-    active_input_at: Instant,
-    /// Per-leaf back/forward navigation history.
-    histories: HashMap<u64, NavHistory>,
-    nav_suppress: bool,
-    /// Recently opened notes, most recent first (quick switcher).
-    recent_notes: Vec<String>,
     /// Global-search keyboard selection + scroll.
     search_index: usize,
     search_scroll: ScrollHandle,
-    /// Reading-mode scroll handles per leaf (outline jump).
-    reading_scrolls: HashMap<u64, ScrollHandle>,
-    reading_sel: Option<ReadingSel>,
-    /// Hovered link in reading view: (leaf, block, plain-text range).
-    reading_hover_link: Option<(u64, usize, Range<usize>)>,
-    /// Hovered link in the editor: (leaf, line, source range).
-    editor_hover_link: Option<(u64, usize, Range<usize>)>,
-    /// Button/modifier captured on mouse-down over a reading link,
-    /// consumed by InteractiveText's click (which lacks modifiers).
-    pending_link_new_tab: bool,
+    /// (query, index generation, hits) — search runs once per change,
+    /// not per render frame.
+    search_cache: RefCell<Option<(String, u64, Vec<index::SearchHit>)>>,
     tree_rename: Option<TreeRename>,
     /// File-tree selection model (multi-select / anchor / cursor).
     tree_sel: tree_select::TreeSelection,
@@ -1093,28 +1085,107 @@ struct AppView {
     tree_focused_at: Instant,
     tree_drag: Option<TreeDrag>,
     suppress_tree_click: bool,
-    /// OBNOTE_DEMO=tooltip screenshot state.
-    demo_tooltip: bool,
+    right_scroll: ScrollHandle,
+    bookmarks_scroll: ScrollHandle,
+    /// Sidebar slide state + last rendered widths (anim.rs).
+    left_anim: Option<SidebarAnim>,
+    right_anim: Option<SidebarAnim>,
+    left_shown_w: f32,
+    right_shown_w: f32,
+    anim_ticking: bool,
+    /// When the background index build started (spinner phase).
+    index_spin_start: Option<Instant>,
+}
+
+struct TabsState {
+    tab_drag: Option<TabDrag>,
+    suppress_tab_click: bool,
+    /// leaf id -> window rect, refreshed each render (tab drop zones).
+    leaf_rects: RefCell<HashMap<u64, (f32, f32, f32, f32)>>,
+    /// leaf id -> (x, y, width, tab width) of its tab bar.
+    tab_bar_rects: RefCell<HashMap<u64, (f32, f32, f32, f32)>>,
+    /// Freshly opened tab fade-in: (leaf, rel, opened at).
+    tab_fade: Option<(u64, String, Instant)>,
+    /// Button/modifier captured on mouse-down over a reading link,
+    /// consumed by InteractiveText's click (which lacks modifiers).
+    pending_link_new_tab: bool,
+}
+
+struct EditState {
+    /// Per-(leaf, note) editor state: independent caret/selection per
+    /// leaf, text synced across leaves showing the same note.
+    editors: HashMap<(u64, String), EditorState>,
+    editor_scrolls: HashMap<u64, ScrollHandle>,
+    editor_layouts: RefCell<HashMap<u64, EditorLayout>>,
+    editor_geom_cache: RefCell<HashMap<u64, EditorGeom>>,
+    editor_line_cache: RefCell<HashMap<u64, LineLayoutCacheEntry>>,
+    /// Reading-mode scroll handles per leaf (outline jump).
+    reading_scrolls: HashMap<u64, ScrollHandle>,
+    /// Reading-mode parsed blocks + height estimates, keyed by
+    /// leaf with a content/width/fold hash inside.
+    reading_cache: RefCell<HashMap<u64, ReadingGeom>>,
+    reading_sel: Option<ReadingSel>,
+    /// Hovered link in reading view: (leaf, block, plain-text range).
+    reading_hover_link: Option<(u64, usize, Range<usize>)>,
+    /// Hovered link in the editor: (leaf, line, source range).
+    editor_hover_link: Option<(u64, usize, Range<usize>)>,
     /// Leaves whose caret must be scrolled into view on next render
     /// (set on caret move/edit only, never by blink/scroll).
     caret_follow: HashSet<u64>,
+    caret_state: Rc<RefCell<CaretState>>,
+    caret_layer: Entity<CaretLayer>,
+    editor_drag: Option<u64>,
+    /// Per-note folded header lines (heading/list folding, L2),
+    /// persisted to `.obnote/folds.json` — never into note text.
+    folds: HashMap<String, HashSet<usize>>,
+    goal_x: Option<f32>,
+    /// leaf id -> measured bottom y of the LP properties panel
+    /// wrapper (canvas paint callback). content_y must include the
+    /// panel or caret_point/offset_for_point (click mapping, IME
+    /// candidate anchor, snippet popup) drift by the panel height.
+    props_panel_bottom: Rc<RefCell<HashMap<u64, f32>>>,
+    /// OBNOTE_DEMO=folding: force fold arrows visible for the shot.
+    demo_fold_arrows: bool,
+    /// OBNOTE_DEMO=divider*: dividers forced accent (hover look)
+    /// for the full-height screenshot.
+    demo_divider: bool,
+    scrollbar_drag: Option<ScrollbarDrag>,
+    find: Option<FindState>,
+    /// (leaf, rel, query, case, regex, text hash) -> matches/error,
+    /// so regex compile + scan run once per change, not per frame.
+    find_cache: RefCell<Option<FindCacheEntry>>,
+    /// (rel, text hash) last filled into the code-block schema cache.
+    code_block_fill: RefCell<Option<(String, u64)>>,
+    /// Unified keyboard-owner model (see ActiveInput).
+    active_input: ActiveInput,
+    /// When the active input was set; the root click-outside
+    /// handler ignores the same click that focused an input.
+    active_input_at: Instant,
+    editing_field: Option<TextField>,
+    drag: Option<Drag>,
+}
+
+struct OverlaysState {
+    context_menu: Option<OpenMenu>,
+    confirm: Option<ConfirmState>,
+    merge_source: Option<String>,
+    palette_open: bool,
+    palette_mode: PaletteMode,
+    palette_query: String,
+    palette_index: usize,
     /// Palette list scroll (selected item kept visible).
     palette_scroll: ScrollHandle,
     palette_scroll_to: RefCell<Option<usize>>,
-    /// Window-activation observer (transient overlays close on blur).
-    activation_sub: Option<gpui::Subscription>,
-    /// (query, index generation, hits) — search runs once per change,
-    /// not per render frame.
-    search_cache: RefCell<Option<(String, u64, Vec<index::SearchHit>)>>,
-    palette_open: bool,
     /// Snippet completion popup while typing a trigger.
     snippet_popup: Option<SnippetPopup>,
     /// Trigger text the user Esc-dismissed; popup stays closed
     /// until the typed prefix changes.
     snippet_dismissed: Option<String>,
-    palette_mode: PaletteMode,
-    palette_query: String,
-    palette_index: usize,
+    /// OBNOTE_DEMO=tooltip screenshot state.
+    demo_tooltip: bool,
+}
+
+struct PrefsState {
     settings_open: bool,
     settings_page: SettingsPage,
     /// Drag-resized modal sizes, persisted in workspace.json.
@@ -1125,10 +1196,6 @@ struct AppView {
     /// Dragged modal positions (None = centered), persisted.
     settings_modal_pos: Option<(f32, f32)>,
     market_modal_pos: Option<(f32, f32)>,
-    /// Last rendered window size; drag geometry (sidebar maximum)
-    /// is computed from it outside render.
-    win_w: f32,
-    win_h: f32,
     hotkey_query: String,
     /// Rebindable hotkeys (overrides over defaults, hotkeys.rs).
     hotkeys: hotkeys::Hotkeys,
@@ -1140,50 +1207,11 @@ struct AppView {
     hotkey_error: Option<String>,
     settings_scroll: ScrollHandle,
     plugin_scroll: ScrollHandle,
-    /// Sidebar slide state + last rendered widths (anim.rs).
-    left_anim: Option<SidebarAnim>,
-    right_anim: Option<SidebarAnim>,
-    left_shown_w: f32,
-    right_shown_w: f32,
-    anim_ticking: bool,
-    /// Freshly opened tab fade-in: (leaf, rel, opened at).
-    tab_fade: Option<(u64, String, Instant)>,
-    /// When the background index build started (spinner phase).
-    index_spin_start: Option<Instant>,
-    editing_field: Option<TextField>,
-    drag: Option<Drag>,
-    /// Per-(leaf, note) editor state: independent caret/selection per
-    /// leaf, text synced across leaves showing the same note.
-    editors: HashMap<(u64, String), EditorState>,
-    editor_scrolls: HashMap<u64, ScrollHandle>,
-    editor_layouts: RefCell<HashMap<u64, EditorLayout>>,
-    editor_geom_cache: RefCell<HashMap<u64, EditorGeom>>,
-    editor_line_cache: RefCell<HashMap<u64, LineLayoutCacheEntry>>,
-    /// Reading-mode parsed blocks + height estimates, keyed by
-    /// leaf with a content/width/fold hash inside.
-    reading_cache: RefCell<HashMap<u64, ReadingGeom>>,
-    caret_state: Rc<RefCell<CaretState>>,
-    caret_layer: Entity<CaretLayer>,
-    editor_drag: Option<u64>,
-    /// Per-note folded header lines (heading/list folding, L2),
-    /// persisted to `.obnote/folds.json` — never into note text.
-    folds: HashMap<String, HashSet<usize>>,
-    /// OBNOTE_DEMO=folding: force fold arrows visible for the shot.
-    demo_fold_arrows: bool,
-    /// OBNOTE_DEMO=divider*: dividers forced accent (hover look)
-    /// for the full-height screenshot.
-    demo_divider: bool,
-    scrollbar_drag: Option<ScrollbarDrag>,
-    right_scroll: ScrollHandle,
-    bookmarks_scroll: ScrollHandle,
-    /// (leaf, rel, query, case, regex, text hash) -> matches/error,
-    /// so regex compile + scan run once per change, not per frame.
-    find_cache: RefCell<Option<FindCacheEntry>>,
-    /// (rel, text hash) last filled into the code-block schema cache.
-    code_block_fill: RefCell<Option<(String, u64)>>,
-    save_gen: u64,
-    goal_x: Option<f32>,
-    status_msg: String,
+    custom_themes: Vec<theme::ThemePack>,
+    custom_snippets: Vec<theme::Snippet>,
+}
+
+struct SyncState {
     /// Background index build result + filesystem watcher batches,
     /// polled on a timer (GPUI entities are single-threaded).
     index_rx: Option<Receiver<VaultIndex>>,
@@ -1197,6 +1225,11 @@ struct AppView {
     deleted_open: HashSet<String>,
     /// Note being renamed via the palette input.
     rename_target: Option<String>,
+    /// Window-activation observer (transient overlays close on blur).
+    activation_sub: Option<gpui::Subscription>,
+}
+
+struct PluginsState {
     // --- P1 plugin platform state ---
     discovered_plugins: Vec<DiscoveredPlugin>,
     trust_store: TrustStore,
@@ -1238,8 +1271,15 @@ struct AppView {
     schedule_last_check: Instant,
     /// Clipboard write queued from a no-cx path, flushed on poll.
     pending_clipboard_write: Option<String>,
-    /// Last active note seen by poll (activeNoteChanged source).
-    last_active_rel: Option<String>,
+    plugin_logs: Vec<(String, String)>,
+    author_trust: market::AuthorTrustStore,
+    plugin_mtimes: HashMap<String, u64>,
+    last_hot_reload_check: Instant,
+    // --- P5 ecosystem state ---
+    market: market_ui::MarketState,
+}
+
+struct DataState {
     // --- P2 data layer state ---
     prop_types: std::collections::BTreeMap<String, properties::PropType>,
     props_collapsed: HashSet<String>,
@@ -1260,21 +1300,19 @@ struct AppView {
     asset_selected: Option<String>,
     asset_edit: Option<(String, String)>,
     csv: Option<data_ui::CsvUi>,
-    ai: ai_ui::AiState,
-    mcp: mcp_ui::McpUiState,
-    // --- P5 ecosystem state ---
-    market: market_ui::MarketState,
-    author_trust: market::AuthorTrustStore,
-    plugin_logs: Vec<(String, String)>,
-    custom_themes: Vec<theme::ThemePack>,
-    custom_snippets: Vec<theme::Snippet>,
-    plugin_mtimes: HashMap<String, u64>,
-    last_hot_reload_check: Instant,
     // --- P6 release state ---
     /// Graph view state (global/local, filters, physics cache).
     graph_state: graph_ui::GraphState,
     /// Canvas documents by rel path (loaded lazily per tab).
     canvas_states: HashMap<String, canvas_ui::CanvasState>,
+}
+
+struct AssistState {
+    ai: ai_ui::AiState,
+    mcp: mcp_ui::McpUiState,
+}
+
+struct ShellState {
     welcome: bool,
     welcome_new_path: String,
     welcome_open_path: String,
@@ -1290,11 +1328,21 @@ struct AppView {
     vault_new_parent: String,
     vault_open_path: String,
     vault_switch_error: Option<String>,
-    /// Bottom-right toast (Obsidian notice): mirrors status_msg
-    /// changes, auto-expires; status bar no longer carries it inline.
-    toast: Option<(String, Instant)>,
-    toast_seen: String,
-    focus: FocusHandle,
+}
+
+struct AppView {
+    core: CoreState,
+    space: SpaceState,
+    sidebar: SidebarState,
+    tabs: TabsState,
+    edit: EditState,
+    overlays: OverlaysState,
+    prefs: PrefsState,
+    sync: SyncState,
+    plugins: PluginsState,
+    data: DataState,
+    assist: AssistState,
+    shell: ShellState,
 }
 
 /// Empty ("new tab") tabs carry a sentinel rel so the workspace tree

@@ -35,13 +35,14 @@ impl AppView {
         let mut click_ranges: Vec<Range<usize>> = Vec::new();
         let mut targets: Vec<(String, bool, bool)> = Vec::new(); // (target, external, is_tag)
         let hover_range = self
+            .edit
             .reading_hover_link
             .as_ref()
             .filter(|(leaf, block, _)| *leaf == leaf_id && *block == block_idx)
             .map(|(_, _, r)| r.clone());
         // Selection range in this text's local offset space.
         let plain_len: usize = spans.iter().map(|s| s.text.len()).sum();
-        let sel_range = self.reading_sel.as_ref().and_then(|sel| {
+        let sel_range = self.edit.reading_sel.as_ref().and_then(|sel| {
             if sel.leaf != leaf_id || sel.rel != rel {
                 return None;
             }
@@ -141,6 +142,7 @@ impl AppView {
             click_entity.update(app, |this, cx| {
                 // A drag-selection ending on a link must not follow it.
                 let dragged = this
+                    .edit
                     .reading_sel
                     .as_ref()
                     .map(|sel| sel.anchor != sel.head)
@@ -148,8 +150,8 @@ impl AppView {
                 if dragged {
                     return;
                 }
-                let new_tab = this.pending_link_new_tab;
-                this.pending_link_new_tab = false;
+                let new_tab = this.tabs.pending_link_new_tab;
+                this.tabs.pending_link_new_tab = false;
                 if is_tag {
                     this.search_for_tag(&target);
                 } else {
@@ -168,8 +170,8 @@ impl AppView {
                         .find(|r| r.contains(&ix))
                         .map(|r| (leaf_id, block_idx, r.clone()))
                 });
-                if this.reading_hover_link != new_hover {
-                    this.reading_hover_link = new_hover;
+                if this.edit.reading_hover_link != new_hover {
+                    this.edit.reading_hover_link = new_hover;
                     changed = true;
                 }
                 // Drag selection: anchor stays where the drag
@@ -178,7 +180,7 @@ impl AppView {
                     if let Some(ix) = index {
                         let point =
                             reading::SelPoint::new(block_idx, text_base + ix.min(plain.len()));
-                        match &mut this.reading_sel {
+                        match &mut this.edit.reading_sel {
                             Some(sel) if sel.leaf == leaf_id && sel.rel == rel_hover => {
                                 if sel.head != point {
                                     sel.head = point;
@@ -186,7 +188,7 @@ impl AppView {
                                 }
                             }
                             _ => {
-                                this.reading_sel = Some(ReadingSel {
+                                this.edit.reading_sel = Some(ReadingSel {
                                     leaf: leaf_id,
                                     rel: rel_hover.clone(),
                                     anchor: point,
@@ -210,17 +212,19 @@ impl AppView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    this.pending_link_new_tab = event.modifiers.control || event.modifiers.platform;
+                    this.tabs.pending_link_new_tab =
+                        event.modifiers.control || event.modifiers.platform;
                     if !event.modifiers.shift {
                         // Fresh click clears any old selection; a drag
                         // re-creates it via on_hover.
                         if this
+                            .edit
                             .reading_sel
                             .as_ref()
                             .map(|sel| sel.anchor != sel.head)
                             .unwrap_or(false)
                         {
-                            this.reading_sel = None;
+                            this.edit.reading_sel = None;
                             cx.notify();
                         }
                     }
@@ -229,7 +233,7 @@ impl AppView {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |this, _: &MouseDownEvent, _, _| {
-                    this.pending_link_new_tab = true;
+                    this.tabs.pending_link_new_tab = true;
                 }),
             )
             .child(interactive)
@@ -247,10 +251,10 @@ impl AppView {
         fold_info: Option<(bool, usize)>,
         cx: &mut Context<Self>,
     ) -> Div {
-        let fs = self.settings.editor_font_size;
+        let fs = self.core.settings.editor_font_size;
         match block {
             Block::Properties(props) => {
-                if !self.settings.show_properties {
+                if !self.core.settings.show_properties {
                     return div();
                 }
                 let mut rows = vec![div()
@@ -533,7 +537,7 @@ impl AppView {
                     return div().mb(px(16.)).child(schema_ui::render_schema(
                         &schema,
                         &self.schema_theme(),
-                        &self.plugin_input,
+                        &self.plugins.plugin_input,
                         &handler,
                         schema_ui::SchemaScope {
                             plugin: &pid,
@@ -605,7 +609,7 @@ impl AppView {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 code_text.clone(),
                                             ));
-                                            this.status_msg = "代码已复制".to_string();
+                                            this.core.status_msg = "代码已复制".to_string();
                                             cx.notify();
                                         })),
                                 ),
@@ -706,7 +710,7 @@ impl AppView {
             fold_suffix.hash(&mut h);
             h.finish()
         };
-        if let Some(entry) = self.editor_line_cache.borrow().get(&line_key).cloned() {
+        if let Some(entry) = self.edit.editor_line_cache.borrow().get(&line_key).cloned() {
             return entry;
         }
         let t = self.theme();
@@ -791,7 +795,7 @@ impl AppView {
             map: display.map.into(),
             wrapped,
         };
-        let mut cache = self.editor_line_cache.borrow_mut();
+        let mut cache = self.edit.editor_line_cache.borrow_mut();
         if cache.len() > 20000 {
             cache.clear();
         }
@@ -822,7 +826,7 @@ impl AppView {
         bool,
     ) {
         let folded_set: HashSet<usize> = if mode == EditorMode::LivePreview {
-            self.folds.get(rel).cloned().unwrap_or_default()
+            self.edit.folds.get(rel).cloned().unwrap_or_default()
         } else {
             HashSet::new()
         };
@@ -842,7 +846,7 @@ impl AppView {
             folded_sorted.hash(&mut h);
             h.finish()
         };
-        if let Some(geom) = self.editor_geom_cache.borrow().get(&leaf_id) {
+        if let Some(geom) = self.edit.editor_geom_cache.borrow().get(&leaf_id) {
             if geom.key == key {
                 return (geom.infos.clone(), geom.items.clone(), geom.total_h, true);
             }
@@ -1007,7 +1011,10 @@ impl AppView {
             fold_ranges,
             folded: folded_set,
         };
-        self.editor_geom_cache.borrow_mut().insert(leaf_id, geom);
+        self.edit
+            .editor_geom_cache
+            .borrow_mut()
+            .insert(leaf_id, geom);
         (infos_rc, items_rc, y, false)
     }
 
@@ -1034,7 +1041,7 @@ impl AppView {
             fold_suffix: String,
         }
         let work: Vec<Work> = {
-            let cache = self.editor_geom_cache.borrow();
+            let cache = self.edit.editor_geom_cache.borrow();
             let Some(geom) = cache.get(&leaf_id) else {
                 return;
             };
@@ -1090,7 +1097,7 @@ impl AppView {
                 )
             })
             .collect();
-        let mut cache = self.editor_geom_cache.borrow_mut();
+        let mut cache = self.edit.editor_geom_cache.borrow_mut();
         let Some(geom) = cache.get_mut(&leaf_id) else {
             return;
         };
@@ -1131,12 +1138,12 @@ impl AppView {
         let perf = rendering::perf_start();
         let t = self.theme();
         let leaf_id = leaf.id;
-        let focused = leaf_id == self.focused_leaf;
+        let focused = leaf_id == self.space.focused_leaf;
         let mode = self.mode_of(leaf_id);
         let rel = leaf.active_tab().unwrap_or_default().to_string();
         self.ensure_editor(leaf_id, &rel);
         let (head, marked, selections, heads) = {
-            let ed = &self.editors[&(leaf_id, rel.clone())];
+            let ed = &self.edit.editors[&(leaf_id, rel.clone())];
             (
                 ed.head,
                 ed.marked.clone(),
@@ -1145,23 +1152,24 @@ impl AppView {
             )
         };
         let fs = if mode == EditorMode::Source {
-            (self.settings.editor_font_size - 1.).max(12.)
+            (self.core.settings.editor_font_size - 1.).max(12.)
         } else {
-            self.settings.editor_font_size
+            self.core.settings.editor_font_size
         };
         let editor_font = if mode == EditorMode::Source {
             mono_font()
         } else {
             ui_font()
         };
-        let inner_w = if self.settings.readable_line_length {
-            self.settings.line_width.min((rect.2 - 48.).max(200.))
+        let inner_w = if self.core.settings.readable_line_length {
+            self.core.settings.line_width.min((rect.2 - 48.).max(200.))
         } else {
             (rect.2 - 48.).max(200.)
         };
         let content_x = rect.0 + (rect.2 - inner_w) / 2.;
         let content_y = if mode == EditorMode::LivePreview {
-            self.props_panel_bottom
+            self.edit
+                .props_panel_bottom
                 .borrow()
                 .get(&leaf_id)
                 .map(|bottom| bottom + 16.)
@@ -1171,6 +1179,7 @@ impl AppView {
         };
 
         let handle = self
+            .edit
             .editor_scrolls
             .entry(leaf_id)
             .or_insert_with(ScrollHandle::new)
@@ -1210,12 +1219,12 @@ impl AppView {
             caret_rects,
             caret_line_set,
         ) = {
-            let text = &self.editors[&(leaf_id, rel.clone())].text;
+            let text = &self.edit.editors[&(leaf_id, rel.clone())].text;
             let caret_lines: HashSet<usize> = heads
                 .iter()
                 .map(|h| text[..(*h).min(text.len())].matches('\n').count())
                 .collect();
-            let find_ranges: Vec<Range<usize>> = match &self.find {
+            let find_ranges: Vec<Range<usize>> = match &self.edit.find {
                 Some(find) if find.leaf == leaf_id && !find.query.is_empty() => self
                     .find_matches_cached(leaf_id, &rel, text)
                     .map(|ms| ms.into_iter().map(|m| m.range).collect())
@@ -1256,13 +1265,14 @@ impl AppView {
             let range =
                 rendering::visible_range(&items_rc.borrow(), scroll_top - 16., rect.3, 800.);
             let total_h = self
+                .edit
                 .editor_geom_cache
                 .borrow()
                 .get(&leaf_id)
                 .map(|g| g.total_h)
                 .unwrap_or(0.);
             let infos = infos_rc.borrow();
-            let geom_cache = self.editor_geom_cache.borrow();
+            let geom_cache = self.edit.editor_geom_cache.borrow();
             let geom = geom_cache.get(&leaf_id);
             let mut visible: Vec<VisibleLine> = Vec::new();
             for info_idx in range.clone() {
@@ -1340,7 +1350,7 @@ impl AppView {
                 caret_line_set,
             )
         };
-        self.editor_layouts.borrow_mut().insert(
+        self.edit.editor_layouts.borrow_mut().insert(
             leaf_id,
             EditorLayout {
                 content_x,
@@ -1350,16 +1360,17 @@ impl AppView {
         );
         // Code-block plugin schemas for visible widgets (fill only
         // when the note content changed; registry usually empty).
-        if mode == EditorMode::LivePreview && !self.registry.code_blocks.is_empty() {
+        if mode == EditorMode::LivePreview && !self.core.registry.code_blocks.is_empty() {
             let needs_fill = visible
                 .iter()
                 .any(|v| matches!(&v.widget, Some(w) if matches!(w.block, Block::Code { .. })));
             if needs_fill {
                 let hash = {
-                    let text = &self.editors[&(leaf_id, rel.clone())].text;
+                    let text = &self.edit.editors[&(leaf_id, rel.clone())].text;
                     vaultfs::content_hash(text.as_bytes())
                 };
                 let filled = self
+                    .edit
                     .code_block_fill
                     .borrow()
                     .as_ref()
@@ -1367,29 +1378,34 @@ impl AppView {
                     .unwrap_or(false);
                 if !filled {
                     let blocks = {
-                        let text = &self.editors[&(leaf_id, rel.clone())].text;
+                        let text = &self.edit.editors[&(leaf_id, rel.clone())].text;
                         self.code_blocks_to_fill(text)
                     };
                     self.fill_code_block_cache(blocks);
-                    *self.code_block_fill.borrow_mut() = Some((rel.clone(), hash));
+                    *self.edit.code_block_fill.borrow_mut() = Some((rel.clone(), hash));
                 }
             }
         }
 
         // Caret rects -> isolated caret layer (focused leaf).
         if focused {
-            let mut state = self.caret_state.borrow_mut();
+            let mut state = self.edit.caret_state.borrow_mut();
             if state.rects != caret_rects || state.color != t.text {
                 state.rects = caret_rects;
                 state.color = t.text;
                 drop(state);
-                self.caret_layer.update(cx, |_, cx| cx.notify());
+                self.edit.caret_layer.update(cx, |_, cx| cx.notify());
             }
         }
 
         let perf_phase_a = perf.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         // Phase B: build elements for visible lines only.
-        let find_current = self.find.as_ref().map(|f| f.current).unwrap_or(usize::MAX);
+        let find_current = self
+            .edit
+            .find
+            .as_ref()
+            .map(|f| f.current)
+            .unwrap_or(usize::MAX);
         let mut line_els: Vec<AnyElement> = Vec::with_capacity(visible.len() + 2);
         if top_spacer > 0. {
             line_els.push(
@@ -1438,7 +1454,7 @@ impl AppView {
         let line_els_len = line_els.len();
 
         // Keep the caret in view only after caret movement / edits.
-        if focused && self.caret_follow.remove(&leaf_id) {
+        if focused && self.edit.caret_follow.remove(&leaf_id) {
             if let Some((_, cy, lh)) = self.caret_point(leaf_id, head) {
                 let view_top = content_y;
                 let view_bottom = rect.1 + rect.3 - 8.;
@@ -1454,13 +1470,14 @@ impl AppView {
         }
 
         let entity = cx.entity();
-        let focus = self.focus.clone();
+        let focus = self.core.focus.clone();
         let hovering_link = self
+            .edit
             .editor_hover_link
             .as_ref()
             .map(|(leaf, _, _)| *leaf == leaf_id)
             .unwrap_or(false);
-        let caret_layer = self.caret_layer.clone();
+        let caret_layer = self.edit.caret_layer.clone();
         let scroll_el = div()
             .id(SharedString::from(format!("editor-{leaf_id}")))
             .relative()
@@ -1506,7 +1523,7 @@ impl AppView {
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     this.set_focus(leaf_id);
                     this.clear_active_input();
-                    this.caret_follow.insert(leaf_id);
+                    this.edit.caret_follow.insert(leaf_id);
                     let x = f32::from(event.position.x);
                     let y = f32::from(event.position.y);
                     if let Some(offset) = this.offset_for_point(leaf_id, x, y) {
@@ -1545,12 +1562,12 @@ impl AppView {
                                 _ if secondary => {
                                     let rel = this.active_rel().unwrap_or_default();
                                     this.ensure_editor(leaf_id, &rel);
-                                    if let Some(ed) = this.editors.get_mut(&(leaf_id, rel)) {
+                                    if let Some(ed) = this.edit.editors.get_mut(&(leaf_id, rel)) {
                                         ed.add_cursor(offset);
                                     }
-                                    this.editor_drag = None;
+                                    this.edit.editor_drag = None;
                                     this.reset_blink();
-                                    this.goal_x = None;
+                                    this.edit.goal_x = None;
                                     cx.notify();
                                     return;
                                 }
@@ -1559,16 +1576,16 @@ impl AppView {
                         }
                         let rel = this.active_rel().unwrap_or_default();
                         this.ensure_editor(leaf_id, &rel);
-                        if let Some(ed) = this.editors.get_mut(&(leaf_id, rel)) {
+                        if let Some(ed) = this.edit.editors.get_mut(&(leaf_id, rel)) {
                             match event.click_count {
                                 2 => ed.select_word_at(offset),
                                 3 => ed.select_line_at(offset),
                                 _ => ed.set_caret(offset, event.modifiers.shift),
                             }
                         }
-                        this.editor_drag = Some(leaf_id);
+                        this.edit.editor_drag = Some(leaf_id);
                         this.reset_blink();
-                        this.goal_x = None;
+                        this.edit.goal_x = None;
                     }
                     cx.notify();
                 }),
@@ -1592,19 +1609,19 @@ impl AppView {
                     } else {
                         None
                     };
-                    if this.editor_hover_link != new_hover {
-                        this.editor_hover_link = new_hover;
+                    if this.edit.editor_hover_link != new_hover {
+                        this.edit.editor_hover_link = new_hover;
                         cx.notify();
                     }
                 }
-                if this.editor_drag == Some(leaf_id)
+                if this.edit.editor_drag == Some(leaf_id)
                     && event.pressed_button == Some(MouseButton::Left)
                 {
                     let x = f32::from(event.position.x);
                     let y = f32::from(event.position.y);
                     if let Some(offset) = this.offset_for_point(leaf_id, x, y) {
                         let rel = this.active_rel().unwrap_or_default();
-                        if let Some(ed) = this.editors.get_mut(&(leaf_id, rel)) {
+                        if let Some(ed) = this.edit.editors.get_mut(&(leaf_id, rel)) {
                             ed.set_caret(offset, true);
                         }
                         cx.notify();
@@ -1678,7 +1695,7 @@ impl AppView {
                     schema_ui::render_schema(
                         &schema,
                         &self.schema_theme(),
-                        &self.plugin_input,
+                        &self.plugins.plugin_input,
                         &handler,
                         schema_ui::SchemaScope {
                             plugin: &pid,
@@ -1713,7 +1730,7 @@ impl AppView {
             .on_click(cx.listener(move |this, _, _, cx| {
                 // Clicking a widget puts the caret into its source.
                 this.set_focus(leaf_id);
-                if let Some(ed) = this.editors.get_mut(&(leaf_id, rel_click.clone())) {
+                if let Some(ed) = this.edit.editors.get_mut(&(leaf_id, rel_click.clone())) {
                     ed.set_caret(caret_at, false);
                 }
                 cx.notify();
@@ -1837,19 +1854,20 @@ impl AppView {
                 bounds.push(fd.start);
                 bounds.push(fd.end);
             }
-            let hover_disp = self
-                .editor_hover_link
-                .as_ref()
-                .and_then(|(leaf, line_no, range)| {
-                    if *leaf == leaf_id && *line_no == idx {
-                        Some(
-                            to_display(range.start.max(src_start))
-                                ..to_display(range.end.min(src_end)),
-                        )
-                    } else {
-                        None
-                    }
-                });
+            let hover_disp =
+                self.edit
+                    .editor_hover_link
+                    .as_ref()
+                    .and_then(|(leaf, line_no, range)| {
+                        if *leaf == leaf_id && *line_no == idx {
+                            Some(
+                                to_display(range.start.max(src_start))
+                                    ..to_display(range.end.min(src_end)),
+                            )
+                        } else {
+                            None
+                        }
+                    });
             if let Some(hd) = &hover_disp {
                 bounds.push(hd.start);
                 bounds.push(hd.end);
@@ -1954,7 +1972,7 @@ impl AppView {
                 fold::FoldKind::List(indent) => indent as f32 * fs * 0.28,
             };
             let rel_fold = rel.to_string();
-            let show = is_folded || self.demo_fold_arrows;
+            let show = is_folded || self.edit.demo_fold_arrows;
             line_el = line_el.child(
                 div()
                     .id(SharedString::from(format!("fold-arrow-{leaf_id}-{idx}")))

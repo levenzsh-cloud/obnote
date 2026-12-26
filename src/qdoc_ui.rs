@@ -717,9 +717,9 @@ impl AppView {
     }
 
     fn qdoc_ensure(&mut self, rel: &str) {
-        let path = self.index.root.join(rel);
+        let path = self.core.index.root.join(rel);
         let stamp = file_stamp(&path);
-        let state = self.qdoc_states.entry(rel.to_string()).or_default();
+        let state = self.data.qdoc_states.entry(rel.to_string()).or_default();
         if state.core.is_some() && state.stamp == stamp {
             return;
         }
@@ -756,7 +756,7 @@ impl AppView {
     /// backlinks / .base rows track every edit.
     pub(crate) fn qdoc_save(&mut self, rel: &str) {
         let xml = {
-            let Some(state) = self.qdoc_states.get_mut(rel) else {
+            let Some(state) = self.data.qdoc_states.get_mut(rel) else {
                 return;
             };
             let Some(core) = &mut state.core else { return };
@@ -765,19 +765,19 @@ impl AppView {
             }
             docxml::serialize(&core.doc)
         };
-        match vaultfs::atomic_write(&self.index.root, rel, xml.as_bytes()) {
+        match vaultfs::atomic_write(&self.core.index.root, rel, xml.as_bytes()) {
             Ok(()) => {
-                if let Some(state) = self.qdoc_states.get_mut(rel) {
+                if let Some(state) = self.data.qdoc_states.get_mut(rel) {
                     if let Some(core) = &mut state.core {
                         core.dirty = false;
                     }
-                    state.stamp = file_stamp(&self.index.root.join(rel));
+                    state.stamp = file_stamp(&self.core.index.root.join(rel));
                 }
                 self.record_self_write(rel, &xml);
-                self.index.upsert_content(rel, &xml);
+                self.core.index.upsert_content(rel, &xml);
             }
             Err(e) => {
-                self.status_msg = format!("保存富文档失败：{e}");
+                self.core.status_msg = format!("保存富文档失败：{e}");
             }
         }
     }
@@ -785,7 +785,7 @@ impl AppView {
     /// Force-reload an open 富文档 from disk (property write-back
     /// from .base/panel changed the file under the editor).
     pub(crate) fn qdoc_reload(&mut self, rel: &str) {
-        if let Some(state) = self.qdoc_states.get_mut(rel) {
+        if let Some(state) = self.data.qdoc_states.get_mut(rel) {
             state.stamp = None;
             if let Some(core) = &mut state.core {
                 core.dirty = false;
@@ -797,7 +797,7 @@ impl AppView {
     /// Outline click: caret to the nth heading block + scroll.
     pub(crate) fn qdoc_jump_heading(&mut self, rel: &str, ordinal: usize) {
         self.qdoc_ensure(rel);
-        let Some(state) = self.qdoc_states.get_mut(rel) else {
+        let Some(state) = self.data.qdoc_states.get_mut(rel) else {
             return;
         };
         let Some(core) = &mut state.core else { return };
@@ -829,21 +829,21 @@ impl AppView {
         };
         let mut n = 1;
         let mut rel = format!("{prefix}未命名富文档.xml");
-        while self.index.root.join(&rel).exists() {
+        while self.core.index.root.join(&rel).exists() {
             n += 1;
             rel = format!("{prefix}未命名富文档 {n}.xml");
         }
         let mut doc = Document::default();
         doc.title = RichText::plain("未命名富文档");
         let xml = docxml::serialize(&doc);
-        match vaultfs::atomic_write(&self.index.root, &rel, xml.as_bytes()) {
+        match vaultfs::atomic_write(&self.core.index.root, &rel, xml.as_bytes()) {
             Ok(()) => {
                 self.record_self_write(&rel, &xml);
-                self.index.upsert_from_disk(&rel);
+                self.core.index.upsert_from_disk(&rel);
                 self.open_note(&rel);
-                self.status_msg = format!("已新建富文档 {rel}");
+                self.core.status_msg = format!("已新建富文档 {rel}");
             }
-            Err(e) => self.status_msg = format!("新建富文档失败：{e}"),
+            Err(e) => self.core.status_msg = format!("新建富文档失败：{e}"),
         }
     }
 
@@ -868,10 +868,19 @@ impl AppView {
     /// Dismiss the slash menu, restoring the typed query into the
     /// document after the `/` (nothing the user typed is lost).
     fn qdoc_slash_dismiss(&mut self, rel: &str) {
-        let slash = self.qdoc_states.get_mut(rel).and_then(|s| s.slash.take());
+        let slash = self
+            .data
+            .qdoc_states
+            .get_mut(rel)
+            .and_then(|s| s.slash.take());
         if let Some(slash) = slash {
             if !slash.query.is_empty() {
-                if let Some(core) = self.qdoc_states.get_mut(rel).and_then(|s| s.core.as_mut()) {
+                if let Some(core) = self
+                    .data
+                    .qdoc_states
+                    .get_mut(rel)
+                    .and_then(|s| s.core.as_mut())
+                {
                     core.replace_in_block(slash.block, 1..1, &slash.query);
                 }
                 self.qdoc_save(rel);
@@ -882,10 +891,20 @@ impl AppView {
     /// Apply a slash item: drop the `/`, convert the block (or insert
     /// divider/table), caret into the result.
     fn qdoc_slash_apply(&mut self, rel: &str, kind: SlashKind) {
-        let Some(slash) = self.qdoc_states.get_mut(rel).and_then(|s| s.slash.take()) else {
+        let Some(slash) = self
+            .data
+            .qdoc_states
+            .get_mut(rel)
+            .and_then(|s| s.slash.take())
+        else {
             return;
         };
-        let Some(core) = self.qdoc_states.get_mut(rel).and_then(|s| s.core.as_mut()) else {
+        let Some(core) = self
+            .data
+            .qdoc_states
+            .get_mut(rel)
+            .and_then(|s| s.core.as_mut())
+        else {
             return;
         };
         // Remove the trigger slash (query was never inserted).
@@ -900,7 +919,7 @@ impl AppView {
         if kind == SlashKind::DataTable {
             // Pick an existing .sqlite or create one first; the
             // block lands when the picker resolves.
-            if let Some(s) = self.qdoc_states.get_mut(rel) {
+            if let Some(s) = self.data.qdoc_states.get_mut(rel) {
                 s.datatable_pick = Some(slash.block);
             }
             self.qdoc_save(rel);
@@ -949,7 +968,7 @@ impl AppView {
             }
         }
         if let Some(edit) = equation_open {
-            if let Some(s) = self.qdoc_states.get_mut(rel) {
+            if let Some(s) = self.data.qdoc_states.get_mut(rel) {
                 s.equation_edit = Some(edit);
             }
         }
@@ -962,13 +981,19 @@ impl AppView {
     /// document itself moves.
     fn qdoc_insert_datatable(&mut self, rel: &str, src: String) {
         let Some(anchor) = self
+            .data
             .qdoc_states
             .get_mut(rel)
             .and_then(|s| s.datatable_pick.take())
         else {
             return;
         };
-        let Some(core) = self.qdoc_states.get_mut(rel).and_then(|s| s.core.as_mut()) else {
+        let Some(core) = self
+            .data
+            .qdoc_states
+            .get_mut(rel)
+            .and_then(|s| s.core.as_mut())
+        else {
             return;
         };
         core.sel = Selection::caret(Pos::new(anchor, 0));
@@ -986,17 +1011,22 @@ impl AppView {
         let dir = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
         if let Some(src) = self.create_qbase_file(dir) {
             self.qdoc_insert_datatable(rel, src);
-        } else if let Some(s) = self.qdoc_states.get_mut(rel) {
+        } else if let Some(s) = self.data.qdoc_states.get_mut(rel) {
             s.datatable_pick = None;
         }
     }
 
     /// Block-menu actions (handle click menu).
     fn qdoc_block_action(&mut self, rel: &str, block: BlockId, action: BlockAction) {
-        if let Some(s) = self.qdoc_states.get_mut(rel) {
+        if let Some(s) = self.data.qdoc_states.get_mut(rel) {
             s.block_menu = None;
         }
-        let Some(core) = self.qdoc_states.get_mut(rel).and_then(|s| s.core.as_mut()) else {
+        let Some(core) = self
+            .data
+            .qdoc_states
+            .get_mut(rel)
+            .and_then(|s| s.core.as_mut())
+        else {
             return;
         };
         match action {
@@ -1043,11 +1073,11 @@ impl AppView {
             BlockAction::DataTableOpen => {
                 if let Some(BlockKind::DataTable(t)) = core.kind_of(block).cloned() {
                     if let Some(src) =
-                        crate::qbase_ui::resolve_qbase_src(&self.index.root, rel, &t.src)
+                        crate::qbase_ui::resolve_qbase_src(&self.core.index.root, rel, &t.src)
                     {
                         self.open_note(&src);
                     } else {
-                        self.status_msg = format!("多维表文件不存在：{}", t.src);
+                        self.core.status_msg = format!("多维表文件不存在：{}", t.src);
                     }
                 }
                 return;
@@ -1092,11 +1122,11 @@ impl AppView {
     }
 
     pub(crate) fn qdoc_drag_active(&self) -> bool {
-        self.qdoc_states.values().any(|s| s.dragging.is_some())
+        self.data.qdoc_states.values().any(|s| s.dragging.is_some())
     }
 
     pub(crate) fn qdoc_cancel_drag(&mut self) {
-        for s in self.qdoc_states.values_mut() {
+        for s in self.data.qdoc_states.values_mut() {
             s.dragging = None;
             s.drop_target = None;
         }
@@ -1105,7 +1135,7 @@ impl AppView {
     /// Screenshot staging for slash/drag states (OBNOTE_DEMO).
     pub fn qdoc_demo_stage(&mut self, rel: &str, stage: &str) {
         self.qdoc_ensure(rel);
-        let Some(state) = self.qdoc_states.get_mut(rel) else {
+        let Some(state) = self.data.qdoc_states.get_mut(rel) else {
             return;
         };
         let Some(core) = &mut state.core else { return };
@@ -1251,7 +1281,7 @@ impl AppView {
     /// view does per character.
     fn qdoc_type(&mut self, rel: &str, text: &str) {
         // Link URL / caption / 评论 / 公式草稿 own typing.
-        if let Some(st) = self.qdoc_states.get_mut(rel) {
+        if let Some(st) = self.data.qdoc_states.get_mut(rel) {
             if let Some(input) = &mut st.link_input {
                 input.push_str(text);
                 return;
@@ -1278,6 +1308,7 @@ impl AppView {
         // out of the document until commit, so the menu cannot open
         // or filter mid-composition.)
         if self
+            .data
             .qdoc_states
             .get(rel)
             .map(|s| s.slash.is_some())
@@ -1289,7 +1320,12 @@ impl AppView {
                     self.qdoc_type(rel, &ch.to_string());
                     return;
                 }
-                if let Some(slash) = self.qdoc_states.get_mut(rel).and_then(|s| s.slash.as_mut()) {
+                if let Some(slash) = self
+                    .data
+                    .qdoc_states
+                    .get_mut(rel)
+                    .and_then(|s| s.slash.as_mut())
+                {
                     slash.query.push(ch);
                     slash.selected = 0;
                 }
@@ -1300,17 +1336,19 @@ impl AppView {
         // inserted normally first).
         let opens_slash = text == "/"
             && self
+                .data
                 .qdoc_states
                 .get(rel)
                 .and_then(|s| s.core.as_ref())
                 .map(Self::qdoc_slash_trigger)
                 .unwrap_or(false);
         let slash_block = self
+            .data
             .qdoc_states
             .get(rel)
             .and_then(|s| s.core.as_ref())
             .map(|c| c.sel.head.block);
-        let Some(state) = self.qdoc_states.get_mut(rel) else {
+        let Some(state) = self.data.qdoc_states.get_mut(rel) else {
             return;
         };
         let Some(core) = &mut state.core else { return };
@@ -1336,7 +1374,7 @@ impl AppView {
             core.markdown_inline_shortcut();
         }
         if opens_slash {
-            if let (Some(state), Some(block)) = (self.qdoc_states.get_mut(rel), slash_block) {
+            if let (Some(state), Some(block)) = (self.data.qdoc_states.get_mut(rel), slash_block) {
                 state.slash = Some(SlashState {
                     block,
                     query: String::new(),
@@ -1353,6 +1391,7 @@ impl AppView {
             return false;
         };
         if self
+            .data
             .qdoc_states
             .get(&rel)
             .map(|s| s.marked.is_some())
@@ -1363,6 +1402,7 @@ impl AppView {
         self.qdoc_ensure(&rel);
         // Link/caption inline inputs own Enter/Backspace.
         let inline_input = self
+            .data
             .qdoc_states
             .get(&rel)
             .map(|s| {
@@ -1375,7 +1415,7 @@ impl AppView {
             .unwrap_or(false);
         if inline_input && matches!(ks.key.as_str(), "enter" | "backspace") {
             if ks.key == "backspace" {
-                if let Some(st) = self.qdoc_states.get_mut(&rel) {
+                if let Some(st) = self.data.qdoc_states.get_mut(&rel) {
                     if let Some(input) = &mut st.link_input {
                         input.pop();
                     } else if let Some((_, cap)) = &mut st.caption_edit {
@@ -1389,6 +1429,7 @@ impl AppView {
                     }
                 }
             } else if self
+                .data
                 .qdoc_states
                 .get(&rel)
                 .map(|s| s.comment_draft.is_some())
@@ -1396,6 +1437,7 @@ impl AppView {
             {
                 self.qdoc_comment_submit(&rel);
             } else if self
+                .data
                 .qdoc_states
                 .get(&rel)
                 .map(|s| s.reply_draft.is_some())
@@ -1403,13 +1445,14 @@ impl AppView {
             {
                 self.qdoc_reply_submit(&rel);
             } else if self
+                .data
                 .qdoc_states
                 .get(&rel)
                 .map(|s| s.equation_edit.is_some())
                 .unwrap_or(false)
             {
                 self.qdoc_equation_submit(&rel);
-            } else if let Some(st) = self.qdoc_states.get_mut(&rel) {
+            } else if let Some(st) = self.data.qdoc_states.get_mut(&rel) {
                 if let Some(url) = st.link_input.take() {
                     if let Some(core) = &mut st.core {
                         let url = url.trim().to_string();
@@ -1442,6 +1485,7 @@ impl AppView {
         }
         // Slash menu owns navigation keys while open.
         if self
+            .data
             .qdoc_states
             .get(&rel)
             .map(|s| s.slash.is_some())
@@ -1450,6 +1494,7 @@ impl AppView {
             match ks.key.as_str() {
                 "up" | "down" => {
                     if let Some(slash) = self
+                        .data
                         .qdoc_states
                         .get_mut(&rel)
                         .and_then(|s| s.slash.as_mut())
@@ -1468,6 +1513,7 @@ impl AppView {
                 }
                 "enter" | "tab" => {
                     let picked = self
+                        .data
                         .qdoc_states
                         .get(&rel)
                         .and_then(|s| s.slash.as_ref())
@@ -1492,6 +1538,7 @@ impl AppView {
                 "backspace" => {
                     let mut delete_slash = false;
                     if let Some(slash) = self
+                        .data
                         .qdoc_states
                         .get_mut(&rel)
                         .and_then(|s| s.slash.as_mut())
@@ -1503,7 +1550,7 @@ impl AppView {
                         }
                     }
                     if delete_slash {
-                        if let Some(s) = self.qdoc_states.get_mut(&rel) {
+                        if let Some(s) = self.data.qdoc_states.get_mut(&rel) {
                             s.slash = None;
                             if let Some(core) = &mut s.core {
                                 core.backspace();
@@ -1519,6 +1566,7 @@ impl AppView {
         }
         if ks.key == "escape"
             && self
+                .data
                 .qdoc_states
                 .get(&rel)
                 .map(|s| {
@@ -1536,7 +1584,7 @@ impl AppView {
                 })
                 .unwrap_or(false)
         {
-            if let Some(s) = self.qdoc_states.get_mut(&rel) {
+            if let Some(s) = self.data.qdoc_states.get_mut(&rel) {
                 s.link_input = None;
                 s.caption_edit = None;
                 s.comment_draft = None;
@@ -1549,12 +1597,13 @@ impl AppView {
         }
         if ks.key == "escape"
             && self
+                .data
                 .qdoc_states
                 .get(&rel)
                 .map(|s| s.block_menu.is_some() || s.datatable_pick.is_some())
                 .unwrap_or(false)
         {
-            if let Some(s) = self.qdoc_states.get_mut(&rel) {
+            if let Some(s) = self.data.qdoc_states.get_mut(&rel) {
                 s.block_menu = None;
                 s.datatable_pick = None;
             }
@@ -1570,6 +1619,7 @@ impl AppView {
         if !secondary && !alt && matches!(ks.key.as_str(), "tab" | "up" | "down" | "left" | "right")
         {
             let nav = self
+                .data
                 .qdoc_states
                 .get_mut(&rel)
                 .and_then(|s| s.core.as_mut())
@@ -1662,7 +1712,7 @@ impl AppView {
                 text,
                 crate::clipboard_html::read_html(),
                 has_image,
-                self.qdoc_clip_stash.clone(),
+                self.data.qdoc_clip_stash.clone(),
             ))
         } else {
             None
@@ -1670,7 +1720,7 @@ impl AppView {
         let mut clip_copy: Option<(String, Vec<Block>)> = None;
         let mut handled = true;
         {
-            let Some(state) = self.qdoc_states.get_mut(&rel) else {
+            let Some(state) = self.data.qdoc_states.get_mut(&rel) else {
                 return false;
             };
             let Some(core) = &mut state.core else {
@@ -1753,7 +1803,7 @@ impl AppView {
             if !crate::clipboard_html::write_text_html(&text, &page) {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
             }
-            self.qdoc_clip_stash = Some((text, blocks));
+            self.data.qdoc_clip_stash = Some((text, blocks));
         }
         if handled {
             self.qdoc_save(&rel);
@@ -1768,22 +1818,22 @@ impl AppView {
     // with the marked text spliced at the caret.
 
     pub(crate) fn qdoc_input_active(&self) -> bool {
-        !self.palette_open
-            && !self.settings_open
-            && self.context_menu.is_none()
-            && self.confirm.is_none()
+        !self.overlays.palette_open
+            && !self.prefs.settings_open
+            && self.overlays.context_menu.is_none()
+            && self.overlays.confirm.is_none()
             // Embedded 多维表 inline edit owns typing (key_char).
             && !self.qbase_keyboard_active()
             && self
                 .active_qdoc_rel()
-                .and_then(|rel| self.qdoc_states.get(&rel))
+                .and_then(|rel| self.data.qdoc_states.get(&rel))
                 .map(|s| s.core.is_some())
                 .unwrap_or(false)
     }
 
     fn qdoc_ime_text(&self) -> Option<(String, usize, Option<Range<usize>>)> {
         let rel = self.active_qdoc_rel()?;
-        let state = self.qdoc_states.get(&rel)?;
+        let state = self.data.qdoc_states.get(&rel)?;
         let core = state.core.as_ref()?;
         let head = core.sel.head;
         let rt = core.text_of(head.block)?;
@@ -1818,7 +1868,7 @@ impl AppView {
 
     pub(crate) fn qdoc_input_unmark(&mut self) {
         if let Some(rel) = self.active_qdoc_rel() {
-            if let Some(state) = self.qdoc_states.get_mut(&rel) {
+            if let Some(state) = self.data.qdoc_states.get_mut(&rel) {
                 if let Some(marked) = state.marked.take() {
                     self.qdoc_type(&rel, &marked);
                 }
@@ -1828,7 +1878,7 @@ impl AppView {
 
     pub(crate) fn qdoc_input_commit(&mut self, _range: Option<Range<usize>>, text: &str) {
         if let Some(rel) = self.active_qdoc_rel() {
-            if let Some(state) = self.qdoc_states.get_mut(&rel) {
+            if let Some(state) = self.data.qdoc_states.get_mut(&rel) {
                 state.marked = None;
             }
             if !text.is_empty() {
@@ -1844,7 +1894,7 @@ impl AppView {
         _sel: Option<Range<usize>>,
     ) {
         if let Some(rel) = self.active_qdoc_rel() {
-            if let Some(state) = self.qdoc_states.get_mut(&rel) {
+            if let Some(state) = self.data.qdoc_states.get_mut(&rel) {
                 state.marked = if new_text.is_empty() {
                     None
                 } else {
@@ -1856,7 +1906,7 @@ impl AppView {
 
     pub(crate) fn qdoc_input_caret_bounds(&self) -> Option<(f32, f32, f32, f32)> {
         let rel = self.active_qdoc_rel()?;
-        let (x, y, h) = self.qdoc_states.get(&rel)?.caret_rect?;
+        let (x, y, h) = self.data.qdoc_states.get(&rel)?.caret_rect?;
         Some((x, y, 2., h.max(18.)))
     }
 
@@ -1882,7 +1932,7 @@ impl AppView {
         self.qdoc_ensure(rel);
         let t = self.theme();
         let rel_owned = rel.to_string();
-        let Some(state) = self.qdoc_states.get(rel) else {
+        let Some(state) = self.data.qdoc_states.get(rel) else {
             return div().into_any_element();
         };
         if state.core.is_none() {
@@ -1919,7 +1969,7 @@ impl AppView {
 
         // Outline jump: scroll the pending block into view using
         // last render's layout bounds (window coords -> content y).
-        if let Some(state) = self.qdoc_states.get_mut(rel) {
+        if let Some(state) = self.data.qdoc_states.get_mut(rel) {
             if let Some(target) = state.pending_jump.take() {
                 if let Some(layout) = state.layouts.get(&target) {
                     let y = f32::from(layout.bounds.borrow().origin.y);
@@ -1932,6 +1982,7 @@ impl AppView {
             }
         }
         let scroll_handle = self
+            .data
             .qdoc_states
             .get(rel)
             .map(|s| s.scroll.clone())
@@ -1974,6 +2025,7 @@ impl AppView {
         // means after its whole subtree, so the line goes under the
         // subtree's last row, not under the parent row.
         let drop_line: Option<(BlockId, bool)> = self
+            .data
             .qdoc_states
             .get(rel)
             .and_then(|s| s.drop_target.map(|t| (s.dragging, t)))
@@ -2017,7 +2069,7 @@ impl AppView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                        if let Some(s) = this.qdoc_states.get_mut(&rel_tail) {
+                        if let Some(s) = this.data.qdoc_states.get_mut(&rel_tail) {
                             if let Some(core) = &mut s.core {
                                 core.trailing_line();
                             }
@@ -2047,6 +2099,7 @@ impl AppView {
                     // occlude + stop propagation). Slash dismissal
                     // restores the typed query.
                     let had_menu = this
+                        .data
                         .qdoc_states
                         .get(&rel_close)
                         .map(|s| {
@@ -2057,7 +2110,7 @@ impl AppView {
                         .unwrap_or(false);
                     if had_menu {
                         this.qdoc_slash_dismiss(&rel_close);
-                        if let Some(s) = this.qdoc_states.get_mut(&rel_close) {
+                        if let Some(s) = this.data.qdoc_states.get_mut(&rel_close) {
                             s.block_menu = None;
                             s.datatable_pick = None;
                         }
@@ -2072,12 +2125,13 @@ impl AppView {
                     return;
                 }
                 let drag = this
+                    .data
                     .qdoc_states
                     .get(&rel_move_outer)
                     .and_then(|s| s.resize_drag.clone());
                 let Some(drag) = drag else { return };
                 let x = f32::from(event.position.x);
-                if let Some(s) = this.qdoc_states.get_mut(&rel_move_outer) {
+                if let Some(s) = this.data.qdoc_states.get_mut(&rel_move_outer) {
                     if let Some(core) = &mut s.core {
                         match &drag {
                             ResizeDrag::Columns {
@@ -2135,6 +2189,7 @@ impl AppView {
                         cx.notify();
                     }
                     let resized = this
+                        .data
                         .qdoc_states
                         .get_mut(&rel_up_outer)
                         .map(|s| {
@@ -2165,6 +2220,7 @@ impl AppView {
             ));
         }
         if self
+            .data
             .qdoc_states
             .get(rel)
             .map(|s| s.datatable_pick.is_some())
@@ -2176,6 +2232,7 @@ impl AppView {
             outer = outer.child(self.qdoc_datatable_picker(&rel_owned, px0, py0, cx));
         }
         if self
+            .data
             .qdoc_states
             .get(rel)
             .map(|s| s.comment_panel)
@@ -2184,6 +2241,7 @@ impl AppView {
             outer = outer.child(self.qdoc_comment_panel(&rel_owned, cx));
         }
         if self
+            .data
             .qdoc_states
             .get(rel)
             .map(|s| s.equation_edit.is_some())
@@ -2204,7 +2262,7 @@ impl AppView {
         // screenshots). Regression guard:
         // qdoc_view_registers_platform_input_handler below.
         if self.active_qdoc_rel().as_deref() == Some(rel) {
-            let focus = self.focus.clone();
+            let focus = self.core.focus.clone();
             let entity = cx.entity();
             outer = outer.child(
                 canvas(
@@ -2231,7 +2289,11 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme();
-        let link_input = self.qdoc_states.get(rel).and_then(|s| s.link_input.clone());
+        let link_input = self
+            .data
+            .qdoc_states
+            .get(rel)
+            .and_then(|s| s.link_input.clone());
         let mut bar = div()
             .id(SharedString::from(format!("qdoc-sel-toolbar-{rel}")))
             .absolute()
@@ -2296,7 +2358,7 @@ impl AppView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         if i == 5 {
-                            if let Some(st) = this.qdoc_states.get_mut(&rel_b) {
+                            if let Some(st) = this.data.qdoc_states.get_mut(&rel_b) {
                                 st.link_input = Some(String::new());
                             }
                             cx.notify();
@@ -2308,6 +2370,7 @@ impl AppView {
                             return;
                         }
                         if let Some(core) = this
+                            .data
                             .qdoc_states
                             .get_mut(&rel_b)
                             .and_then(|st| st.core.as_mut())
@@ -2360,6 +2423,7 @@ impl AppView {
                         cx.stop_propagation();
                         let background = event.modifiers().shift;
                         if let Some(core) = this
+                            .data
                             .qdoc_states
                             .get_mut(&rel_c)
                             .and_then(|st| st.core.as_mut())
@@ -2572,7 +2636,7 @@ impl AppView {
                     cx.notify();
                 })),
         );
-        let existing: Vec<String> = self.index.qbases.iter().cloned().collect();
+        let existing: Vec<String> = self.core.index.qbases.iter().cloned().collect();
         if existing.is_empty() {
             panel = panel.child(
                 div()
@@ -2706,6 +2770,7 @@ impl AppView {
         );
         // DataTable blocks: open the full leaf, switch table/view.
         let datatable = self
+            .data
             .qdoc_states
             .get(rel)
             .and_then(|s| s.core.as_ref())
@@ -2724,7 +2789,8 @@ impl AppView {
                 BlockAction::DataTableOpen,
                 cx,
             );
-            if let Some(src) = crate::qbase_ui::resolve_qbase_src(&self.index.root, rel, &tref.src)
+            if let Some(src) =
+                crate::qbase_ui::resolve_qbase_src(&self.core.index.root, rel, &tref.src)
             {
                 let tables = self.qbase_table_views(&src);
                 let current_table = tref
@@ -2872,7 +2938,8 @@ impl AppView {
         panel = panel.child(swatches);
         // Image alignment / width share.
         let is_image = matches!(
-            self.qdoc_states
+            self.data
+                .qdoc_states
                 .get(rel)
                 .and_then(|s| s.core.as_ref())
                 .and_then(|core| core.kind_of(block)),
@@ -2961,6 +3028,7 @@ impl AppView {
         let indent = row.depth as f32 * QDOC_LIST_INDENT;
         let inner_w = width - indent - QDOC_LIST_INDENT;
         let (dragging, demo_handle) = self
+            .data
             .qdoc_states
             .get(rel)
             .map(|s| (s.dragging, s.demo_handle))
@@ -3039,7 +3107,7 @@ impl AppView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                            if let Some(s) = this.qdoc_states.get_mut(&rel_prefix) {
+                            if let Some(s) = this.data.qdoc_states.get_mut(&rel_prefix) {
                                 if let Some(core) = &mut s.core {
                                     core.toggle_todo(bid);
                                 }
@@ -3119,7 +3187,7 @@ impl AppView {
                 // Quiet-style: alignment (block align), width share
                 // or px width with right-edge drag resize, caption
                 // click-to-edit below.
-                match resolve_qdoc_image(&self.index.root, rel, src) {
+                match resolve_qdoc_image(&self.core.index.root, rel, src) {
                     Some(path) => {
                         let display_w = share
                             .map(|sh| (inner_w * sh.clamp(0.05, 1.)).max(40.))
@@ -3175,7 +3243,7 @@ impl AppView {
                                     MouseButton::Left,
                                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                                         cx.stop_propagation();
-                                        if let Some(st) = this.qdoc_states.get_mut(&rel_img) {
+                                        if let Some(st) = this.data.qdoc_states.get_mut(&rel_img) {
                                             if let Some(core) = &mut st.core {
                                                 core.checkpoint(
                                                     crate::qdoc::editor::core::EditKind::Other,
@@ -3196,6 +3264,7 @@ impl AppView {
                         // Caption: click to edit inline, Enter/blur
                         // commits through the core checkpoint.
                         let editing = self
+                            .data
                             .qdoc_states
                             .get(rel)
                             .and_then(|st| st.caption_edit.clone())
@@ -3223,7 +3292,7 @@ impl AppView {
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        if let Some(st) = this.qdoc_states.get_mut(&rel_cap) {
+                                        if let Some(st) = this.data.qdoc_states.get_mut(&rel_cap) {
                                             st.caption_edit = Some((bid, cap_text.clone()));
                                         }
                                         cx.notify();
@@ -3248,7 +3317,7 @@ impl AppView {
             }
             BlockKind::Board(_) => qdoc_placeholder(&t, "shapes", "画板块（原样保留，暂不可编辑）"),
             BlockKind::DataTable(tref) => {
-                match crate::qbase_ui::resolve_qbase_src(&self.index.root, rel, &tref.src) {
+                match crate::qbase_ui::resolve_qbase_src(&self.core.index.root, rel, &tref.src) {
                     Some(src) => {
                         let embed = self.render_qbase_embed(
                             &src,
@@ -3311,7 +3380,7 @@ impl AppView {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        if let Some(st) = this.qdoc_states.get_mut(&rel_eq) {
+                        if let Some(st) = this.data.qdoc_states.get_mut(&rel_eq) {
                             let cur = st
                                 .core
                                 .as_ref()
@@ -3396,7 +3465,7 @@ impl AppView {
                     let rel_drag = drag.rel.clone();
                     let block = drag.block;
                     entity.update(cx, |this, cx| {
-                        if let Some(s) = this.qdoc_states.get_mut(&rel_drag) {
+                        if let Some(s) = this.data.qdoc_states.get_mut(&rel_drag) {
                             s.dragging = Some(block);
                             s.block_menu = None;
                         }
@@ -3414,7 +3483,7 @@ impl AppView {
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 cx.stop_propagation();
                 let pos = event.position();
-                if let Some(s) = this.qdoc_states.get_mut(&rel_menu) {
+                if let Some(s) = this.data.qdoc_states.get_mut(&rel_menu) {
                     s.block_menu = Some(BlockMenuState {
                         block: bid,
                         x: f32::from(pos.x),
@@ -3430,6 +3499,7 @@ impl AppView {
         let comment_ids = crate::qdoc::comments::ids_on(b);
         if !comment_ids.is_empty() {
             let open_n = self
+                .data
                 .qdoc_states
                 .get(rel)
                 .and_then(|s| s.core.as_ref())
@@ -3481,6 +3551,7 @@ impl AppView {
         let show_toolbar = sel_lo != sel_hi
             && sel_hi.block == bid
             && !self
+                .data
                 .qdoc_states
                 .get(rel)
                 .map(|st| st.sel_toolbar_dismissed || st.slash.is_some() || st.block_menu.is_some())
@@ -3523,7 +3594,7 @@ impl AppView {
                         return;
                     }
                     let after = pos.y > bounds.origin.y + bounds.size.height / 2.;
-                    if let Some(s) = this.qdoc_states.get_mut(&rel_move) {
+                    if let Some(s) = this.data.qdoc_states.get_mut(&rel_move) {
                         if s.drop_target != Some((bid, after)) {
                             s.drop_target = Some((bid, after));
                             cx.notify();
@@ -3536,12 +3607,14 @@ impl AppView {
                     return;
                 }
                 let after = this
+                    .data
                     .qdoc_states
                     .get(&rel_drop)
                     .and_then(|s| s.drop_target)
                     .map(|(_, after)| after)
                     .unwrap_or(true);
                 if let Some(core) = this
+                    .data
                     .qdoc_states
                     .get_mut(&rel_drop)
                     .and_then(|s| s.core.as_mut())
@@ -3658,6 +3731,7 @@ impl AppView {
         };
         let show_controls = caret_inside
             || self
+                .data
                 .qdoc_states
                 .get(rel)
                 .map(|s| s.demo_handle == Some(block.id))
@@ -3721,6 +3795,7 @@ impl AppView {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             if let Some(core) = this
+                                .data
                                 .qdoc_states
                                 .get_mut(&rel_add)
                                 .and_then(|s| s.core.as_mut())
@@ -3751,6 +3826,7 @@ impl AppView {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             if let Some(core) = this
+                                .data
                                 .qdoc_states
                                 .get_mut(&rel_del)
                                 .and_then(|s| s.core.as_mut())
@@ -3777,6 +3853,7 @@ impl AppView {
                         .child("空列，点击添加段落")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(core) = this
+                                .data
                                 .qdoc_states
                                 .get_mut(&rel_empty)
                                 .and_then(|s| s.core.as_mut())
@@ -3833,7 +3910,7 @@ impl AppView {
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
-                                if let Some(s) = this.qdoc_states.get_mut(&rel_div) {
+                                if let Some(s) = this.data.qdoc_states.get_mut(&rel_div) {
                                     if let Some(core) = &mut s.core {
                                         core.begin_structural_edit();
                                     }
@@ -3881,6 +3958,7 @@ impl AppView {
         let widths = table.widths_in(width);
         let total_w: f32 = widths.iter().sum();
         let (cell_range, caret_cell, merged) = self
+            .data
             .qdoc_states
             .get(rel)
             .and_then(|s| s.core.as_ref())
@@ -3964,6 +4042,7 @@ impl AppView {
                     .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                         cx.stop_propagation();
                         if let Some(core) = this
+                            .data
                             .qdoc_states
                             .get_mut(&rel_bar)
                             .and_then(|s| s.core.as_mut())
@@ -4001,7 +4080,7 @@ impl AppView {
                                 MouseButton::Left,
                                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
-                                    if let Some(s) = this.qdoc_states.get_mut(&rel_w) {
+                                    if let Some(s) = this.data.qdoc_states.get_mut(&rel_w) {
                                         if let Some(core) = &mut s.core {
                                             core.begin_structural_edit();
                                         }
@@ -4046,6 +4125,7 @@ impl AppView {
                     .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                         cx.stop_propagation();
                         if let Some(core) = this
+                            .data
                             .qdoc_states
                             .get_mut(&rel_bar)
                             .and_then(|s| s.core.as_mut())
@@ -4122,7 +4202,7 @@ impl AppView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                        if let Some(s) = this.qdoc_states.get_mut(&rel_down) {
+                        if let Some(s) = this.data.qdoc_states.get_mut(&rel_down) {
                             s.cell_anchor = Some((table_id, ri, ci));
                             if let Some(core) = &mut s.core {
                                 core.cell_sel = None;
@@ -4135,10 +4215,15 @@ impl AppView {
                     if event.pressed_button != Some(MouseButton::Left) {
                         return;
                     }
-                    let anchor = this.qdoc_states.get(&rel_move).and_then(|s| s.cell_anchor);
+                    let anchor = this
+                        .data
+                        .qdoc_states
+                        .get(&rel_move)
+                        .and_then(|s| s.cell_anchor);
                     if let Some((tid, ar, ac)) = anchor {
                         if tid == table_id && (ar, ac) != (ri, ci) {
                             if let Some(core) = this
+                                .data
                                 .qdoc_states
                                 .get_mut(&rel_move)
                                 .and_then(|s| s.core.as_mut())
@@ -4300,7 +4385,12 @@ impl AppView {
         c: usize,
     ) {
         use crate::qdoc::editor::table_ops::{CellSel, CellSelKind};
-        let Some(core) = self.qdoc_states.get_mut(rel).and_then(|s| s.core.as_mut()) else {
+        let Some(core) = self
+            .data
+            .qdoc_states
+            .get_mut(rel)
+            .and_then(|s| s.core.as_mut())
+        else {
             return;
         };
         match action {
@@ -4631,7 +4721,7 @@ impl AppView {
 
         // Store layout for click + caret rect for IME.
         let rel_owned = rel.to_string();
-        if let Some(state) = self.qdoc_states.get_mut(rel) {
+        if let Some(state) = self.data.qdoc_states.get_mut(rel) {
             let entry = state.layouts.entry(bid).or_insert_with(|| BlockLayout {
                 bounds: Rc::new(RefCell::new(Bounds::default())),
                 lines: lines.clone(),
@@ -4656,6 +4746,7 @@ impl AppView {
         }
 
         let bounds_rc = self
+            .data
             .qdoc_states
             .get(rel)
             .and_then(|s| s.layouts.get(&bid))
@@ -4751,7 +4842,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let shift = event.modifiers.shift;
-        let Some(state) = self.qdoc_states.get_mut(rel) else {
+        let Some(state) = self.data.qdoc_states.get_mut(rel) else {
             return;
         };
         let offset = state.layouts.get(&bid).map(|layout| {

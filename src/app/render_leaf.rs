@@ -63,7 +63,7 @@ impl AppView {
             .child(action(
                 "empty-new-note",
                 "pen-line",
-                if self.settings.default_editor == DefaultEditor::Block {
+                if self.core.settings.default_editor == DefaultEditor::Block {
                     "新建笔记（富文档 · 块编辑器）".into()
                 } else {
                     "新建笔记".into()
@@ -88,7 +88,7 @@ impl AppView {
                 cx,
                 |this, cx| this.run_action(CommandAction::NewQBase, cx),
             ))
-            .when(self.index.contains_file("项目/富文档演示.xml"), |d| {
+            .when(self.core.index.contains_file("项目/富文档演示.xml"), |d| {
                 d.child(action(
                     "empty-open-qdoc-demo",
                     "layout-grid",
@@ -99,8 +99,8 @@ impl AppView {
                 ))
             })
             .when(
-                self.index.root.join("欢迎使用 obnote.md").exists()
-                    && self.index.root.join("项目/项目数据库.base").exists(),
+                self.core.index.root.join("欢迎使用 obnote.md").exists()
+                    && self.core.index.root.join("项目/项目数据库.base").exists(),
                 |d| {
                     d.child(action(
                         "empty-open-qbase-demo",
@@ -150,7 +150,7 @@ impl AppView {
     /// so a wrong estimate shifts scroll position slightly when a
     /// block enters the window (buffer absorbs most of it).
     pub(crate) fn estimate_block_height(&self, block: &Block, inner_w: f32) -> f32 {
-        let fs = self.settings.editor_font_size;
+        let fs = self.core.settings.editor_font_size;
         let span_rows = |spans: &[Span], font: f32, width: f32| -> f32 {
             let mut w = 0f32;
             for span in spans {
@@ -168,7 +168,7 @@ impl AppView {
         };
         match block {
             Block::Properties(props) => {
-                if self.settings.show_properties {
+                if self.core.settings.show_properties {
                     34. + (props.len() as f32 + 1.) * 26.
                 } else {
                     0.
@@ -225,17 +225,18 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let perf = rendering::perf_start();
-        let inner_w = if self.settings.readable_line_length {
-            self.settings.line_width.min((rect.2 - 48.).max(200.))
+        let inner_w = if self.core.settings.readable_line_length {
+            self.core.settings.line_width.min((rect.2 - 48.).max(200.))
         } else {
             (rect.2 - 48.).max(200.)
         };
         let reading_handle = self
+            .edit
             .reading_scrolls
             .entry(leaf_id)
             .or_insert_with(ScrollHandle::new)
             .clone();
-        if leaf_id == self.focused_leaf {
+        if leaf_id == self.space.focused_leaf {
             if let Ok(px_str) = std::env::var("OBNOTE_DEMO_SCROLL") {
                 static APPLIED: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
@@ -255,30 +256,32 @@ impl AppView {
         }
         let (visible, top_spacer, bottom_spacer, block_count, is_empty, geom_hit) = {
             let owned: String;
-            let text: &str =
-                if let Some(content) = self.index.note(rel).and_then(|n| n.content.as_deref()) {
-                    content
-                } else if let Some(ed) = self.editors.get(&(leaf_id, rel.to_string())) {
-                    &ed.text
-                } else {
-                    owned = std::fs::read_to_string(self.index.root.join(rel)).unwrap_or_default();
-                    &owned
-                };
-            let folded_set: HashSet<usize> = self.folds.get(rel).cloned().unwrap_or_default();
+            let text: &str = if let Some(content) =
+                self.core.index.note(rel).and_then(|n| n.content.as_deref())
+            {
+                content
+            } else if let Some(ed) = self.edit.editors.get(&(leaf_id, rel.to_string())) {
+                &ed.text
+            } else {
+                owned = std::fs::read_to_string(self.core.index.root.join(rel)).unwrap_or_default();
+                &owned
+            };
+            let folded_set: HashSet<usize> = self.edit.folds.get(rel).cloned().unwrap_or_default();
             let key = {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 rel.hash(&mut h);
                 rendering::fast_hash(text.as_bytes()).hash(&mut h);
                 (inner_w as u32).hash(&mut h);
-                ((self.settings.editor_font_size * 10.) as u32).hash(&mut h);
-                self.settings.show_properties.hash(&mut h);
+                ((self.core.settings.editor_font_size * 10.) as u32).hash(&mut h);
+                self.core.settings.show_properties.hash(&mut h);
                 let mut folded_sorted: Vec<usize> = folded_set.iter().copied().collect();
                 folded_sorted.sort_unstable();
                 folded_sorted.hash(&mut h);
                 h.finish()
             };
             let hit = self
+                .edit
                 .reading_cache
                 .borrow()
                 .get(&leaf_id)
@@ -336,7 +339,7 @@ impl AppView {
                     if matches!(block, Block::Properties(_)) {
                         has_properties = true;
                         // Panel height estimate: header + prop rows.
-                        let est = if self.settings.show_properties {
+                        let est = if self.core.settings.show_properties {
                             120.
                         } else {
                             0.
@@ -363,9 +366,9 @@ impl AppView {
                     total_h: y,
                     is_empty: text.trim().is_empty(),
                 };
-                self.reading_cache.borrow_mut().insert(leaf_id, geom);
+                self.edit.reading_cache.borrow_mut().insert(leaf_id, geom);
             }
-            let cache = self.reading_cache.borrow();
+            let cache = self.edit.reading_cache.borrow();
             let geom = cache.get(&leaf_id).unwrap();
             let range = rendering::visible_range(&geom.items, scroll_top - 16., rect.3, 1200.);
             let mut visible: Vec<VisibleItem> = Vec::new();
@@ -399,18 +402,20 @@ impl AppView {
         };
 
         // Code-block plugin schemas for visible code blocks.
-        if !self.registry.code_blocks.is_empty()
+        if !self.core.registry.code_blocks.is_empty()
             && visible
                 .iter()
                 .any(|v| matches!(v, VisibleItem::Block(_, Block::Code { .. }, _)))
         {
             let hash = self
+                .core
                 .index
                 .note(rel)
                 .and_then(|n| n.content.as_deref())
                 .map(|t| vaultfs::content_hash(t.as_bytes()))
                 .unwrap_or(0);
             let filled = self
+                .edit
                 .code_block_fill
                 .borrow()
                 .as_ref()
@@ -418,13 +423,14 @@ impl AppView {
                 .unwrap_or(false);
             if !filled {
                 let blocks = self
+                    .core
                     .index
                     .note(rel)
                     .and_then(|n| n.content.as_deref())
                     .map(|text| self.code_blocks_to_fill(text))
                     .unwrap_or_default();
                 self.fill_code_block_cache(blocks);
-                *self.code_block_fill.borrow_mut() = Some((rel.to_string(), hash));
+                *self.edit.code_block_fill.borrow_mut() = Some((rel.to_string(), hash));
             }
         }
 
@@ -495,8 +501,8 @@ impl AppView {
             .child(
                 div()
                     .w_full()
-                    .when(self.settings.readable_line_length, |d| {
-                        d.max_w(px(self.settings.line_width + 48.)).mx_auto()
+                    .when(self.core.settings.readable_line_length, |d| {
+                        d.max_w(px(self.core.settings.line_width + 48.)).mx_auto()
                     })
                     .px(px(24.))
                     .py(px(16.))
@@ -528,7 +534,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let leaf_id = leaf.id;
-        let _focused = leaf_id == self.focused_leaf;
+        let _focused = leaf_id == self.space.focused_leaf;
         let mode = self.mode_of(leaf_id);
         let plugin_tab = leaf.active_tab().and_then(|rel| parse_plugin_tab(rel));
         let content = if leaf.graph {
@@ -541,11 +547,13 @@ impl AppView {
             self.render_empty_state(leaf_id, cx)
         } else if let Some((pid, vid)) = plugin_tab {
             let schema = self
+                .plugins
                 .plugin_view_cache
                 .get(&(pid.clone(), vid.clone()))
                 .cloned();
             let handler = self.plugin_event_handler(&pid, &vid, cx);
             let title = self
+                .core
                 .registry
                 .view(&pid, &vid)
                 .map(|v| v.title.clone())
@@ -566,7 +574,7 @@ impl AppView {
                             Some(schema) => schema_ui::render_schema(
                                 &self.localize_schema(&pid, &schema),
                                 &self.schema_theme(),
-                                &self.plugin_input,
+                                &self.plugins.plugin_input,
                                 &handler,
                                 schema_ui::SchemaScope {
                                     plugin: &pid,
@@ -620,7 +628,7 @@ impl AppView {
             if mode == EditorMode::LivePreview {
                 if let Some(rel) = leaf.active_tab().map(|r| r.to_string()) {
                     let panel = self.render_properties_panel(&rel, cx);
-                    let bottoms = self.props_panel_bottom.clone();
+                    let bottoms = self.edit.props_panel_bottom.clone();
                     div()
                         .flex_1()
                         .min_h(px(0.))
@@ -630,8 +638,8 @@ impl AppView {
                             div()
                                 .relative()
                                 .w_full()
-                                .when(self.settings.readable_line_length, |d| {
-                                    d.max_w(px(self.settings.line_width + 48.)).mx_auto()
+                                .when(self.core.settings.readable_line_length, |d| {
+                                    d.max_w(px(self.core.settings.line_width + 48.)).mx_auto()
                                 })
                                 .px(px(24.))
                                 .pt(px(12.))
@@ -667,7 +675,7 @@ impl AppView {
 
         // 默认编辑器=块编辑器时，.md 叶顶部横幅直达块编辑（转换副本，
         // 原文件不变）——解决「切了块编辑器打开 .md 却没变化」。
-        let content = if self.settings.default_editor == DefaultEditor::Block
+        let content = if self.core.settings.default_editor == DefaultEditor::Block
             && leaf
                 .active_tab()
                 .map(|r| r.ends_with(".md"))
@@ -726,7 +734,7 @@ impl AppView {
             content
         };
 
-        self.leaf_rects.borrow_mut().insert(leaf_id, rect);
+        self.tabs.leaf_rects.borrow_mut().insert(leaf_id, rect);
         div()
             .id(SharedString::from(format!("leaf-{leaf_id}")))
             .size_full()
@@ -738,7 +746,7 @@ impl AppView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                    if this.focused_leaf != leaf_id {
+                    if this.space.focused_leaf != leaf_id {
                         this.set_focus(leaf_id);
                         this.persist_workspace();
                         cx.notify();
@@ -777,7 +785,8 @@ impl AppView {
             } => {
                 let (x, y, w, h) = rect;
                 let t = self.theme();
-                let dragging = matches!(self.drag, Some(Drag::Split { id: d, .. }) if d == *id);
+                let dragging =
+                    matches!(self.edit.drag, Some(Drag::Split { id: d, .. }) if d == *id);
                 let split_id = *id;
                 let dir = *dir;
                 let divider = div()
@@ -805,7 +814,7 @@ impl AppView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                            this.drag = Some(Drag::Split {
+                            this.edit.drag = Some(Drag::Split {
                                 id: split_id,
                                 dir,
                                 origin: match dir {
@@ -886,9 +895,9 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = self.theme();
-        let dragging = self.demo_divider
-            || matches!(self.drag, Some(Drag::LeftSidebar { .. }) if left)
-            || matches!(self.drag, Some(Drag::RightSidebar { .. }) if !left);
+        let dragging = self.edit.demo_divider
+            || matches!(self.edit.drag, Some(Drag::LeftSidebar { .. }) if left)
+            || matches!(self.edit.drag, Some(Drag::RightSidebar { .. }) if !left);
         div()
             .id(if left { "resize-left" } else { "resize-right" })
             .group(if left {
@@ -922,15 +931,15 @@ impl AppView {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     let x = f32::from(event.position.x);
-                    this.drag = Some(if left {
+                    this.edit.drag = Some(if left {
                         Drag::LeftSidebar {
                             start_x: x,
-                            start_w: this.left_width,
+                            start_w: this.sidebar.left_width,
                         }
                     } else {
                         Drag::RightSidebar {
                             start_x: x,
-                            start_w: this.right_width,
+                            start_w: this.sidebar.right_width,
                         }
                     });
                     cx.notify();
@@ -939,11 +948,11 @@ impl AppView {
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 if event.click_count() >= 2 {
                     if left {
-                        this.left_width = settings::LEFT_DEFAULT;
+                        this.sidebar.left_width = settings::LEFT_DEFAULT;
                     } else {
-                        this.right_width = settings::RIGHT_DEFAULT;
+                        this.sidebar.right_width = settings::RIGHT_DEFAULT;
                     }
-                    this.drag = None;
+                    this.edit.drag = None;
                     this.persist_workspace();
                     cx.notify();
                 }

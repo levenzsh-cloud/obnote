@@ -4,7 +4,7 @@ use crate::*;
 
 impl AppView {
     pub(crate) fn focused(&self) -> Option<&Leaf> {
-        self.layout.leaf(self.focused_leaf)
+        self.space.layout.leaf(self.space.focused_leaf)
     }
 
     pub(crate) fn active_rel(&self) -> Option<String> {
@@ -17,7 +17,7 @@ impl AppView {
     }
 
     pub(crate) fn active_note(&self) -> Option<&NoteEntry> {
-        self.active_rel().and_then(|rel| self.index.note(&rel))
+        self.active_rel().and_then(|rel| self.core.index.note(&rel))
     }
 
     /// Context snapshot for `when` clauses (when.rs), built fresh
@@ -40,7 +40,7 @@ impl AppView {
             }
         };
         let mode = if view == "markdown" {
-            match self.mode_of(self.focused_leaf) {
+            match self.mode_of(self.space.focused_leaf) {
                 EditorMode::Reading => "reading",
                 EditorMode::LivePreview => "livePreview",
                 EditorMode::Source => "source",
@@ -50,7 +50,7 @@ impl AppView {
         };
         let editor_has_selection = rel
             .as_ref()
-            .and_then(|r| self.editors.get(&(self.focused_leaf, r.clone())))
+            .and_then(|r| self.edit.editors.get(&(self.space.focused_leaf, r.clone())))
             .map(|ed| {
                 let sel = ed.selection();
                 sel.start != sel.end
@@ -59,14 +59,18 @@ impl AppView {
         when::Context {
             note_tags: rel
                 .as_deref()
-                .and_then(|r| self.index.note(r))
+                .and_then(|r| self.core.index.note(r))
                 .map(|n| n.tags.clone())
                 .unwrap_or_default(),
             active_note: rel.filter(|r| !is_empty_tab(r) && !r.starts_with("plugin:")),
             view: view.to_string(),
             mode: mode.to_string(),
             editor_has_selection,
-            vault_trusted: self.trust_store.trust_for(&self.index.root).trusted,
+            vault_trusted: self
+                .plugins
+                .trust_store
+                .trust_for(&self.core.index.root)
+                .trusted,
         }
     }
 
@@ -76,7 +80,8 @@ impl AppView {
 
     /// Snippets visible in the current context (when-filtered).
     pub(crate) fn visible_snippets(&self, ctx: &when::Context) -> Vec<plugin::SnippetDef> {
-        self.registry
+        self.core
+            .registry
             .snippets
             .iter()
             .filter(|s| self.when_visible(s.when.as_deref(), ctx))
@@ -88,11 +93,11 @@ impl AppView {
     /// the caret. Called after editor text commits and deletions;
     /// never while composing (IME owns the text then).
     pub(crate) fn refresh_snippet_popup(&mut self) {
-        self.snippet_popup = None;
-        if self.registry.snippets.is_empty()
-            || self.palette_open
-            || self.settings_open
-            || self.mode_of(self.focused_leaf) == EditorMode::Reading
+        self.overlays.snippet_popup = None;
+        if self.core.registry.snippets.is_empty()
+            || self.overlays.palette_open
+            || self.prefs.settings_open
+            || self.mode_of(self.space.focused_leaf) == EditorMode::Reading
             || self.graph_open()
         {
             return;
@@ -101,7 +106,7 @@ impl AppView {
         if is_empty_tab(&rel) || rel.starts_with("plugin:") || !rel.ends_with(".md") {
             return;
         }
-        let Some(ed) = self.editors.get(&(self.focused_leaf, rel)) else {
+        let Some(ed) = self.edit.editors.get(&(self.space.focused_leaf, rel)) else {
             return;
         };
         if ed.is_composing() || !ed.extra.is_empty() {
@@ -112,10 +117,10 @@ impl AppView {
             return;
         }
         let Some((start, typed)) = templates::trigger_prefix(&ed.text, sel.start) else {
-            self.snippet_dismissed = None;
+            self.overlays.snippet_dismissed = None;
             return;
         };
-        if self.snippet_dismissed.as_deref() == Some(typed.as_str()) {
+        if self.overlays.snippet_dismissed.as_deref() == Some(typed.as_str()) {
             return;
         }
         let ctx = self.when_context();
@@ -135,7 +140,7 @@ impl AppView {
                 .then(a.name.cmp(&b.name))
         });
         items.truncate(8);
-        self.snippet_popup = Some(SnippetPopup {
+        self.overlays.snippet_popup = Some(SnippetPopup {
             items,
             selected: 0,
             range: start..sel.start,
@@ -153,36 +158,36 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let Some(rel) = self.active_rel() else {
-            self.status_msg = "先打开一篇笔记，再插入片段".into();
+            self.core.status_msg = "先打开一篇笔记，再插入片段".into();
             return;
         };
         if is_empty_tab(&rel) || !rel.ends_with(".md") {
-            self.status_msg = "先打开一篇笔记，再插入片段".into();
+            self.core.status_msg = "先打开一篇笔记，再插入片段".into();
             return;
         }
-        if self.mode_of(self.focused_leaf) == EditorMode::Reading {
-            self.set_mode(self.focused_leaf, EditorMode::LivePreview);
+        if self.mode_of(self.space.focused_leaf) == EditorMode::Reading {
+            self.set_mode(self.space.focused_leaf, EditorMode::LivePreview);
         }
         let title = index::title_of(&rel);
         let (text, caret) =
             templates::expand_snippet(&snippet.body, &title, &templates::now_parts());
-        let leaf = self.focused_leaf;
+        let leaf = self.space.focused_leaf;
         self.ensure_editor(leaf, &rel);
-        if let Some(ed) = self.editors.get_mut(&(leaf, rel.clone())) {
+        if let Some(ed) = self.edit.editors.get_mut(&(leaf, rel.clone())) {
             let range = range.unwrap_or_else(|| ed.selection());
             let start = range.start.min(ed.text.len());
             ed.replace_range_undo(range, &text);
             ed.set_caret(start + caret, false);
         }
-        self.snippet_popup = None;
-        self.snippet_dismissed = None;
+        self.overlays.snippet_popup = None;
+        self.overlays.snippet_dismissed = None;
         self.after_edit(cx);
-        self.status_msg = format!("已插入片段「{}」", snippet.name);
+        self.core.status_msg = format!("已插入片段「{}」", snippet.name);
     }
 
     /// Accept the selected snippet-popup item.
     pub(crate) fn accept_snippet_popup(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(popup) = self.snippet_popup.take() else {
+        let Some(popup) = self.overlays.snippet_popup.take() else {
             return false;
         };
         let Some(snippet) = popup.items.get(popup.selected).cloned() else {
@@ -202,6 +207,7 @@ impl AppView {
         schema: &serde_json::Value,
     ) -> serde_json::Value {
         let Some((_, tables)) = self
+            .core
             .registry
             .localizations
             .iter()
@@ -247,12 +253,12 @@ impl AppView {
                 other => other.clone(),
             }
         }
-        walk(schema, tables, &self.settings.language)
+        walk(schema, tables, &self.core.settings.language)
     }
 
     pub(crate) fn set_focus(&mut self, leaf_id: u64) {
-        if self.focused_leaf != leaf_id {
-            self.focused_leaf = leaf_id;
+        if self.space.focused_leaf != leaf_id {
+            self.space.focused_leaf = leaf_id;
         }
     }
 
@@ -262,59 +268,60 @@ impl AppView {
     pub(crate) fn set_active_input(&mut self, input: ActiveInput) {
         // Re-entering the same inline edit commits the previous one
         // (clicking another property while editing commits first).
-        if input == ActiveInput::Prop && self.prop_edit.is_some() {
+        if input == ActiveInput::Prop && self.data.prop_edit.is_some() {
             self.commit_prop_edit();
-            self.prop_edit = None;
+            self.data.prop_edit = None;
         }
-        if input == ActiveInput::TreeRename && self.tree_rename.is_some() {
+        if input == ActiveInput::TreeRename && self.sidebar.tree_rename.is_some() {
             self.commit_tree_rename();
         }
         if input != ActiveInput::SettingsField {
-            self.editing_field = None;
+            self.edit.editing_field = None;
         }
-        self.active_input_at = Instant::now();
+        self.edit.active_input_at = Instant::now();
         if input != ActiveInput::Search {
-            self.search_focused = false;
+            self.sidebar.search_focused = false;
         } else {
-            self.search_focused = true;
+            self.sidebar.search_focused = true;
         }
         if input != ActiveInput::Ai {
-            self.ai.input_focused = false;
+            self.assist.ai.input_focused = false;
         } else {
-            self.ai.input_focused = true;
+            self.assist.ai.input_focused = true;
         }
         if input != ActiveInput::Find {
-            if let Some(find) = &mut self.find {
+            if let Some(find) = &mut self.edit.find {
                 find.focused = false;
             }
-        } else if let Some(find) = &mut self.find {
+        } else if let Some(find) = &mut self.edit.find {
             find.focused = true;
         }
-        if input != ActiveInput::Prop && self.prop_edit.is_some() {
+        if input != ActiveInput::Prop && self.data.prop_edit.is_some() {
             self.commit_prop_edit();
             // commit may reopen as value-edit (key phase); blur then
             // cancels that fresh edit rather than trapping typing.
-            if self.active_input == ActiveInput::Prop {
-                self.prop_edit = None;
+            if self.edit.active_input == ActiveInput::Prop {
+                self.data.prop_edit = None;
             }
         }
         if input != ActiveInput::Plugin {
-            self.plugin_input.blur();
-            self.plugin_input_target = None;
+            self.plugins.plugin_input.blur();
+            self.plugins.plugin_input_target = None;
         }
         // A Markdown-node drag selection must not hijack Cmd/Ctrl+C
         // after keyboard focus moved elsewhere.
         schema_markdown::clear_selection();
-        if input != ActiveInput::TreeRename && self.tree_rename.is_some() {
+        if input != ActiveInput::TreeRename && self.sidebar.tree_rename.is_some() {
             self.commit_tree_rename();
         }
         if input != ActiveInput::AssetRename {
-            if let Some((rel, buffer)) = self.asset_edit.take() {
+            if let Some((rel, buffer)) = self.data.asset_edit.take() {
                 self.rename_asset(&rel, &buffer);
             }
         }
         if input != ActiveInput::BaseCell {
             let editing: Vec<String> = self
+                .data
                 .base_states
                 .iter()
                 .filter(|(_, st)| st.editing.is_some())
@@ -323,10 +330,11 @@ impl AppView {
             for rel in editing {
                 self.commit_cell_edit(&rel);
             }
-            for st in self.base_states.values_mut() {
+            for st in self.data.base_states.values_mut() {
                 st.filter_focused = false;
             }
             let qediting: Vec<String> = self
+                .data
                 .qbase_states
                 .iter()
                 .filter(|(_, st)| st.editing.is_some())
@@ -336,7 +344,7 @@ impl AppView {
                 self.qbase_commit_edit(&rel);
             }
         }
-        self.active_input = input;
+        self.edit.active_input = input;
     }
 
     pub(crate) fn clear_active_input(&mut self) {
@@ -347,18 +355,22 @@ impl AppView {
         if is_empty_tab(rel) || rel.starts_with("plugin:") {
             return;
         }
-        self.recent_notes.retain(|r| r != rel);
-        self.recent_notes.insert(0, rel.to_string());
-        self.recent_notes.truncate(50);
+        self.space.recent_notes.retain(|r| r != rel);
+        self.space.recent_notes.insert(0, rel.to_string());
+        self.space.recent_notes.truncate(50);
     }
 
     pub(crate) fn record_history(&mut self, leaf_id: u64, from: Option<String>, to: &str) {
-        if self.nav_suppress {
+        if self.space.nav_suppress {
             return;
         }
         if let Some(from) = from {
             if !is_empty_tab(&from) && !from.starts_with("plugin:") && from != to {
-                self.histories.entry(leaf_id).or_default().record(&from, to);
+                self.space
+                    .histories
+                    .entry(leaf_id)
+                    .or_default()
+                    .record(&from, to);
             }
         }
     }
@@ -372,55 +384,56 @@ impl AppView {
     ///   the focused leaf, else append a new tab there.
     pub(crate) fn open_note_with(&mut self, rel_path: &str, mode: OpenMode) {
         self.clear_active_input();
-        self.reading_sel = None;
+        self.edit.reading_sel = None;
         if mode == OpenMode::Current {
             // Already open in some leaf: focus that tab.
             let mut ids = Vec::new();
-            self.layout.leaf_ids(&mut ids);
+            self.space.layout.leaf_ids(&mut ids);
             for id in ids {
-                if let Some(leaf) = self.layout.leaf(id) {
+                if let Some(leaf) = self.space.layout.leaf(id) {
                     if let Some(pos) = leaf.tabs.iter().position(|t| t == rel_path) {
-                        let prev = if id == self.focused_leaf {
+                        let prev = if id == self.space.focused_leaf {
                             leaf.active_tab().map(|s| s.to_string())
                         } else {
                             None
                         };
-                        self.focused_leaf = id;
-                        if let Some(leaf) = self.layout.leaf_mut(id) {
+                        self.space.focused_leaf = id;
+                        if let Some(leaf) = self.space.layout.leaf_mut(id) {
                             leaf.active = pos;
                             leaf.graph = false;
                         }
                         self.record_history(id, prev, rel_path);
-                        self.tab_fade = Some((id, rel_path.to_string(), Instant::now()));
+                        self.tabs.tab_fade = Some((id, rel_path.to_string(), Instant::now()));
                         self.touch_recent(rel_path);
-                        self.caret_follow.insert(id);
+                        self.edit.caret_follow.insert(id);
                         self.persist_workspace();
                         return;
                     }
                 }
             }
         }
-        let leaf_id = self.focused_leaf;
+        let leaf_id = self.space.focused_leaf;
         let default_mode = self.default_tab_mode();
         let prev = self
+            .space
             .layout
             .leaf_mut(leaf_id)
             .and_then(|leaf| leaf.open_with(rel_path, mode, default_mode));
         self.record_history(leaf_id, prev, rel_path);
-        self.tab_fade = Some((leaf_id, rel_path.to_string(), Instant::now()));
+        self.tabs.tab_fade = Some((leaf_id, rel_path.to_string(), Instant::now()));
         // Linked tabs (关联标签页): leaves linked to the focused leaf
         // follow it to the same note.
         let mut ids = Vec::new();
-        self.layout.leaf_ids(&mut ids);
+        self.space.layout.leaf_ids(&mut ids);
         for id in ids {
-            if id != leaf_id && self.layout.leaf(id).and_then(|l| l.linked) == Some(leaf_id) {
-                if let Some(leaf) = self.layout.leaf_mut(id) {
+            if id != leaf_id && self.space.layout.leaf(id).and_then(|l| l.linked) == Some(leaf_id) {
+                if let Some(leaf) = self.space.layout.leaf_mut(id) {
                     leaf.open_with(rel_path, OpenMode::Current, default_mode);
                 }
             }
         }
         self.touch_recent(rel_path);
-        self.caret_follow.insert(leaf_id);
+        self.edit.caret_follow.insert(leaf_id);
         // Current file auto-expands its ancestors in the tree.
         self.expand_tree_ancestors(rel_path);
         self.persist_workspace();
@@ -455,18 +468,20 @@ impl AppView {
                 acc.push('/');
             }
             acc.push_str(part);
-            self.collapsed_dirs.remove(&acc);
+            self.sidebar.collapsed_dirs.remove(&acc);
         }
     }
 
     pub(crate) fn can_go_back(&self, leaf_id: u64) -> bool {
-        self.histories
+        self.space
+            .histories
             .get(&leaf_id)
             .map(|h| h.can_back())
             .unwrap_or(false)
     }
     pub(crate) fn can_go_forward(&self, leaf_id: u64) -> bool {
-        self.histories
+        self.space
+            .histories
             .get(&leaf_id)
             .map(|h| h.can_forward())
             .unwrap_or(false)
@@ -478,12 +493,13 @@ impl AppView {
     /// re-recorded.
     pub(crate) fn navigate_history(&mut self, leaf_id: u64, back: bool) {
         let current = self
+            .space
             .layout
             .leaf(leaf_id)
             .and_then(|l| l.active_tab().map(|s| s.to_string()))
             .unwrap_or_default();
         let target = {
-            let Some(hist) = self.histories.get_mut(&leaf_id) else {
+            let Some(hist) = self.space.histories.get_mut(&leaf_id) else {
                 return;
             };
             if back {
@@ -493,13 +509,13 @@ impl AppView {
             }
         };
         let Some(target) = target else { return };
-        if !self.index.contains_file(&target) && !target.starts_with("plugin:") {
-            self.status_msg = format!("历史目标已不存在：{target}");
+        if !self.core.index.contains_file(&target) && !target.starts_with("plugin:") {
+            self.core.status_msg = format!("历史目标已不存在：{target}");
             return;
         }
-        self.focused_leaf = leaf_id;
-        self.nav_suppress = true;
-        if let Some(leaf) = self.layout.leaf_mut(leaf_id) {
+        self.space.focused_leaf = leaf_id;
+        self.space.nav_suppress = true;
+        if let Some(leaf) = self.space.layout.leaf_mut(leaf_id) {
             if let Some(pos) = leaf.tabs.iter().position(|t| t == &target) {
                 leaf.active = pos;
                 leaf.graph = false;
@@ -518,9 +534,9 @@ impl AppView {
                 leaf.graph = false;
             }
         }
-        self.nav_suppress = false;
+        self.space.nav_suppress = false;
         self.touch_recent(&target);
-        self.caret_follow.insert(leaf_id);
+        self.edit.caret_follow.insert(leaf_id);
         self.expand_tree_ancestors(&target);
         self.persist_workspace();
     }
@@ -530,8 +546,8 @@ impl AppView {
     pub(crate) fn follow_link(&mut self, target: &str, external: bool, new_tab: bool) {
         if external {
             match open_with_system_url(target) {
-                Ok(()) => self.status_msg = format!("已在浏览器打开 {target}"),
-                Err(e) => self.status_msg = format!("打开链接失败：{e}"),
+                Ok(()) => self.core.status_msg = format!("已在浏览器打开 {target}"),
+                Err(e) => self.core.status_msg = format!("打开链接失败：{e}"),
             }
             return;
         }
@@ -542,7 +558,7 @@ impl AppView {
             None => (target, None),
         };
         let decoded = percent_decode(path_part);
-        if let Some(rel) = self.index.resolve_link(&decoded, from.as_deref()) {
+        if let Some(rel) = self.core.index.resolve_link(&decoded, from.as_deref()) {
             self.open_note_click(&rel, new_tab);
             if let Some(anchor) = anchor {
                 self.jump_to_heading(&rel, &anchor);
@@ -550,7 +566,7 @@ impl AppView {
             return;
         }
         // Attachment / non-note file?
-        if let Some(rel) = self.index.resolve_asset(&decoded, from.as_deref()) {
+        if let Some(rel) = self.core.index.resolve_asset(&decoded, from.as_deref()) {
             self.open_note_click(&rel, new_tab);
             return;
         }
@@ -563,19 +579,19 @@ impl AppView {
             Some((dir, _)) if !title.contains('/') => format!("{dir}/{title}.md"),
             _ => format!("{title}.md"),
         };
-        match vaultfs::atomic_write(&self.index.root, &rel, b"") {
+        match vaultfs::atomic_write(&self.core.index.root, &rel, b"") {
             Ok(()) => {
                 self.record_self_write(&rel, "");
-                self.index.upsert_content(&rel, "");
+                self.core.index.upsert_content(&rel, "");
                 self.open_note_click(&rel, new_tab);
-                self.status_msg = format!("已创建 {rel}");
+                self.core.status_msg = format!("已创建 {rel}");
             }
-            Err(e) => self.status_msg = e,
+            Err(e) => self.core.status_msg = e,
         }
     }
 
     pub(crate) fn jump_to_heading(&mut self, rel: &str, heading_text: &str) {
-        let Some(note) = self.index.note(rel) else {
+        let Some(note) = self.core.index.note(rel) else {
             return;
         };
         let Some(heading) = note
@@ -595,6 +611,7 @@ impl AppView {
         if rel.ends_with(".xml") {
             // 大纲偏移在投影里；按标题序映射回块。
             let ordinal = self
+                .core
                 .index
                 .note(rel)
                 .map(|n| {
@@ -607,18 +624,18 @@ impl AppView {
             self.qdoc_jump_heading(rel, ordinal);
             return;
         }
-        let leaf_id = self.focused_leaf;
+        let leaf_id = self.space.focused_leaf;
         self.unfold_to_offset(rel, offset);
         self.ensure_editor(leaf_id, rel);
-        if let Some(ed) = self.editors.get_mut(&(leaf_id, rel.to_string())) {
+        if let Some(ed) = self.edit.editors.get_mut(&(leaf_id, rel.to_string())) {
             let at = offset.min(ed.text.len());
             ed.set_caret(at, false);
         }
-        self.caret_follow.insert(leaf_id);
+        self.edit.caret_follow.insert(leaf_id);
         self.reset_blink();
         if self.mode_of(leaf_id) == EditorMode::Reading {
             // Reading: scroll to the block containing this offset.
-            if let Some(text) = self.index.note(rel).and_then(|n| n.content.as_deref()) {
+            if let Some(text) = self.core.index.note(rel).and_then(|n| n.content.as_deref()) {
                 let blocks = markdown::parse(text);
                 let line = text[..offset.min(text.len())].matches('\n').count();
                 let mut block_idx = 0usize;
@@ -636,8 +653,8 @@ impl AppView {
                 }
                 // Virtualized reading: scroll by estimated y, not
                 // element index (spacers replaced offscreen blocks).
-                let inner_w = if self.settings.readable_line_length {
-                    self.settings.line_width
+                let inner_w = if self.core.settings.readable_line_length {
+                    self.core.settings.line_width
                 } else {
                     720.
                 };
@@ -653,7 +670,7 @@ impl AppView {
                         self.estimate_block_height(block, inner_w)
                     };
                 }
-                if let Some(handle) = self.reading_scrolls.get(&leaf_id) {
+                if let Some(handle) = self.edit.reading_scrolls.get(&leaf_id) {
                     handle.set_offset(point(px(0.), px(-y)));
                 }
             }
@@ -663,8 +680,8 @@ impl AppView {
     /// Source line the leaf's caret currently sits on, if an editor
     /// exists for its active tab.
     pub(crate) fn caret_line(&self, leaf_id: u64) -> Option<usize> {
-        let rel = self.layout.leaf(leaf_id)?.active_tab()?;
-        let ed = self.editors.get(&(leaf_id, rel.to_string()))?;
+        let rel = self.space.layout.leaf(leaf_id)?.active_tab()?;
+        let ed = self.edit.editors.get(&(leaf_id, rel.to_string()))?;
         Some(line_col_of(&ed.text, ed.head).0)
     }
 
@@ -672,14 +689,21 @@ impl AppView {
     /// link, or tag (Live Preview / source hit-testing).
     pub(crate) fn editor_hit(&self, leaf_id: u64, offset: usize) -> Option<EditorHit> {
         let rel = self
+            .space
             .layout
             .leaf(leaf_id)
             .and_then(|l| l.active_tab().map(|s| s.to_string()))?;
         let text = self
+            .edit
             .editors
             .get(&(leaf_id, rel.clone()))
             .map(|e| e.text.as_str())
-            .or_else(|| self.index.note(&rel).and_then(|n| n.content.as_deref()))?;
+            .or_else(|| {
+                self.core
+                    .index
+                    .note(&rel)
+                    .and_then(|n| n.content.as_deref())
+            })?;
         let (line_no, _col_chars) = line_col_of(text, offset);
         let line_start = text
             .split('\n')
@@ -719,21 +743,22 @@ impl AppView {
 
     /// Toggle a task checkbox by source line and write back to disk.
     pub(crate) fn toggle_task_at_line(&mut self, rel: &str, line: usize, cx: &mut Context<Self>) {
-        let leaf_id = self.focused_leaf;
+        let leaf_id = self.space.focused_leaf;
         self.ensure_editor(leaf_id, rel);
         let new_text = {
             let text = self
+                .edit
                 .editors
                 .get(&(leaf_id, rel.to_string()))
                 .map(|e| e.text.as_str())
-                .or_else(|| self.index.note(rel).and_then(|n| n.content.as_deref()))
+                .or_else(|| self.core.index.note(rel).and_then(|n| n.content.as_deref()))
                 .unwrap_or_default();
             toggle_task_line(text, line)
         };
         let Some(new_text) = new_text else {
             return;
         };
-        for ((_, r), ed) in self.editors.iter_mut() {
+        for ((_, r), ed) in self.edit.editors.iter_mut() {
             if r == rel {
                 let (line, col) = line_col_of(&ed.text, ed.head);
                 ed.text = new_text.clone();
@@ -742,22 +767,24 @@ impl AppView {
                 ed.dirty = true;
             }
         }
-        self.index.upsert_content(rel, &new_text);
+        self.core.index.upsert_content(rel, &new_text);
         self.save_rel(rel);
         cx.notify();
     }
 
     pub(crate) fn reading_selected_text(&self) -> Option<String> {
-        let sel = self.reading_sel.as_ref()?;
+        let sel = self.edit.reading_sel.as_ref()?;
         if !reading::is_dragged(sel.anchor, sel.head) {
             return None;
         }
         let text = self
+            .core
             .index
             .note(&sel.rel)
             .and_then(|n| n.content.as_deref())
             .or_else(|| {
-                self.editors
+                self.edit
+                    .editors
                     .get(&(sel.leaf, sel.rel.clone()))
                     .map(|e| e.text.as_str())
             })?;
@@ -771,9 +798,14 @@ impl AppView {
     }
 
     pub(crate) fn reading_select_all(&mut self) {
-        let leaf_id = self.focused_leaf;
+        let leaf_id = self.space.focused_leaf;
         let Some(rel) = self.active_rel() else { return };
-        let Some(text) = self.index.note(&rel).and_then(|n| n.content.as_deref()) else {
+        let Some(text) = self
+            .core
+            .index
+            .note(&rel)
+            .and_then(|n| n.content.as_deref())
+        else {
             return;
         };
         let blocks = markdown::parse(text);
@@ -782,7 +814,7 @@ impl AppView {
         }
         let last = blocks.len() - 1;
         let last_len = block_plain_text(&blocks[last]).len();
-        self.reading_sel = Some(ReadingSel {
+        self.edit.reading_sel = Some(ReadingSel {
             leaf: leaf_id,
             rel,
             anchor: reading::SelPoint::new(0, 0),
@@ -798,6 +830,7 @@ impl AppView {
             return;
         }
         let first = self
+            .core
             .index
             .note(rel)
             .and_then(|n| n.content.as_deref())
@@ -805,8 +838,8 @@ impl AppView {
         if let Some(first) = first {
             self.jump_to_offset(rel, first.start);
             // Select the match in the editor for visibility.
-            let leaf_id = self.focused_leaf;
-            if let Some(ed) = self.editors.get_mut(&(leaf_id, rel.to_string())) {
+            let leaf_id = self.space.focused_leaf;
+            if let Some(ed) = self.edit.editors.get_mut(&(leaf_id, rel.to_string())) {
                 ed.anchor = first.start;
                 ed.head = first.end;
             }
@@ -815,21 +848,21 @@ impl AppView {
 
     /// Tag click → global search filtered by the tag.
     pub(crate) fn search_for_tag(&mut self, tag: &str) {
-        self.left_visible = true;
-        self.left_view = LeftView::Search;
-        self.search_query = format!("#{tag}");
-        self.search_index = 0;
+        self.sidebar.left_visible = true;
+        self.sidebar.left_view = LeftView::Search;
+        self.sidebar.search_query = format!("#{tag}");
+        self.sidebar.search_index = 0;
         self.set_active_input(ActiveInput::Search);
         self.persist_workspace();
     }
 
     /// Ctrl/Cmd+T: a fresh empty tab in the focused leaf.
     pub(crate) fn new_empty_tab(&mut self) {
-        let id = empty_tab_id(self.next_id);
-        self.next_id += 1;
+        let id = empty_tab_id(self.space.next_id);
+        self.space.next_id += 1;
         let default_mode = self.default_tab_mode();
-        self.tab_fade = Some((self.focused_leaf, id.clone(), Instant::now()));
-        if let Some(leaf) = self.layout.leaf_mut(self.focused_leaf) {
+        self.tabs.tab_fade = Some((self.space.focused_leaf, id.clone(), Instant::now()));
+        if let Some(leaf) = self.space.layout.leaf_mut(self.space.focused_leaf) {
             leaf.modes.insert(id.clone(), default_mode);
             leaf.tabs.push(id);
             leaf.active = leaf.tabs.len() - 1;
@@ -841,21 +874,26 @@ impl AppView {
 
     /// Ctrl/Cmd+W: close the focused leaf's active tab (graph first).
     pub(crate) fn close_active_tab(&mut self) {
-        let leaf_id = self.focused_leaf;
+        let leaf_id = self.space.focused_leaf;
         if self.graph_open() {
-            if let Some(leaf) = self.layout.leaf_mut(leaf_id) {
+            if let Some(leaf) = self.space.layout.leaf_mut(leaf_id) {
                 leaf.graph = false;
             }
             self.persist_workspace();
             return;
         }
-        let idx = self.layout.leaf(leaf_id).map(|l| l.active).unwrap_or(0);
+        let idx = self
+            .space
+            .layout
+            .leaf(leaf_id)
+            .map(|l| l.active)
+            .unwrap_or(0);
         self.close_tab(leaf_id, idx);
     }
 
     /// Ctrl/Cmd+Tab / Ctrl/Cmd+Shift+Tab: cycle tabs in focused leaf.
     pub(crate) fn cycle_tab(&mut self, delta: i32) {
-        if let Some(leaf) = self.layout.leaf_mut(self.focused_leaf) {
+        if let Some(leaf) = self.space.layout.leaf_mut(self.space.focused_leaf) {
             let n = leaf.tabs.len();
             if n > 1 {
                 leaf.active = (leaf.active as i32 + delta).rem_euclid(n as i32) as usize;
@@ -866,7 +904,7 @@ impl AppView {
     }
 
     pub(crate) fn close_tab(&mut self, leaf_id: u64, index: usize) {
-        let emptied = match self.layout.leaf_mut(leaf_id) {
+        let emptied = match self.space.layout.leaf_mut(leaf_id) {
             Some(leaf) => {
                 leaf.close_tab(index);
                 leaf.tabs.is_empty()
@@ -877,10 +915,10 @@ impl AppView {
             // Closing the last tab of a split closes the split; the
             // very last leaf stays as an empty state (Obsidian).
             let mut ids = Vec::new();
-            self.layout.leaf_ids(&mut ids);
-            if ids.len() > 1 && self.layout.close_leaf(leaf_id) {
-                if self.focused_leaf == leaf_id {
-                    self.focused_leaf = self.layout.first_leaf_id();
+            self.space.layout.leaf_ids(&mut ids);
+            if ids.len() > 1 && self.space.layout.close_leaf(leaf_id) {
+                if self.space.focused_leaf == leaf_id {
+                    self.space.focused_leaf = self.space.layout.first_leaf_id();
                 }
             }
         }
@@ -889,28 +927,29 @@ impl AppView {
 
     pub(crate) fn split_focused(&mut self, dir: SplitDir, tab: Option<String>) {
         let tab = tab.or_else(|| self.active_rel());
-        let mode = self.mode_of(self.focused_leaf);
-        let mut next = self.next_id;
-        if let Some(new_leaf) = self
-            .layout
-            .split_leaf(self.focused_leaf, dir, tab, &mut next)
+        let mode = self.mode_of(self.space.focused_leaf);
+        let mut next = self.space.next_id;
+        if let Some(new_leaf) =
+            self.space
+                .layout
+                .split_leaf(self.space.focused_leaf, dir, tab, &mut next)
         {
-            self.next_id = next;
+            self.space.next_id = next;
             // Split inherits the source tab's mode, not the default.
-            if let Some(leaf) = self.layout.leaf_mut(new_leaf) {
+            if let Some(leaf) = self.space.layout.leaf_mut(new_leaf) {
                 leaf.set_active_mode(tab_mode_of(mode));
             }
-            self.focused_leaf = new_leaf;
+            self.space.focused_leaf = new_leaf;
             self.persist_workspace();
         }
     }
 
     pub(crate) fn close_focused_split(&mut self) {
-        if self.layout.close_leaf(self.focused_leaf) {
-            self.focused_leaf = self.layout.first_leaf_id();
+        if self.space.layout.close_leaf(self.space.focused_leaf) {
+            self.space.focused_leaf = self.space.layout.first_leaf_id();
             self.persist_workspace();
         } else {
-            self.status_msg = "最后一个分屏不能关闭".into();
+            self.core.status_msg = "最后一个分屏不能关闭".into();
         }
     }
 }

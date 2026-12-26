@@ -5,17 +5,21 @@ use crate::*;
 impl AppView {
     /// Visible tree rows in render order (selection/keyboard model).
     pub(crate) fn visible_tree_rows(&self) -> Vec<tree_select::TreeRow> {
-        let sorted = sort_tree(&self.index.tree, self.sort_by_mtime, &self.index);
+        let sorted = sort_tree(
+            &self.core.index.tree,
+            self.sidebar.sort_by_mtime,
+            &self.core.index,
+        );
         tree_select::flatten_visible(
             &sorted,
-            &self.collapsed_dirs,
-            self.settings.show_attachments,
+            &self.sidebar.collapsed_dirs,
+            self.core.settings.show_attachments,
         )
     }
 
     pub(crate) fn focus_tree(&mut self) {
-        self.tree_focused = true;
-        self.tree_focused_at = Instant::now();
+        self.sidebar.tree_focused = true;
+        self.sidebar.tree_focused_at = Instant::now();
     }
 
     /// File-tree click semantics (Obsidian): plain click selects one
@@ -24,11 +28,12 @@ impl AppView {
     /// the visible range from the anchor. (Ctrl/Cmd+click no longer
     /// opens a new tab from the tree — middle click still does.)
     pub(crate) fn tree_click(&mut self, rel: &str, is_dir: bool, secondary: bool, shift: bool) {
-        if self.suppress_tree_click {
-            self.suppress_tree_click = false;
+        if self.sidebar.suppress_tree_click {
+            self.sidebar.suppress_tree_click = false;
             return;
         }
         if self
+            .sidebar
             .tree_rename
             .as_ref()
             .map(|r| r.rel == rel)
@@ -39,23 +44,23 @@ impl AppView {
         self.clear_active_input();
         if shift {
             let rows = self.visible_tree_rows();
-            self.tree_sel.select_range(&rows, rel);
+            self.sidebar.tree_sel.select_range(&rows, rel);
             self.focus_tree();
         } else if secondary {
-            self.tree_sel.toggle(rel);
+            self.sidebar.tree_sel.toggle(rel);
             self.focus_tree();
         } else if is_dir {
-            self.tree_sel.select_single(rel);
-            if !self.collapsed_dirs.remove(rel) {
-                self.collapsed_dirs.insert(rel.to_string());
+            self.sidebar.tree_sel.select_single(rel);
+            if !self.sidebar.collapsed_dirs.remove(rel) {
+                self.sidebar.collapsed_dirs.insert(rel.to_string());
             }
             self.focus_tree();
             self.persist_workspace();
         } else {
-            self.tree_sel.select_single(rel);
+            self.sidebar.tree_sel.select_single(rel);
             // Opening hands the keyboard to the editor (Obsidian);
             // selection/anchor stay for a later Shift+click.
-            self.tree_focused = false;
+            self.sidebar.tree_focused = false;
             self.open_note(rel);
         }
     }
@@ -63,11 +68,11 @@ impl AppView {
     /// Right-click: an unselected item becomes the single selection
     /// first (Obsidian); a multi-selection gets the batch menu.
     pub(crate) fn tree_right_click(&mut self, rel: String, is_dir: bool, x: f32, y: f32) {
-        if !self.tree_sel.is_selected(&rel) {
-            self.tree_sel.select_single(&rel);
+        if !self.sidebar.tree_sel.is_selected(&rel) {
+            self.sidebar.tree_sel.select_single(&rel);
         }
         self.focus_tree();
-        if self.tree_sel.len() > 1 {
+        if self.sidebar.tree_sel.len() > 1 {
             self.tree_selection_menu(x, y);
         } else {
             self.file_context_menu(rel, is_dir, x, y);
@@ -83,7 +88,7 @@ impl AppView {
     ) -> Vec<menu::MenuItem> {
         use menu::MenuItem as M;
         let mut dirs = Vec::new();
-        collect_dirs(&self.index.tree, &mut dirs);
+        collect_dirs(&self.core.index.tree, &mut dirs);
         dirs.sort();
         let mut targets: Vec<(String, String)> = vec![(String::new(), "Vault 根目录".to_string())];
         for dir in dirs.iter().take(24) {
@@ -114,7 +119,7 @@ impl AppView {
     pub(crate) fn tree_selection_menu(&mut self, x: f32, y: f32) {
         use menu::MenuItem as M;
         let rows = self.visible_tree_rows();
-        let sources = self.tree_sel.ordered(&rows);
+        let sources = self.sidebar.tree_sel.ordered(&rows);
         let n = sources.len();
         let mut a: HashMap<String, MenuAction> = HashMap::new();
         let move_items = self.move_to_items(&sources, &mut a);
@@ -138,9 +143,9 @@ impl AppView {
     /// Confirm + batch-delete the current selection (or cursor).
     pub(crate) fn confirm_delete_tree_selection(&mut self) {
         let rows = self.visible_tree_rows();
-        let mut sources = self.tree_sel.ordered(&rows);
+        let mut sources = self.sidebar.tree_sel.ordered(&rows);
         if sources.is_empty() {
-            if let Some(cursor) = self.tree_sel.cursor.clone() {
+            if let Some(cursor) = self.sidebar.tree_sel.cursor.clone() {
                 sources.push(cursor);
             }
         }
@@ -150,7 +155,7 @@ impl AppView {
         let items: Vec<(String, bool)> = tree_select::normalize_sources(&sources)
             .into_iter()
             .map(|rel| {
-                let is_dir = self.index.dirs.contains(&rel);
+                let is_dir = self.core.index.dirs.contains(&rel);
                 (rel, is_dir)
             })
             .collect();
@@ -158,7 +163,8 @@ impl AppView {
             .iter()
             .map(|(rel, is_dir)| {
                 if *is_dir {
-                    self.index
+                    self.core
+                        .index
                         .entries
                         .keys()
                         .filter(|k| k.starts_with(&format!("{rel}/")))
@@ -190,7 +196,7 @@ impl AppView {
         if notes > 0 {
             body.push_str(&format!("其中包含 {notes} 篇笔记。"));
         }
-        self.confirm = Some(ConfirmState {
+        self.overlays.confirm = Some(ConfirmState {
             title: "删除所选项？".into(),
             body,
             confirm_label: "移入 .trash".into(),
@@ -207,8 +213,8 @@ impl AppView {
                 self.delete_note(rel);
             }
         }
-        self.tree_sel.clear();
-        self.status_msg = format!("已将 {n} 项移入 .trash");
+        self.sidebar.tree_sel.clear();
+        self.core.status_msg = format!("已将 {n} 项移入 .trash");
         self.persist_workspace();
     }
 
@@ -219,15 +225,15 @@ impl AppView {
         let moves = match tree_select::plan_move(sources, target_dir) {
             Ok(moves) => moves,
             Err(tree_select::DropReject::IntoOwnSubtree) => {
-                self.status_msg = "不能移动到自身或其子文件夹".into();
+                self.core.status_msg = "不能移动到自身或其子文件夹".into();
                 return;
             }
             Err(tree_select::DropReject::AlreadyThere) => {
-                self.status_msg = "已在该文件夹中".into();
+                self.core.status_msg = "已在该文件夹中".into();
                 return;
             }
             Err(tree_select::DropReject::NameClash) => {
-                self.status_msg = "所选项中有同名文件，不能一起移动".into();
+                self.core.status_msg = "所选项中有同名文件，不能一起移动".into();
                 return;
             }
         };
@@ -235,14 +241,15 @@ impl AppView {
         let mut moved = 0usize;
         let mut failures: Vec<String> = Vec::new();
         for (src, dst) in &moves {
-            if self.index.root.join(dst).exists() {
+            if self.core.index.root.join(dst).exists() {
                 failures.push(format!("已存在 {dst}"));
                 continue;
             }
-            let is_dir = self.index.dirs.contains(src);
+            let is_dir = self.core.index.dirs.contains(src);
             // Flush unsaved edits of everything being moved.
             if is_dir {
                 let inside: Vec<String> = self
+                    .core
                     .index
                     .entries
                     .keys()
@@ -255,13 +262,14 @@ impl AppView {
             } else {
                 self.save_rel(src);
             }
-            if let Err(err) = vaultfs::rename(&self.index.root, src, dst) {
+            if let Err(err) = vaultfs::rename(&self.core.index.root, src, dst) {
                 failures.push(err);
                 continue;
             }
             if is_dir {
-                pairs.extend(self.index.rename_prefix(src, dst));
-                self.collapsed_dirs = self
+                pairs.extend(self.core.index.rename_prefix(src, dst));
+                self.sidebar.collapsed_dirs = self
+                    .sidebar
                     .collapsed_dirs
                     .iter()
                     .map(|d| {
@@ -274,19 +282,19 @@ impl AppView {
                         }
                     })
                     .collect();
-            } else if self.index.entries.contains_key(src) {
-                self.index.remove(src);
-                self.index.upsert_from_disk(dst);
+            } else if self.core.index.entries.contains_key(src) {
+                self.core.index.remove(src);
+                self.core.index.upsert_from_disk(dst);
                 pairs.push((src.clone(), dst.clone()));
             } else {
                 // Attachment / .base: remap the index lists.
-                self.index.rename_prefix(src, dst);
+                self.core.index.rename_prefix(src, dst);
             }
-            self.tree_sel.remap_prefix(src, dst);
+            self.sidebar.tree_sel.remap_prefix(src, dst);
             moved += 1;
         }
         if moved == 0 {
-            self.status_msg = failures
+            self.core.status_msg = failures
                 .first()
                 .cloned()
                 .unwrap_or_else(|| "移动失败".into());
@@ -296,11 +304,11 @@ impl AppView {
         let rewritten = self.rewrite_links_for_pairs(&pairs);
         // Reveal the destination folder.
         if !target_dir.is_empty() {
-            self.collapsed_dirs.remove(target_dir);
+            self.sidebar.collapsed_dirs.remove(target_dir);
             self.expand_tree_ancestors(&format!("{target_dir}/x"));
         }
         self.focus_tree();
-        self.status_msg = if failures.is_empty() {
+        self.core.status_msg = if failures.is_empty() {
             if rewritten > 0 {
                 format!("已移动 {moved} 项，更新 {rewritten} 篇笔记中的链接")
             } else {
@@ -326,8 +334,8 @@ impl AppView {
         match key {
             "up" | "down" if !secondary && !alt => {
                 let delta = if key == "down" { 1 } else { -1 };
-                if let Some(idx) = self.tree_sel.move_cursor(&rows, delta, shift) {
-                    self.tree_scroll.scroll_to_item(idx);
+                if let Some(idx) = self.sidebar.tree_sel.move_cursor(&rows, delta, shift) {
+                    self.sidebar.tree_scroll.scroll_to_item(idx);
                 }
                 true
             }
@@ -339,55 +347,55 @@ impl AppView {
                 } {
                     let rel = row.rel.clone();
                     if shift {
-                        self.tree_sel.select_range(&rows, &rel);
+                        self.sidebar.tree_sel.select_range(&rows, &rel);
                     } else {
-                        self.tree_sel.select_single(&rel);
+                        self.sidebar.tree_sel.select_single(&rel);
                     }
                     let idx = rows.iter().position(|r| r.rel == rel).unwrap_or(0);
-                    self.tree_scroll.scroll_to_item(idx);
+                    self.sidebar.tree_scroll.scroll_to_item(idx);
                 }
                 true
             }
             "left" | "right" if !secondary && !alt && !shift => {
-                let Some(cursor) = self.tree_sel.cursor.clone() else {
+                let Some(cursor) = self.sidebar.tree_sel.cursor.clone() else {
                     return true;
                 };
                 let Some(row) = rows.iter().find(|r| r.rel == cursor).cloned() else {
                     return true;
                 };
                 if key == "right" {
-                    if row.is_dir && self.collapsed_dirs.contains(&cursor) {
-                        self.collapsed_dirs.remove(&cursor);
+                    if row.is_dir && self.sidebar.collapsed_dirs.contains(&cursor) {
+                        self.sidebar.collapsed_dirs.remove(&cursor);
                         self.persist_workspace();
                     } else if row.is_dir {
                         // Already expanded: step into first child.
-                        if let Some(idx) = self.tree_sel.move_cursor(&rows, 1, false) {
-                            self.tree_scroll.scroll_to_item(idx);
+                        if let Some(idx) = self.sidebar.tree_sel.move_cursor(&rows, 1, false) {
+                            self.sidebar.tree_scroll.scroll_to_item(idx);
                         }
                     }
-                } else if row.is_dir && !self.collapsed_dirs.contains(&cursor) {
-                    self.collapsed_dirs.insert(cursor);
+                } else if row.is_dir && !self.sidebar.collapsed_dirs.contains(&cursor) {
+                    self.sidebar.collapsed_dirs.insert(cursor);
                     self.persist_workspace();
                 } else {
                     // Jump to the parent folder row.
                     let parent = tree_select::parent_dir(&cursor).to_string();
                     if !parent.is_empty() {
-                        self.tree_sel.select_single(&parent);
+                        self.sidebar.tree_sel.select_single(&parent);
                         if let Some(idx) = rows.iter().position(|r| r.rel == parent) {
-                            self.tree_scroll.scroll_to_item(idx);
+                            self.sidebar.tree_scroll.scroll_to_item(idx);
                         }
                     }
                 }
                 true
             }
             "enter" if !alt => {
-                let Some(cursor) = self.tree_sel.cursor.clone() else {
+                let Some(cursor) = self.sidebar.tree_sel.cursor.clone() else {
                     return true;
                 };
-                let is_dir = self.index.dirs.contains(&cursor);
+                let is_dir = self.core.index.dirs.contains(&cursor);
                 if is_dir {
-                    if !self.collapsed_dirs.remove(&cursor) {
-                        self.collapsed_dirs.insert(cursor);
+                    if !self.sidebar.collapsed_dirs.remove(&cursor) {
+                        self.sidebar.collapsed_dirs.insert(cursor);
                     }
                     self.persist_workspace();
                 } else if secondary {
@@ -401,12 +409,12 @@ impl AppView {
                 true
             }
             "f2" if !secondary && !alt => {
-                if let Some(cursor) = self.tree_sel.cursor.clone() {
-                    let is_dir = self.index.dirs.contains(&cursor);
+                if let Some(cursor) = self.sidebar.tree_sel.cursor.clone() {
+                    let is_dir = self.core.index.dirs.contains(&cursor);
                     if is_dir || cursor.ends_with(".md") {
                         self.start_tree_rename(cursor, is_dir);
                     } else {
-                        self.status_msg = "该文件类型不支持行内重命名".into();
+                        self.core.status_msg = "该文件类型不支持行内重命名".into();
                     }
                 }
                 true
@@ -420,7 +428,7 @@ impl AppView {
                 true
             }
             "escape" => {
-                self.tree_focused = false;
+                self.sidebar.tree_focused = false;
                 true
             }
             _ => false,

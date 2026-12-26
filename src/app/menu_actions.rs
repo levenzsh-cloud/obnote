@@ -10,6 +10,7 @@ impl AppView {
         a.insert("copy".into(), MenuAction::ReadingCopy);
         a.insert("select-all".into(), MenuAction::ReadingSelectAll);
         let has_sel = self
+            .edit
             .reading_sel
             .as_ref()
             .map(|sel| reading::is_dragged(sel.anchor, sel.head))
@@ -95,11 +96,12 @@ impl AppView {
                 M::new("ai-translate", "AI 翻译").icon("type"),
             ]),
         ];
-        let defs = self.registry.editor_menu.clone();
+        let defs = self.core.registry.editor_menu.clone();
         let (path, selection) = match self.active_rel() {
             Some(rel) => {
-                let leaf = self.focused_leaf;
+                let leaf = self.space.focused_leaf;
                 let selection = self
+                    .edit
                     .editors
                     .get(&(leaf, rel.clone()))
                     .map(|ed| ed.selected_text().to_string())
@@ -118,25 +120,29 @@ impl AppView {
     }
 
     pub(crate) fn save_bookmarks(&self) {
-        if let Ok(json) = serde_json::to_string_pretty(&self.bookmarks) {
-            let _ =
-                vaultfs::atomic_write(&self.index.root, ".obnote/bookmarks.json", json.as_bytes());
+        if let Ok(json) = serde_json::to_string_pretty(&self.space.bookmarks) {
+            let _ = vaultfs::atomic_write(
+                &self.core.index.root,
+                ".obnote/bookmarks.json",
+                json.as_bytes(),
+            );
         }
     }
 
     pub(crate) fn after_tabs_changed(&mut self, leaf_id: u64) {
         // Leaf emptied by a bulk close: collapse the split if possible.
         let empty = self
+            .space
             .layout
             .leaf(leaf_id)
             .map(|l| l.tabs.is_empty())
             .unwrap_or(false);
         if empty {
             let mut ids = Vec::new();
-            self.layout.leaf_ids(&mut ids);
-            if ids.len() > 1 && self.layout.close_leaf(leaf_id) {
-                if self.focused_leaf == leaf_id {
-                    self.focused_leaf = self.layout.first_leaf_id();
+            self.space.layout.leaf_ids(&mut ids);
+            if ids.len() > 1 && self.space.layout.close_leaf(leaf_id) {
+                if self.space.focused_leaf == leaf_id {
+                    self.space.focused_leaf = self.space.layout.first_leaf_id();
                 }
             }
         }
@@ -146,7 +152,7 @@ impl AppView {
     /// Move a tab into a fresh split of its own leaf (Obsidian
     /// 左右/上下分屏 tab-menu semantics). A lone tab duplicates.
     pub(crate) fn split_tab(&mut self, leaf_id: u64, idx: usize, dir: SplitDir) {
-        let Some(leaf) = self.layout.leaf(leaf_id).cloned() else {
+        let Some(leaf) = self.space.layout.leaf(leaf_id).cloned() else {
             return;
         };
         let Some(rel) = leaf.tabs.get(idx).cloned() else {
@@ -157,31 +163,32 @@ impl AppView {
             self.split_focused(dir, Some(rel));
             return;
         }
-        let mut next = self.next_id;
-        let Some(new_leaf) = self
-            .layout
-            .split_leaf(leaf_id, dir, Some(rel.clone()), &mut next)
+        let mut next = self.space.next_id;
+        let Some(new_leaf) =
+            self.space
+                .layout
+                .split_leaf(leaf_id, dir, Some(rel.clone()), &mut next)
         else {
             return;
         };
-        self.next_id = next;
-        if let Some(old) = self.layout.leaf_mut(leaf_id) {
+        self.space.next_id = next;
+        if let Some(old) = self.space.layout.leaf_mut(leaf_id) {
             old.tabs.retain(|t| t != &rel);
             if old.active >= old.tabs.len() {
                 old.active = old.tabs.len().saturating_sub(1);
             }
         }
-        if let Some(ed) = self.editors.remove(&(leaf_id, rel.clone())) {
-            self.editors.insert((new_leaf, rel.clone()), ed);
+        if let Some(ed) = self.edit.editors.remove(&(leaf_id, rel.clone())) {
+            self.edit.editors.insert((new_leaf, rel.clone()), ed);
         }
         // The moved tab keeps its own mode in the new split.
         let mode = leaf
             .tab_mode(&rel)
             .unwrap_or_else(|| self.default_tab_mode());
-        if let Some(l) = self.layout.leaf_mut(new_leaf) {
+        if let Some(l) = self.space.layout.leaf_mut(new_leaf) {
             l.set_active_mode(mode);
         }
-        self.focused_leaf = new_leaf;
+        self.space.focused_leaf = new_leaf;
         self.persist_workspace();
     }
 
@@ -191,26 +198,26 @@ impl AppView {
         let trash_rel = format!(".trash/{}", rel.rsplit('/').next().unwrap_or(rel));
         let mut target = trash_rel.clone();
         let mut n = 1;
-        while self.index.root.join(&target).exists() {
+        while self.core.index.root.join(&target).exists() {
             n += 1;
             target = format!("{trash_rel}.{n}");
         }
-        match vaultfs::rename(&self.index.root, rel, &target) {
+        match vaultfs::rename(&self.core.index.root, rel, &target) {
             Ok(()) => {
-                self.index.remove(rel);
-                self.index.remove_other_file(rel);
-                self.tree_sel.selected.remove(rel);
-                if self.tree_sel.cursor.as_deref() == Some(rel) {
-                    self.tree_sel.cursor = None;
+                self.core.index.remove(rel);
+                self.core.index.remove_other_file(rel);
+                self.sidebar.tree_sel.selected.remove(rel);
+                if self.sidebar.tree_sel.cursor.as_deref() == Some(rel) {
+                    self.sidebar.tree_sel.cursor = None;
                 }
-                if self.tree_sel.anchor.as_deref() == Some(rel) {
-                    self.tree_sel.anchor = None;
+                if self.sidebar.tree_sel.anchor.as_deref() == Some(rel) {
+                    self.sidebar.tree_sel.anchor = None;
                 }
-                for hist in self.histories.values_mut() {
+                for hist in self.space.histories.values_mut() {
                     hist.remove(rel);
                 }
-                self.recent_notes.retain(|r| r != rel);
-                self.bookmarks.retain(|b| b != rel);
+                self.space.recent_notes.retain(|r| r != rel);
+                self.space.bookmarks.retain(|b| b != rel);
                 self.save_bookmarks();
                 fn strip(node: &mut Node, rel: &str) {
                     match node {
@@ -227,16 +234,16 @@ impl AppView {
                         }
                     }
                 }
-                strip(&mut self.layout, rel);
-                self.editors.retain(|(_, r), _| r != rel);
-                self.qdoc_states.remove(rel);
-                self.deleted_open.remove(rel);
-                self.conflicts.remove(rel);
-                self.status_msg = format!("已移入 .trash：{rel}");
+                strip(&mut self.space.layout, rel);
+                self.edit.editors.retain(|(_, r), _| r != rel);
+                self.data.qdoc_states.remove(rel);
+                self.sync.deleted_open.remove(rel);
+                self.sync.conflicts.remove(rel);
+                self.core.status_msg = format!("已移入 .trash：{rel}");
                 self.persist_workspace();
                 self.emit_plugin_event("noteDeleted", serde_json::json!({"path": rel}));
             }
-            Err(err) => self.status_msg = err,
+            Err(err) => self.core.status_msg = err,
         }
     }
 
@@ -245,37 +252,40 @@ impl AppView {
             return;
         }
         if !source.ends_with(".md") || !target.ends_with(".md") {
-            self.status_msg = "合并文件只支持 .md 笔记".into();
+            self.core.status_msg = "合并文件只支持 .md 笔记".into();
             return;
         }
         self.save_rel(source);
         self.save_rel(target);
         let src_text = self
+            .core
             .index
             .note(source)
             .and_then(|e| e.content.as_deref())
             .unwrap_or_default();
         let tgt_text = self
+            .core
             .index
             .note(target)
             .and_then(|e| e.content.as_deref())
             .unwrap_or_default();
         let merged = format!("{}\n\n{}", tgt_text.trim_end(), src_text.trim_start());
-        match vaultfs::atomic_write(&self.index.root, target, merged.as_bytes()) {
+        match vaultfs::atomic_write(&self.core.index.root, target, merged.as_bytes()) {
             Ok(()) => {
                 self.record_self_write(target, &merged);
-                self.index.upsert_content(target, &merged);
+                self.core.index.upsert_content(target, &merged);
                 self.refresh_editors(target, &merged);
                 self.delete_note(source);
                 self.open_note(target);
-                self.status_msg = format!("已将 {source} 合并到 {target}（源文件在 .trash）");
+                self.core.status_msg = format!("已将 {source} 合并到 {target}（源文件在 .trash）");
             }
-            Err(err) => self.status_msg = err,
+            Err(err) => self.core.status_msg = err,
         }
     }
 
     pub(crate) fn add_property(&mut self, leaf_id: u64, idx: usize) {
         let Some(rel) = self
+            .space
             .layout
             .leaf(leaf_id)
             .and_then(|l| l.tabs.get(idx).cloned())
@@ -283,7 +293,7 @@ impl AppView {
             return;
         };
         self.set_focus(leaf_id);
-        if let Some(l) = self.layout.leaf_mut(leaf_id) {
+        if let Some(l) = self.space.layout.leaf_mut(leaf_id) {
             l.active = idx;
             l.graph = false;
         }
@@ -292,18 +302,19 @@ impl AppView {
         }
         self.ensure_editor(leaf_id, &rel);
         let computed = self
+            .edit
             .editors
             .get(&(leaf_id, rel.clone()))
             .map(|ed| insert_property(&ed.text));
         if let (Some((new_text, caret)), Some(ed)) =
-            (computed, self.editors.get_mut(&(leaf_id, rel.clone())))
+            (computed, self.edit.editors.get_mut(&(leaf_id, rel.clone())))
         {
             ed.text = new_text;
             ed.anchor = caret;
             ed.head = caret;
             ed.dirty = true;
         }
-        self.status_msg = "已增加属性，输入属性名与值".into();
+        self.core.status_msg = "已增加属性，输入属性名与值".into();
     }
 
     pub(crate) fn run_menu_action(&mut self, action: MenuAction, cx: &mut Context<Self>) {
@@ -317,20 +328,20 @@ impl AppView {
         }
         match action {
             MenuAction::GraphLocal { rel } => {
-                self.graph_state.local = true;
-                self.graph_state.center = Some(rel);
-                if let Some(leaf) = self.layout.leaf_mut(self.focused_leaf) {
+                self.data.graph_state.local = true;
+                self.data.graph_state.center = Some(rel);
+                if let Some(leaf) = self.space.layout.leaf_mut(self.space.focused_leaf) {
                     leaf.graph = true;
                 }
-                self.graph_state.invalidate();
+                self.data.graph_state.invalidate();
             }
-            MenuAction::GraphResetView => self.graph_state.reset_view(),
+            MenuAction::GraphResetView => self.data.graph_state.reset_view(),
             MenuAction::GraphToggleLocal => {
-                self.graph_state.local = !self.graph_state.local;
-                if self.graph_state.local && self.graph_state.center.is_none() {
-                    self.graph_state.center = self.active_rel();
+                self.data.graph_state.local = !self.data.graph_state.local;
+                if self.data.graph_state.local && self.data.graph_state.center.is_none() {
+                    self.data.graph_state.center = self.active_rel();
                 }
-                self.graph_state.invalidate();
+                self.data.graph_state.invalidate();
             }
             MenuAction::CanvasAddText => self.canvas_add_node("text", cx),
             MenuAction::CanvasAddFile => self.canvas_add_node("file", cx),
@@ -371,28 +382,28 @@ impl AppView {
                 self.close_tab(leaf, idx);
             }
             MenuAction::TabCloseOthers { leaf, idx } => {
-                if let Some(l) = self.layout.leaf_mut(leaf) {
+                if let Some(l) = self.space.layout.leaf_mut(leaf) {
                     l.close_others(idx);
                 }
                 self.after_tabs_changed(leaf);
             }
             MenuAction::TabCloseRight { leaf, idx } => {
-                if let Some(l) = self.layout.leaf_mut(leaf) {
+                if let Some(l) = self.space.layout.leaf_mut(leaf) {
                     l.close_right(idx);
                 }
                 self.after_tabs_changed(leaf);
             }
             MenuAction::TabCloseAll { leaf } => {
-                if let Some(l) = self.layout.leaf_mut(leaf) {
+                if let Some(l) = self.space.layout.leaf_mut(leaf) {
                     l.close_all();
                 }
                 self.after_tabs_changed(leaf);
             }
             MenuAction::TabPin { leaf, idx } => {
-                if let Some(l) = self.layout.leaf_mut(leaf) {
+                if let Some(l) = self.space.layout.leaf_mut(leaf) {
                     if let Some(rel) = l.tabs.get(idx).cloned() {
                         let pinned = l.toggle_pin(&rel);
-                        self.status_msg = if pinned {
+                        self.core.status_msg = if pinned {
                             format!("已锁定标签页：{}", index::title_of(&rel))
                         } else {
                             format!("已取消锁定：{}", index::title_of(&rel))
@@ -402,10 +413,10 @@ impl AppView {
                 self.persist_workspace();
             }
             MenuAction::TabLinkTo { leaf, target } => {
-                if let Some(l) = self.layout.leaf_mut(leaf) {
+                if let Some(l) = self.space.layout.leaf_mut(leaf) {
                     l.linked = target;
                 }
-                self.status_msg = match target {
+                self.core.status_msg = match target {
                     Some(_) => "已关联标签页：在目标分屏打开的笔记会同步到此分屏".into(),
                     None => "已取消关联标签页".into(),
                 };
@@ -418,7 +429,7 @@ impl AppView {
                 if mode == EditorMode::Reading {
                     self.save_leaf(leaf);
                 }
-                if let Some(l) = self.layout.leaf_mut(leaf) {
+                if let Some(l) = self.space.layout.leaf_mut(leaf) {
                     if let Some(rel) = l.tabs.get(idx).cloned() {
                         l.set_tab_mode(&rel, tab_mode_of(mode));
                     }
@@ -438,34 +449,35 @@ impl AppView {
             MenuAction::TabSplit { leaf, idx, dir } => self.split_tab(leaf, idx, dir),
             MenuAction::TabRename { leaf, idx } => {
                 if let Some(rel) = self
+                    .space
                     .layout
                     .leaf(leaf)
                     .and_then(|l| l.tabs.get(idx).cloned())
                 {
                     self.set_focus(leaf);
-                    self.rename_target = Some(rel.clone());
-                    self.palette_mode = PaletteMode::Rename;
-                    self.palette_query = index::title_of(&rel);
-                    self.palette_index = 0;
-                    self.palette_open = true;
+                    self.sync.rename_target = Some(rel.clone());
+                    self.overlays.palette_mode = PaletteMode::Rename;
+                    self.overlays.palette_query = index::title_of(&rel);
+                    self.overlays.palette_index = 0;
+                    self.overlays.palette_open = true;
                 }
             }
             MenuAction::TabBookmark { idx_rel } => {
-                if let Some(pos) = self.bookmarks.iter().position(|b| b == &idx_rel) {
-                    self.bookmarks.remove(pos);
-                    self.status_msg = "已取消收藏".into();
+                if let Some(pos) = self.space.bookmarks.iter().position(|b| b == &idx_rel) {
+                    self.space.bookmarks.remove(pos);
+                    self.core.status_msg = "已取消收藏".into();
                 } else {
-                    self.bookmarks.push(idx_rel);
-                    self.status_msg = "已收藏（左栏书签视图）".into();
+                    self.space.bookmarks.push(idx_rel);
+                    self.core.status_msg = "已收藏（左栏书签视图）".into();
                 }
                 self.save_bookmarks();
             }
             MenuAction::TabMerge { source } => {
-                self.merge_source = Some(source);
-                self.palette_mode = PaletteMode::Merge;
-                self.palette_query.clear();
-                self.palette_index = 0;
-                self.palette_open = true;
+                self.overlays.merge_source = Some(source);
+                self.overlays.palette_mode = PaletteMode::Merge;
+                self.overlays.palette_query.clear();
+                self.overlays.palette_index = 0;
+                self.overlays.palette_open = true;
             }
             MenuAction::TabAddProperty { leaf, idx } => {
                 self.add_property(leaf, idx);
@@ -474,42 +486,42 @@ impl AppView {
             MenuAction::CopyPath { rel, kind } => {
                 let text = match kind {
                     CopyKind::Relative => rel.clone(),
-                    CopyKind::Absolute => self.index.root.join(&rel).display().to_string(),
+                    CopyKind::Absolute => self.core.index.root.join(&rel).display().to_string(),
                     CopyKind::Wikilink => format!("[[{}]]", index::title_of(&rel)),
                 };
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
-                self.status_msg = "已复制到剪贴板".into();
+                self.core.status_msg = "已复制到剪贴板".into();
             }
             MenuAction::RevealInTree { rel } => {
                 // Reveal only: never switch/open a tab (Obsidian).
-                self.left_visible = true;
-                self.left_view = LeftView::Files;
+                self.sidebar.left_visible = true;
+                self.sidebar.left_view = LeftView::Files;
                 self.expand_tree_ancestors(&rel);
-                *self.tree_locate.borrow_mut() = true;
-                *self.tree_locate_rel.borrow_mut() = Some(rel);
+                *self.sidebar.tree_locate.borrow_mut() = true;
+                *self.sidebar.tree_locate_rel.borrow_mut() = Some(rel);
                 self.persist_workspace();
             }
             MenuAction::OpenRightView { view } => {
-                self.right_visible = true;
-                self.right_view = view;
-                self.plugin_sidebar = None;
+                self.sidebar.right_visible = true;
+                self.sidebar.right_view = view;
+                self.plugins.plugin_sidebar = None;
                 self.persist_workspace();
             }
             MenuAction::OpenDefault { rel } => {
-                let path = self.index.root.join(&rel);
+                let path = self.core.index.root.join(&rel);
                 match open_with_system(&path, false) {
-                    Ok(()) => self.status_msg = format!("已用默认应用打开 {rel}"),
-                    Err(e) => self.status_msg = format!("用默认应用打开 {rel} 失败：{e}"),
+                    Ok(()) => self.core.status_msg = format!("已用默认应用打开 {rel}"),
+                    Err(e) => self.core.status_msg = format!("用默认应用打开 {rel} 失败：{e}"),
                 }
             }
             MenuAction::RevealOs { rel } => {
-                let path = self.index.root.join(&rel);
+                let path = self.core.index.root.join(&rel);
                 if let Err(e) = open_with_system(&path, true) {
-                    self.status_msg = format!("在文件管理器中显示 {rel} 失败：{e}");
+                    self.core.status_msg = format!("在文件管理器中显示 {rel} 失败：{e}");
                 }
             }
             MenuAction::DeleteNote { rel } => {
-                self.confirm = Some(ConfirmState {
+                self.overlays.confirm = Some(ConfirmState {
                     title: "删除文件？".into(),
                     body: format!(
                         "「{}」将移入 Vault 的 .trash 文件夹，可手动恢复。",
@@ -529,6 +541,7 @@ impl AppView {
             MenuAction::FolderNewFolder { dir } => self.create_folder_in(&dir),
             MenuAction::TreeNewNote => {
                 let folder = self
+                    .core
                     .settings
                     .new_note_folder
                     .trim()
@@ -564,12 +577,13 @@ impl AppView {
             MenuAction::FolderRename { rel } => self.start_tree_rename(rel, true),
             MenuAction::FolderDelete { rel } => {
                 let count = self
+                    .core
                     .index
                     .entries
                     .keys()
                     .filter(|k| k.starts_with(&format!("{rel}/")))
                     .count();
-                self.confirm = Some(ConfirmState {
+                self.overlays.confirm = Some(ConfirmState {
                     title: "删除文件夹？".into(),
                     body: format!(
                         "文件夹「{rel}」及其中 {count} 篇笔记将移入 Vault 的 .trash，可手动恢复。"
@@ -580,7 +594,7 @@ impl AppView {
             }
             MenuAction::MoveTreeItems { target } => {
                 let rows = self.visible_tree_rows();
-                let sources = self.tree_sel.ordered(&rows);
+                let sources = self.sidebar.tree_sel.ordered(&rows);
                 if !sources.is_empty() {
                     self.move_tree_items(&sources, &target);
                 }
@@ -592,7 +606,7 @@ impl AppView {
                 if let Some(text) = self.reading_selected_text() {
                     if !text.is_empty() {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        self.status_msg = "已复制".into();
+                        self.core.status_msg = "已复制".into();
                     }
                 }
             }
@@ -655,7 +669,7 @@ impl AppView {
             }
             MenuAction::TabListPick { leaf, idx } => {
                 self.set_focus(leaf);
-                if let Some(l) = self.layout.leaf_mut(leaf) {
+                if let Some(l) = self.space.layout.leaf_mut(leaf) {
                     l.active = idx;
                     l.graph = false;
                 }
@@ -675,35 +689,35 @@ impl AppView {
             }
             MenuAction::MoreCloseTab { leaf } => {
                 self.set_focus(leaf);
-                let idx = self.layout.leaf(leaf).map(|l| l.active).unwrap_or(0);
+                let idx = self.space.layout.leaf(leaf).map(|l| l.active).unwrap_or(0);
                 self.close_tab(leaf, idx);
             }
             MenuAction::MoreRename { leaf } => {
-                let idx = self.layout.leaf(leaf).map(|l| l.active).unwrap_or(0);
+                let idx = self.space.layout.leaf(leaf).map(|l| l.active).unwrap_or(0);
                 self.run_menu_action(MenuAction::TabRename { leaf, idx }, cx);
             }
             MenuAction::MoreSettings => {
-                self.settings_open = true;
-                self.editing_field = None;
+                self.prefs.settings_open = true;
+                self.edit.editing_field = None;
             }
             MenuAction::PropSetType { key, ty } => {
-                self.prop_types.insert(key.clone(), ty);
+                self.data.prop_types.insert(key.clone(), ty);
                 self.save_prop_types();
-                self.status_msg = format!("属性 {key} 类型设为{}", ty.label_cn());
+                self.core.status_msg = format!("属性 {key} 类型设为{}", ty.label_cn());
             }
             MenuAction::AiInline { action } => {
                 self.ai_inline(&action, cx);
             }
             MenuAction::PropDelete { rel, key } => match self.delete_property(&rel, &key) {
-                Ok(()) => self.status_msg = format!("已删除属性 {key}"),
-                Err(e) => self.status_msg = e,
+                Ok(()) => self.core.status_msg = format!("已删除属性 {key}"),
+                Err(e) => self.core.status_msg = e,
             },
         }
         cx.notify();
     }
 
     pub(crate) fn run_confirm(&mut self, cx: &mut Context<Self>) {
-        if let Some(confirm) = self.confirm.take() {
+        if let Some(confirm) = self.overlays.confirm.take() {
             match confirm.action {
                 ConfirmAction::DeleteNote(rel) => self.delete_note(&rel),
                 ConfirmAction::DeleteFolder(rel) => self.delete_folder(&rel),
@@ -714,12 +728,12 @@ impl AppView {
                     // Re-validate at the point of use, not only when
                     // the confirmation was raised.
                     if !canvas::is_openable_link_url(&url) {
-                        self.status_msg =
+                        self.core.status_msg =
                             format!("链接卡 URL 不可打开（仅支持 http/https）：{url}");
                     } else {
                         match open_with_system_url(&url) {
-                            Ok(()) => self.status_msg = format!("已在浏览器打开 {url}"),
-                            Err(e) => self.status_msg = format!("打开链接失败：{e}"),
+                            Ok(()) => self.core.status_msg = format!("已在浏览器打开 {url}"),
+                            Err(e) => self.core.status_msg = format!("打开链接失败：{e}"),
                         }
                     }
                 }

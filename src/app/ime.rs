@@ -10,23 +10,23 @@ impl AppView {
     /// included): a focused plugin input owns composition even
     /// inside the settings modal (plugin settings pages).
     pub(crate) fn plugin_input_active(&self) -> bool {
-        self.plugin_input.is_focused()
-            && !self.palette_open
-            && self.context_menu.is_none()
-            && self.plugin_popover.is_none()
-            && self.confirm.is_none()
-            && self.approval_pending.is_none()
+        self.plugins.plugin_input.is_focused()
+            && !self.overlays.palette_open
+            && self.overlays.context_menu.is_none()
+            && self.plugins.plugin_popover.is_none()
+            && self.overlays.confirm.is_none()
+            && self.plugins.approval_pending.is_none()
     }
 
     /// AI chat input is the text-input target (IME included).
     pub(crate) fn ai_input_active(&self) -> bool {
-        self.ai.input_focused
-            && self.right_visible
-            && self.right_view == RightView::Ai
-            && !self.palette_open
-            && !self.settings_open
-            && self.context_menu.is_none()
-            && self.confirm.is_none()
+        self.assist.ai.input_focused
+            && self.sidebar.right_visible
+            && self.sidebar.right_view == RightView::Ai
+            && !self.overlays.palette_open
+            && !self.prefs.settings_open
+            && self.overlays.context_menu.is_none()
+            && self.overlays.confirm.is_none()
     }
 }
 
@@ -59,18 +59,18 @@ impl EntityInputHandler for AppView {
         {
             return false;
         }
-        !self.palette_open
-            && !self.settings_open
-            && self.find.as_ref().map(|f| !f.focused).unwrap_or(true)
-            && self.context_menu.is_none()
-            && self.confirm.is_none()
+        !self.overlays.palette_open
+            && !self.prefs.settings_open
+            && self.edit.find.as_ref().map(|f| !f.focused).unwrap_or(true)
+            && self.overlays.context_menu.is_none()
+            && self.overlays.confirm.is_none()
             && !self.graph_open()
-            && !self.search_focused
+            && !self.sidebar.search_focused
             && !self
                 .active_rel()
                 .map(|r| is_empty_tab(&r) || r.starts_with("plugin:"))
                 .unwrap_or(true)
-            && self.mode_of(self.focused_leaf) != EditorMode::Reading
+            && self.mode_of(self.space.focused_leaf) != EditorMode::Reading
     }
 
     fn text_for_range(
@@ -82,6 +82,7 @@ impl EntityInputHandler for AppView {
     ) -> Option<String> {
         if self.plugin_input_active() {
             let text = self
+                .plugins
                 .plugin_input
                 .editor
                 .text_for_utf16_range(range.clone())?;
@@ -89,7 +90,7 @@ impl EntityInputHandler for AppView {
             return Some(text);
         }
         if self.ai_input_active() {
-            let text = self.ai.input.text_for_utf16_range(range.clone())?;
+            let text = self.assist.ai.input.text_for_utf16_range(range.clone())?;
             *adjusted_range = Some(range);
             return Some(text);
         }
@@ -116,7 +117,7 @@ impl EntityInputHandler for AppView {
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
         if self.plugin_input_active() {
-            let ed = &self.plugin_input.editor;
+            let ed = &self.plugins.plugin_input.editor;
             let sel = ed.selection();
             return Some(UTF16Selection {
                 range: ed.byte_to_utf16(sel.start)..ed.byte_to_utf16(sel.end),
@@ -124,7 +125,7 @@ impl EntityInputHandler for AppView {
             });
         }
         if self.ai_input_active() {
-            let ed = &self.ai.input;
+            let ed = &self.assist.ai.input;
             let sel = ed.selection();
             return Some(UTF16Selection {
                 range: ed.byte_to_utf16(sel.start)..ed.byte_to_utf16(sel.end),
@@ -153,14 +154,14 @@ impl EntityInputHandler for AppView {
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
         if self.plugin_input_active() {
-            let ed = &self.plugin_input.editor;
+            let ed = &self.plugins.plugin_input.editor;
             return ed
                 .marked
                 .as_ref()
                 .map(|m| ed.byte_to_utf16(m.start)..ed.byte_to_utf16(m.end));
         }
         if self.ai_input_active() {
-            let ed = &self.ai.input;
+            let ed = &self.assist.ai.input;
             return ed
                 .marked
                 .as_ref()
@@ -173,7 +174,7 @@ impl EntityInputHandler for AppView {
             return self.qdoc_input_marked_range();
         }
         let rel = self.active_rel()?;
-        let ed = self.editors.get(&(self.focused_leaf, rel))?;
+        let ed = self.edit.editors.get(&(self.space.focused_leaf, rel))?;
         ed.marked
             .as_ref()
             .map(|m| ed.byte_to_utf16(m.start)..ed.byte_to_utf16(m.end))
@@ -181,12 +182,12 @@ impl EntityInputHandler for AppView {
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.plugin_input_active() {
-            self.plugin_input.editor.unmark();
+            self.plugins.plugin_input.editor.unmark();
             cx.notify();
             return;
         }
         if self.ai_input_active() {
-            self.ai.input.unmark();
+            self.assist.ai.input.unmark();
             cx.notify();
             return;
         }
@@ -218,27 +219,32 @@ impl EntityInputHandler for AppView {
         }
         if self.plugin_input_active() {
             let byte_range = range.map(|r| {
-                self.plugin_input.editor.utf16_to_byte(r.start)
-                    ..self.plugin_input.editor.utf16_to_byte(r.end)
+                self.plugins.plugin_input.editor.utf16_to_byte(r.start)
+                    ..self.plugins.plugin_input.editor.utf16_to_byte(r.end)
             });
             // Single-line nodes never take a newline from IME /
             // dictation commits.
             let text = if matches!(
-                self.plugin_input.mode,
+                self.plugins.plugin_input.mode,
                 schema_ui::SchemaInputMode::Textarea | schema_ui::SchemaInputMode::Composer
             ) {
                 text.to_string()
             } else {
                 text.replace(['\n', '\r'], " ")
             };
-            self.plugin_input.editor.commit_text(byte_range, &text);
+            self.plugins
+                .plugin_input
+                .editor
+                .commit_text(byte_range, &text);
             cx.notify();
             return;
         }
         if self.ai_input_active() {
-            let byte_range = range
-                .map(|r| self.ai.input.utf16_to_byte(r.start)..self.ai.input.utf16_to_byte(r.end));
-            self.ai.input.commit_text(byte_range, text);
+            let byte_range = range.map(|r| {
+                self.assist.ai.input.utf16_to_byte(r.start)
+                    ..self.assist.ai.input.utf16_to_byte(r.end)
+            });
+            self.assist.ai.input.commit_text(byte_range, text);
             cx.notify();
             return;
         }
@@ -255,8 +261,9 @@ impl EntityInputHandler for AppView {
         // Convert UTF-16 range to bytes before borrowing mutably twice.
         let byte_range = match (range, self.active_rel()) {
             (Some(r), Some(rel)) => self
+                .edit
                 .editors
-                .get(&(self.focused_leaf, rel))
+                .get(&(self.space.focused_leaf, rel))
                 .map(|ed| ed.utf16_to_byte(r.start)..ed.utf16_to_byte(r.end)),
             _ => None,
         };
@@ -281,8 +288,8 @@ impl EntityInputHandler for AppView {
         }
         if self.plugin_input_active() {
             let byte_range = range.map(|r| {
-                self.plugin_input.editor.utf16_to_byte(r.start)
-                    ..self.plugin_input.editor.utf16_to_byte(r.end)
+                self.plugins.plugin_input.editor.utf16_to_byte(r.start)
+                    ..self.plugins.plugin_input.editor.utf16_to_byte(r.end)
             });
             let selected = new_selected_range.map(|r| {
                 let conv = |u: usize| {
@@ -298,9 +305,10 @@ impl EntityInputHandler for AppView {
                 conv(r.start)..conv(r.end)
             });
             if new_text.is_empty() {
-                self.plugin_input.editor.cancel_marked();
+                self.plugins.plugin_input.editor.cancel_marked();
             } else {
-                self.plugin_input
+                self.plugins
+                    .plugin_input
                     .editor
                     .set_marked(byte_range, new_text, selected);
             }
@@ -308,8 +316,10 @@ impl EntityInputHandler for AppView {
             return;
         }
         if self.ai_input_active() {
-            let byte_range = range
-                .map(|r| self.ai.input.utf16_to_byte(r.start)..self.ai.input.utf16_to_byte(r.end));
+            let byte_range = range.map(|r| {
+                self.assist.ai.input.utf16_to_byte(r.start)
+                    ..self.assist.ai.input.utf16_to_byte(r.end)
+            });
             let selected = new_selected_range.map(|r| {
                 let conv = |u: usize| {
                     let mut units = 0usize;
@@ -324,9 +334,12 @@ impl EntityInputHandler for AppView {
                 conv(r.start)..conv(r.end)
             });
             if new_text.is_empty() {
-                self.ai.input.cancel_marked();
+                self.assist.ai.input.cancel_marked();
             } else {
-                self.ai.input.set_marked(byte_range, new_text, selected);
+                self.assist
+                    .ai
+                    .input
+                    .set_marked(byte_range, new_text, selected);
             }
             cx.notify();
             return;
@@ -345,8 +358,9 @@ impl EntityInputHandler for AppView {
         }
         let byte_range = match (range, self.active_rel()) {
             (Some(r), Some(rel)) => self
+                .edit
                 .editors
-                .get(&(self.focused_leaf, rel))
+                .get(&(self.space.focused_leaf, rel))
                 .map(|ed| ed.utf16_to_byte(r.start)..ed.utf16_to_byte(r.end)),
             _ => None,
         };
@@ -386,14 +400,14 @@ impl EntityInputHandler for AppView {
         if self.plugin_input_active() {
             // Anchor the candidate window at the input's click
             // point (schema nodes have no shaped-text geometry).
-            let (x, y) = self.plugin_input_rect;
+            let (x, y) = self.plugins.plugin_input_rect;
             return Some(Bounds {
                 origin: point(px(x), px(y + 18.)),
                 size: size(px(2.), px(18.)),
             });
         }
         if self.ai_input_active() {
-            let (x, y, w, h) = *self.ai.input_rect.borrow();
+            let (x, y, w, h) = *self.assist.ai.input_rect.borrow();
             return Some(Bounds {
                 origin: point(px(x), px(y)),
                 size: size(px(w.max(2.)), px(h.max(18.))),
@@ -416,12 +430,12 @@ impl EntityInputHandler for AppView {
             });
         }
         let rel = self.active_rel()?;
-        let ed = self.editors.get(&(self.focused_leaf, rel))?;
+        let ed = self.edit.editors.get(&(self.space.focused_leaf, rel))?;
         let start = ed.utf16_to_byte(range_utf16.start);
         let end = ed.utf16_to_byte(range_utf16.end);
-        let (x1, y, lh) = self.caret_point(self.focused_leaf, start)?;
+        let (x1, y, lh) = self.caret_point(self.space.focused_leaf, start)?;
         let (x2, _, _) = self
-            .caret_point(self.focused_leaf, end)
+            .caret_point(self.space.focused_leaf, end)
             .unwrap_or((x1, y, lh));
         Some(Bounds {
             origin: point(px(x1.min(x2)), px(y)),
@@ -436,11 +450,16 @@ impl EntityInputHandler for AppView {
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         if self.plugin_input_active() {
-            let ed = &self.plugin_input.editor;
+            let ed = &self.plugins.plugin_input.editor;
             return Some(ed.byte_to_utf16(ed.head));
         }
         if self.ai_input_active() {
-            return Some(self.ai.input.byte_to_utf16(self.ai.input.head));
+            return Some(
+                self.assist
+                    .ai
+                    .input
+                    .byte_to_utf16(self.assist.ai.input.head),
+            );
         }
         if self.canvas_input_active() {
             // No shaped-text hit testing in cards yet; report the
@@ -450,10 +469,13 @@ impl EntityInputHandler for AppView {
         if self.qdoc_input_active() {
             return self.qdoc_input_head_utf16();
         }
-        let offset =
-            self.offset_for_point(self.focused_leaf, f32::from(point.x), f32::from(point.y))?;
+        let offset = self.offset_for_point(
+            self.space.focused_leaf,
+            f32::from(point.x),
+            f32::from(point.y),
+        )?;
         let rel = self.active_rel()?;
-        let ed = self.editors.get(&(self.focused_leaf, rel))?;
+        let ed = self.edit.editors.get(&(self.space.focused_leaf, rel))?;
         Some(ed.byte_to_utf16(offset))
     }
 
@@ -464,15 +486,22 @@ impl EntityInputHandler for AppView {
         cx: &mut Context<Self>,
     ) {
         if self.plugin_input_active() {
-            self.plugin_input.editor.anchor =
-                self.plugin_input.editor.utf16_to_byte(range_utf16.start);
-            self.plugin_input.editor.head = self.plugin_input.editor.utf16_to_byte(range_utf16.end);
+            self.plugins.plugin_input.editor.anchor = self
+                .plugins
+                .plugin_input
+                .editor
+                .utf16_to_byte(range_utf16.start);
+            self.plugins.plugin_input.editor.head = self
+                .plugins
+                .plugin_input
+                .editor
+                .utf16_to_byte(range_utf16.end);
             cx.notify();
             return;
         }
         if self.ai_input_active() {
-            self.ai.input.anchor = self.ai.input.utf16_to_byte(range_utf16.start);
-            self.ai.input.head = self.ai.input.utf16_to_byte(range_utf16.end);
+            self.assist.ai.input.anchor = self.assist.ai.input.utf16_to_byte(range_utf16.start);
+            self.assist.ai.input.head = self.assist.ai.input.utf16_to_byte(range_utf16.end);
             cx.notify();
             return;
         }
@@ -488,8 +517,9 @@ impl EntityInputHandler for AppView {
         }
         let byte_range = match self.active_rel() {
             Some(rel) => self
+                .edit
                 .editors
-                .get(&(self.focused_leaf, rel))
+                .get(&(self.space.focused_leaf, rel))
                 .map(|ed| ed.utf16_to_byte(range_utf16.start)..ed.utf16_to_byte(range_utf16.end)),
             None => None,
         };
@@ -506,11 +536,16 @@ impl EntityInputHandler for AppView {
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         if self.plugin_input_active() {
-            let ed = &self.plugin_input.editor;
+            let ed = &self.plugins.plugin_input.editor;
             return Some(ed.byte_to_utf16(ed.text.len()));
         }
         if self.ai_input_active() {
-            return Some(self.ai.input.byte_to_utf16(self.ai.input.text.len()));
+            return Some(
+                self.assist
+                    .ai
+                    .input
+                    .byte_to_utf16(self.assist.ai.input.text.len()),
+            );
         }
         if self.canvas_input_active() {
             return self.canvas_input_text_len_utf16();

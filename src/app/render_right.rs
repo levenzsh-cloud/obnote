@@ -4,16 +4,17 @@ use crate::*;
 
 impl AppView {
     pub(crate) fn render_right(&self, cx: &mut Context<Self>) -> Div {
-        if let Some((pid, vid)) = self.plugin_sidebar.clone() {
+        if let Some((pid, vid)) = self.plugins.plugin_sidebar.clone() {
             let t = self.theme();
             let (title, view_icon) = self.plugin_view_title(&pid, &vid);
             let schema = self
+                .plugins
                 .plugin_view_cache
                 .get(&(pid.clone(), vid.clone()))
                 .cloned();
             let handler = self.plugin_event_handler(&pid, &vid, cx);
             return div()
-                .w(px(self.right_width))
+                .w(px(self.sidebar.right_width))
                 .flex_none()
                 .flex()
                 .flex_col()
@@ -38,7 +39,7 @@ impl AppView {
                         .child(
                             icon_button(&t, "plugin-sidebar-close", "x", false, "关闭插件面板")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.plugin_sidebar = None;
+                                    this.plugins.plugin_sidebar = None;
                                     cx.notify();
                                 })),
                         ),
@@ -46,20 +47,20 @@ impl AppView {
                 .child(
                     self.scroll_wrap(
                         "plugin-sidebar",
-                        &self.plugin_scroll.clone(),
+                        &self.prefs.plugin_scroll.clone(),
                         div()
                             .id("plugin-sidebar-scroll")
                             .flex_1()
                             .min_h(px(0.))
                             .overflow_y_scroll()
-                            .track_scroll(&self.plugin_scroll)
+                            .track_scroll(&self.prefs.plugin_scroll)
                             .px(px(14.))
                             .pb(px(16.))
                             .child(match schema {
                                 Some(schema) => schema_ui::render_schema(
                                     &self.localize_schema(&pid, &schema),
                                     &self.schema_theme(),
-                                    &self.plugin_input,
+                                    &self.plugins.plugin_input,
                                     &handler,
                                     schema_ui::SchemaScope {
                                         plugin: &pid,
@@ -76,10 +77,10 @@ impl AppView {
                     ),
                 );
         }
-        if self.right_view == RightView::Ai {
+        if self.sidebar.right_view == RightView::Ai {
             return self.render_ai_sidebar(cx);
         }
-        if self.right_view == RightView::Review {
+        if self.sidebar.right_view == RightView::Review {
             return self.render_review_center(cx);
         }
         // View switchers live in the topbar; the panel shows one view.
@@ -88,7 +89,7 @@ impl AppView {
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
-            .track_scroll(&self.right_scroll)
+            .track_scroll(&self.sidebar.right_scroll)
             .px(px(14.))
             .pt(px(12.))
             .pb(px(16.))
@@ -114,14 +115,15 @@ impl AppView {
             }
             // Current heading: last heading at/before the caret
             // (editing) or the reading scroll position (reading).
-            let leaf_id = self.focused_leaf;
+            let leaf_id = self.space.focused_leaf;
             let caret = self
+                .edit
                 .editors
                 .get(&(leaf_id, note.rel_path.clone()))
                 .map(|e| e.head)
                 .unwrap_or(0);
             let reading_frac = if self.mode_of(leaf_id) == EditorMode::Reading {
-                self.reading_scrolls.get(&leaf_id).map(|h| {
+                self.edit.reading_scrolls.get(&leaf_id).map(|h| {
                     let off = -f32::from(h.offset().y);
                     let max = f32::from(h.max_offset().y);
                     if max > 0. {
@@ -176,7 +178,7 @@ impl AppView {
                     .child("打开一篇笔记后显示大纲"),
             );
         }
-        if self.right_view == RightView::Outline {
+        if self.sidebar.right_view == RightView::Outline {
             scroll = scroll.child(outline);
         }
 
@@ -186,7 +188,7 @@ impl AppView {
             .gap(px(1.))
             .child(section_title(&self.theme(), "反向链接"));
         if let Some(note) = self.active_note() {
-            let links = self.index.backlinks(&note.rel_path.clone());
+            let links = self.core.index.backlinks(&note.rel_path.clone());
             if links.is_empty() {
                 backlinks = backlinks.child(
                     div()
@@ -227,6 +229,7 @@ impl AppView {
                         )
                         .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                             if this
+                                .sidebar
                                 .tree_rename
                                 .as_ref()
                                 .map(|r| r.rel == rel)
@@ -241,7 +244,7 @@ impl AppView {
                 );
             }
         }
-        if self.right_view == RightView::Links {
+        if self.sidebar.right_view == RightView::Links {
             // Outgoing links of the focused note, resolved to titles.
             let mut outgoing = div()
                 .flex()
@@ -249,7 +252,7 @@ impl AppView {
                 .gap(px(1.))
                 .child(section_title(&self.theme(), "出链"));
             if let Some(note) = self.active_note() {
-                let out_links = self.index.outgoing(&note.rel_path.clone());
+                let out_links = self.core.index.outgoing(&note.rel_path.clone());
                 if out_links.is_empty() {
                     outgoing = outgoing.child(
                         div()
@@ -303,16 +306,16 @@ impl AppView {
                 .gap(px(1.))
                 .child(section_title(&self.theme(), "多维表引用"));
             if let Some(note) = self.active_note() {
-                let generation = self.index.generation;
-                let mut cache = self.qbase_backlink_cache.borrow_mut();
+                let generation = self.core.index.generation;
+                let mut cache = self.data.qbase_backlink_cache.borrow_mut();
                 let stale = cache
                     .as_ref()
                     .map(|(n, g, _)| n != &note.rel_path || *g != generation)
                     .unwrap_or(true);
                 if stale {
-                    let files: Vec<String> = self.index.qbases.iter().cloned().collect();
+                    let files: Vec<String> = self.core.index.qbases.iter().cloned().collect();
                     let links = crate::qbase_query::qbase_backlinks(
-                        &self.index.root,
+                        &self.core.index.root,
                         &files,
                         &note.rel_path,
                     );
@@ -384,7 +387,7 @@ impl AppView {
         }
 
         let mut chips = div().flex().flex_wrap().gap(px(6.));
-        if self.index.tag_counts().is_empty() {
+        if self.core.index.tag_counts().is_empty() {
             chips = chips.child(
                 div()
                     .px(px(6.))
@@ -394,7 +397,7 @@ impl AppView {
                     .child("暂无标签（在笔记中写 #标签 后这里会出现）"),
             );
         }
-        for (tag, count) in self.index.tag_counts().iter() {
+        for (tag, count) in self.core.index.tag_counts().iter() {
             let tag_owned = tag.clone();
             chips = chips.child(
                 div()
@@ -425,7 +428,7 @@ impl AppView {
                     })),
             );
         }
-        if self.right_view == RightView::Tags {
+        if self.sidebar.right_view == RightView::Tags {
             scroll = scroll.child(
                 div()
                     .flex()
@@ -437,13 +440,13 @@ impl AppView {
         }
 
         div()
-            .w(px(self.right_width))
+            .w(px(self.sidebar.right_width))
             .flex_none()
             .flex()
             .flex_col()
             .bg(c(self.theme().bg_secondary))
             .child({
-                let handle = self.right_scroll.clone();
+                let handle = self.sidebar.right_scroll.clone();
                 self.scroll_wrap("right-panel", &handle, scroll.into_any_element(), cx)
             })
     }
@@ -485,7 +488,11 @@ impl AppView {
         // 32px topbar at x=12 (group ~52px wide) -> reserve 72px.
         // Other platforms keep native decorations, no reserve.
         let traffic_pad = if cfg!(target_os = "macos") { 72. } else { 0. };
-        let ribbon_w = if self.settings.show_ribbon { 44. } else { 0. };
+        let ribbon_w = if self.core.settings.show_ribbon {
+            44.
+        } else {
+            0.
+        };
 
         // Segments follow the animated widths; the collapsed
         // minimum keeps the toggle (and mac traffic lights) put.
@@ -516,7 +523,7 @@ impl AppView {
             .items_center()
             .gap(px(2.))
             .pr(px(6.));
-        if self.left_visible {
+        if self.sidebar.left_visible {
             left_seg = left_seg.pl(px(ribbon_w.max(traffic_pad) + 4.));
             let tabs: [(&str, &str, LeftView, String); 4] = [
                 (
@@ -546,17 +553,17 @@ impl AppView {
             ];
             for (id, name, view, tip) in tabs {
                 left_seg = left_seg.child(
-                    icon_button(&t, id, name, self.left_view == view, &tip).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.left_view = view;
-                            this.left_visible = true;
+                    icon_button(&t, id, name, self.sidebar.left_view == view, &tip).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.sidebar.left_view = view;
+                            this.sidebar.left_visible = true;
                             if view == LeftView::Search {
                                 this.set_active_input(ActiveInput::Search);
                             }
                             this.persist_workspace();
                             cx.notify();
-                        },
-                    )),
+                        }),
+                    ),
                 );
             }
             left_seg = left_seg.child(div().flex_1());
@@ -568,11 +575,11 @@ impl AppView {
                 &t,
                 "toggle-left",
                 "panel-left",
-                self.left_visible,
+                self.sidebar.left_visible,
                 &format!("切换左侧边栏{}", self.hotkey_suffix("toggle-left")),
             )
             .on_click(cx.listener(|this, _, _, cx| {
-                this.left_visible = !this.left_visible;
+                this.sidebar.left_visible = !this.sidebar.left_visible;
                 this.persist_workspace();
                 cx.notify();
             })),
@@ -580,7 +587,7 @@ impl AppView {
 
         // --- center: top leaves' tab bars ---
         let mut leaves = Vec::new();
-        Self::top_leaves(&self.layout, center_w, &mut leaves);
+        Self::top_leaves(&self.space.layout, center_w, &mut leaves);
         let mut center = div()
             .flex_1()
             .min_w(px(0.))
@@ -624,7 +631,7 @@ impl AppView {
             .items_center()
             .gap(px(2.))
             .px(px(6.));
-        if self.right_visible {
+        if self.sidebar.right_visible {
             let tabs: [(&str, &str, RightView, &str); 5] = [
                 ("top-right-outline", "list", RightView::Outline, "大纲"),
                 ("top-right-links", "link", RightView::Links, "反向链接"),
@@ -639,14 +646,14 @@ impl AppView {
             ];
             for (id, name, view, tip) in tabs {
                 right_seg = right_seg.child(
-                    icon_button(&t, id, name, self.right_view == view, tip).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.right_view = view;
-                            this.plugin_sidebar = None;
+                    icon_button(&t, id, name, self.sidebar.right_view == view, tip).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.sidebar.right_view = view;
+                            this.plugins.plugin_sidebar = None;
                             this.persist_workspace();
                             cx.notify();
-                        },
-                    )),
+                        }),
+                    ),
                 );
             }
             right_seg = right_seg.child(div().flex_1());
@@ -656,11 +663,11 @@ impl AppView {
                 &t,
                 "toggle-right",
                 "panel-right",
-                self.right_visible,
+                self.sidebar.right_visible,
                 &format!("切换右侧边栏{}", self.hotkey_suffix("toggle-right")),
             )
             .on_click(cx.listener(|this, _, _, cx| {
-                this.right_visible = !this.right_visible;
+                this.sidebar.right_visible = !this.sidebar.right_visible;
                 this.persist_workspace();
                 cx.notify();
             })),
@@ -690,13 +697,14 @@ impl AppView {
     }
 
     pub(crate) fn tab_list_menu(&mut self, leaf_id: u64, x: f32, y: f32) {
-        let Some(leaf) = self.layout.leaf(leaf_id).cloned() else {
+        let Some(leaf) = self.space.layout.leaf(leaf_id).cloned() else {
             return;
         };
         let mut actions = HashMap::new();
         let mut items = Vec::new();
         for (i, rel) in leaf.tabs.iter().enumerate() {
             let title = self
+                .core
                 .index
                 .entries
                 .get(rel)

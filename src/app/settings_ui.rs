@@ -5,37 +5,45 @@ use crate::*;
 impl AppView {
     pub(crate) fn apply_toggle(&mut self, which: &str) {
         match which {
-            "readable" => self.settings.readable_line_length = !self.settings.readable_line_length,
-            "properties" => self.settings.show_properties = !self.settings.show_properties,
-            "attachments" => self.settings.show_attachments = !self.settings.show_attachments,
-            "ribbon" => self.settings.show_ribbon = !self.settings.show_ribbon,
-            "status" => self.settings.show_status_bar = !self.settings.show_status_bar,
+            "readable" => {
+                self.core.settings.readable_line_length = !self.core.settings.readable_line_length
+            }
+            "properties" => {
+                self.core.settings.show_properties = !self.core.settings.show_properties
+            }
+            "attachments" => {
+                self.core.settings.show_attachments = !self.core.settings.show_attachments
+            }
+            "ribbon" => self.core.settings.show_ribbon = !self.core.settings.show_ribbon,
+            "status" => self.core.settings.show_status_bar = !self.core.settings.show_status_bar,
             "inspiration" => {
-                self.settings.inspiration_enabled = !self.settings.inspiration_enabled;
+                self.core.settings.inspiration_enabled = !self.core.settings.inspiration_enabled;
                 self.rebuild_registry();
             }
             "graph" => {
-                self.settings.core_graph_enabled = !self.settings.core_graph_enabled;
+                self.core.settings.core_graph_enabled = !self.core.settings.core_graph_enabled;
                 self.rebuild_registry();
             }
             "canvas" => {
-                self.settings.core_canvas_enabled = !self.settings.core_canvas_enabled;
+                self.core.settings.core_canvas_enabled = !self.core.settings.core_canvas_enabled;
                 self.rebuild_registry();
             }
             "daily" => {
-                self.settings.core_daily_enabled = !self.settings.core_daily_enabled;
+                self.core.settings.core_daily_enabled = !self.core.settings.core_daily_enabled;
                 self.rebuild_registry();
             }
             "templates" => {
-                self.settings.core_templates_enabled = !self.settings.core_templates_enabled;
+                self.core.settings.core_templates_enabled =
+                    !self.core.settings.core_templates_enabled;
                 self.rebuild_registry();
             }
             "template-on-new" => {
-                self.settings.template_on_new_note = !self.settings.template_on_new_note;
+                self.core.settings.template_on_new_note = !self.core.settings.template_on_new_note;
             }
             "hot-reload" => {
-                self.settings.plugin_dev_hot_reload = !self.settings.plugin_dev_hot_reload;
-                if self.settings.plugin_dev_hot_reload {
+                self.core.settings.plugin_dev_hot_reload =
+                    !self.core.settings.plugin_dev_hot_reload;
+                if self.core.settings.plugin_dev_hot_reload {
                     self.snapshot_plugin_mtimes();
                 }
             }
@@ -104,29 +112,37 @@ impl AppView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         match action {
                             "theme-dark" => {
-                                this.settings.theme = ThemeKind::Dark;
-                                this.settings.theme_id = "dark".into();
-                                this.settings.accent_override = false;
+                                this.core.settings.theme = ThemeKind::Dark;
+                                this.core.settings.theme_id = "dark".into();
+                                this.core.settings.accent_override = false;
                             }
                             "theme-light" => {
-                                this.settings.theme = ThemeKind::Light;
-                                this.settings.theme_id = "light".into();
-                                this.settings.accent_override = false;
+                                this.core.settings.theme = ThemeKind::Light;
+                                this.core.settings.theme_id = "light".into();
+                                this.core.settings.accent_override = false;
                             }
-                            "editor-md" => this.settings.default_editor = DefaultEditor::Markdown,
-                            "editor-block" => this.settings.default_editor = DefaultEditor::Block,
-                            "mode-reading" => this.settings.default_mode = DefaultMode::Reading,
-                            "mode-live" => this.settings.default_mode = DefaultMode::LivePreview,
-                            "mode-source" => this.settings.default_mode = DefaultMode::Source,
-                            "link-wiki" => this.settings.link_format = LinkFormat::Wikilink,
-                            "link-md" => this.settings.link_format = LinkFormat::Markdown,
+                            "editor-md" => {
+                                this.core.settings.default_editor = DefaultEditor::Markdown
+                            }
+                            "editor-block" => {
+                                this.core.settings.default_editor = DefaultEditor::Block
+                            }
+                            "mode-reading" => {
+                                this.core.settings.default_mode = DefaultMode::Reading
+                            }
+                            "mode-live" => {
+                                this.core.settings.default_mode = DefaultMode::LivePreview
+                            }
+                            "mode-source" => this.core.settings.default_mode = DefaultMode::Source,
+                            "link-wiki" => this.core.settings.link_format = LinkFormat::Wikilink,
+                            "link-md" => this.core.settings.link_format = LinkFormat::Markdown,
                             "lang-zh" | "lang-en" => {
-                                this.settings.language =
+                                this.core.settings.language =
                                     if action == "lang-zh" { "zh" } else { "en" }.into();
                                 // Plugin views re-render in the new
                                 // language on next open/refresh.
-                                this.plugin_view_cache.clear();
-                                this.plugin_settings_cache.clear();
+                                this.plugins.plugin_view_cache.clear();
+                                this.plugins.plugin_settings_cache.clear();
                             }
                             _ => {}
                         }
@@ -198,7 +214,7 @@ impl AppView {
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                             let x = f32::from(event.position.x);
-                            this.drag = Some(Drag::Slider {
+                            this.edit.drag = Some(Drag::Slider {
                                 kind,
                                 x0,
                                 width: track_w,
@@ -225,7 +241,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = self.theme();
-        let editing = self.editing_field == Some(field);
+        let editing = self.edit.editing_field == Some(field);
         div()
             .id(SharedString::from(format!("field-{field:?}")))
             .w(px(240.))
@@ -251,7 +267,7 @@ impl AppView {
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.set_active_input(ActiveInput::SettingsField);
-                this.editing_field = Some(field);
+                this.edit.editing_field = Some(field);
                 cx.notify();
             }))
     }
@@ -296,9 +312,9 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> (String, Div) {
         let t = self.theme();
-        let s = &self.settings;
+        let s = &self.core.settings;
         let body = div().flex().flex_col();
-        match self.settings_page {
+        match self.prefs.settings_page {
             SettingsPage::Editor => (
                 "编辑器".into(),
                 body.child(self.setting_row(
@@ -407,8 +423,8 @@ impl AppView {
                             })
                             .hover(|st| st.opacity(0.85))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.accent = color;
-                                this.settings.accent_override = true;
+                                this.core.settings.accent = color;
+                                this.core.settings.accent_override = true;
                                 this.persist_settings();
                                 cx.notify();
                             })),
@@ -513,19 +529,19 @@ impl AppView {
                 )),
             ),
             SettingsPage::Hotkeys => {
-                let q = self.hotkey_query.to_lowercase();
+                let q = self.prefs.hotkey_query.to_lowercase();
                 let mac = cfg!(target_os = "macos");
                 let mut list = div().flex().flex_col().child(
                     div()
                         .py(px(10.))
                         .child(self.text_field_control(
                             TextField::HotkeySearch,
-                            &self.hotkey_query,
+                            &self.prefs.hotkey_query,
                             "搜索命令…（直接打字）",
                             cx,
                         )),
                 );
-                if let Some(error) = &self.hotkey_error {
+                if let Some(error) = &self.prefs.hotkey_error {
                     list = list.child(
                         div()
                             .px(px(12.))
@@ -538,7 +554,7 @@ impl AppView {
                             .child(error.clone()),
                     );
                 }
-                if let Some((id, binding, owner)) = &self.hotkey_conflict {
+                if let Some((id, binding, owner)) = &self.prefs.hotkey_conflict {
                     let title = hotkeys::command_title(id).unwrap_or(id.as_str());
                     list = list.child(
                         div()
@@ -578,7 +594,7 @@ impl AppView {
                                     .child("替换")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some((id, binding, _)) =
-                                            this.hotkey_conflict.take()
+                                            this.prefs.hotkey_conflict.take()
                                         {
                                             // Steal: unbind the owner,
                                             // then assign.
@@ -586,9 +602,9 @@ impl AppView {
                                                 hotkeys::Conflict::Command(
                                                     owner,
                                                 ),
-                                            ) = this.hotkeys.conflict(&id, &binding)
+                                            ) = this.prefs.hotkeys.conflict(&id, &binding)
                                             {
-                                                this.hotkeys.set(&owner, None);
+                                                this.prefs.hotkeys.set(&owner, None);
                                             }
                                             this.apply_hotkey(&id, Some(binding));
                                         }
@@ -608,7 +624,7 @@ impl AppView {
                                     .hover(|st| st.opacity(0.85))
                                     .child("取消")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.hotkey_conflict = None;
+                                        this.prefs.hotkey_conflict = None;
                                         cx.notify();
                                     })),
                             ),
@@ -620,7 +636,7 @@ impl AppView {
                     .iter()
                     .map(|(id, title, _)| (id.to_string(), title.to_string()))
                     .collect();
-                for dyn_cmd in self.hotkeys.dynamic() {
+                for dyn_cmd in self.prefs.hotkeys.dynamic() {
                     hotkey_rows.push((dyn_cmd.id.clone(), dyn_cmd.title.clone()));
                 }
                 for (id, title) in &hotkey_rows {
@@ -629,9 +645,9 @@ impl AppView {
                     if !q.is_empty() && !title.to_lowercase().contains(&q) {
                         continue;
                     }
-                    let recording = self.hotkey_recording.as_deref() == Some(id);
-                    let binding = self.hotkeys.effective(id);
-                    let custom = self.hotkeys.is_custom(id);
+                    let recording = self.prefs.hotkey_recording.as_deref() == Some(id);
+                    let binding = self.prefs.hotkeys.effective(id);
+                    let custom = self.prefs.hotkeys.is_custom(id);
                     let id_owned = id.to_string();
                     let id_reset = id.to_string();
                     let id_unbind = id.to_string();
@@ -704,10 +720,10 @@ impl AppView {
                                 .hover(|st| st.border_color(c(t.accent)))
                                 .child(chip_label)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.hotkey_error = None;
-                                    this.hotkey_conflict = None;
-                                    this.hotkey_recording =
-                                        if this.hotkey_recording.as_deref()
+                                    this.prefs.hotkey_error = None;
+                                    this.prefs.hotkey_conflict = None;
+                                    this.prefs.hotkey_recording =
+                                        if this.prefs.hotkey_recording.as_deref()
                                             == Some(id_owned.as_str())
                                         {
                                             None
@@ -737,8 +753,8 @@ impl AppView {
                             false,
                             "恢复默认",
                         ).on_click(cx.listener(move |this, _, _, cx| {
-                            this.hotkeys.reset(&id_reset);
-                            this.hotkeys.save(&this.index.root);
+                            this.prefs.hotkeys.reset(&id_reset);
+                            this.prefs.hotkeys.save(&this.core.index.root);
                             cx.notify();
                         })));
                     }
@@ -746,7 +762,7 @@ impl AppView {
                 }
                 // Registry commands without a rebindable binding yet.
                 let others: Vec<String> = self
-                    .registry
+                    .core.registry
                     .commands
                     .iter()
                     .filter(|cmd| {
@@ -816,11 +832,11 @@ impl AppView {
                                         .hover(|st| st.opacity(0.85))
                                         .child("恢复全部默认")
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.hotkeys.reset_all();
-                                            this.hotkeys.save(&this.index.root);
-                                            this.hotkey_recording = None;
-                                            this.hotkey_conflict = None;
-                                            this.hotkey_error = None;
+                                            this.prefs.hotkeys.reset_all();
+                                            this.prefs.hotkeys.save(&this.core.index.root);
+                                            this.prefs.hotkey_recording = None;
+                                            this.prefs.hotkey_conflict = None;
+                                            this.prefs.hotkey_error = None;
                                             cx.notify();
                                         })),
                                 )
@@ -865,7 +881,7 @@ impl AppView {
                 ))
                 .when(s.core_templates_enabled, |d| {
                     let count = templates::list_templates(
-                        &self.index.root,
+                        &self.core.index.root,
                         &s.template_folder,
                     )
                     .len();
@@ -964,14 +980,14 @@ impl AppView {
                     "查询 GitHub Releases 最新版本；ObNote 不自动下载或安装更新。",
                     self.small_button(
                         "about-check-update".into(),
-                        if self.update_checking { "检查中…" } else { "检查更新" },
+                        if self.shell.update_checking { "检查中…" } else { "检查更新" },
                         false,
                         cx,
                         |this, _| this.start_update_check(),
                     )
                     .into_any_element(),
                 ))
-                .when_some(self.update_status.clone(), |body, status| {
+                .when_some(self.shell.update_status.clone(), |body, status| {
                     body.child(
                         div()
                             .py(px(8.))
@@ -989,9 +1005,9 @@ impl AppView {
                         false,
                         cx,
                         |this, cx| {
-                            let text = release::diagnostics(&this.index.root, this.index.len());
+                            let text = release::diagnostics(&this.core.index.root, this.core.index.len());
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            this.update_status = Some("诊断信息已复制到剪贴板".into());
+                            this.shell.update_status = Some("诊断信息已复制到剪贴板".into());
                         },
                     )
                     .into_any_element(),

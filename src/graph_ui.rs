@@ -179,33 +179,33 @@ impl GraphState {
 
 impl AppView {
     pub fn open_local_graph(&mut self) {
-        if self.graph_state.center.is_none() {
-            self.graph_state.center = self
+        if self.data.graph_state.center.is_none() {
+            self.data.graph_state.center = self
                 .active_rel()
                 .filter(|r| r.ends_with(".md"))
-                .or_else(|| self.index.entries.keys().next().cloned());
+                .or_else(|| self.core.index.entries.keys().next().cloned());
         }
-        self.graph_state.local = true;
-        self.graph_state.invalidate();
-        if let Some(leaf) = self.layout.leaf_mut(self.focused_leaf) {
+        self.data.graph_state.local = true;
+        self.data.graph_state.invalidate();
+        if let Some(leaf) = self.space.layout.leaf_mut(self.space.focused_leaf) {
             leaf.graph = true;
         }
-        self.status_msg = "局部图谱".into();
+        self.core.status_msg = "局部图谱".into();
         self.persist_workspace();
     }
 
     /// Build (or reuse) the filtered graph view. Positions survive
     /// rebuilds by rel path so filtering doesn't reshuffle layout.
     fn graph_rebuild_if_needed(&mut self) {
-        let st = &self.graph_state;
+        let st = &self.data.graph_state;
         let key = format!(
             "{}|{}|{}|{}|{:?}|{}",
-            self.index.generation,
+            self.core.index.generation,
             st.local,
             st.center.as_deref().unwrap_or(""),
             st.depth,
             st.filter,
-            self.index.ready
+            self.core.index.ready
         );
         if key == st.cache_key {
             return;
@@ -213,30 +213,38 @@ impl AppView {
         // Full graph from the resident index.
         let mut nodes: Vec<GraphNode> = Vec::new();
         let mut index_of: HashMap<String, usize> = HashMap::new();
-        for entry in self.index.entries.values() {
+        for entry in self.core.index.entries.values() {
             index_of.insert(entry.rel_path.clone(), nodes.len());
             let mut node = GraphNode::new(entry.rel_path.clone(), entry.title.clone());
             node.tags = entry.tags.clone();
             nodes.push(node);
         }
-        for rel in self.index.bases.iter().chain(self.index.canvases.iter()) {
+        for rel in self
+            .core
+            .index
+            .bases
+            .iter()
+            .chain(self.core.index.canvases.iter())
+        {
             index_of.insert(rel.clone(), nodes.len());
             nodes.push(GraphNode::new(rel.clone(), index::title_of(rel)));
         }
-        for att in &self.index.attachments {
+        for att in &self.core.index.attachments {
             index_of.insert(att.rel_path.clone(), nodes.len());
             nodes.push(GraphNode::new(att.rel_path.clone(), att.name.clone()));
         }
         let mut edges: Vec<GraphEdge> = Vec::new();
         let mut seen: HashSet<(usize, usize)> = HashSet::new();
-        for entry in self.index.entries.values() {
+        for entry in self.core.index.entries.values() {
             let from = index_of[&entry.rel_path];
             for link in &entry.outlinks {
                 let target = self
+                    .core
                     .index
                     .resolve_link(&link.target, Some(&entry.rel_path))
                     .or_else(|| {
-                        self.index
+                        self.core
+                            .index
                             .resolve_asset(&link.target, Some(&entry.rel_path))
                     });
                 if let Some(target) = target {
@@ -251,6 +259,7 @@ impl AppView {
         graph::recompute_degrees(&mut nodes, &edges);
         // Carry positions over from the previous view.
         let old_pos: HashMap<String, (f32, f32)> = self
+            .data
             .graph_state
             .view
             .nodes
@@ -264,54 +273,62 @@ impl AppView {
                 node.y = y;
             }
         }
-        let mut view = if self.graph_state.local {
+        let mut view = if self.data.graph_state.local {
             let center = self
+                .data
                 .graph_state
                 .center
                 .clone()
                 .filter(|c| index_of.contains_key(c))
                 .or_else(|| nodes.first().map(|n| n.rel.clone()))
                 .unwrap_or_default();
-            match graph::local_subgraph(&nodes, &edges, &center, self.graph_state.depth) {
+            match graph::local_subgraph(&nodes, &edges, &center, self.data.graph_state.depth) {
                 Some(local) => {
-                    graph::apply_filter(&local.nodes, &local.edges, &self.graph_state.filter)
+                    graph::apply_filter(&local.nodes, &local.edges, &self.data.graph_state.filter)
                 }
-                None => graph::apply_filter(&nodes, &edges, &self.graph_state.filter),
+                None => graph::apply_filter(&nodes, &edges, &self.data.graph_state.filter),
             }
         } else {
-            graph::apply_filter(&nodes, &edges, &self.graph_state.filter)
+            graph::apply_filter(&nodes, &edges, &self.data.graph_state.filter)
         };
         // Seed unplaced nodes, then pre-settle when animation is off
         // (or for the screenshot demo, which must look composed).
         let radius = graph::auto_radius(view.nodes.len());
         graph::seed_unplaced(&mut view.nodes, radius);
-        if !self.graph_state.animate || self.graph_state.demo {
+        if !self.data.graph_state.animate || self.data.graph_state.demo {
             for _ in 0..240 {
-                let stats =
-                    graph::step(&mut view.nodes, &view.edges, &self.graph_state.params, 1.0);
+                let stats = graph::step(
+                    &mut view.nodes,
+                    &view.edges,
+                    &self.data.graph_state.params,
+                    1.0,
+                );
                 if stats.is_settled() {
                     break;
                 }
             }
         }
-        self.graph_state.view = view;
-        self.graph_state.cache_key = key;
-        self.graph_state.hover = None;
-        self.graph_state.settled = false;
+        self.data.graph_state.view = view;
+        self.data.graph_state.cache_key = key;
+        self.data.graph_state.hover = None;
+        self.data.graph_state.settled = false;
     }
 
     fn ensure_graph_ticker(&mut self, cx: &mut Context<Self>) {
-        if self.graph_state.ticking || !self.graph_state.animate || self.graph_state.settled {
+        if self.data.graph_state.ticking
+            || !self.data.graph_state.animate
+            || self.data.graph_state.settled
+        {
             return;
         }
-        self.graph_state.ticking = true;
+        self.data.graph_state.ticking = true;
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(16))
                 .await;
             let keep = this
                 .update(cx, |this, cx| {
-                    let st = &mut this.graph_state;
+                    let st = &mut this.data.graph_state;
                     if !st.animate {
                         st.ticking = false;
                         return false;
@@ -342,7 +359,7 @@ impl AppView {
     }
 
     fn graph_to_screen(&self, x: f32, y: f32) -> (f32, f32) {
-        let st = &self.graph_state;
+        let st = &self.data.graph_state;
         (
             st.viewport.0 / 2. + st.pan.0 + x * st.zoom,
             st.viewport.1 / 2. + st.pan.1 + y * st.zoom,
@@ -350,7 +367,7 @@ impl AppView {
     }
 
     fn graph_to_world(&self, sx: f32, sy: f32) -> (f32, f32) {
-        let st = &self.graph_state;
+        let st = &self.data.graph_state;
         (
             (sx - st.viewport.0 / 2. - st.pan.0) / st.zoom,
             (sy - st.viewport.1 / 2. - st.pan.1) / st.zoom,
@@ -361,7 +378,7 @@ impl AppView {
 impl AppView {
     fn graph_neighbors(&self, idx: usize) -> HashSet<usize> {
         let mut out = HashSet::new();
-        for e in &self.graph_state.view.edges {
+        for e in &self.data.graph_state.view.edges {
             if e.from == idx {
                 out.insert(e.to);
             } else if e.to == idx {
@@ -419,7 +436,7 @@ impl AppView {
         let items = vec![
             M::new(
                 "toggle",
-                if self.graph_state.local {
+                if self.data.graph_state.local {
                     "切换到全局图谱"
                 } else {
                     "切换到局部图谱"
@@ -432,27 +449,27 @@ impl AppView {
     }
 
     pub fn graph_key(&mut self, ks: &Keystroke, secondary: bool, cx: &mut Context<Self>) -> bool {
-        if !self.graph_state.query_focused {
+        if !self.data.graph_state.query_focused {
             return false;
         }
         match ks.key.as_str() {
             "escape" => {
-                self.graph_state.query_focused = false;
+                self.data.graph_state.query_focused = false;
             }
             "enter" => {
-                self.graph_state.query_focused = false;
+                self.data.graph_state.query_focused = false;
             }
             "backspace" => {
-                self.graph_state.filter.query.pop();
-                self.graph_state.invalidate();
-                self.graph_state.persist(&self.index.root.clone());
+                self.data.graph_state.filter.query.pop();
+                self.data.graph_state.invalidate();
+                self.data.graph_state.persist(&self.core.index.root.clone());
             }
             _ => {
                 if let Some(ch) = &ks.key_char {
                     if !secondary {
-                        self.graph_state.filter.query.push_str(ch);
-                        self.graph_state.invalidate();
-                        self.graph_state.persist(&self.index.root.clone());
+                        self.data.graph_state.filter.query.push_str(ch);
+                        self.data.graph_state.invalidate();
+                        self.data.graph_state.persist(&self.core.index.root.clone());
                     }
                 }
             }
@@ -469,10 +486,10 @@ impl AppView {
     ) -> Stateful<Div> {
         // Local graph follows the active note (Obsidian): when the
         // focused leaf's note changes outside the graph tab, recenter.
-        if self.graph_state.local && !self.graph_state.demo {
+        if self.data.graph_state.local && !self.data.graph_state.demo {
             if let Some(rel) = self.active_rel().filter(|r| r.ends_with(".md")) {
-                if self.graph_state.center.as_deref() != Some(rel.as_str())
-                    && self.focused_leaf == leaf_id
+                if self.data.graph_state.center.as_deref() != Some(rel.as_str())
+                    && self.space.focused_leaf == leaf_id
                 {
                     // Only recenter when the graph leaf itself shows a
                     // different note tab being edited elsewhere is
@@ -487,9 +504,9 @@ impl AppView {
         let t = self.theme();
         // Viewport = leaf rect minus tab bar (32) — approximation is
         // fine for pan/zoom math; origin offset handled by rect.
-        self.graph_state.viewport = (rect.2.max(200.), (rect.3 - 32.).max(200.));
+        self.data.graph_state.viewport = (rect.2.max(200.), (rect.3 - 32.).max(200.));
         let origin = (rect.0, rect.1 + 32.);
-        let st = &self.graph_state;
+        let st = &self.data.graph_state;
         let (zoom, pan) = (st.zoom, st.pan);
         let hover = st.hover;
         let neighbors: HashSet<usize> = hover.map(|h| self.graph_neighbors(h)).unwrap_or_default();
@@ -587,14 +604,14 @@ impl AppView {
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                         this.set_focus(leaf_id);
-                        this.graph_state.drag = Some(GraphDrag::Node {
+                        this.data.graph_state.drag = Some(GraphDrag::Node {
                             idx: i,
                             moved: false,
                         });
-                        if let Some(n) = this.graph_state.view.nodes.get_mut(i) {
+                        if let Some(n) = this.data.graph_state.view.nodes.get_mut(i) {
                             n.pinned = true;
                         }
-                        this.graph_state.settled = false;
+                        this.data.graph_state.settled = false;
                         this.ensure_graph_ticker(cx);
                         let _ = event;
                         cx.notify();
@@ -616,7 +633,7 @@ impl AppView {
                 )
                 .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                     let was_drag = matches!(
-                        this.graph_state.drag,
+                        this.data.graph_state.drag,
                         Some(GraphDrag::Node { moved: true, .. })
                     );
                     if !was_drag {
@@ -717,8 +734,8 @@ impl AppView {
                             "过滤",
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.graph_state.panel =
-                                if this.graph_state.panel == Some(GraphPanel::Filter) {
+                            this.data.graph_state.panel =
+                                if this.data.graph_state.panel == Some(GraphPanel::Filter) {
                                     None
                                 } else {
                                     Some(GraphPanel::Filter)
@@ -735,8 +752,8 @@ impl AppView {
                             "图谱设置",
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.graph_state.panel =
-                                if this.graph_state.panel == Some(GraphPanel::Settings) {
+                            this.data.graph_state.panel =
+                                if this.data.graph_state.panel == Some(GraphPanel::Settings) {
                                     None
                                 } else {
                                     Some(GraphPanel::Settings)
@@ -754,7 +771,7 @@ impl AppView {
                     .child(
                         icon_button(&t, "graph-reset-btn", "rotate-ccw", false, "重置视图")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.graph_state.reset_view();
+                                this.data.graph_state.reset_view();
                                 cx.notify();
                             })),
                     ),
@@ -776,10 +793,10 @@ impl AppView {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     this.set_focus(leaf_id);
-                    if this.graph_state.drag.is_none() {
-                        this.graph_state.drag = Some(GraphDrag::Pan {
+                    if this.data.graph_state.drag.is_none() {
+                        this.data.graph_state.drag = Some(GraphDrag::Pan {
                             start: (f32::from(event.position.x), f32::from(event.position.y)),
-                            pan: this.graph_state.pan,
+                            pan: this.data.graph_state.pan,
                         });
                     }
                     cx.notify();
@@ -790,7 +807,7 @@ impl AppView {
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     // Node right-clicks stop here too; node handler
                     // runs first (child), bg menu only when no hover.
-                    if this.graph_state.hover.is_none() {
+                    if this.data.graph_state.hover.is_none() {
                         this.graph_bg_menu(
                             f32::from(event.position.x),
                             f32::from(event.position.y),
@@ -802,9 +819,9 @@ impl AppView {
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
                 let mx = f32::from(event.position.x) - origin.0;
                 let my = f32::from(event.position.y) - origin.1;
-                match this.graph_state.drag.clone() {
+                match this.data.graph_state.drag.clone() {
                     Some(GraphDrag::Pan { start, pan }) => {
-                        this.graph_state.pan = (
+                        this.data.graph_state.pan = (
                             pan.0 + f32::from(event.position.x) - start.0,
                             pan.1 + f32::from(event.position.y) - start.1,
                         );
@@ -812,34 +829,34 @@ impl AppView {
                     }
                     Some(GraphDrag::Node { idx, .. }) => {
                         let (wx, wy) = this.graph_to_world(mx, my);
-                        if let Some(n) = this.graph_state.view.nodes.get_mut(idx) {
+                        if let Some(n) = this.data.graph_state.view.nodes.get_mut(idx) {
                             n.x = wx;
                             n.y = wy;
                             n.vx = 0.;
                             n.vy = 0.;
                         }
-                        this.graph_state.drag = Some(GraphDrag::Node { idx, moved: true });
-                        this.graph_state.settled = false;
+                        this.data.graph_state.drag = Some(GraphDrag::Node { idx, moved: true });
+                        this.data.graph_state.settled = false;
                         this.ensure_graph_ticker(cx);
                         cx.notify();
                     }
                     None => {
                         // Hover hit-test (nearest within radius+6).
                         let mut best: Option<(usize, f32)> = None;
-                        for (i, n) in this.graph_state.view.nodes.iter().enumerate() {
+                        for (i, n) in this.data.graph_state.view.nodes.iter().enumerate() {
                             let (sx, sy) = this.graph_to_screen(n.x, n.y);
                             let d = ((sx - mx).powi(2) + (sy - my).powi(2)).sqrt();
                             let r = graph::radius_for_degree(n.degree)
-                                * this.graph_state.node_scale
-                                * this.graph_state.zoom.clamp(0.55, 1.6)
+                                * this.data.graph_state.node_scale
+                                * this.data.graph_state.zoom.clamp(0.55, 1.6)
                                 + 6.;
                             if d <= r && best.map(|(_, bd)| d < bd).unwrap_or(true) {
                                 best = Some((i, d));
                             }
                         }
                         let new_hover = best.map(|(i, _)| i);
-                        if new_hover != this.graph_state.hover {
-                            this.graph_state.hover = new_hover;
+                        if new_hover != this.data.graph_state.hover {
+                            this.data.graph_state.hover = new_hover;
                             cx.notify();
                         }
                     }
@@ -848,12 +865,12 @@ impl AppView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseUpEvent, _, cx| {
-                    if let Some(GraphDrag::Node { idx, .. }) = this.graph_state.drag.take() {
-                        if let Some(n) = this.graph_state.view.nodes.get_mut(idx) {
+                    if let Some(GraphDrag::Node { idx, .. }) = this.data.graph_state.drag.take() {
+                        if let Some(n) = this.data.graph_state.view.nodes.get_mut(idx) {
                             n.pinned = false;
                         }
                     } else {
-                        this.graph_state.drag = None;
+                        this.data.graph_state.drag = None;
                     }
                     cx.notify();
                 }),
@@ -870,7 +887,7 @@ impl AppView {
                 let my = f32::from(event.position.y) - origin.1;
                 let (wx, wy) = this.graph_to_world(mx, my);
                 let factor = (-delta * 0.0016).exp();
-                let st = &mut this.graph_state;
+                let st = &mut this.data.graph_state;
                 st.zoom = (st.zoom * factor).clamp(0.12, 4.5);
                 // Keep the world point under the cursor fixed.
                 st.pan = (
@@ -925,10 +942,10 @@ impl AppView {
                     .child(label.to_string()),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
-                f(&mut this.graph_state);
-                this.graph_state.invalidate();
-                let root = this.index.root.clone();
-                this.graph_state.persist(&root);
+                f(&mut this.data.graph_state);
+                this.data.graph_state.invalidate();
+                let root = this.core.index.root.clone();
+                this.data.graph_state.persist(&root);
                 cx.notify();
             }))
     }
@@ -956,10 +973,10 @@ impl AppView {
                     .hover(|s| s.bg(c(t.bg_hover)))
                     .child(icon(name, 13., c(t.text_muted)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        f(&mut this.graph_state);
-                        this.graph_state.invalidate();
-                        let root = this.index.root.clone();
-                        this.graph_state.persist(&root);
+                        f(&mut this.data.graph_state);
+                        this.data.graph_state.invalidate();
+                        let root = this.core.index.root.clone();
+                        this.data.graph_state.persist(&root);
                         this.ensure_graph_ticker(cx);
                         cx.notify();
                     }))
@@ -990,9 +1007,9 @@ impl AppView {
     }
 
     fn render_graph_panel(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let panel = self.graph_state.panel?;
+        let panel = self.data.graph_state.panel?;
         let t = self.theme();
-        let st = &self.graph_state;
+        let st = &self.data.graph_state;
         let mut body = div().flex().flex_col().gap(px(2.)).px(px(14.)).py(px(12.));
         match panel {
             GraphPanel::Filter => {
@@ -1038,14 +1055,14 @@ impl AppView {
                                     }),
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.graph_state.query_focused = true;
+                                this.data.graph_state.query_focused = true;
                                 cx.notify();
                             })),
                     );
                 // Tag chips (top tags, click toggles).
                 let active_tag = st.filter.tag.clone();
                 let mut chips = div().flex().flex_wrap().gap(px(5.)).mb(px(6.));
-                for (tag, count) in self.index.tag_counts().iter().take(10) {
+                for (tag, count) in self.core.index.tag_counts().iter().take(10) {
                     let tag = tag.clone();
                     let active = active_tag.as_deref() == Some(tag.as_str());
                     chips = chips.child(
@@ -1060,16 +1077,17 @@ impl AppView {
                             .text_color(c(if active { 0xffffff } else { t.text_muted }))
                             .child(format!("#{tag} {count}"))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.graph_state.filter.tag =
-                                    if this.graph_state.filter.tag.as_deref() == Some(tag.as_str())
+                                this.data.graph_state.filter.tag =
+                                    if this.data.graph_state.filter.tag.as_deref()
+                                        == Some(tag.as_str())
                                     {
                                         None
                                     } else {
                                         Some(tag.clone())
                                     };
-                                this.graph_state.invalidate();
-                                let root = this.index.root.clone();
-                                this.graph_state.persist(&root);
+                                this.data.graph_state.invalidate();
+                                let root = this.core.index.root.clone();
+                                this.data.graph_state.persist(&root);
                                 cx.notify();
                             })),
                     );
@@ -1136,13 +1154,14 @@ impl AppView {
                                 .child(mode_label),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.graph_state.color_mode = match this.graph_state.color_mode {
-                                ColorMode::Folder => ColorMode::Tag,
-                                ColorMode::Tag => ColorMode::None,
-                                ColorMode::None => ColorMode::Folder,
-                            };
-                            let root = this.index.root.clone();
-                            this.graph_state.persist(&root);
+                            this.data.graph_state.color_mode =
+                                match this.data.graph_state.color_mode {
+                                    ColorMode::Folder => ColorMode::Tag,
+                                    ColorMode::Tag => ColorMode::None,
+                                    ColorMode::None => ColorMode::Folder,
+                                };
+                            let root = this.core.index.root.clone();
+                            this.data.graph_state.persist(&root);
                             cx.notify();
                         })),
                 );

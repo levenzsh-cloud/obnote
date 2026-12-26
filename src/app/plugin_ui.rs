@@ -23,7 +23,7 @@ impl AppView {
             modal_bg: t.modal_bg,
             modal_border: t.modal_border,
             ui_font_size: self.ui_fs(),
-            vault_root: Some(self.index.root.clone()),
+            vault_root: Some(self.core.index.root.clone()),
         }
     }
 
@@ -54,25 +54,26 @@ impl AppView {
         };
         for (name, bytes) in files {
             let _ = vaultfs::atomic_write(
-                &self.index.root,
+                &self.core.index.root,
                 &format!(".obnote/plugins/{id}/{name}"),
                 &bytes,
             );
         }
-        self.discovered_plugins = plugin_host::discover(&self.index.root);
+        self.plugins.discovered_plugins = plugin_host::discover(&self.core.index.root);
     }
 
     pub(crate) fn install_example_plugin(&mut self) {
         // Built-in TSX example (word-stats); never auto-enabled.
         self.install_builtin_plugin("word-stats");
         if self
+            .plugins
             .discovered_plugins
             .iter()
             .any(|d| d.id() == "word-stats" && d.error.is_none())
         {
-            self.status_msg = "示例插件已安装（未启用）".into();
+            self.core.status_msg = "示例插件已安装（未启用）".into();
         } else {
-            self.status_msg = "安装示例插件失败".into();
+            self.core.status_msg = "安装示例插件失败".into();
         }
     }
 
@@ -81,7 +82,7 @@ impl AppView {
     /// Plugin views currently open: sidebar + every center tab.
     pub(crate) fn open_plugin_views(&self) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = Vec::new();
-        if let Some(pair) = &self.plugin_sidebar {
+        if let Some(pair) = &self.plugins.plugin_sidebar {
             out.push(pair.clone());
         }
         fn collect(node: &Node, out: &mut Vec<(String, String)>) {
@@ -101,7 +102,7 @@ impl AppView {
                 }
             }
         }
-        collect(&self.layout, &mut out);
+        collect(&self.space.layout, &mut out);
         out
     }
 
@@ -109,21 +110,21 @@ impl AppView {
         // Hot reload keeps TSX hooks state (best effort snapshot).
         let mut tsx_states: std::collections::HashMap<String, serde_json::Value> =
             std::collections::HashMap::new();
-        for (pid, plugin) in self.loaded_plugins.iter_mut() {
+        for (pid, plugin) in self.plugins.loaded_plugins.iter_mut() {
             if let Some(state) = plugin.snapshot_state() {
                 tsx_states.insert(pid.clone(), state);
             }
         }
-        for (_, mut plugin) in self.loaded_plugins.drain() {
+        for (_, mut plugin) in self.plugins.loaded_plugins.drain() {
             plugin.unload();
         }
-        self.plugin_errors.clear();
-        self.plugin_view_cache.clear();
-        self.plugin_settings_cache.clear();
-        self.code_block_cache.borrow_mut().clear();
-        self.discovered_plugins = plugin_host::discover(&self.index.root);
-        let trust = self.trust_store.trust_for(&self.index.root);
-        let discovered = self.discovered_plugins.clone();
+        self.plugins.plugin_errors.clear();
+        self.plugins.plugin_view_cache.clear();
+        self.plugins.plugin_settings_cache.clear();
+        self.plugins.code_block_cache.borrow_mut().clear();
+        self.plugins.discovered_plugins = plugin_host::discover(&self.core.index.root);
+        let trust = self.plugins.trust_store.trust_for(&self.core.index.root);
+        let discovered = self.plugins.discovered_plugins.clone();
         for entry in &discovered {
             let Some(manifest) = &entry.manifest else {
                 continue;
@@ -132,34 +133,39 @@ impl AppView {
                 continue;
             }
             let enabled = self
+                .core
                 .settings
                 .enabled_plugins
                 .iter()
                 .any(|id| id == &manifest.id);
             if let Err(reason) = plugin_host::can_load(&trust, enabled, manifest) {
                 if enabled {
-                    self.plugin_errors.insert(manifest.id.clone(), reason);
+                    self.plugins
+                        .plugin_errors
+                        .insert(manifest.id.clone(), reason);
                 }
                 continue;
             }
             let grants = plugin_host::PluginGrants::effective(manifest, &trust);
             match plugin_host::load_plugin_with_state(
-                &self.index.root,
+                &self.core.index.root,
                 entry,
                 tsx_states.get(&manifest.id),
                 &grants,
             ) {
                 Ok(plugin) => {
-                    self.loaded_plugins.insert(manifest.id.clone(), plugin);
+                    self.plugins
+                        .loaded_plugins
+                        .insert(manifest.id.clone(), plugin);
                 }
                 Err(err) => {
-                    self.plugin_errors.insert(manifest.id.clone(), err);
+                    self.plugins.plugin_errors.insert(manifest.id.clone(), err);
                 }
             }
         }
-        if let Some((pid, _)) = &self.plugin_sidebar {
-            if !self.loaded_plugins.contains_key(pid) {
-                self.plugin_sidebar = None;
+        if let Some((pid, _)) = &self.plugins.plugin_sidebar {
+            if !self.plugins.loaded_plugins.contains_key(pid) {
+                self.plugins.plugin_sidebar = None;
             }
         }
         self.rebuild_registry();
@@ -168,7 +174,7 @@ impl AppView {
         // (index ready, hot reload, enable/disable) never leaves an
         // open view stuck on 「未加载」.
         for (pid, vid) in self.open_plugin_views() {
-            if self.loaded_plugins.contains_key(&pid) {
+            if self.plugins.loaded_plugins.contains_key(&pid) {
                 self.refresh_plugin_view(&pid, &vid);
             }
         }
@@ -177,29 +183,37 @@ impl AppView {
     pub(crate) fn set_plugin_enabled(&mut self, plugin_id: &str, enabled: bool) {
         if enabled {
             if !self
+                .core
                 .settings
                 .enabled_plugins
                 .iter()
                 .any(|id| id == plugin_id)
             {
-                self.settings.enabled_plugins.push(plugin_id.to_string());
+                self.core
+                    .settings
+                    .enabled_plugins
+                    .push(plugin_id.to_string());
             }
             // Enabling surfaces the permission approval before any load.
-            let trust = self.trust_store.trust_for(&self.index.root);
+            let trust = self.plugins.trust_store.trust_for(&self.core.index.root);
             if let Some(manifest) = self
+                .plugins
                 .discovered_plugins
                 .iter()
                 .find(|d| d.id() == plugin_id)
                 .and_then(|d| d.manifest.clone())
             {
                 if plugin_host::needs_approval(&manifest, &trust) {
-                    self.approval_pending = Some(plugin_id.to_string());
+                    self.plugins.approval_pending = Some(plugin_id.to_string());
                 }
             }
         } else {
-            self.settings.enabled_plugins.retain(|id| id != plugin_id);
-            if self.approval_pending.as_deref() == Some(plugin_id) {
-                self.approval_pending = None;
+            self.core
+                .settings
+                .enabled_plugins
+                .retain(|id| id != plugin_id);
+            if self.plugins.approval_pending.as_deref() == Some(plugin_id) {
+                self.plugins.approval_pending = None;
             }
         }
         self.persist_settings();
@@ -208,25 +222,29 @@ impl AppView {
 
     pub(crate) fn approve_plugin(&mut self, plugin_id: &str) {
         if let Some(manifest) = self
+            .plugins
             .discovered_plugins
             .iter()
             .find(|d| d.id() == plugin_id)
             .and_then(|d| d.manifest.clone())
         {
-            let root = self.index.root.clone();
-            self.trust_store.approve_manifest(&root, &manifest);
+            let root = self.core.index.root.clone();
+            self.plugins.trust_store.approve_manifest(&root, &manifest);
         }
-        self.approval_pending = None;
+        self.plugins.approval_pending = None;
         self.reload_plugins();
-        if self.loaded_plugins.contains_key(plugin_id) {
-            self.status_msg = format!("插件 {plugin_id} 已批准并加载");
+        if self.plugins.loaded_plugins.contains_key(plugin_id) {
+            self.core.status_msg = format!("插件 {plugin_id} 已批准并加载");
         }
     }
 
     pub(crate) fn uninstall_plugin(&mut self, plugin_id: &str, keep_data: bool) {
-        self.settings.enabled_plugins.retain(|id| id != plugin_id);
+        self.core
+            .settings
+            .enabled_plugins
+            .retain(|id| id != plugin_id);
         self.persist_settings();
-        match market::uninstall(&self.index.root, plugin_id, keep_data) {
+        match market::uninstall(&self.core.index.root, plugin_id, keep_data) {
             Ok(()) => {
                 // Deleting plugin data also clears its keychain
                 // secrets (the uninstall dialog asks keep vs
@@ -240,7 +258,7 @@ impl AppView {
                         Err(_) => secret_note = "，但插件密钥清除失败（可在钥匙串中手动删除）",
                     }
                 }
-                self.status_msg = format!(
+                self.core.status_msg = format!(
                     "插件 {plugin_id} 已卸载{}{}",
                     if keep_data {
                         "（数据与密钥已保留）"
@@ -250,9 +268,9 @@ impl AppView {
                     secret_note
                 )
             }
-            Err(err) => self.status_msg = err,
+            Err(err) => self.core.status_msg = err,
         }
-        self.uninstall_pending = None;
+        self.plugins.uninstall_pending = None;
         self.reload_plugins();
         self.snapshot_plugin_mtimes();
     }
@@ -270,6 +288,7 @@ impl AppView {
         with_search: bool,
     ) -> HostContext {
         let notes = self
+            .core
             .index
             .entries
             .values()
@@ -285,8 +304,8 @@ impl AppView {
             if rel.starts_with("plugin:") {
                 return None;
             }
-            let leaf = self.focused_leaf;
-            let (selection, text) = match self.editors.get(&(leaf, rel.clone())) {
+            let leaf = self.space.focused_leaf;
+            let (selection, text) = match self.edit.editors.get(&(leaf, rel.clone())) {
                 Some(ed) => (ed.selected_text().to_string(), Some(ed.text.clone())),
                 None => (String::new(), None),
             };
@@ -306,14 +325,15 @@ impl AppView {
             // (e.g. a chat plugin sending on load) also search
             // the real index instead of the title-substring
             // fallback.
-            let generation = self.index.generation;
+            let generation = self.core.index.generation;
             let stale = self
+                .plugins
                 .plugin_search_cache
                 .as_ref()
                 .map(|(gen, _)| *gen != generation)
                 .unwrap_or(true);
             if stale {
-                let snapshot = self.index.snapshot_for_search();
+                let snapshot = self.core.index.snapshot_for_search();
                 let closure = std::sync::Arc::new(move |query: &str, limit: usize| {
                     snapshot
                         .search(query, limit)
@@ -329,9 +349,10 @@ impl AppView {
                     as std::sync::Arc<
                         dyn Fn(&str, usize) -> Vec<plugin_host::SearchHitLite> + Send + Sync,
                     >;
-                self.plugin_search_cache = Some((generation, closure));
+                self.plugins.plugin_search_cache = Some((generation, closure));
             }
-            self.plugin_search_cache
+            self.plugins
+                .plugin_search_cache
                 .as_ref()
                 .map(|(_, closure)| closure.clone())
         } else {
@@ -344,7 +365,8 @@ impl AppView {
             if !a.path.ends_with(".xml") {
                 return None;
             }
-            self.qdoc_states
+            self.data
+                .qdoc_states
                 .get(&a.path)
                 .and_then(|state| state.core.as_ref())
                 .map(|core| crate::qdoc::docxml::serialize(&core.doc))
@@ -355,16 +377,16 @@ impl AppView {
             active,
             active_xml,
             data_notes: self.note_data_all(),
-            ai_config: Some(self.ai.config.clone()),
+            ai_config: Some(self.assist.ai.config.clone()),
             clipboard,
             search,
-            language: self.settings.language.clone(),
+            language: self.core.settings.language.clone(),
         }
     }
 
     pub(crate) fn merge_plugin_usage(&mut self, plugin: &mut plugin_host::PluginRuntime) {
         for entry in plugin.take_usage() {
-            self.plugin_usage.record(
+            self.plugins.plugin_usage.record(
                 &entry.plugin,
                 &entry.method,
                 entry.ok,
@@ -377,20 +399,23 @@ impl AppView {
     /// Queue a plugin event; delivery (throttled/coalesced) happens
     /// on the poll tick so bursts cannot storm plugin code.
     pub(crate) fn emit_plugin_event(&mut self, name: &str, payload: serde_json::Value) {
-        if self.loaded_plugins.is_empty() {
+        if self.plugins.loaded_plugins.is_empty() {
             return;
         }
         // Coalesce identical (event,path) already queued.
         let path = payload.get("path").cloned();
         if self
+            .plugins
             .pending_plugin_events
             .iter()
             .any(|(n, p)| n == name && p.get("path").cloned() == path && path.is_some())
         {
             return;
         }
-        if self.pending_plugin_events.len() < 256 {
-            self.pending_plugin_events.push((name.to_string(), payload));
+        if self.plugins.pending_plugin_events.len() < 256 {
+            self.plugins
+                .pending_plugin_events
+                .push((name.to_string(), payload));
         }
     }
 
@@ -407,22 +432,22 @@ impl AppView {
         summary: &str,
     ) {
         self.qdoc_save(path);
-        let current = std::fs::read_to_string(self.index.root.join(path)).unwrap_or_default();
+        let current = std::fs::read_to_string(self.core.index.root.join(path)).unwrap_or_default();
         if crate::vaultfs::content_hash(current.as_bytes()) != base_hash {
-            self.status_msg =
+            self.core.status_msg =
                 format!("插件 {plugin_id} 的块操作已放弃：{path} 在调用后已被修改，请重试");
             return;
         }
-        match vaultfs::atomic_write(&self.index.root, path, xml.as_bytes()) {
+        match vaultfs::atomic_write(&self.core.index.root, path, xml.as_bytes()) {
             Ok(()) => {
                 self.record_self_write(path, xml);
-                self.index.upsert_content(path, xml);
+                self.core.index.upsert_content(path, xml);
                 self.qdoc_reload(path);
-                self.status_msg = format!("插件 {plugin_id}：{summary}（{path}）");
+                self.core.status_msg = format!("插件 {plugin_id}：{summary}（{path}）");
                 self.emit_plugin_event("noteChanged", serde_json::json!({ "path": path }));
             }
             Err(err) => {
-                self.status_msg = format!("插件 {plugin_id} 块操作落盘失败：{err}");
+                self.core.status_msg = format!("插件 {plugin_id} 块操作落盘失败：{err}");
             }
         }
     }
@@ -435,20 +460,22 @@ impl AppView {
     ) {
         for effect in effects {
             match effect {
-                Effect::Notice(message) => self.status_msg = message,
+                Effect::Notice(message) => self.core.status_msg = message,
                 Effect::Log(message) => {
                     eprintln!("obnote: plugin {plugin_id}: {message}");
                     self.push_plugin_log(plugin_id, &message);
                 }
                 Effect::SetStatus(text) => {
-                    self.plugin_status.insert(plugin_id.to_string(), text);
+                    self.plugins
+                        .plugin_status
+                        .insert(plugin_id.to_string(), text);
                 }
                 Effect::InsertText(text) => {
                     if let Some(rel) = self.active_rel() {
                         if !rel.starts_with("plugin:") {
-                            let leaf = self.focused_leaf;
+                            let leaf = self.space.focused_leaf;
                             self.ensure_editor(leaf, &rel);
-                            if let Some(ed) = self.editors.get_mut(&(leaf, rel)) {
+                            if let Some(ed) = self.edit.editors.get_mut(&(leaf, rel)) {
                                 ed.insert_text(&text);
                             }
                             self.after_edit(cx);
@@ -457,21 +484,26 @@ impl AppView {
                 }
                 Effect::CreateNote { path, content } => {
                     if path.ends_with(".xml") {
-                        self.status_msg = "插件不能以文本新建富文档，请用「新建富文档」".into();
-                    } else if self.index.entries.contains_key(&path) {
-                        self.status_msg = format!("插件新建失败：{path} 已存在");
+                        self.core.status_msg =
+                            "插件不能以文本新建富文档，请用「新建富文档」".into();
+                    } else if self.core.index.entries.contains_key(&path) {
+                        self.core.status_msg = format!("插件新建失败：{path} 已存在");
                     } else {
-                        match vaultfs::atomic_write(&self.index.root, &path, content.as_bytes()) {
+                        match vaultfs::atomic_write(
+                            &self.core.index.root,
+                            &path,
+                            content.as_bytes(),
+                        ) {
                             Ok(()) => {
                                 self.record_self_write(&path, &content);
-                                self.index.upsert_content(&path, &content);
-                                self.status_msg = format!("插件已新建 {path}");
+                                self.core.index.upsert_content(&path, &content);
+                                self.core.status_msg = format!("插件已新建 {path}");
                                 self.emit_plugin_event(
                                     "noteCreated",
                                     serde_json::json!({"path": path}),
                                 );
                             }
-                            Err(err) => self.status_msg = format!("插件新建失败：{err}"),
+                            Err(err) => self.core.status_msg = format!("插件新建失败：{err}"),
                         }
                     }
                 }
@@ -479,47 +511,47 @@ impl AppView {
                     // .xml: content 是投影，只翻译属性/待办勾选。
                     let content = if path.ends_with(".xml") {
                         self.qdoc_save(&path);
-                        match std::fs::read_to_string(self.index.root.join(&path))
+                        match std::fs::read_to_string(self.core.index.root.join(&path))
                             .map_err(|e| e.to_string())
                             .and_then(|xml| {
                                 crate::qdoc_index::apply_projection_edit(&xml, &content)
                             }) {
                             Ok(xml) => xml,
                             Err(e) => {
-                                self.status_msg = format!("插件更新富文档失败：{e}");
+                                self.core.status_msg = format!("插件更新富文档失败：{e}");
                                 continue;
                             }
                         }
                     } else {
                         content
                     };
-                    match vaultfs::atomic_write(&self.index.root, &path, content.as_bytes()) {
+                    match vaultfs::atomic_write(&self.core.index.root, &path, content.as_bytes()) {
                         Ok(()) => {
                             self.record_self_write(&path, &content);
-                            self.index.upsert_content(&path, &content);
+                            self.core.index.upsert_content(&path, &content);
                             if self.is_open(&path) && !self.rel_is_dirty(&path) {
                                 self.refresh_editors(&path, &content);
                             } else if self.is_open(&path) {
-                                self.conflicts.insert(path.clone(), content);
+                                self.sync.conflicts.insert(path.clone(), content);
                             }
                             if path.ends_with(".xml") {
                                 self.qdoc_reload(&path);
                             }
-                            self.status_msg = format!("插件已更新 {path}");
+                            self.core.status_msg = format!("插件已更新 {path}");
                             self.emit_plugin_event(
                                 "noteChanged",
                                 serde_json::json!({"path": path}),
                             );
                         }
-                        Err(err) => self.status_msg = format!("插件更新失败：{err}"),
+                        Err(err) => self.core.status_msg = format!("插件更新失败：{err}"),
                     }
                 }
                 Effect::ReplaceSelection(text) => {
                     if let Some(rel) = self.active_rel() {
                         if !rel.starts_with("plugin:") {
-                            let leaf = self.focused_leaf;
+                            let leaf = self.space.focused_leaf;
                             self.ensure_editor(leaf, &rel);
-                            if let Some(ed) = self.editors.get_mut(&(leaf, rel)) {
+                            if let Some(ed) = self.edit.editors.get_mut(&(leaf, rel)) {
                                 ed.insert_text(&text);
                             }
                             self.after_edit(cx);
@@ -533,9 +565,9 @@ impl AppView {
                 } => {
                     if let Some(rel) = self.active_rel() {
                         if !rel.starts_with("plugin:") {
-                            let leaf = self.focused_leaf;
+                            let leaf = self.space.focused_leaf;
                             self.ensure_editor(leaf, &rel);
-                            if let Some(ed) = self.editors.get_mut(&(leaf, rel)) {
+                            if let Some(ed) = self.edit.editors.get_mut(&(leaf, rel)) {
                                 let target = match (offset, line) {
                                     (Some(off), _) => {
                                         let mut off = off.min(ed.text.len());
@@ -573,18 +605,18 @@ impl AppView {
                     }
                 }
                 Effect::DeleteNote { path } => {
-                    if self.index.entries.contains_key(&path) {
+                    if self.core.index.entries.contains_key(&path) {
                         self.delete_note(&path);
-                        self.status_msg = format!("插件已删除 {path}（移入 .trash）");
+                        self.core.status_msg = format!("插件已删除 {path}（移入 .trash）");
                     } else {
-                        self.status_msg = format!("插件删除失败：{path} 不存在");
+                        self.core.status_msg = format!("插件删除失败：{path} 不存在");
                     }
                 }
                 Effect::RenameNote { from, to } => {
                     self.plugin_rename_note(&from, &to);
                 }
                 Effect::OpenNote { path, new_tab } => {
-                    if self.index.entries.contains_key(&path) {
+                    if self.core.index.entries.contains_key(&path) {
                         self.open_note_with(
                             &path,
                             if new_tab {
@@ -595,7 +627,7 @@ impl AppView {
                         );
                         cx.notify();
                     } else {
-                        self.status_msg = format!("插件打开失败：{path} 不存在");
+                        self.core.status_msg = format!("插件打开失败：{path} 不存在");
                     }
                 }
                 Effect::OpenView { view_id } => {
@@ -607,7 +639,8 @@ impl AppView {
                     title,
                     icon,
                 } => {
-                    self.plugin_view_titles
+                    self.plugins
+                        .plugin_view_titles
                         .insert((plugin_id.to_string(), view_id), (title, icon));
                     cx.notify();
                 }
@@ -637,22 +670,25 @@ impl AppView {
         payload: serde_json::Value,
         cx: &mut Context<Self>,
     ) -> Option<serde_json::Value> {
-        let mut plugin = self.loaded_plugins.remove(plugin_id)?;
+        let mut plugin = self.plugins.loaded_plugins.remove(plugin_id)?;
         let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
         let ctx = self.host_context_full(clipboard, true);
         match plugin.call_json(export, &payload, ctx) {
             Ok((value, effects)) => {
                 self.merge_plugin_usage(&mut plugin);
-                self.loaded_plugins.insert(plugin_id.to_string(), plugin);
+                self.plugins
+                    .loaded_plugins
+                    .insert(plugin_id.to_string(), plugin);
                 self.apply_plugin_effects(plugin_id, effects, cx);
                 Some(value)
             }
             Err(err) => {
                 self.merge_plugin_usage(&mut plugin);
-                self.plugin_errors
+                self.plugins
+                    .plugin_errors
                     .insert(plugin_id.to_string(), err.clone());
-                self.status_msg = format!("插件 {plugin_id} 出错已停用：{err}");
-                self.code_block_cache.borrow_mut().clear();
+                self.core.status_msg = format!("插件 {plugin_id} 出错已停用：{err}");
+                self.plugins.code_block_cache.borrow_mut().clear();
                 self.rebuild_registry();
                 None
             }
@@ -680,8 +716,8 @@ impl AppView {
         payload: serde_json::Value,
         cx: &mut Context<Self>,
     ) {
-        if !self.loaded_plugins.contains_key(plugin_id) {
-            self.status_msg = format!("插件 {plugin_id} 未加载（受限模式/未启用/待审批）");
+        if !self.plugins.loaded_plugins.contains_key(plugin_id) {
+            self.core.status_msg = format!("插件 {plugin_id} 未加载（受限模式/未启用/待审批）");
             return;
         }
         if let Some(response) = self.call_plugin(plugin_id, "obnote_on_command", payload, cx) {
@@ -700,7 +736,8 @@ impl AppView {
             "obnote_on_view_render",
             serde_json::json!({"viewId": view_id}),
         ) {
-            self.plugin_view_cache
+            self.plugins
+                .plugin_view_cache
                 .insert((plugin_id.to_string(), view_id.to_string()), schema);
         }
     }
@@ -714,37 +751,45 @@ impl AppView {
         export: &str,
         payload: serde_json::Value,
     ) -> Option<serde_json::Value> {
-        let mut plugin = self.loaded_plugins.remove(plugin_id)?;
+        let mut plugin = self.plugins.loaded_plugins.remove(plugin_id)?;
         let ctx = self.host_context();
         match plugin.call_json(export, &payload, ctx) {
             Ok((value, effects)) => {
                 self.merge_plugin_usage(&mut plugin);
-                self.loaded_plugins.insert(plugin_id.to_string(), plugin);
+                self.plugins
+                    .loaded_plugins
+                    .insert(plugin_id.to_string(), plugin);
                 for effect in effects {
                     match effect {
-                        Effect::Notice(message) => self.status_msg = message,
+                        Effect::Notice(message) => self.core.status_msg = message,
                         Effect::Log(message) => {
                             eprintln!("obnote: plugin {plugin_id}: {message}");
                             self.push_plugin_log(plugin_id, &message);
                         }
                         Effect::SetStatus(text) => {
-                            self.plugin_status.insert(plugin_id.to_string(), text);
+                            self.plugins
+                                .plugin_status
+                                .insert(plugin_id.to_string(), text);
                         }
                         // Writes from a render are applied directly.
                         Effect::CreateNote { path, content }
                         | Effect::UpdateNote { path, content } => {
-                            if vaultfs::atomic_write(&self.index.root, &path, content.as_bytes())
-                                .is_ok()
+                            if vaultfs::atomic_write(
+                                &self.core.index.root,
+                                &path,
+                                content.as_bytes(),
+                            )
+                            .is_ok()
                             {
                                 self.record_self_write(&path, &content);
-                                self.index.upsert_content(&path, &content);
+                                self.core.index.upsert_content(&path, &content);
                             }
                         }
                         Effect::InsertText(_) | Effect::ReplaceSelection(_) => {
-                            self.status_msg = "插件在渲染期间请求插入文本，已忽略".into();
+                            self.core.status_msg = "插件在渲染期间请求插入文本，已忽略".into();
                         }
                         Effect::DeleteNote { path } => {
-                            if self.index.entries.contains_key(&path) {
+                            if self.core.index.entries.contains_key(&path) {
                                 self.delete_note(&path);
                             }
                         }
@@ -752,7 +797,7 @@ impl AppView {
                             self.plugin_rename_note(&from, &to);
                         }
                         Effect::OpenNote { path, new_tab } => {
-                            if self.index.entries.contains_key(&path) {
+                            if self.core.index.entries.contains_key(&path) {
                                 self.open_note_with(
                                     &path,
                                     if new_tab {
@@ -772,7 +817,8 @@ impl AppView {
                             title,
                             icon,
                         } => {
-                            self.plugin_view_titles
+                            self.plugins
+                                .plugin_view_titles
                                 .insert((plugin_id.to_string(), view_id), (title, icon));
                         }
                         Effect::BlockWrite {
@@ -785,7 +831,7 @@ impl AppView {
                             self.apply_block_write(plugin_id, &path, &xml, base_hash, &summary);
                         }
                         Effect::ClipboardWrite(text) => {
-                            self.pending_clipboard_write = Some(text);
+                            self.plugins.pending_clipboard_write = Some(text);
                         }
                         Effect::SetCursor { .. } => {}
                     }
@@ -793,9 +839,10 @@ impl AppView {
                 Some(value)
             }
             Err(err) => {
-                self.plugin_errors
+                self.plugins
+                    .plugin_errors
                     .insert(plugin_id.to_string(), err.clone());
-                self.status_msg = format!("插件 {plugin_id} 出错已停用：{err}");
+                self.core.status_msg = format!("插件 {plugin_id} 出错已停用：{err}");
                 self.rebuild_registry();
                 None
             }
@@ -805,7 +852,7 @@ impl AppView {
     /// Effective view title/icon: ui.setViewTitle override wins
     /// over the manifest declaration.
     pub(crate) fn plugin_view_title(&self, plugin_id: &str, view_id: &str) -> (String, String) {
-        let base = self.registry.view(plugin_id, view_id);
+        let base = self.core.registry.view(plugin_id, view_id);
         let mut title = base
             .map(|v| v.title.clone())
             .unwrap_or_else(|| view_id.to_string());
@@ -819,6 +866,7 @@ impl AppView {
             })
             .unwrap_or_else(|| "puzzle".to_string());
         if let Some((t, icon)) = self
+            .plugins
             .plugin_view_titles
             .get(&(plugin_id.to_string(), view_id.to_string()))
         {
@@ -834,6 +882,7 @@ impl AppView {
 
     pub(crate) fn open_plugin_view(&mut self, plugin_id: &str, view_id: &str) {
         let placement = self
+            .core
             .registry
             .view(plugin_id, view_id)
             .map(|v| v.placement)
@@ -841,13 +890,13 @@ impl AppView {
         self.refresh_plugin_view(plugin_id, view_id);
         match placement {
             ViewPlacement::Sidebar => {
-                self.plugin_sidebar = Some((plugin_id.to_string(), view_id.to_string()));
-                self.right_visible = true;
+                self.plugins.plugin_sidebar = Some((plugin_id.to_string(), view_id.to_string()));
+                self.sidebar.right_visible = true;
             }
             ViewPlacement::Center => {
                 let tab = format!("plugin:{plugin_id}:{view_id}");
                 let default_mode = self.default_tab_mode();
-                if let Some(leaf) = self.layout.leaf_mut(self.focused_leaf) {
+                if let Some(leaf) = self.space.layout.leaf_mut(self.space.focused_leaf) {
                     leaf.open(&tab, default_mode);
                     leaf.graph = false;
                 }
@@ -861,6 +910,7 @@ impl AppView {
         // __settings render; calling it on others (e.g. task-board)
         // surfaced as a spurious "视图 __settings 未注册" error.
         let declared = self
+            .plugins
             .loaded_plugins
             .get(plugin_id)
             .map(|p| p.manifest().contributes.settings_page)
@@ -873,7 +923,8 @@ impl AppView {
             "obnote_on_view_render",
             serde_json::json!({"viewId": "__settings"}),
         ) {
-            self.plugin_settings_cache
+            self.plugins
+                .plugin_settings_cache
                 .insert(plugin_id.to_string(), schema);
         }
     }
@@ -889,20 +940,20 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         match event {
-            "__datepicker_close" => self.plugin_popover = None,
+            "__datepicker_close" => self.plugins.plugin_popover = None,
             "__datepicker_nav" => {
-                if let Some(pop) = &mut self.plugin_popover {
+                if let Some(pop) = &mut self.plugins.plugin_popover {
                     pop.state
                         .shift_month(payload.get("delta").and_then(|v| v.as_i64()).unwrap_or(0));
                 }
             }
             "__datepicker_today" => {
-                if let Some(pop) = &mut self.plugin_popover {
+                if let Some(pop) = &mut self.plugins.plugin_popover {
                     pop.state.focus_today();
                 }
             }
             "__datepicker_select" | "__datepicker_clear" => {
-                let Some(pop) = self.plugin_popover.take() else {
+                let Some(pop) = self.plugins.plugin_popover.take() else {
                     return;
                 };
                 let value = if event == "__datepicker_clear" {
@@ -935,7 +986,7 @@ impl AppView {
         win_h: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let pop = self.plugin_popover.as_ref()?;
+        let pop = self.plugins.plugin_popover.as_ref()?;
         let handler = self.plugin_event_handler(&pop.plugin_id, &pop.view_id, cx);
         Some(
             schema_popover::render_date_picker_overlay(
@@ -969,7 +1020,7 @@ impl AppView {
             // Host Markdown code-block copy button.
             if let Some(text) = payload.get("text").and_then(|v| v.as_str()) {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
-                self.status_msg = "代码已复制".into();
+                self.core.status_msg = "代码已复制".into();
             }
             return;
         }
@@ -989,8 +1040,8 @@ impl AppView {
             if node_event.is_empty() || value.trim().is_empty() {
                 return;
             }
-            if self.plugin_input.focused_event.as_deref() == Some(node_event.as_str()) {
-                self.plugin_input.editor = editor::EditorState::new(String::new());
+            if self.plugins.plugin_input.focused_event.as_deref() == Some(node_event.as_str()) {
+                self.plugins.plugin_input.editor = editor::EditorState::new(String::new());
             }
             self.plugin_event(
                 plugin_id,
@@ -1011,7 +1062,7 @@ impl AppView {
             // Single keyboard owner: blur whatever held typing.
             self.set_active_input(ActiveInput::Plugin);
             if let Some(event_id) = payload.get("event").and_then(|v| v.as_str()) {
-                self.plugin_input.focus(
+                self.plugins.plugin_input.focus(
                     event_id.to_string(),
                     payload
                         .get("cancelEvent")
@@ -1025,8 +1076,9 @@ impl AppView {
                         .to_string(),
                     mode,
                 );
-                self.plugin_input_target = Some((plugin_id.to_string(), view_id.to_string()));
-                self.plugin_input_rect = (
+                self.plugins.plugin_input_target =
+                    Some((plugin_id.to_string(), view_id.to_string()));
+                self.plugins.plugin_input_rect = (
                     payload.get("x").and_then(|v| v.as_f64()).unwrap_or(0.) as f32,
                     payload.get("y").and_then(|v| v.as_f64()).unwrap_or(0.) as f32,
                 );
@@ -1045,7 +1097,7 @@ impl AppView {
             if node_event.is_empty() || items.is_empty() {
                 return;
             }
-            self.plugin_popover = None;
+            self.plugins.plugin_popover = None;
             let mut actions: HashMap<String, MenuAction> = HashMap::new();
             let mut host_items = schema_popover::to_host_menu_items(&items);
             for (i, (host, item)) in host_items.iter_mut().zip(items.iter()).enumerate() {
@@ -1080,7 +1132,7 @@ impl AppView {
             if node_event.is_empty() {
                 return;
             }
-            self.context_menu = None;
+            self.overlays.context_menu = None;
             let text = |key: &str| {
                 payload
                     .get(key)
@@ -1088,7 +1140,7 @@ impl AppView {
                     .unwrap_or("")
                     .to_string()
             };
-            self.plugin_popover = Some(PluginPopover {
+            self.plugins.plugin_popover = Some(PluginPopover {
                 plugin_id: plugin_id.to_string(),
                 view_id: view_id.to_string(),
                 event: node_event,
@@ -1126,13 +1178,15 @@ impl AppView {
             cx,
         ) {
             if view_id == "__settings" {
-                self.plugin_settings_cache
+                self.plugins
+                    .plugin_settings_cache
                     .insert(plugin_id.to_string(), schema);
             } else if let Some(lang) = view_id.strip_prefix("__codeblock:") {
                 let _ = lang;
-                self.code_block_cache.borrow_mut().clear();
+                self.plugins.code_block_cache.borrow_mut().clear();
             } else {
-                self.plugin_view_cache
+                self.plugins
+                    .plugin_view_cache
                     .insert((plugin_id.to_string(), view_id.to_string()), schema);
             }
         }
@@ -1145,20 +1199,20 @@ impl AppView {
     /// cached: (plugin_id, lang, source). Extracted under a
     /// borrowed text so callers never clone the whole note.
     pub(crate) fn code_blocks_to_fill(&self, text: &str) -> Vec<(String, String, String)> {
-        if self.registry.code_blocks.is_empty() {
+        if self.core.registry.code_blocks.is_empty() {
             return Vec::new();
         }
         markdown::parse(text)
             .into_iter()
             .filter_map(|block| match block {
                 Block::Code { lang, text: source } => {
-                    let plugin_id = self.registry.code_block_plugin(&lang)?.to_string();
+                    let plugin_id = self.core.registry.code_block_plugin(&lang)?.to_string();
                     let key = (
                         plugin_id.clone(),
                         lang.clone(),
                         vaultfs::content_hash(source.as_bytes()),
                     );
-                    if self.code_block_cache.borrow().contains_key(&key) {
+                    if self.plugins.code_block_cache.borrow().contains_key(&key) {
                         None
                     } else {
                         Some((plugin_id, lang, source))
@@ -1181,7 +1235,10 @@ impl AppView {
                 "obnote_on_code_block",
                 serde_json::json!({"language": lang, "source": source}),
             ) {
-                self.code_block_cache.borrow_mut().insert(key, schema);
+                self.plugins
+                    .code_block_cache
+                    .borrow_mut()
+                    .insert(key, schema);
             }
         }
     }
@@ -1191,13 +1248,14 @@ impl AppView {
         lang: &str,
         source: &str,
     ) -> Option<(String, serde_json::Value)> {
-        let plugin_id = self.registry.code_block_plugin(lang)?.to_string();
+        let plugin_id = self.core.registry.code_block_plugin(lang)?.to_string();
         let key = (
             plugin_id.clone(),
             lang.to_string(),
             vaultfs::content_hash(source.as_bytes()),
         );
-        self.code_block_cache
+        self.plugins
+            .code_block_cache
             .borrow()
             .get(&key)
             .cloned()

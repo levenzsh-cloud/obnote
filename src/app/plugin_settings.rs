@@ -7,7 +7,7 @@ impl AppView {
     /// with enable/approve/uninstall, per-plugin Schema settings.
     pub(crate) fn community_plugins_page(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme();
-        let trust = self.trust_store.trust_for(&self.index.root);
+        let trust = self.plugins.trust_store.trust_for(&self.core.index.root);
         let mut page = div().flex().flex_col();
 
         // Restricted mode row.
@@ -76,11 +76,11 @@ impl AppView {
                     trust.trusted,
                     cx,
                     move |this, _cx| {
-                        let root = this.index.root.clone();
-                        let now = this.trust_store.trust_for(&root).trusted;
-                        this.trust_store.set_trusted(&root, !now);
+                        let root = this.core.index.root.clone();
+                        let now = this.plugins.trust_store.trust_for(&root).trusted;
+                        this.plugins.trust_store.set_trusted(&root, !now);
                         this.reload_plugins();
-                        this.status_msg = if !now {
+                        this.core.status_msg = if !now {
                             "已信任此 Vault，插件按审批状态加载".into()
                         } else {
                             "已进入受限模式，第三方插件已停用".into()
@@ -135,7 +135,7 @@ impl AppView {
                 "市场 catalog JSON 地址。留空则只用内置示例目录。",
                 self.text_field_control(
                     TextField::RegistryUrl,
-                    &self.settings.market_registry_url.clone(),
+                    &self.core.settings.market_registry_url.clone(),
                     "https://…/registry.json",
                     cx,
                 )
@@ -173,23 +173,23 @@ impl AppView {
                         .gap(px(8.))
                         .child(self.text_field_control(
                             TextField::GithubRepo,
-                            &self.market.github_repo.clone(),
+                            &self.plugins.market.github_repo.clone(),
                             "owner/repo",
                             cx,
                         ))
                         .child(self.text_field_control(
                             TextField::GithubTag,
-                            &self.market.github_tag.clone(),
+                            &self.plugins.market.github_tag.clone(),
                             "tag（留空=latest）",
                             cx,
                         ))
                         .child(self.small_button(
                             "github-install".into(),
-                            if self.market.busy { "拉取中…" } else { "安装" },
+                            if self.plugins.market.busy { "拉取中…" } else { "安装" },
                             true,
                             cx,
                             |this, _cx| {
-                                if !this.market.busy {
+                                if !this.plugins.market.busy {
                                     this.github_install_start();
                                 }
                             },
@@ -200,13 +200,13 @@ impl AppView {
                             false,
                             cx,
                             |this, _cx| {
-                                if !this.market.busy {
+                                if !this.plugins.market.busy {
                                     this.github_check_updates();
                                 }
                             },
                         )),
                 )
-                .when_some(self.market.github_message.clone(), |d, message| {
+                .when_some(self.plugins.market.github_message.clone(), |d, message| {
                     d.child(
                         div()
                             .text_size(px(12.))
@@ -215,7 +215,7 @@ impl AppView {
                             .child(message),
                     )
                 })
-                .children(self.market.github_updates.clone().into_iter().map(
+                .children(self.plugins.market.github_updates.clone().into_iter().map(
                     |(plugin_id, tag)| {
                         let pid = plugin_id.clone();
                         let tag_label = tag.clone();
@@ -247,12 +247,12 @@ impl AppView {
             self.setting_row(
                 "开发者热重载",
                 "监听已启用插件目录变化并自动重载；改坏时保留旧版运行并报错。插件日志见本页底部。",
-                self.toggle_control("hot-reload", self.settings.plugin_dev_hot_reload, cx)
+                self.toggle_control("hot-reload", self.core.settings.plugin_dev_hot_reload, cx)
                     .into_any_element(),
             ),
         );
 
-        if self.discovered_plugins.is_empty() {
+        if self.plugins.discovered_plugins.is_empty() {
             page = page.child(
                 div()
                     .flex()
@@ -292,10 +292,15 @@ impl AppView {
             return page;
         }
 
-        for entry in self.discovered_plugins.clone() {
+        for entry in self.plugins.discovered_plugins.clone() {
             let pid = entry.id().to_string();
-            let enabled = self.settings.enabled_plugins.iter().any(|id| id == &pid);
-            let loaded = self.loaded_plugins.contains_key(&pid);
+            let enabled = self
+                .core
+                .settings
+                .enabled_plugins
+                .iter()
+                .any(|id| id == &pid);
+            let loaded = self.plugins.loaded_plugins.contains_key(&pid);
             let broken = entry.error.is_some();
             let (name, meta, desc, permissions) = match &entry.manifest {
                 Some(m) => (
@@ -405,6 +410,7 @@ impl AppView {
                             cx,
                             move |this, _cx| {
                                 let now = this
+                                    .core
                                     .settings
                                     .enabled_plugins
                                     .iter()
@@ -431,7 +437,7 @@ impl AppView {
                         .child(err.clone()),
                 );
             }
-            if let Some(err) = self.plugin_errors.get(&pid) {
+            if let Some(err) = self.plugins.plugin_errors.get(&pid) {
                 if !broken {
                     card = card.child(
                         div()
@@ -486,7 +492,8 @@ impl AppView {
                                 cx,
                                 move |this, _cx| {
                                     this.set_plugin_enabled(&pid_disable, false);
-                                    this.status_msg = format!("已禁用被吊销插件 {pid_disable}");
+                                    this.core.status_msg =
+                                        format!("已禁用被吊销插件 {pid_disable}");
                                 },
                             ))
                         }),
@@ -591,10 +598,11 @@ impl AppView {
                                         false,
                                         cx,
                                         move |this, _cx| {
-                                            let root = this.index.root.clone();
-                                            this.trust_store
+                                            let root = this.core.index.root.clone();
+                                            this.plugins
+                                                .trust_store
                                                 .revoke_permission(&root, &pid_row, perm);
-                                            this.status_msg = format!(
+                                            this.core.status_msg = format!(
                                                 "已撤销 {pid_row} 的 {} 权限",
                                                 perm.as_str()
                                             );
@@ -609,10 +617,11 @@ impl AppView {
                                         false,
                                         cx,
                                         move |this, _cx| {
-                                            let root = this.index.root.clone();
-                                            this.trust_store
+                                            let root = this.core.index.root.clone();
+                                            this.plugins
+                                                .trust_store
                                                 .restore_permission(&root, &pid_row2, perm);
-                                            this.status_msg = format!(
+                                            this.core.status_msg = format!(
                                                 "已恢复 {pid_row2} 的 {} 权限",
                                                 perm.as_str()
                                             );
@@ -669,8 +678,8 @@ impl AppView {
                                                     } else if !next.domains.contains(&domain) {
                                                         next.domains.push(domain.clone());
                                                     }
-                                                    let root = this.index.root.clone();
-                                                    this.trust_store.set_network_scope(
+                                                    let root = this.core.index.root.clone();
+                                                    this.plugins.trust_store.set_network_scope(
                                                         &root,
                                                         &manifest_scope,
                                                         next,
@@ -716,8 +725,8 @@ impl AppView {
                                                 move |this, _cx| {
                                                     let mut next = scope_now.clone();
                                                     next.allow_local = !next.allow_local;
-                                                    let root = this.index.root.clone();
-                                                    this.trust_store.set_network_scope(
+                                                    let root = this.core.index.root.clone();
+                                                    this.plugins.trust_store.set_network_scope(
                                                         &root,
                                                         &manifest_scope,
                                                         next,
@@ -746,11 +755,11 @@ impl AppView {
                     true,
                     cx,
                     move |this, _cx| {
-                        this.approval_pending = Some(pid_approve.clone());
+                        this.plugins.approval_pending = Some(pid_approve.clone());
                     },
                 ));
             }
-            if market::has_backup(&self.index.root, &pid) {
+            if market::has_backup(&self.core.index.root, &pid) {
                 let pid_rollback = pid.clone();
                 actions = actions.child(self.small_button(
                     format!("plugin-rollback-{pid}"),
@@ -758,19 +767,19 @@ impl AppView {
                     false,
                     cx,
                     move |this, _cx| {
-                        match market::rollback(&this.index.root, &pid_rollback) {
+                        match market::rollback(&this.core.index.root, &pid_rollback) {
                             Ok(version) => {
-                                this.status_msg =
+                                this.core.status_msg =
                                     format!("插件 {pid_rollback} 已回滚到 v{version}");
                             }
-                            Err(err) => this.status_msg = err,
+                            Err(err) => this.core.status_msg = err,
                         }
                         this.reload_plugins();
                         this.snapshot_plugin_mtimes();
                     },
                 ));
             }
-            if self.uninstall_pending.as_deref() == Some(pid.as_str()) {
+            if self.plugins.uninstall_pending.as_deref() == Some(pid.as_str()) {
                 let pid_keep = pid.clone();
                 let pid_delete = pid.clone();
                 actions = actions
@@ -799,7 +808,7 @@ impl AppView {
                         "取消",
                         false,
                         cx,
-                        |this, _cx| this.uninstall_pending = None,
+                        |this, _cx| this.plugins.uninstall_pending = None,
                     ));
             } else {
                 let pid_uninstall = pid.clone();
@@ -809,7 +818,7 @@ impl AppView {
                     false,
                     cx,
                     move |this, _cx| {
-                        this.uninstall_pending = Some(pid_uninstall.clone());
+                        this.plugins.uninstall_pending = Some(pid_uninstall.clone());
                     },
                 ));
             }
@@ -822,7 +831,7 @@ impl AppView {
                     .map(|m| m.contributes.settings_page)
                     .unwrap_or(false)
             {
-                if let Some(schema) = self.plugin_settings_cache.get(&pid) {
+                if let Some(schema) = self.plugins.plugin_settings_cache.get(&pid) {
                     let handler = self.plugin_event_handler(&pid, "__settings", cx);
                     card = card.child(
                         div()
@@ -835,7 +844,7 @@ impl AppView {
                             .child(schema_ui::render_schema(
                                 &self.localize_schema(&pid, schema),
                                 &self.schema_theme(),
-                                &self.plugin_input,
+                                &self.plugins.plugin_input,
                                 &handler,
                                 schema_ui::SchemaScope {
                                     plugin: &pid,
@@ -868,10 +877,10 @@ impl AppView {
                 }
                 for sched in &m.contributes.schedules {
                     let key = format!("{pid}:{}", sched.id);
-                    let paused = self.settings.paused_schedules.contains(&key);
+                    let paused = self.core.settings.paused_schedules.contains(&key);
                     let next_text = if paused {
                         "已暂停".to_string()
-                    } else if let Some(next) = self.schedule_next.get(&key) {
+                    } else if let Some(next) = self.plugins.schedule_next.get(&key) {
                         format!("下次 {}", format_unix_local(*next))
                     } else {
                         "等待调度".to_string()
@@ -899,11 +908,17 @@ impl AppView {
                                 false,
                                 cx,
                                 move |this, _cx| {
-                                    if this.settings.paused_schedules.contains(&key_toggle) {
-                                        this.settings.paused_schedules.retain(|k| k != &key_toggle);
-                                        this.schedule_next.remove(&key_toggle);
+                                    if this.core.settings.paused_schedules.contains(&key_toggle) {
+                                        this.core
+                                            .settings
+                                            .paused_schedules
+                                            .retain(|k| k != &key_toggle);
+                                        this.plugins.schedule_next.remove(&key_toggle);
                                     } else {
-                                        this.settings.paused_schedules.push(key_toggle.clone());
+                                        this.core
+                                            .settings
+                                            .paused_schedules
+                                            .push(key_toggle.clone());
                                     }
                                     this.persist_settings();
                                 },
@@ -911,7 +926,7 @@ impl AppView {
                     );
                 }
             }
-            let usage = self.plugin_usage.recent(&pid, 8);
+            let usage = self.plugins.plugin_usage.recent(&pid, 8);
             if !usage.is_empty() {
                 let mut log = div()
                     .flex()
@@ -957,7 +972,7 @@ impl AppView {
             page = page.child(card);
         }
 
-        if !self.author_trust.authors().is_empty() {
+        if !self.plugins.author_trust.authors().is_empty() {
             let mut authors = div()
                 .flex()
                 .flex_col()
@@ -972,7 +987,7 @@ impl AppView {
                         .text_color(c(t.text))
                         .child("已信任的插件作者"),
                 );
-            for author in self.author_trust.authors().to_vec() {
+            for author in self.plugins.author_trust.authors().to_vec() {
                 let key = author.public_key.clone();
                 authors = authors.child(
                     div()
@@ -1000,8 +1015,8 @@ impl AppView {
                             false,
                             cx,
                             move |this, _cx| {
-                                this.author_trust.revoke(&key);
-                                this.status_msg = "已撤销该作者信任".into();
+                                this.plugins.author_trust.revoke(&key);
+                                this.core.status_msg = "已撤销该作者信任".into();
                             },
                         )),
                 );
@@ -1011,6 +1026,7 @@ impl AppView {
         page = page.child(self.plugin_logs_section(cx));
         // Install example affordance when it is not present yet.
         if !self
+            .plugins
             .discovered_plugins
             .iter()
             .any(|d| d.id() == "word-stats")
@@ -1032,11 +1048,15 @@ impl AppView {
     /// Permission approval modal (shown when enabling a plugin whose
     /// declared permissions are not yet approved).
     pub(crate) fn render_approval_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let pid = self.approval_pending.clone()?;
-        let entry = self.discovered_plugins.iter().find(|d| d.id() == pid)?;
+        let pid = self.plugins.approval_pending.clone()?;
+        let entry = self
+            .plugins
+            .discovered_plugins
+            .iter()
+            .find(|d| d.id() == pid)?;
         let manifest = entry.manifest.clone()?;
         let t = self.theme();
-        let trust = self.trust_store.trust_for(&self.index.root);
+        let trust = self.plugins.trust_store.trust_for(&self.core.index.root);
         let mut rows = div().flex().flex_col().gap(px(10.));
         if manifest.permissions.is_empty() {
             rows = rows.child(
@@ -1302,7 +1322,7 @@ impl AppView {
                         "取消",
                         false,
                         cx,
-                        |this, _cx| this.approval_pending = None,
+                        |this, _cx| this.plugins.approval_pending = None,
                     ))
                     .child(self.small_button(
                         "approval-confirm".into(),
@@ -1321,7 +1341,7 @@ impl AppView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                        this.approval_pending = None;
+                        this.plugins.approval_pending = None;
                         cx.notify();
                     }),
                 )
@@ -1337,15 +1357,24 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = self.theme();
-        let (modal_w, modal_h) =
-            settings::clamp_modal_size(self.settings_modal_w, self.settings_modal_h, win_w, win_h);
-        let modal_pos =
-            settings::modal_pos(self.settings_modal_pos, modal_w, modal_h, win_w, win_h);
+        let (modal_w, modal_h) = settings::clamp_modal_size(
+            self.prefs.settings_modal_w,
+            self.prefs.settings_modal_h,
+            win_w,
+            win_h,
+        );
+        let modal_pos = settings::modal_pos(
+            self.prefs.settings_modal_pos,
+            modal_w,
+            modal_h,
+            win_w,
+            win_h,
+        );
         let nav_item = |label: &'static str,
                         icon_name: &'static str,
                         page: SettingsPage,
                         cx: &mut Context<Self>| {
-            let selected = self.settings_page == page;
+            let selected = self.prefs.settings_page == page;
             div()
                 .id(SharedString::from(format!("settings-nav-{label}")))
                 .flex()
@@ -1368,11 +1397,12 @@ impl AppView {
                         .child(label),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings_page = page;
-                    this.editing_field = None;
+                    this.prefs.settings_page = page;
+                    this.edit.editing_field = None;
                     if page == SettingsPage::CommunityPlugins {
                         this.reload_plugins();
-                        let loaded: Vec<String> = this.loaded_plugins.keys().cloned().collect();
+                        let loaded: Vec<String> =
+                            this.plugins.loaded_plugins.keys().cloned().collect();
                         for pid in loaded {
                             this.refresh_plugin_settings(&pid);
                         }
@@ -1488,9 +1518,9 @@ impl AppView {
                                 }),
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings_open = false;
-                                this.editing_field = None;
-                                this.hotkey_recording = None;
+                                this.prefs.settings_open = false;
+                                this.edit.editing_field = None;
+                                this.prefs.hotkey_recording = None;
                                 this.persist_settings();
                                 cx.notify();
                             })),
@@ -1499,13 +1529,13 @@ impl AppView {
             .child(
                 self.scroll_wrap(
                     "settings",
-                    &self.settings_scroll.clone(),
+                    &self.prefs.settings_scroll.clone(),
                     div()
                         .id("settings-scroll")
                         .flex_1()
                         .min_h(px(0.))
                         .overflow_y_scroll()
-                        .track_scroll(&self.settings_scroll)
+                        .track_scroll(&self.prefs.settings_scroll)
                         .px(px(32.))
                         .pb(px(28.))
                         .child(content)
@@ -1520,8 +1550,8 @@ impl AppView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                        this.settings_open = false;
-                        this.editing_field = None;
+                        this.prefs.settings_open = false;
+                        this.edit.editing_field = None;
                         this.persist_settings();
                         cx.notify();
                     }),

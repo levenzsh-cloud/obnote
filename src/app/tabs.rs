@@ -17,7 +17,7 @@ impl AppView {
         width: f32,
         cx: &mut Context<Self>,
     ) -> Div {
-        let focused = leaf.id == self.focused_leaf;
+        let focused = leaf.id == self.space.focused_leaf;
         let t = self.theme();
         let leaf_id = leaf.id;
         let n = leaf.tabs.len() + if leaf.graph { 1 } else { 0 };
@@ -30,7 +30,8 @@ impl AppView {
             // clips any remainder so "+" and chevron never clip.
             ((avail - 2. * n as f32) / n as f32).clamp(28., 200.)
         };
-        self.tab_bar_rects
+        self.tabs
+            .tab_bar_rects
             .borrow_mut()
             .insert(leaf_id, (origin_x, origin_y, width, tab_w));
         let active_idx = if leaf.graph {
@@ -96,7 +97,8 @@ impl AppView {
                 self.plugin_view_title(&pid, &vid)
             } else {
                 (
-                    self.index
+                    self.core
+                        .index
                         .entries
                         .get(rel)
                         .map(|n| n.title.clone())
@@ -115,6 +117,7 @@ impl AppView {
             let is_active = i == leaf.active && !leaf.graph;
             let pinned = leaf.is_pinned(rel);
             let dragging_this = self
+                .tabs
                 .tab_drag
                 .as_ref()
                 .map(|d| d.active && d.leaf == leaf_id && d.idx == i)
@@ -138,6 +141,7 @@ impl AppView {
             // Freshly opened tab fades in (L3 micro-animation;
             // close has no exit animation, see anim.rs).
             let fade = self
+                .tabs
                 .tab_fade
                 .as_ref()
                 .filter(|(leaf, tab_rel, _)| *leaf == leaf_id && tab_rel == rel)
@@ -224,7 +228,7 @@ impl AppView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                        this.tab_drag = Some(TabDrag {
+                        this.tabs.tab_drag = Some(TabDrag {
                             leaf: leaf_id,
                             idx: i,
                             rel: rel_down.clone(),
@@ -251,7 +255,7 @@ impl AppView {
                     MouseButton::Right,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                         this.set_focus(leaf_id);
-                        if let Some(l) = this.layout.leaf_mut(leaf_id) {
+                        if let Some(l) = this.space.layout.leaf_mut(leaf_id) {
                             l.active = i;
                             l.graph = false;
                         }
@@ -265,20 +269,22 @@ impl AppView {
                     }),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.suppress_tab_click {
-                        this.suppress_tab_click = false;
+                    if this.tabs.suppress_tab_click {
+                        this.tabs.suppress_tab_click = false;
                         return;
                     }
                     this.set_focus(leaf_id);
                     let prev = this
+                        .space
                         .layout
                         .leaf(leaf_id)
                         .and_then(|l| l.active_tab().map(|s| s.to_string()));
                     let target = this
+                        .space
                         .layout
                         .leaf(leaf_id)
                         .and_then(|l| l.tabs.get(i).cloned());
-                    if let Some(l) = this.layout.leaf_mut(leaf_id) {
+                    if let Some(l) = this.space.layout.leaf_mut(leaf_id) {
                         l.active = i;
                         l.graph = false;
                     }
@@ -286,7 +292,7 @@ impl AppView {
                         this.record_history(leaf_id, prev, &target);
                         this.touch_recent(&target);
                     }
-                    this.context_menu = None;
+                    this.overlays.context_menu = None;
                     this.clear_active_input();
                     this.persist_workspace();
                     cx.notify();
@@ -328,7 +334,7 @@ impl AppView {
             );
         }
         // Drop indicator for reorder drags targeting this bar.
-        if let Some(drag) = &self.tab_drag {
+        if let Some(drag) = &self.tabs.tab_drag {
             if drag.active {
                 if let Some(TabDrop::Reorder { leaf: dl, insert }) = drag.target {
                     if dl == leaf_id {
@@ -413,11 +419,12 @@ impl AppView {
     pub(crate) fn render_view_header(&self, leaf: &Leaf, cx: &mut Context<Self>) -> Div {
         let t = self.theme();
         let leaf_id = leaf.id;
-        let _focused = leaf_id == self.focused_leaf;
+        let _focused = leaf_id == self.space.focused_leaf;
         let crumb = if leaf.graph {
             "图谱".to_string()
         } else if let Some((pid, vid)) = leaf.active_tab().and_then(|rel| parse_plugin_tab(rel)) {
-            self.registry
+            self.core
+                .registry
                 .view(&pid, &vid)
                 .map(|v| v.title.clone())
                 .unwrap_or(vid)
@@ -425,6 +432,7 @@ impl AppView {
             "新标签页".to_string()
         } else if let Some(rel) = leaf.active_tab() {
             let title = self
+                .core
                 .index
                 .entries
                 .get(rel)

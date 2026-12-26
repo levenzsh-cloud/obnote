@@ -75,239 +75,264 @@ impl AppView {
             state: caret_state.clone(),
         });
         let mut view = AppView {
-            index,
-            registry,
-            settings,
-            layout,
-            focused_leaf,
-            next_id,
-            left_width: ws.left_width,
-            right_width: ws.right_width,
-            settings_modal_w: ws.settings_modal_w,
-            settings_modal_h: ws.settings_modal_h,
-            market_modal_w: ws.market_modal_w,
-            market_modal_h: ws.market_modal_h,
-            settings_modal_pos: ws.settings_modal_pos,
-            market_modal_pos: ws.market_modal_pos,
-            win_w: 1440.,
-            win_h: 900.,
-            collapsed_dirs: ws.collapsed_dirs.iter().cloned().collect(),
-            left_visible: ws.left_visible,
-            right_visible: ws.right_visible,
-            left_view: LeftView::from_str(&ws.left_view),
-            right_view: RightView::from_str(&ws.right_view),
-            sort_by_mtime: ws.sort_by_mtime,
-            context_menu: None,
-            confirm: None,
-            find: None,
-            bookmarks,
-            merge_source: None,
-            tab_drag: None,
-            suppress_tab_click: false,
-            leaf_rects: RefCell::new(HashMap::new()),
-            props_panel_bottom: Rc::new(RefCell::new(HashMap::new())),
-            tab_bar_rects: RefCell::new(HashMap::new()),
-            search_query: String::new(),
-            tree_scroll: ScrollHandle::new(),
-            tree_locate: RefCell::new(false),
-            tree_locate_rel: RefCell::new(None),
-            search_focused: false,
-            active_input: ActiveInput::None,
-            active_input_at: Instant::now(),
-            histories,
-            nav_suppress: false,
-            recent_notes: Vec::new(),
-            search_index: 0,
-            search_scroll: ScrollHandle::new(),
-            reading_scrolls: HashMap::new(),
-            reading_sel: None,
-            reading_hover_link: None,
-            editor_hover_link: None,
-            pending_link_new_tab: false,
-            tree_rename: None,
-            tree_sel: tree_select::TreeSelection::default(),
-            tree_focused: false,
-            tree_focused_at: Instant::now(),
-            tree_drag: None,
-            suppress_tree_click: false,
-            demo_tooltip: demo == "tooltip",
-            caret_follow: HashSet::new(),
-            palette_scroll: ScrollHandle::new(),
-            palette_scroll_to: RefCell::new(None),
-            activation_sub: None,
-            search_cache: RefCell::new(None),
-            palette_open: demo == "palette",
-            snippet_popup: None,
-            snippet_dismissed: None,
-            palette_mode: PaletteMode::Commands,
-            palette_query: String::new(),
-            palette_index: 0,
-            settings_open: demo.starts_with("settings"),
-            settings_page: if demo == "settings-plugins" {
-                SettingsPage::CorePlugins
-            } else if demo.starts_with("settings-editor") {
-                SettingsPage::Editor
-            } else if demo.starts_with("settings-hotkeys") {
-                SettingsPage::Hotkeys
-            } else {
-                SettingsPage::Appearance
+            core: CoreState {
+                index,
+                registry,
+                settings,
+                focus: cx.focus_handle(),
+                win_w: 1440.,
+                win_h: 900.,
+                status_msg: String::new(),
+                toast: None,
+                toast_seen: String::new(),
+                save_gen: 0,
             },
-            hotkey_query: String::new(),
-            hotkeys,
-            hotkey_recording: None,
-            hotkey_conflict: None,
-            hotkey_error: None,
-            settings_scroll: ScrollHandle::new(),
-            plugin_scroll: ScrollHandle::new(),
-            left_anim: None,
-            right_anim: None,
-            left_shown_w: if ws.left_visible { ws.left_width } else { 0. },
-            right_shown_w: if ws.right_visible { ws.right_width } else { 0. },
-            anim_ticking: false,
-            tab_fade: None,
-            index_spin_start: None,
-            editing_field: None,
-            drag: None,
-            editors: HashMap::new(),
-            editor_scrolls: HashMap::new(),
-            editor_layouts: RefCell::new(HashMap::new()),
-            editor_geom_cache: RefCell::new(HashMap::new()),
-            editor_line_cache: RefCell::new(HashMap::new()),
-            reading_cache: RefCell::new(HashMap::new()),
-            caret_state,
-            caret_layer,
-            editor_drag: None,
-            folds,
-            demo_fold_arrows: demo == "folding",
-            demo_divider: demo.starts_with("divider"),
-            scrollbar_drag: None,
-            right_scroll: ScrollHandle::new(),
-            bookmarks_scroll: ScrollHandle::new(),
-            find_cache: RefCell::new(None),
-            code_block_fill: RefCell::new(None),
-            save_gen: 0,
-            goal_x: None,
-            status_msg: String::new(),
-            index_rx: None,
-            watcher: None,
-            self_writes: HashMap::new(),
-            conflicts: HashMap::new(),
-            deleted_open: HashSet::new(),
-            rename_target: None,
-            discovered_plugins: Vec::new(),
-            trust_store: TrustStore::load(),
-            loaded_plugins: HashMap::new(),
-            plugin_errors: HashMap::new(),
-            approval_pending: None,
-            uninstall_pending: None,
-            plugin_sidebar: None,
-            plugin_view_cache: HashMap::new(),
-            plugin_settings_cache: HashMap::new(),
-            code_block_cache: RefCell::new(HashMap::new()),
-            plugin_input: schema_ui::SchemaInputState::default(),
-            plugin_input_target: None,
-            plugin_input_rect: (0., 0.),
-            plugin_popover: None,
-            plugin_status: HashMap::new(),
-            plugin_usage: plugin_api::UsageLog::new(),
-            plugin_search_cache: None,
-            plugin_view_titles: HashMap::new(),
-            pending_plugin_events: Vec::new(),
-            event_throttle: plugin_api::EventThrottle::new(),
-            schedule_next: HashMap::new(),
-            schedule_last_check: Instant::now(),
-            pending_clipboard_write: None,
-            last_active_rel: None,
-            prop_types: std::collections::BTreeMap::new(),
-            props_collapsed: HashSet::new(),
-            prop_edit: None,
-            base_states: HashMap::new(),
-            qbase_states: HashMap::new(),
-            qbase_backlink_cache: RefCell::new(None),
-            qdoc_states: HashMap::new(),
-            qdoc_clip_stash: None,
-            base_col_widths: HashMap::new(),
-            asset_filter: None,
-            asset_selected: None,
-            asset_edit: None,
-            csv: None,
-            ai: ai_state,
-            mcp: mcp_ui::McpUiState::new(),
-            market: market_ui::MarketState::default(),
-            author_trust: market::AuthorTrustStore::load(),
-            plugin_logs: Vec::new(),
-            custom_themes,
-            custom_snippets,
-            plugin_mtimes: HashMap::new(),
-            last_hot_reload_check: Instant::now(),
-            graph_state: graph_ui::GraphState::load(&vault_root, &demo),
-            canvas_states: HashMap::new(),
-            welcome: demo == "welcome" || std::env::var("OBNOTE_WELCOME").is_ok(),
-            welcome_new_path: release::default_new_vault_path()
-                .to_string_lossy()
-                .into_owned(),
-            welcome_open_path: String::new(),
-            welcome_error: None,
-            update_status: None,
-            update_checking: false,
-            update_rx: None,
-            vault_switcher_open: false,
-            vault_switcher_mode: "list",
-            vault_new_name: String::new(),
-            vault_new_parent: release::default_new_vault_path()
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            vault_open_path: String::new(),
-            vault_switch_error: None,
-            toast: None,
-            toast_seen: String::new(),
-            focus: cx.focus_handle(),
+            space: SpaceState {
+                layout,
+                focused_leaf,
+                next_id,
+                histories,
+                nav_suppress: false,
+                recent_notes: Vec::new(),
+                last_active_rel: None,
+                bookmarks,
+            },
+            sidebar: SidebarState {
+                left_width: ws.left_width,
+                right_width: ws.right_width,
+                collapsed_dirs: ws.collapsed_dirs.iter().cloned().collect(),
+                left_visible: ws.left_visible,
+                right_visible: ws.right_visible,
+                left_view: LeftView::from_str(&ws.left_view),
+                right_view: RightView::from_str(&ws.right_view),
+                sort_by_mtime: ws.sort_by_mtime,
+                tree_scroll: ScrollHandle::new(),
+                tree_locate: RefCell::new(false),
+                tree_locate_rel: RefCell::new(None),
+                search_query: String::new(),
+                search_focused: false,
+                search_index: 0,
+                search_scroll: ScrollHandle::new(),
+                search_cache: RefCell::new(None),
+                tree_rename: None,
+                tree_sel: tree_select::TreeSelection::default(),
+                tree_focused: false,
+                tree_focused_at: Instant::now(),
+                tree_drag: None,
+                suppress_tree_click: false,
+                right_scroll: ScrollHandle::new(),
+                bookmarks_scroll: ScrollHandle::new(),
+                left_anim: None,
+                right_anim: None,
+                left_shown_w: if ws.left_visible { ws.left_width } else { 0. },
+                right_shown_w: if ws.right_visible { ws.right_width } else { 0. },
+                anim_ticking: false,
+                index_spin_start: None,
+            },
+            tabs: TabsState {
+                tab_drag: None,
+                suppress_tab_click: false,
+                leaf_rects: RefCell::new(HashMap::new()),
+                tab_bar_rects: RefCell::new(HashMap::new()),
+                tab_fade: None,
+                pending_link_new_tab: false,
+            },
+            edit: EditState {
+                editors: HashMap::new(),
+                editor_scrolls: HashMap::new(),
+                editor_layouts: RefCell::new(HashMap::new()),
+                editor_geom_cache: RefCell::new(HashMap::new()),
+                editor_line_cache: RefCell::new(HashMap::new()),
+                reading_scrolls: HashMap::new(),
+                reading_cache: RefCell::new(HashMap::new()),
+                reading_sel: None,
+                reading_hover_link: None,
+                editor_hover_link: None,
+                caret_follow: HashSet::new(),
+                caret_state,
+                caret_layer,
+                editor_drag: None,
+                folds,
+                goal_x: None,
+                props_panel_bottom: Rc::new(RefCell::new(HashMap::new())),
+                demo_fold_arrows: demo == "folding",
+                demo_divider: demo.starts_with("divider"),
+                scrollbar_drag: None,
+                find: None,
+                find_cache: RefCell::new(None),
+                code_block_fill: RefCell::new(None),
+                active_input: ActiveInput::None,
+                active_input_at: Instant::now(),
+                editing_field: None,
+                drag: None,
+            },
+            overlays: OverlaysState {
+                context_menu: None,
+                confirm: None,
+                merge_source: None,
+                palette_open: demo == "palette",
+                palette_mode: PaletteMode::Commands,
+                palette_query: String::new(),
+                palette_index: 0,
+                palette_scroll: ScrollHandle::new(),
+                palette_scroll_to: RefCell::new(None),
+                snippet_popup: None,
+                snippet_dismissed: None,
+                demo_tooltip: demo == "tooltip",
+            },
+            prefs: PrefsState {
+                settings_open: demo.starts_with("settings"),
+                settings_page: if demo == "settings-plugins" {
+                    SettingsPage::CorePlugins
+                } else if demo.starts_with("settings-editor") {
+                    SettingsPage::Editor
+                } else if demo.starts_with("settings-hotkeys") {
+                    SettingsPage::Hotkeys
+                } else {
+                    SettingsPage::Appearance
+                },
+                settings_modal_w: ws.settings_modal_w,
+                settings_modal_h: ws.settings_modal_h,
+                market_modal_w: ws.market_modal_w,
+                market_modal_h: ws.market_modal_h,
+                settings_modal_pos: ws.settings_modal_pos,
+                market_modal_pos: ws.market_modal_pos,
+                hotkey_query: String::new(),
+                hotkeys,
+                hotkey_recording: None,
+                hotkey_conflict: None,
+                hotkey_error: None,
+                settings_scroll: ScrollHandle::new(),
+                plugin_scroll: ScrollHandle::new(),
+                custom_themes,
+                custom_snippets,
+            },
+            sync: SyncState {
+                index_rx: None,
+                watcher: None,
+                self_writes: HashMap::new(),
+                conflicts: HashMap::new(),
+                deleted_open: HashSet::new(),
+                rename_target: None,
+                activation_sub: None,
+            },
+            plugins: PluginsState {
+                discovered_plugins: Vec::new(),
+                trust_store: TrustStore::load(),
+                loaded_plugins: HashMap::new(),
+                plugin_errors: HashMap::new(),
+                approval_pending: None,
+                uninstall_pending: None,
+                plugin_sidebar: None,
+                plugin_view_cache: HashMap::new(),
+                plugin_settings_cache: HashMap::new(),
+                code_block_cache: RefCell::new(HashMap::new()),
+                plugin_input: schema_ui::SchemaInputState::default(),
+                plugin_input_target: None,
+                plugin_input_rect: (0., 0.),
+                plugin_popover: None,
+                plugin_status: HashMap::new(),
+                plugin_usage: plugin_api::UsageLog::new(),
+                plugin_search_cache: None,
+                plugin_view_titles: HashMap::new(),
+                pending_plugin_events: Vec::new(),
+                event_throttle: plugin_api::EventThrottle::new(),
+                schedule_next: HashMap::new(),
+                schedule_last_check: Instant::now(),
+                pending_clipboard_write: None,
+                plugin_logs: Vec::new(),
+                author_trust: market::AuthorTrustStore::load(),
+                plugin_mtimes: HashMap::new(),
+                last_hot_reload_check: Instant::now(),
+                market: market_ui::MarketState::default(),
+            },
+            data: DataState {
+                prop_types: std::collections::BTreeMap::new(),
+                props_collapsed: HashSet::new(),
+                prop_edit: None,
+                base_states: HashMap::new(),
+                qbase_states: HashMap::new(),
+                qbase_backlink_cache: RefCell::new(None),
+                qdoc_states: HashMap::new(),
+                qdoc_clip_stash: None,
+                base_col_widths: HashMap::new(),
+                asset_filter: None,
+                asset_selected: None,
+                asset_edit: None,
+                csv: None,
+                graph_state: graph_ui::GraphState::load(&vault_root, &demo),
+                canvas_states: HashMap::new(),
+            },
+            assist: AssistState {
+                ai: ai_state,
+                mcp: mcp_ui::McpUiState::new(),
+            },
+            shell: ShellState {
+                welcome: demo == "welcome" || std::env::var("OBNOTE_WELCOME").is_ok(),
+                welcome_new_path: release::default_new_vault_path()
+                    .to_string_lossy()
+                    .into_owned(),
+                welcome_open_path: String::new(),
+                welcome_error: None,
+                update_status: None,
+                update_checking: false,
+                update_rx: None,
+                vault_switcher_open: false,
+                vault_switcher_mode: "list",
+                vault_new_name: String::new(),
+                vault_new_parent: release::default_new_vault_path()
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                vault_open_path: String::new(),
+                vault_switch_error: None,
+            },
         };
         view.load_prop_types();
         // Screenshot states for the topbar slice (theme/sidebar overrides
         // are in-memory only, never persisted).
         if demo.contains("light") {
-            view.settings.theme = ThemeKind::Light;
+            view.core.settings.theme = ThemeKind::Light;
         }
         if demo.contains("dark") {
-            view.settings.theme = ThemeKind::Dark;
+            view.core.settings.theme = ThemeKind::Dark;
         }
         // Editor-switch screenshot states (in-memory only).
         if demo.starts_with("settings-editor") || demo == "editor-banner" {
-            view.settings.default_editor = DefaultEditor::Block;
+            view.core.settings.default_editor = DefaultEditor::Block;
         }
         if demo == "editor-banner" {
-            view.layout = Node::Leaf(Leaf::new(1, vec!["欢迎使用 obnote.md".to_string()]));
-            view.focused_leaf = 1;
-            view.next_id = 2;
+            view.space.layout = Node::Leaf(Leaf::new(1, vec!["欢迎使用 obnote.md".to_string()]));
+            view.space.focused_leaf = 1;
+            view.space.next_id = 2;
         }
         if demo == "empty-state" || demo == "empty-state-light" {
             view.ensure_sample_qbase();
-            view.layout = Node::Leaf(Leaf::new(1, vec!["obnote:empty:1".to_string()]));
-            view.focused_leaf = 1;
-            view.next_id = 2;
+            view.space.layout = Node::Leaf(Leaf::new(1, vec!["obnote:empty:1".to_string()]));
+            view.space.focused_leaf = 1;
+            view.space.next_id = 2;
         }
         if demo.starts_with("topbar") {
-            view.left_visible = !demo.contains("closed");
-            view.right_visible = !demo.contains("closed");
+            view.sidebar.left_visible = !demo.contains("closed");
+            view.sidebar.right_visible = !demo.contains("closed");
             let mut tabs: Vec<String> = Vec::new();
             for candidate in [
                 "欢迎使用 obnote.md",
                 "项目/GPUI 复刻计划.md",
                 "知识库/双链与图谱.md",
             ] {
-                if view.index.entries.contains_key(candidate) {
+                if view.core.index.entries.contains_key(candidate) {
                     tabs.push(candidate.to_string());
                 }
             }
-            view.layout = Node::Leaf(Leaf::new(1, tabs));
-            view.focused_leaf = 1;
-            view.next_id = 2;
+            view.space.layout = Node::Leaf(Leaf::new(1, tabs));
+            view.space.focused_leaf = 1;
+            view.space.next_id = 2;
         }
         if demo == "split" || demo == "topbar-split" {
             // Screenshot state: a right split showing the second note.
             let tab = view
+                .core
                 .index
                 .entries
                 .keys()
@@ -317,73 +342,74 @@ impl AppView {
             view.split_focused(SplitDir::Vertical, tab);
         }
         if demo == "narrow" {
-            view.left_width = 196.;
-            view.right_width = 224.;
+            view.sidebar.left_width = 196.;
+            view.sidebar.right_width = 224.;
         }
         if demo == "index-search" {
-            view.left_visible = true;
-            view.left_view = LeftView::Search;
-            view.search_query = "插件".to_string();
+            view.sidebar.left_visible = true;
+            view.sidebar.left_view = LeftView::Search;
+            view.sidebar.search_query = "插件".to_string();
         }
         if demo == "tree-multiselect" {
             // Screenshot state: file-tree multi-selection highlight
             // (Cmd/Ctrl+click toggles) with keyboard cursor row.
-            view.left_visible = true;
-            view.right_visible = true;
-            view.left_view = LeftView::Files;
-            view.collapsed_dirs.clear();
+            view.sidebar.left_visible = true;
+            view.sidebar.right_visible = true;
+            view.sidebar.left_view = LeftView::Files;
+            view.sidebar.collapsed_dirs.clear();
             for rel in [
                 "知识库/双链与图谱.md",
                 "项目/GPUI 复刻计划.md",
                 "项目/插件系统设计.md",
             ] {
-                if view.index.contains_file(rel) {
-                    view.tree_sel.toggle(rel);
+                if view.core.index.contains_file(rel) {
+                    view.sidebar.tree_sel.toggle(rel);
                 }
             }
-            view.tree_sel.cursor = Some("项目/插件系统设计.md".to_string());
-            view.tree_focused = true;
+            view.sidebar.tree_sel.cursor = Some("项目/插件系统设计.md".to_string());
+            view.sidebar.tree_focused = true;
         }
         if demo == "graph" || demo == "graph-local" {
             // Screenshot state: force the graph tab open in the
             // focused leaf (global, or local around the welcome note).
-            view.left_visible = true;
-            view.right_visible = true;
-            if let Some(leaf) = view.layout.leaf_mut(view.focused_leaf) {
+            view.sidebar.left_visible = true;
+            view.sidebar.right_visible = true;
+            if let Some(leaf) = view.space.layout.leaf_mut(view.space.focused_leaf) {
                 leaf.graph = true;
             }
             if demo == "graph-local" {
-                view.graph_state.local = true;
-                view.graph_state.center = Some("欢迎使用 obnote.md".to_string());
-                view.graph_state.depth = 2;
+                view.data.graph_state.local = true;
+                view.data.graph_state.center = Some("欢迎使用 obnote.md".to_string());
+                view.data.graph_state.depth = 2;
             }
         }
         if demo == "canvas" {
-            view.left_visible = true;
-            view.right_visible = true;
-            view.layout = Node::Leaf(Leaf::new(1, vec!["项目/ObNote 路线图.canvas".to_string()]));
-            view.focused_leaf = 1;
-            view.next_id = 2;
+            view.sidebar.left_visible = true;
+            view.sidebar.right_visible = true;
+            view.space.layout =
+                Node::Leaf(Leaf::new(1, vec!["项目/ObNote 路线图.canvas".to_string()]));
+            view.space.focused_leaf = 1;
+            view.space.next_id = 2;
         }
         if demo.starts_with("divider") {
-            view.left_visible = true;
-            view.right_visible = true;
+            view.sidebar.left_visible = true;
+            view.sidebar.right_visible = true;
         }
         if demo == "folding" || demo == "replace" {
             // Screenshot state: heading folded (+ list item when the
             // note has nested items), fold arrows forced visible;
             // "replace" additionally opens the replace bar.
-            view.left_visible = true;
-            view.right_visible = true;
-            view.layout = Node::Leaf(Leaf::new(1, vec!["欢迎使用 obnote.md".to_string()]));
-            view.focused_leaf = 1;
-            view.next_id = 2;
-            if let Some(leaf) = view.layout.leaf_mut(1) {
+            view.sidebar.left_visible = true;
+            view.sidebar.right_visible = true;
+            view.space.layout = Node::Leaf(Leaf::new(1, vec!["欢迎使用 obnote.md".to_string()]));
+            view.space.focused_leaf = 1;
+            view.space.next_id = 2;
+            if let Some(leaf) = view.space.layout.leaf_mut(1) {
                 leaf.set_active_mode(tab_mode_of(EditorMode::LivePreview));
             }
             let rel = "欢迎使用 obnote.md".to_string();
             view.ensure_editor(1, &rel);
-            if let Some(ed) = view.editors.get(&(1, rel.clone())) {
+            if let Some(ed) = view.edit.editors.get(&(1, rel.clone())) {
                 let text = &ed.text;
                 let ranges = fold::foldable_ranges(text);
                 let mut set = HashSet::new();
@@ -393,20 +419,21 @@ impl AppView {
                         set.insert(i);
                     }
                 }
-                view.folds.insert(rel.clone(), set);
-                if let Some(ed) = view.editors.get_mut(&(1, rel.clone())) {
+                view.edit.folds.insert(rel.clone(), set);
+                if let Some(ed) = view.edit.editors.get_mut(&(1, rel.clone())) {
                     let at = ed.text.find("核心概念").unwrap_or(0);
                     ed.anchor = at;
                     ed.head = at;
                 }
             }
             // Scroll so the folded 本周计划 heading is in frame.
-            view.editor_scrolls
+            view.edit
+                .editor_scrolls
                 .entry(1)
                 .or_insert_with(ScrollHandle::new)
                 .set_offset(point(px(0.), px(-330.)));
             if demo == "replace" {
-                view.find = Some(FindState {
+                view.edit.find = Some(FindState {
                     leaf: 1,
                     query: "插件".to_string(),
                     current: 0,
@@ -418,7 +445,7 @@ impl AppView {
                     use_regex: false,
                     message: None,
                 });
-                view.active_input = ActiveInput::Find;
+                view.edit.active_input = ActiveInput::Find;
             }
         }
         // Screenshot states for the P1 plugin platform. The demo config
@@ -429,30 +456,33 @@ impl AppView {
             view.install_builtin_plugin("daily-quote");
             view.reload_plugins();
             if demo == "plugin-settings" {
-                view.settings_open = true;
-                view.settings_page = SettingsPage::CommunityPlugins;
+                view.prefs.settings_open = true;
+                view.prefs.settings_page = SettingsPage::CommunityPlugins;
             } else if demo == "plugin-approval" {
-                view.settings_open = true;
-                view.settings_page = SettingsPage::CommunityPlugins;
-                view.approval_pending = Some("daily-quote".to_string());
+                view.prefs.settings_open = true;
+                view.prefs.settings_page = SettingsPage::CommunityPlugins;
+                view.plugins.approval_pending = Some("daily-quote".to_string());
             } else if demo == "plugin-log" {
-                let root = view.index.root.clone();
-                view.trust_store.set_trusted(&root, true);
+                let root = view.core.index.root.clone();
+                view.plugins.trust_store.set_trusted(&root, true);
                 if let Some(manifest) = view
+                    .plugins
                     .discovered_plugins
                     .iter()
                     .find(|d| d.id() == "daily-quote")
                     .and_then(|d| d.manifest.clone())
                 {
-                    view.trust_store.approve_manifest(&root, &manifest);
+                    view.plugins.trust_store.approve_manifest(&root, &manifest);
                 }
                 if !view
+                    .core
                     .settings
                     .enabled_plugins
                     .iter()
                     .any(|id| id == "daily-quote")
                 {
-                    view.settings
+                    view.core
+                        .settings
                         .enabled_plugins
                         .push("daily-quote".to_string());
                 }
@@ -473,70 +503,84 @@ impl AppView {
                     ),
                     ("net.fetch", true, "GET v1.hitokoto.cn → 200", 42),
                 ] {
-                    view.plugin_usage
+                    view.plugins
+                        .plugin_usage
                         .record("daily-quote", method, ok, detail, now - ago);
                 }
-                view.settings_open = true;
-                view.settings_page = SettingsPage::CommunityPlugins;
-                view.settings_scroll.set_offset(point(px(0.), px(-420.)));
+                view.prefs.settings_open = true;
+                view.prefs.settings_page = SettingsPage::CommunityPlugins;
+                view.prefs
+                    .settings_scroll
+                    .set_offset(point(px(0.), px(-420.)));
             } else if demo == "plugin-permissions" {
                 // Screenshot: per-item permission management — one
                 // grant revoked, network scope rows, plus a revoked
                 // installed plugin warning on word-stats.
-                let root = view.index.root.clone();
-                view.trust_store.set_trusted(&root, true);
+                let root = view.core.index.root.clone();
+                view.plugins.trust_store.set_trusted(&root, true);
                 if let Some(manifest) = view
+                    .plugins
                     .discovered_plugins
                     .iter()
                     .find(|d| d.id() == "daily-quote")
                     .and_then(|d| d.manifest.clone())
                 {
-                    view.trust_store.approve_manifest(&root, &manifest);
+                    view.plugins.trust_store.approve_manifest(&root, &manifest);
                 }
-                view.trust_store.revoke_permission(
+                view.plugins.trust_store.revoke_permission(
                     &root,
                     "daily-quote",
                     plugin::Permission::EditorWrite,
                 );
                 if !view
+                    .core
                     .settings
                     .enabled_plugins
                     .iter()
                     .any(|id| id == "daily-quote")
                 {
-                    view.settings
+                    view.core
+                        .settings
                         .enabled_plugins
                         .push("daily-quote".to_string());
                 }
-                view.market.revoked = vec![market::RevokedEntry {
+                view.plugins.market.revoked = vec![market::RevokedEntry {
                     id: "word-stats".into(),
                     version: None,
                     reason: "示例吊销：旧版存在数据外泄风险".into(),
                 }];
-                view.market.revocation_known = true;
+                view.plugins.market.revocation_known = true;
                 view.reload_plugins();
-                view.settings_open = true;
-                view.settings_page = SettingsPage::CommunityPlugins;
-                view.settings_scroll.set_offset(point(px(0.), px(-560.)));
+                view.prefs.settings_open = true;
+                view.prefs.settings_page = SettingsPage::CommunityPlugins;
+                view.prefs
+                    .settings_scroll
+                    .set_offset(point(px(0.), px(-560.)));
             } else if demo == "plugin-view" {
-                let root = view.index.root.clone();
-                view.trust_store.set_trusted(&root, true);
+                let root = view.core.index.root.clone();
+                view.plugins.trust_store.set_trusted(&root, true);
                 if let Some(manifest) = view
+                    .plugins
                     .discovered_plugins
                     .iter()
                     .find(|d| d.id() == "word-stats")
                     .and_then(|d| d.manifest.clone())
                 {
-                    view.trust_store
+                    view.plugins
+                        .trust_store
                         .approve(&root, "word-stats", &manifest.permissions);
                 }
                 if !view
+                    .core
                     .settings
                     .enabled_plugins
                     .iter()
                     .any(|id| id == "word-stats")
                 {
-                    view.settings.enabled_plugins.push("word-stats".to_string());
+                    view.core
+                        .settings
+                        .enabled_plugins
+                        .push("word-stats".to_string());
                 }
                 view.reload_plugins();
                 view.open_plugin_view("word-stats", "stats");
@@ -546,31 +590,36 @@ impl AppView {
         // sidebar view, and the same view after a hot-reload edit.
         if demo.starts_with("tsx-") {
             view.install_builtin_plugin("task-board");
-            let root = view.index.root.clone();
-            view.trust_store.set_trusted(&root, true);
+            let root = view.core.index.root.clone();
+            view.plugins.trust_store.set_trusted(&root, true);
             if let Some(manifest) = view
+                .plugins
                 .discovered_plugins
                 .iter()
                 .find(|d| d.id() == "task-board")
                 .and_then(|d| d.manifest.clone())
             {
-                view.trust_store.approve_manifest(&root, &manifest);
+                view.plugins.trust_store.approve_manifest(&root, &manifest);
             }
             if !view
+                .core
                 .settings
                 .enabled_plugins
                 .iter()
                 .any(|id| id == "task-board")
             {
-                view.settings.enabled_plugins.push("task-board".to_string());
+                view.core
+                    .settings
+                    .enabled_plugins
+                    .push("task-board".to_string());
             }
             view.reload_plugins();
-            view.right_width = 360.;
+            view.sidebar.right_width = 360.;
             view.open_plugin_view("task-board", "main");
             if demo == "tsx-hotreload" {
                 // Simulate the dev loop: edit main.tsx on disk, let
                 // hot reload pick it up, view re-renders in place.
-                view.settings.plugin_dev_hot_reload = true;
+                view.core.settings.plugin_dev_hot_reload = true;
                 view.snapshot_plugin_mtimes();
                 let path = root.join(".obnote/plugins/task-board/main.tsx");
                 if let Ok(source) = std::fs::read_to_string(&path) {
@@ -580,7 +629,8 @@ impl AppView {
                     );
                     let _ = std::fs::write(&path, edited);
                 }
-                view.last_hot_reload_check = Instant::now() - std::time::Duration::from_secs(2);
+                view.plugins.last_hot_reload_check =
+                    Instant::now() - std::time::Duration::from_secs(2);
                 view.hot_reload_check();
             }
         }
@@ -590,23 +640,28 @@ impl AppView {
         // seeded through the plugin's own storage preference.
         if demo.starts_with("calendar-") {
             view.install_builtin_plugin("calendar");
-            let root = view.index.root.clone();
-            view.trust_store.set_trusted(&root, true);
+            let root = view.core.index.root.clone();
+            view.plugins.trust_store.set_trusted(&root, true);
             if let Some(manifest) = view
+                .plugins
                 .discovered_plugins
                 .iter()
                 .find(|d| d.id() == "calendar")
                 .and_then(|d| d.manifest.clone())
             {
-                view.trust_store.approve_manifest(&root, &manifest);
+                view.plugins.trust_store.approve_manifest(&root, &manifest);
             }
             if !view
+                .core
                 .settings
                 .enabled_plugins
                 .iter()
                 .any(|id| id == "calendar")
             {
-                view.settings.enabled_plugins.push("calendar".to_string());
+                view.core
+                    .settings
+                    .enabled_plugins
+                    .push("calendar".to_string());
             }
             let kind = demo.trim_start_matches("calendar-");
             let pref = match kind {
@@ -620,8 +675,8 @@ impl AppView {
                 format!("{{\"calendar.view\":\"{pref}\"}}").as_bytes(),
             );
             if kind == "light" {
-                view.settings.theme = settings::ThemeKind::Light;
-                view.settings.theme_id = "light".to_string();
+                view.core.settings.theme = settings::ThemeKind::Light;
+                view.core.settings.theme_id = "light".to_string();
             }
             view.reload_plugins();
             view.open_plugin_view("calendar", "main");
@@ -671,23 +726,30 @@ impl AppView {
         // open), tasks-datepicker (month panel open).
         if demo.starts_with("tasks-") {
             view.install_builtin_plugin("tasks");
-            let root = view.index.root.clone();
-            view.trust_store.set_trusted(&root, true);
+            let root = view.core.index.root.clone();
+            view.plugins.trust_store.set_trusted(&root, true);
             if let Some(manifest) = view
+                .plugins
                 .discovered_plugins
                 .iter()
                 .find(|d| d.id() == "tasks")
                 .and_then(|d| d.manifest.clone())
             {
-                view.trust_store.approve_manifest(&root, &manifest);
+                view.plugins.trust_store.approve_manifest(&root, &manifest);
             }
-            if !view.settings.enabled_plugins.iter().any(|id| id == "tasks") {
-                view.settings.enabled_plugins.push("tasks".to_string());
+            if !view
+                .core
+                .settings
+                .enabled_plugins
+                .iter()
+                .any(|id| id == "tasks")
+            {
+                view.core.settings.enabled_plugins.push("tasks".to_string());
             }
             let kind = demo.trim_start_matches("tasks-");
             if kind == "light" {
-                view.settings.theme = settings::ThemeKind::Light;
-                view.settings.theme_id = "light".to_string();
+                view.core.settings.theme = settings::ThemeKind::Light;
+                view.core.settings.theme_id = "light".to_string();
             }
             view.reload_plugins();
             view.open_plugin_view("tasks", "main");
@@ -726,7 +788,7 @@ impl AppView {
                 view.open_menu(1010., 330., host_items, actions);
             }
             if kind == "datepicker" {
-                view.plugin_popover = Some(PluginPopover {
+                view.plugins.plugin_popover = Some(PluginPopover {
                     plugin_id: "tasks".to_string(),
                     view_id: "main".to_string(),
                     event: String::new(),
@@ -746,27 +808,32 @@ impl AppView {
         // streams a real reply into the shot.
         if demo == "ai-chat" || demo == "ai-chat-light" || demo == "ai-chat-long" {
             view.install_builtin_plugin("ai-chat");
-            let root = view.index.root.clone();
-            view.trust_store.set_trusted(&root, true);
+            let root = view.core.index.root.clone();
+            view.plugins.trust_store.set_trusted(&root, true);
             if let Some(manifest) = view
+                .plugins
                 .discovered_plugins
                 .iter()
                 .find(|d| d.id() == "ai-chat")
                 .and_then(|d| d.manifest.clone())
             {
-                view.trust_store.approve_manifest(&root, &manifest);
+                view.plugins.trust_store.approve_manifest(&root, &manifest);
             }
             if !view
+                .core
                 .settings
                 .enabled_plugins
                 .iter()
                 .any(|id| id == "ai-chat")
             {
-                view.settings.enabled_plugins.push("ai-chat".to_string());
+                view.core
+                    .settings
+                    .enabled_plugins
+                    .push("ai-chat".to_string());
             }
             if demo == "ai-chat-light" {
-                view.settings.theme = settings::ThemeKind::Light;
-                view.settings.theme_id = "light".to_string();
+                view.core.settings.theme = settings::ThemeKind::Light;
+                view.core.settings.theme_id = "light".to_string();
             }
             // ai-chat-long: 1000-message session for VirtualList
             // screenshots/perf (OBNOTE_DEMO_SCROLL_ITEM parks it
@@ -825,23 +892,26 @@ impl AppView {
             // Screenshot: snippet completion popup over the editor
             // (daily-quote contributes ;quote / ;date).
             view.install_builtin_plugin("daily-quote");
-            let root = view.index.root.clone();
-            view.trust_store.set_trusted(&root, true);
+            let root = view.core.index.root.clone();
+            view.plugins.trust_store.set_trusted(&root, true);
             if let Some(manifest) = view
+                .plugins
                 .discovered_plugins
                 .iter()
                 .find(|d| d.id() == "daily-quote")
                 .and_then(|d| d.manifest.clone())
             {
-                view.trust_store.approve_manifest(&root, &manifest);
+                view.plugins.trust_store.approve_manifest(&root, &manifest);
             }
             if !view
+                .core
                 .settings
                 .enabled_plugins
                 .iter()
                 .any(|id| id == "daily-quote")
             {
-                view.settings
+                view.core
+                    .settings
                     .enabled_plugins
                     .push("daily-quote".to_string());
             }
@@ -850,17 +920,17 @@ impl AppView {
                 // Reading mode: insert-quote's when
                 // (mode != 'reading') hides it from the palette;
                 // the open command and snippets stay listed.
-                if let Some(leaf) = view.layout.leaf_mut(view.focused_leaf) {
+                if let Some(leaf) = view.space.layout.leaf_mut(view.space.focused_leaf) {
                     leaf.set_active_mode(tab_mode_of(EditorMode::Reading));
                 }
                 view.open_palette(PaletteMode::Commands);
-                view.palette_query = "每日".to_string();
+                view.overlays.palette_query = "每日".to_string();
             }
             if demo == "snippets" {
                 if let Some(rel) = view.active_rel() {
-                    let leaf = view.focused_leaf;
+                    let leaf = view.space.focused_leaf;
                     view.ensure_editor(leaf, &rel);
-                    if let Some(ed) = view.editors.get_mut(&(leaf, rel)) {
+                    if let Some(ed) = view.edit.editors.get_mut(&(leaf, rel)) {
                         // Type the trigger right after the first heading
                         // so the popup anchors on screen.
                         let at = ed
@@ -885,13 +955,13 @@ impl AppView {
             }
         }
         if demo == "github-install" || demo == "github-confirm" {
-            view.settings_open = true;
-            view.settings_page = SettingsPage::CommunityPlugins;
-            view.market.github_repo = "acme/task-board".into();
+            view.prefs.settings_open = true;
+            view.prefs.settings_page = SettingsPage::CommunityPlugins;
+            view.plugins.market.github_repo = "acme/task-board".into();
             if demo == "github-confirm" {
                 if let Some(files) = market::builtin_package_files("task-board") {
                     if let Ok(package) = market::verify_package(&market::tar_write(&files)) {
-                        view.market.pending = Some(market_ui::PendingInstall {
+                        view.plugins.market.pending = Some(market_ui::PendingInstall {
                             package,
                             trust: market::TrustLevel::Unsigned,
                             source: Some(github_install::PluginSource {
@@ -911,7 +981,7 @@ impl AppView {
         if demo == "market-revoked" {
             // Screenshot: revoked market card (red, not installable)
             // next to normal built-in entries.
-            view.settings.market_registry_url = String::new();
+            view.core.settings.market_registry_url = String::new();
             view.open_market();
             let mut evil = market::CatalogEntry::default();
             evil.id = "acme.evil".into();
@@ -927,14 +997,14 @@ impl AppView {
                 "https://raw.githubusercontent.com/acme/evil/0123456789abcdef0123456789abcdef01234567/evil.obnote-plugin"
                     .into(),
             );
-            view.market.entries.insert(0, evil);
-            view.market.revoked = vec![market::RevokedEntry {
+            view.plugins.market.entries.insert(0, evil);
+            view.plugins.market.revoked = vec![market::RevokedEntry {
                 id: "acme.evil".into(),
                 version: Some("2.3.1".into()),
                 reason: "该版本被发现把笔记内容发送到未声明的服务器".into(),
             }];
-            view.market.revocation_known = true;
-            view.market.source_note = "远程注册表 + 内置目录 · 吊销 1 条".into();
+            view.plugins.market.revocation_known = true;
+            view.plugins.market.source_note = "远程注册表 + 内置目录 · 吊销 1 条".into();
         }
         // Screenshot states for the editor slice.
         if demo.starts_with("editor-") {
@@ -943,13 +1013,13 @@ impl AppView {
             } else {
                 EditorMode::LivePreview
             };
-            if let Some(leaf) = view.layout.leaf_mut(view.focused_leaf) {
+            if let Some(leaf) = view.space.layout.leaf_mut(view.space.focused_leaf) {
                 leaf.set_active_mode(tab_mode_of(mode));
             }
             if let Some(rel) = view.active_rel() {
-                let leaf = view.focused_leaf;
+                let leaf = view.space.focused_leaf;
                 view.ensure_editor(leaf, &rel);
-                if let Some(ed) = view.editors.get_mut(&(leaf, rel)) {
+                if let Some(ed) = view.edit.editors.get_mut(&(leaf, rel)) {
                     if demo == "editor-ime" {
                         let at = ed.text.find("核心概念").unwrap_or(0);
                         ed.anchor = at;
@@ -965,14 +1035,14 @@ impl AppView {
         }
         if demo.starts_with("p2-") {
             // Screenshot states for the P2 data layer.
-            view.left_visible = true;
-            view.right_visible = true;
+            view.sidebar.left_visible = true;
+            view.sidebar.right_visible = true;
             match demo.as_str() {
                 "p2-properties" => {
-                    view.layout =
+                    view.space.layout =
                         Node::Leaf(Leaf::new(1, vec!["项目/GPUI 复刻计划.md".to_string()]));
-                    view.focused_leaf = 1;
-                    view.next_id = 2;
+                    view.space.focused_leaf = 1;
+                    view.space.next_id = 2;
                 }
                 "p2-base-table"
                 | "p2-base-board"
@@ -981,18 +1051,20 @@ impl AppView {
                 | "p2-base-calendar"
                 | "p2-base-calendar-week"
                 | "p2-base-calendar-light" => {
-                    view.layout =
+                    view.space.layout =
                         Node::Leaf(Leaf::new(1, vec!["项目/项目数据库.base".to_string()]));
-                    view.focused_leaf = 1;
-                    view.next_id = 2;
+                    view.space.focused_leaf = 1;
+                    view.space.next_id = 2;
                     if demo == "p2-base-board" {
-                        view.base_states
+                        view.data
+                            .base_states
                             .entry("项目/项目数据库.base".to_string())
                             .or_default()
                             .view_idx = 1;
                     }
                     if demo.starts_with("p2-base-calendar") {
                         let state = view
+                            .data
                             .base_states
                             .entry("项目/项目数据库.base".to_string())
                             .or_default();
@@ -1009,16 +1081,17 @@ impl AppView {
                         );
                     }
                     if demo == "p2-base-calendar-light" {
-                        view.settings.theme = ThemeKind::Light;
-                        view.settings.theme_id = "light".into();
+                        view.core.settings.theme = ThemeKind::Light;
+                        view.core.settings.theme_id = "light".into();
                     }
                     if demo == "p2-base-relation-light" {
-                        view.settings.theme = ThemeKind::Light;
-                        view.settings.theme_id = "light".into();
+                        view.core.settings.theme = ThemeKind::Light;
+                        view.core.settings.theme_id = "light".into();
                     }
                     if demo.starts_with("p2-base-relation") {
                         // Staged relation editor open (screenshot).
-                        view.base_states
+                        view.data
+                            .base_states
                             .entry("项目/项目数据库.base".to_string())
                             .or_default()
                             .relation_edit = Some(crate::data_ui::RelationEdit {
@@ -1038,13 +1111,13 @@ impl AppView {
                 }
                 "p2-qbase" | "p2-qbase-light" => {
                     view.ensure_sample_qbase();
-                    view.layout =
+                    view.space.layout =
                         Node::Leaf(Leaf::new(1, vec!["项目/项目管理.sqlite".to_string()]));
-                    view.focused_leaf = 1;
-                    view.next_id = 2;
+                    view.space.focused_leaf = 1;
+                    view.space.next_id = 2;
                     if demo == "p2-qbase-light" {
-                        view.settings.theme = ThemeKind::Light;
-                        view.settings.theme_id = "light".into();
+                        view.core.settings.theme = ThemeKind::Light;
+                        view.core.settings.theme_id = "light".into();
                     }
                 }
                 "p2-qbase-board"
@@ -1056,13 +1129,13 @@ impl AppView {
                 | "p2-qbase-form"
                 | "p2-qbase-form-light" => {
                     view.ensure_sample_qbase();
-                    view.layout =
+                    view.space.layout =
                         Node::Leaf(Leaf::new(1, vec!["项目/项目管理.sqlite".to_string()]));
-                    view.focused_leaf = 1;
-                    view.next_id = 2;
+                    view.space.focused_leaf = 1;
+                    view.space.next_id = 2;
                     if demo.ends_with("-light") {
-                        view.settings.theme = ThemeKind::Light;
-                        view.settings.theme_id = "light".into();
+                        view.core.settings.theme = ThemeKind::Light;
+                        view.core.settings.theme_id = "light".into();
                     }
                     view.qbase_demo_view(
                         "项目/项目管理.sqlite",
@@ -1082,13 +1155,13 @@ impl AppView {
                 | "p2-qbase-field-type"
                 | "p2-qbase-field-light" => {
                     view.ensure_sample_qbase();
-                    view.layout =
+                    view.space.layout =
                         Node::Leaf(Leaf::new(1, vec!["项目/项目管理.sqlite".to_string()]));
-                    view.focused_leaf = 1;
-                    view.next_id = 2;
+                    view.space.focused_leaf = 1;
+                    view.space.next_id = 2;
                     if demo.ends_with("-light") {
-                        view.settings.theme = ThemeKind::Light;
-                        view.settings.theme_id = "light".into();
+                        view.core.settings.theme = ThemeKind::Light;
+                        view.core.settings.theme_id = "light".into();
                     }
                     match demo.as_str() {
                         "p2-qbase-fill" => view.qbase_demo_fill("项目/项目管理.sqlite"),
@@ -1100,13 +1173,13 @@ impl AppView {
                 }
                 "p2-qbase-toolbar" | "p2-qbase-toolbar-light" | "p2-qbase-filter" => {
                     view.ensure_sample_qbase();
-                    view.layout =
+                    view.space.layout =
                         Node::Leaf(Leaf::new(1, vec!["项目/项目管理.sqlite".to_string()]));
-                    view.focused_leaf = 1;
-                    view.next_id = 2;
+                    view.space.focused_leaf = 1;
+                    view.space.next_id = 2;
                     if demo.ends_with("-light") {
-                        view.settings.theme = ThemeKind::Light;
-                        view.settings.theme_id = "light".into();
+                        view.core.settings.theme = ThemeKind::Light;
+                        view.core.settings.theme_id = "light".into();
                     }
                     if demo == "p2-qbase-filter" {
                         view.qbase_demo_panel("项目/项目管理.sqlite", "filter", "");
@@ -1116,13 +1189,13 @@ impl AppView {
                 }
                 "p2-qbase-stats" | "p2-qbase-stats-light" | "p2-qbase-csv" => {
                     view.ensure_sample_qbase();
-                    view.layout =
+                    view.space.layout =
                         Node::Leaf(Leaf::new(1, vec!["项目/项目管理.sqlite".to_string()]));
-                    view.focused_leaf = 1;
-                    view.next_id = 2;
+                    view.space.focused_leaf = 1;
+                    view.space.next_id = 2;
                     if demo.ends_with("-light") {
-                        view.settings.theme = ThemeKind::Light;
-                        view.settings.theme_id = "light".into();
+                        view.core.settings.theme = ThemeKind::Light;
+                        view.core.settings.theme_id = "light".into();
                     }
                     if demo == "p2-qbase-csv" {
                         view.qbase_demo_csv("项目/项目管理.sqlite");
@@ -1132,36 +1205,37 @@ impl AppView {
                 }
                 "p2-qbase-note" | "p2-qbase-note-light" => {
                     view.ensure_sample_qbase();
-                    view.layout =
+                    view.space.layout =
                         Node::Leaf(Leaf::new(1, vec!["项目/项目管理.sqlite".to_string()]));
-                    view.focused_leaf = 1;
-                    view.next_id = 2;
+                    view.space.focused_leaf = 1;
+                    view.space.next_id = 2;
                     if demo.ends_with("-light") {
-                        view.settings.theme = ThemeKind::Light;
-                        view.settings.theme_id = "light".into();
+                        view.core.settings.theme = ThemeKind::Light;
+                        view.core.settings.theme_id = "light".into();
                     }
                     view.qbase_demo_note("项目/项目管理.sqlite");
                 }
                 "p2-qbase-backlink" | "p2-qbase-backlink-light" => {
                     view.ensure_sample_qbase();
-                    view.right_visible = true;
-                    view.right_view = RightView::Links;
-                    view.layout =
+                    view.sidebar.right_visible = true;
+                    view.sidebar.right_view = RightView::Links;
+                    view.space.layout =
                         Node::Leaf(Leaf::new(1, vec!["项目/GPUI 复刻计划.md".to_string()]));
-                    view.focused_leaf = 1;
-                    view.next_id = 2;
+                    view.space.focused_leaf = 1;
+                    view.space.next_id = 2;
                     if demo.ends_with("-light") {
-                        view.settings.theme = ThemeKind::Light;
-                        view.settings.theme_id = "light".into();
+                        view.core.settings.theme = ThemeKind::Light;
+                        view.core.settings.theme_id = "light".into();
                     }
                 }
                 "p2-qdoc" | "p2-qdoc-light" => {
-                    view.layout = Node::Leaf(Leaf::new(1, vec!["项目/富文档演示.xml".to_string()]));
-                    view.focused_leaf = 1;
-                    view.next_id = 2;
+                    view.space.layout =
+                        Node::Leaf(Leaf::new(1, vec!["项目/富文档演示.xml".to_string()]));
+                    view.space.focused_leaf = 1;
+                    view.space.next_id = 2;
                     if demo == "p2-qdoc-light" {
-                        view.settings.theme = ThemeKind::Light;
-                        view.settings.theme_id = "light".into();
+                        view.core.settings.theme = ThemeKind::Light;
+                        view.core.settings.theme_id = "light".into();
                     }
                 }
                 "p2-qdoc-slash"
@@ -1178,12 +1252,13 @@ impl AppView {
                 | "p2-qdoc-equation-light"
                 | "p2-qdoc-paste"
                 | "p2-qdoc-paste-light" => {
-                    view.layout = Node::Leaf(Leaf::new(1, vec!["项目/富文档演示.xml".to_string()]));
-                    view.focused_leaf = 1;
-                    view.next_id = 2;
+                    view.space.layout =
+                        Node::Leaf(Leaf::new(1, vec!["项目/富文档演示.xml".to_string()]));
+                    view.space.focused_leaf = 1;
+                    view.space.next_id = 2;
                     if demo.ends_with("-light") {
-                        view.settings.theme = ThemeKind::Light;
-                        view.settings.theme_id = "light".into();
+                        view.core.settings.theme = ThemeKind::Light;
+                        view.core.settings.theme_id = "light".into();
                     }
                     let stage = if demo.contains("paste") {
                         "paste"
@@ -1204,45 +1279,48 @@ impl AppView {
                 }
                 "p2-qdoc-datatable" | "p2-qdoc-datatable-light" => {
                     view.ensure_sample_qbase();
-                    view.layout = Node::Leaf(Leaf::new(1, vec!["项目/富文档演示.xml".to_string()]));
-                    view.focused_leaf = 1;
-                    view.next_id = 2;
+                    view.space.layout =
+                        Node::Leaf(Leaf::new(1, vec!["项目/富文档演示.xml".to_string()]));
+                    view.space.focused_leaf = 1;
+                    view.space.next_id = 2;
                     if demo.ends_with("-light") {
-                        view.settings.theme = ThemeKind::Light;
-                        view.settings.theme_id = "light".into();
+                        view.core.settings.theme = ThemeKind::Light;
+                        view.core.settings.theme_id = "light".into();
                     }
                     view.qdoc_demo_stage("项目/富文档演示.xml", "datatable");
                 }
                 "p2-qdoc-index" | "p2-qdoc-index-light" => {
                     // 搜索命中 .xml + 反链面板 + Properties 面板同框。
-                    view.left_visible = true;
-                    view.right_visible = true;
-                    view.left_view = LeftView::Search;
-                    view.search_query = "块编辑器".to_string();
-                    view.right_view = RightView::Links;
-                    view.layout = Node::Leaf(Leaf::new(1, vec!["项目/富文档演示.xml".to_string()]));
-                    view.focused_leaf = 1;
-                    view.next_id = 2;
+                    view.sidebar.left_visible = true;
+                    view.sidebar.right_visible = true;
+                    view.sidebar.left_view = LeftView::Search;
+                    view.sidebar.search_query = "块编辑器".to_string();
+                    view.sidebar.right_view = RightView::Links;
+                    view.space.layout =
+                        Node::Leaf(Leaf::new(1, vec!["项目/富文档演示.xml".to_string()]));
+                    view.space.focused_leaf = 1;
+                    view.space.next_id = 2;
                     if demo.ends_with("-light") {
-                        view.settings.theme = ThemeKind::Light;
-                        view.settings.theme_id = "light".into();
+                        view.core.settings.theme = ThemeKind::Light;
+                        view.core.settings.theme_id = "light".into();
                     }
                 }
                 "p2-assets" => {
-                    view.left_view = LeftView::Assets;
-                    view.asset_selected = Some("附件/架构图.svg".to_string());
-                    view.layout = Node::Leaf(Leaf::new(1, vec!["项目/数据层设计.md".to_string()]));
-                    view.focused_leaf = 1;
-                    view.next_id = 2;
+                    view.sidebar.left_view = LeftView::Assets;
+                    view.data.asset_selected = Some("附件/架构图.svg".to_string());
+                    view.space.layout =
+                        Node::Leaf(Leaf::new(1, vec!["项目/数据层设计.md".to_string()]));
+                    view.space.focused_leaf = 1;
+                    view.space.next_id = 2;
                 }
                 _ => {}
             }
         }
         if demo.starts_with("tab-") {
             // Screenshot states for the tab 1:1 slice.
-            view.settings.theme = ThemeKind::Light;
-            view.left_visible = true;
-            view.right_visible = true;
+            view.core.settings.theme = ThemeKind::Light;
+            view.sidebar.left_visible = true;
+            view.sidebar.right_visible = true;
             let mut tabs: Vec<String> = Vec::new();
             for candidate in [
                 "欢迎使用 obnote.md",
@@ -1250,19 +1328,19 @@ impl AppView {
                 "知识库/双链与图谱.md",
                 "项目/插件系统设计.md",
             ] {
-                if view.index.entries.contains_key(candidate) {
+                if view.core.index.entries.contains_key(candidate) {
                     tabs.push(candidate.to_string());
                 }
             }
-            view.layout = Node::Leaf(Leaf::new(1, tabs));
-            view.focused_leaf = 1;
-            view.next_id = 2;
+            view.space.layout = Node::Leaf(Leaf::new(1, tabs));
+            view.space.focused_leaf = 1;
+            view.space.next_id = 2;
             if demo == "tab-menu" {
                 view.tab_context_menu(1, 0, 760., 36.);
             } else if demo == "tab-drag" {
                 view.split_focused(SplitDir::Vertical, None);
                 let rel = view.active_rel().unwrap_or_default();
-                view.tab_drag = Some(TabDrag {
+                view.tabs.tab_drag = Some(TabDrag {
                     leaf: 1,
                     idx: 0,
                     rel: rel.clone(),
@@ -1273,7 +1351,7 @@ impl AppView {
                     y: 300.,
                     active: true,
                     target: Some(TabDrop::Split {
-                        leaf: view.focused_leaf,
+                        leaf: view.space.focused_leaf,
                         dir: SplitDir::Vertical,
                         before: false,
                     }),
@@ -1286,23 +1364,24 @@ impl AppView {
         if demo.starts_with("p3-") {
             // Screenshot states for the P3 AI sidebar (Mock provider,
             // isolated config dir via OBNOTE_CONFIG_DIR).
-            view.right_visible = true;
-            view.right_width = 380.;
-            view.ai.config = ai::AiConfig::default();
+            view.sidebar.right_visible = true;
+            view.sidebar.right_width = 380.;
+            view.assist.ai.config = ai::AiConfig::default();
             match demo.as_str() {
                 "p3-ai-settings" => {
-                    view.settings_open = true;
-                    view.settings_page = SettingsPage::Ai;
+                    view.prefs.settings_open = true;
+                    view.prefs.settings_page = SettingsPage::Ai;
                 }
                 "p3-ai-edit" => {
-                    view.layout =
+                    view.space.layout =
                         Node::Leaf(Leaf::new(1, vec!["项目/插件系统设计.md".to_string()]));
-                    view.focused_leaf = 1;
-                    view.next_id = 2;
+                    view.space.focused_leaf = 1;
+                    view.space.next_id = 2;
                     view.open_ai_sidebar(Some(ai::AiMode::Edit));
                     // Demo selection: first paragraph of the note.
                     view.ensure_editor(1, "项目/插件系统设计.md");
                     if let Some(ed) = view
+                        .edit
                         .editors
                         .get_mut(&(1, "项目/插件系统设计.md".to_string()))
                     {
@@ -1314,24 +1393,26 @@ impl AppView {
                             ed.head = b + "吃自己的狗粮。".len();
                         }
                     }
-                    view.ai.demo_pending = Some("总结以下文本为简洁要点".to_string());
+                    view.assist.ai.demo_pending = Some("总结以下文本为简洁要点".to_string());
                 }
                 _ => {
                     view.open_ai_sidebar(Some(ai::AiMode::Ask));
-                    view.ai.demo_pending = Some("插件系统如何做沙箱隔离和权限审批？".to_string());
+                    view.assist.ai.demo_pending =
+                        Some("插件系统如何做沙箱隔离和权限审批？".to_string());
                 }
             }
         }
         if demo.starts_with("p4-") {
             // Screenshot states for P4 (isolated config/vault copies).
-            view.right_visible = true;
+            view.sidebar.right_visible = true;
             match demo.as_str() {
                 "p4-mcp-settings" => {
-                    view.settings_open = true;
-                    view.settings_page = SettingsPage::Mcp;
-                    view.mcp.server.enabled = true;
-                    view.mcp.server.ensure_token();
-                    view.mcp
+                    view.prefs.settings_open = true;
+                    view.prefs.settings_page = SettingsPage::Mcp;
+                    view.assist.mcp.server.enabled = true;
+                    view.assist.mcp.server.ensure_token();
+                    view.assist
+                        .mcp
                         .clients_file
                         .servers
                         .push(mcp_client::McpClientConfig {
@@ -1343,8 +1424,8 @@ impl AppView {
                         });
                 }
                 "p4-review" => {
-                    view.right_width = 400.;
-                    let root = view.index.root.clone();
+                    view.sidebar.right_width = 400.;
+                    let root = view.core.index.root.clone();
                     let before = std::fs::read_to_string(root.join("项目/插件系统设计.md"))
                         .unwrap_or_default();
                     let after = before.replace(
@@ -1369,16 +1450,16 @@ impl AppView {
                         ),
                     );
                     view.open_review_center();
-                    if let Some(first) = view.mcp.review_items.first() {
-                        view.mcp.review_expanded = Some(first.id.clone());
+                    if let Some(first) = view.assist.mcp.review_items.first() {
+                        view.assist.mcp.review_expanded = Some(first.id.clone());
                     }
                 }
                 _ => {
                     // p4-ai-base (AI .base view generation demo)
-                    view.right_width = 400.;
-                    view.ai.config = ai::AiConfig::default();
+                    view.sidebar.right_width = 400.;
+                    view.assist.ai.config = ai::AiConfig::default();
                     view.open_generate();
-                    view.mcp.demo_generate = Some("项目看板，按状态分组".into());
+                    view.assist.mcp.demo_generate = Some("项目看板，按状态分组".into());
                 }
             }
         }
@@ -1386,26 +1467,26 @@ impl AppView {
             // Screenshot states for P5 ecosystem.
             match demo.as_str() {
                 "p5-theme" => {
-                    view.settings_open = true;
-                    view.settings_page = SettingsPage::Appearance;
+                    view.prefs.settings_open = true;
+                    view.prefs.settings_page = SettingsPage::Appearance;
                     if let Some(pack) = view.all_themes().into_iter().find(|t| t.id == "warm-paper")
                     {
                         view.select_theme(&pack);
                     }
                 }
                 "p5-plugin-detail" => {
-                    view.settings_open = true;
-                    view.settings_page = SettingsPage::CommunityPlugins;
+                    view.prefs.settings_open = true;
+                    view.prefs.settings_page = SettingsPage::CommunityPlugins;
                     view.open_market();
-                    view.market.busy = false;
-                    view.market.detail_id = Some("daily-review".into());
+                    view.plugins.market.busy = false;
+                    view.plugins.market.detail_id = Some("daily-review".into());
                 }
                 _ => {
                     // p5-market
-                    view.settings_open = true;
-                    view.settings_page = SettingsPage::CommunityPlugins;
+                    view.prefs.settings_open = true;
+                    view.prefs.settings_page = SettingsPage::CommunityPlugins;
                     view.open_market();
-                    view.market.busy = false;
+                    view.plugins.market.busy = false;
                 }
             }
         }
@@ -1413,83 +1494,83 @@ impl AppView {
             // Screenshot states: modal corners / resize / market
             // browse, light theme like zhao's Mac shot.
             if !demo.contains("dark") {
-                view.settings.theme = ThemeKind::Light;
-                view.settings.theme_id = "light".into();
+                view.core.settings.theme = ThemeKind::Light;
+                view.core.settings.theme_id = "light".into();
             }
-            view.settings_open = true;
-            view.settings_page = SettingsPage::CommunityPlugins;
+            view.prefs.settings_open = true;
+            view.prefs.settings_page = SettingsPage::CommunityPlugins;
             if demo == "fix2-resize" {
-                view.settings_modal_w = 1120.;
-                view.settings_modal_h = 760.;
+                view.prefs.settings_modal_w = 1120.;
+                view.prefs.settings_modal_h = 760.;
             }
             if demo == "fix2-market" {
                 view.open_market();
-                view.market.busy = false;
+                view.plugins.market.busy = false;
             }
         }
         if demo.starts_with("fix3-") {
-            view.settings.theme = ThemeKind::Light;
-            view.settings.theme_id = "light".into();
+            view.core.settings.theme = ThemeKind::Light;
+            view.core.settings.theme_id = "light".into();
             if demo == "fix3-vault-switcher" {
-                view.vault_switcher_open = true;
+                view.shell.vault_switcher_open = true;
             }
             if demo == "fix3-drag-collapse" {
                 // Mid-drag below the collapse threshold: left sidebar
                 // dragged shut, right kept narrow (120px, no floor).
-                view.drag = Some(Drag::LeftSidebar {
+                view.edit.drag = Some(Drag::LeftSidebar {
                     start_x: 304.,
                     start_w: 260.,
                 });
-                view.left_width = 40.;
-                view.left_shown_w = 0.;
-                view.right_width = 120.;
-                view.right_shown_w = 120.;
-                view.status_msg = "插件已更新 欢迎使用 obnote.md".into();
+                view.sidebar.left_width = 40.;
+                view.sidebar.left_shown_w = 0.;
+                view.sidebar.right_width = 120.;
+                view.sidebar.right_shown_w = 120.;
+                view.core.status_msg = "插件已更新 欢迎使用 obnote.md".into();
             }
         }
         if demo.starts_with("fix4-") {
-            view.settings.theme = ThemeKind::Light;
-            view.settings.theme_id = "light".into();
+            view.core.settings.theme = ThemeKind::Light;
+            view.core.settings.theme_id = "light".into();
             if demo == "fix4-modal-drag" {
                 // Settings modal dragged off-center (persisted pos).
-                view.settings_open = true;
-                view.settings_page = SettingsPage::CommunityPlugins;
-                view.settings_modal_pos = Some((36., 28.));
+                view.prefs.settings_open = true;
+                view.prefs.settings_page = SettingsPage::CommunityPlugins;
+                view.prefs.settings_modal_pos = Some((36., 28.));
             }
             if demo == "fix4-left-max" {
                 // Left sidebar dragged to the right sidebar's edge:
                 // center squeezed away (1440 window assumed; the
                 // display fit clamps to the real window).
-                view.left_width = 1440. - 44. - view.right_width;
+                view.sidebar.left_width = 1440. - 44. - view.sidebar.right_width;
             }
             if demo == "fix4-right-max" {
-                view.right_width = 1440. - 44. - view.left_width;
+                view.sidebar.right_width = 1440. - 44. - view.sidebar.left_width;
             }
         }
         if demo == "settings-hotkeys" {
             // Screenshot state: recording the palette binding while a
             // steal-conflict prompt is open for the graph command.
-            view.hotkey_recording = Some("palette".to_string());
-            view.hotkey_conflict = Some((
+            view.prefs.hotkey_recording = Some("palette".to_string());
+            view.prefs.hotkey_conflict = Some((
                 "graph".to_string(),
                 hotkeys::parse_binding("mod+p").unwrap(),
                 "打开命令面板".to_string(),
             ));
-            view.hotkey_error = Some("Ctrl+C 是固定快捷键（复制），不能绑定。".to_string());
+            view.prefs.hotkey_error = Some("Ctrl+C 是固定快捷键（复制），不能绑定。".to_string());
         }
         if !demo.is_empty() {
-            view.left_shown_w = if view.left_visible {
-                view.left_width
+            view.sidebar.left_shown_w = if view.sidebar.left_visible {
+                view.sidebar.left_width
             } else {
                 0.
             };
-            view.right_shown_w = if view.right_visible {
-                view.right_width
+            view.sidebar.right_shown_w = if view.sidebar.right_visible {
+                view.sidebar.right_width
             } else {
                 0.
             };
-            view.left_anim = None;
-            view.right_anim = None;
+            view.sidebar.left_anim = None;
+            view.sidebar.right_anim = None;
         }
         view.snapshot_plugin_mtimes();
         // Poll + blink loops are entity-level, not vault-level: on an
@@ -1508,20 +1589,20 @@ impl AppView {
         // notifies ONLY the isolated CaretLayer entity — the
         // AppView element tree (editor included) is not rebuilt
         // on blink (P0 渲染三件套, docs/rendering.md).
-        let caret_layer = view.caret_layer.clone();
-        let caret_state = view.caret_state.clone();
+        let caret_layer = view.edit.caret_layer.clone();
+        let caret_state = view.edit.caret_state.clone();
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(530))
                 .await;
             let editing = this
                 .update(cx, |this, _cx| {
-                    this.mode_of(this.focused_leaf) != EditorMode::Reading
+                    this.mode_of(this.space.focused_leaf) != EditorMode::Reading
                         && !this.graph_open()
-                        && !this.palette_open
-                        && !this.settings_open
-                        && this.context_menu.is_none()
-                        && this.confirm.is_none()
+                        && !this.overlays.palette_open
+                        && !this.prefs.settings_open
+                        && this.overlays.context_menu.is_none()
+                        && this.overlays.confirm.is_none()
                 })
                 .unwrap_or(false);
             if editing {
@@ -1537,7 +1618,7 @@ impl AppView {
     /// Caret visible again after edit/click; the CaretLayer picks
     /// it up on its next notify (blink tick or editor render).
     pub(crate) fn reset_blink(&self) {
-        self.caret_state.borrow_mut().on = true;
+        self.edit.caret_state.borrow_mut().on = true;
     }
 
     pub(crate) fn theme(&self) -> Theme {
@@ -1545,19 +1626,19 @@ impl AppView {
         // the pack; snippets beat both (see theme.rs precedence).
         let pack = self.active_theme_pack();
         let mut snippets = theme::builtin_snippets();
-        for custom in &self.custom_snippets {
+        for custom in &self.prefs.custom_snippets {
             if !snippets.iter().any(|s| s.id == custom.id) {
                 snippets.push(custom.clone());
             }
         }
         let enabled: Vec<theme::Snippet> = snippets
             .into_iter()
-            .filter(|s| self.settings.enabled_snippets.contains(&s.id))
+            .filter(|s| self.core.settings.enabled_snippets.contains(&s.id))
             .collect();
         Theme::from_resolved(theme::resolve(
             &pack,
-            if self.settings.accent_override {
-                Some(self.settings.accent)
+            if self.core.settings.accent_override {
+                Some(self.core.settings.accent)
             } else {
                 None
             },
@@ -1566,7 +1647,7 @@ impl AppView {
     }
 
     pub(crate) fn persist_settings(&self) {
-        self.settings.save(&self.index.root);
+        self.core.settings.save(&self.core.index.root);
     }
 
     /// Displayed sidebar widths for this frame (L3 animation).
@@ -1619,46 +1700,51 @@ impl AppView {
         // While dragging, the live width may go below the collapse
         // threshold: shown width snaps to 0 (dragged shut) and comes
         // back if the pointer returns before release (Obsidian).
-        let left_target = if !self.left_visible
-            || (matches!(self.drag, Some(Drag::LeftSidebar { .. }))
-                && settings::sidebar_collapses_at(self.left_width))
+        let left_target = if !self.sidebar.left_visible
+            || (matches!(self.edit.drag, Some(Drag::LeftSidebar { .. }))
+                && settings::sidebar_collapses_at(self.sidebar.left_width))
         {
             0.
         } else {
-            self.left_width
+            self.sidebar.left_width
         };
-        let right_target = if !self.right_visible
-            || (matches!(self.drag, Some(Drag::RightSidebar { .. }))
-                && settings::sidebar_collapses_at(self.right_width))
+        let right_target = if !self.sidebar.right_visible
+            || (matches!(self.edit.drag, Some(Drag::RightSidebar { .. }))
+                && settings::sidebar_collapses_at(self.sidebar.right_width))
         {
             0.
         } else {
-            self.right_width
+            self.sidebar.right_width
         };
         let left = step(
-            &mut self.left_shown_w,
-            &mut self.left_anim,
+            &mut self.sidebar.left_shown_w,
+            &mut self.sidebar.left_anim,
             left_target,
-            matches!(self.drag, Some(Drag::LeftSidebar { .. })),
+            matches!(self.edit.drag, Some(Drag::LeftSidebar { .. })),
         );
         let right = step(
-            &mut self.right_shown_w,
-            &mut self.right_anim,
+            &mut self.sidebar.right_shown_w,
+            &mut self.sidebar.right_anim,
             right_target,
-            matches!(self.drag, Some(Drag::RightSidebar { .. })),
+            matches!(self.edit.drag, Some(Drag::RightSidebar { .. })),
         );
         self.ensure_anim_ticker(cx);
         // A dragged-to-max sidebar plus a shrunken window must not
         // overflow: shrink proportionally for display only (the
         // stored widths return when the window grows back).
-        let ribbon_w = if self.settings.show_ribbon { 44. } else { 0. };
+        let ribbon_w = if self.core.settings.show_ribbon {
+            44.
+        } else {
+            0.
+        };
         settings::fit_sidebar_widths(left, right, win_w, ribbon_w)
     }
 
     pub(crate) fn anim_active(&self) -> bool {
-        self.left_anim.is_some()
-            || self.right_anim.is_some()
+        self.sidebar.left_anim.is_some()
+            || self.sidebar.right_anim.is_some()
             || self
+                .tabs
                 .tab_fade
                 .as_ref()
                 .map(|(_, _, at)| !anim::finished(at.elapsed().as_millis(), anim::TAB_FADE_MS))
@@ -1668,10 +1754,10 @@ impl AppView {
     /// 16ms GPUI-executor tick while a sidebar slide or tab fade
     /// runs; stops itself when nothing is animating.
     pub(crate) fn ensure_anim_ticker(&mut self, cx: &mut Context<Self>) {
-        if self.anim_ticking || !self.anim_active() {
+        if self.sidebar.anim_ticking || !self.anim_active() {
             return;
         }
-        self.anim_ticking = true;
+        self.sidebar.anim_ticking = true;
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(anim::TICK_MS))
@@ -1682,7 +1768,7 @@ impl AppView {
                         cx.notify();
                         true
                     } else {
-                        this.anim_ticking = false;
+                        this.sidebar.anim_ticking = false;
                         cx.notify();
                         false
                     }
@@ -1699,7 +1785,7 @@ impl AppView {
     /// menus/tooltips/palette all read through here so hints follow
     /// rebinding immediately.
     pub(crate) fn hotkey_label(&self, id: &str) -> String {
-        self.hotkeys.label(id, cfg!(target_os = "macos"))
+        self.prefs.hotkeys.label(id, cfg!(target_os = "macos"))
     }
 
     /// " Ctrl+P"-style suffix, empty when unbound.
@@ -1713,24 +1799,25 @@ impl AppView {
     }
 
     pub(crate) fn apply_hotkey(&mut self, id: &str, binding: Option<hotkeys::Binding>) {
-        self.hotkeys.set(id, binding);
-        self.hotkeys.save(&self.index.root);
+        self.prefs.hotkeys.set(id, binding);
+        self.prefs.hotkeys.save(&self.core.index.root);
     }
 
     /// Interface font size (外观 → 界面字号 slider, truly wired:
     /// chrome text sized 13px at the default scales with this).
     pub(crate) fn ui_fs(&self) -> f32 {
-        self.settings.ui_font_size
+        self.core.settings.ui_font_size
     }
 
     pub(crate) fn persist_workspace(&self) {
         // Per-tab modes ride inside the layout leaves; prune stale
         // keys first so direct tabs.retain sites cannot leak them.
-        let mut layout = self.layout.clone();
+        let mut layout = self.space.layout.clone();
         layout.prune_tab_modes();
-        let mut collapsed_dirs: Vec<String> = self.collapsed_dirs.iter().cloned().collect();
+        let mut collapsed_dirs: Vec<String> = self.sidebar.collapsed_dirs.iter().cloned().collect();
         collapsed_dirs.sort();
         let histories = self
+            .space
             .histories
             .iter()
             .filter(|(id, h)| layout.leaf(**id).is_some() && (h.can_back() || h.can_forward()))
@@ -1741,35 +1828,35 @@ impl AppView {
             })
             .collect();
         WorkspaceState {
-            left_width: self.left_width,
-            right_width: self.right_width,
-            left_visible: self.left_visible,
-            right_visible: self.right_visible,
+            left_width: self.sidebar.left_width,
+            right_width: self.sidebar.right_width,
+            left_visible: self.sidebar.left_visible,
+            right_visible: self.sidebar.right_visible,
             layout: Some(layout),
-            focused_leaf: self.focused_leaf,
-            left_view: self.left_view.as_str().to_string(),
-            right_view: self.right_view.as_str().to_string(),
+            focused_leaf: self.space.focused_leaf,
+            left_view: self.sidebar.left_view.as_str().to_string(),
+            right_view: self.sidebar.right_view.as_str().to_string(),
             collapsed_dirs,
-            sort_by_mtime: self.sort_by_mtime,
+            sort_by_mtime: self.sidebar.sort_by_mtime,
             histories,
-            settings_modal_w: self.settings_modal_w,
-            settings_modal_h: self.settings_modal_h,
-            market_modal_w: self.market_modal_w,
-            market_modal_h: self.market_modal_h,
-            settings_modal_pos: self.settings_modal_pos,
-            market_modal_pos: self.market_modal_pos,
+            settings_modal_w: self.prefs.settings_modal_w,
+            settings_modal_h: self.prefs.settings_modal_h,
+            market_modal_w: self.prefs.market_modal_w,
+            market_modal_h: self.prefs.market_modal_h,
+            settings_modal_pos: self.prefs.settings_modal_pos,
+            market_modal_pos: self.prefs.market_modal_pos,
         }
-        .save(&self.index.root);
+        .save(&self.core.index.root);
     }
 
     /// Kick off the background index build + filesystem watcher, and a
     /// poll loop that drains both on the UI thread. The window renders
     /// immediately from the path-only stub index.
     pub(crate) fn start_index_and_watcher(&mut self, cx: &mut Context<Self>, spawn_poll: bool) {
-        let root = self.index.root.clone();
+        let root = self.core.index.root.clone();
         let (tx, rx) = std::sync::mpsc::channel::<VaultIndex>();
-        self.index_rx = Some(rx);
-        self.index_spin_start = Some(Instant::now());
+        self.sync.index_rx = Some(rx);
+        self.sidebar.index_spin_start = Some(Instant::now());
         let build_root = root.clone();
         std::thread::Builder::new()
             .name("obnote-index-build".into())
@@ -1780,7 +1867,7 @@ impl AppView {
             .ok();
         let watcher = watcher::start(&root);
         eprintln!("obnote: file watcher mode = {:?}", watcher.mode);
-        self.watcher = Some(watcher);
+        self.sync.watcher = Some(watcher);
         if !spawn_poll {
             return;
         }
@@ -1803,7 +1890,7 @@ impl AppView {
     }
 
     pub(crate) fn record_self_write(&mut self, rel: &str, content: &str) {
-        self.self_writes.insert(
+        self.sync.self_writes.insert(
             rel.to_string(),
             (vaultfs::content_hash(content.as_bytes()), Instant::now()),
         );
