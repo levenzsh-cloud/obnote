@@ -42,6 +42,10 @@ rusqlite = { version = "=0.43.0", features = ["bundled"] }
 quick-xml = "=0.41.0"
 # Rich paste HTML parser (Quiet paste.rs extraction): html5ever tree
 # construction is not worth reimplementing; both MIT/Apache-2.0.
+# Pasted-image validation/normalize + crop re-encode (image_ops.rs).
+# Already in the tree via GPUI's platform crates at this version;
+# features limited to the formats the clipboard/drop paths accept.
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 html5ever = "=0.27.0"
 markup5ever_rcdom = "=0.3.0"
 unicode-width = "=0.2.2"

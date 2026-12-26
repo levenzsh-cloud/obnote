@@ -36,6 +36,7 @@ mod graph;
 mod graph_ui;
 mod hotkeys;
 mod icons;
+mod image_ops;
 mod index;
 mod latex;
 mod markdown;

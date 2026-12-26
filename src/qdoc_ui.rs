@@ -122,6 +122,25 @@ pub struct QDocState {
     pub(crate) reply_draft: Option<(String, String)>,
     /// 公式源码编辑：(块, 公式在块内字节偏移, 草稿)。
     pub(crate) equation_edit: Option<(BlockId, usize, String)>,
+    /// 图片裁剪模式（块菜单「裁剪图片」/双击图片进入）。
+    crop: Option<CropState>,
+}
+
+/// In-progress image crop: the rect is fractions of the full image
+/// (DocxXML `image.crop` convention); nothing is written until
+/// 确认， which stores a new attachment file and swaps the src
+/// (the original file stays in the vault).
+#[derive(Clone)]
+struct CropState {
+    block: BlockId,
+    rect: [f32; 4],
+    /// Locked aspect (w/h in pixels); None = 自由.
+    ratio: Option<f32>,
+    /// Natural pixel size, read from the file header at entry.
+    nat: (u32, u32),
+    /// Holder bounds in window coords, refreshed by a canvas
+    /// overlay each paint; drag math converts pointer → fractions.
+    bounds: Rc<RefCell<Bounds<Pixels>>>,
 }
 
 #[derive(Clone)]
@@ -147,6 +166,13 @@ enum ResizeDrag {
         start_x: f32,
         start_w: f32,
         max_w: f32,
+    },
+    /// Crop rect drag: a corner (0=TL,1=TR,2=BR,3=BL) or the whole
+    /// rect (None), from the pointer/rect at drag start.
+    Crop {
+        corner: Option<usize>,
+        start: (f32, f32),
+        start_rect: [f32; 4],
     },
 }
 
@@ -177,6 +203,7 @@ impl Default for QDocState {
             comment_draft: None,
             reply_draft: None,
             equation_edit: None,
+            crop: None,
         }
     }
 }
@@ -417,9 +444,10 @@ enum BlockAction {
     SetBg(Option<String>),
     /// Comment placeholder (UI not built yet; explains itself).
     Comment,
-    /// Image alignment / width share.
+    /// Image alignment / width share / crop mode.
     ImageAlign(Align),
     ImageShare(Option<f32>),
+    ImageCrop,
 }
 
 fn slash_block_kind(kind: SlashKind) -> Option<BlockKind> {
@@ -782,6 +810,152 @@ impl AppView {
         }
     }
 
+    /// Insert blocks at the caret as one undo step (paste image /
+    /// dropped files) and save.
+    pub(crate) fn qdoc_insert_blocks(&mut self, rel: &str, blocks: Vec<Block>) {
+        self.qdoc_ensure(rel);
+        if let Some(core) = self
+            .data
+            .qdoc_states
+            .get_mut(rel)
+            .and_then(|s| s.core.as_mut())
+        {
+            core.paste_blocks(blocks);
+        }
+        self.qdoc_save(rel);
+    }
+
+    /// Enter crop mode for an image block (block menu / double
+    /// click). Only vault-local raster images crop; remote/SVG
+    /// explain themselves in the status bar.
+    fn qdoc_crop_start(&mut self, rel: &str, block: BlockId) {
+        let src_crop = self
+            .data
+            .qdoc_states
+            .get(rel)
+            .and_then(|s| s.core.as_ref())
+            .and_then(|core| core.kind_of(block).cloned())
+            .and_then(|kind| match kind {
+                BlockKind::Image { src, crop, .. } => Some((src, crop)),
+                _ => None,
+            });
+        let Some((src, crop)) = src_crop else { return };
+        let Some(path) = resolve_qdoc_image(&self.core.index.root, rel, &src) else {
+            self.core.status_msg = "远程或缺失图片不支持裁剪".into();
+            return;
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.core.status_msg = format!("读取图片失败：{e}");
+                return;
+            }
+        };
+        match crate::image_ops::sniff(&bytes) {
+            Some(kind) if kind.is_raster() => {}
+            _ => {
+                self.core.status_msg = "SVG 图片不支持裁剪".into();
+                return;
+            }
+        }
+        let Some(nat) = crate::image_ops::dimensions(&bytes) else {
+            self.core.status_msg = "图片损坏，无法裁剪".into();
+            return;
+        };
+        if let Some(state) = self.data.qdoc_states.get_mut(rel) {
+            state.block_menu = None;
+            state.crop = Some(CropState {
+                block,
+                rect: crate::image_ops::clamp_crop(crop.unwrap_or([0.08, 0.08, 0.92, 0.92])),
+                ratio: None,
+                nat,
+                bounds: Rc::new(RefCell::new(Bounds::default())),
+            });
+        }
+    }
+
+    /// Confirm crop: write the cropped pixels as a NEW attachment
+    /// (original file kept), swap the block src, clear any crop
+    /// attribute. One undo step; undo restores the old src (the
+    /// new file remains in the attachment folder).
+    fn qdoc_crop_confirm(&mut self, rel: &str) {
+        let Some(crop) = self
+            .data
+            .qdoc_states
+            .get_mut(rel)
+            .and_then(|s| s.crop.take())
+        else {
+            return;
+        };
+        let src = self
+            .data
+            .qdoc_states
+            .get(rel)
+            .and_then(|s| s.core.as_ref())
+            .and_then(|core| core.kind_of(crop.block).cloned())
+            .and_then(|kind| match kind {
+                BlockKind::Image { src, .. } => Some(src),
+                _ => None,
+            });
+        let Some(src) = src else { return };
+        let Some(path) = resolve_qdoc_image(&self.core.index.root, rel, &src) else {
+            self.core.status_msg = "原图已不存在，未裁剪".into();
+            return;
+        };
+        let result = std::fs::read(&path)
+            .map_err(|e| format!("读取图片失败：{e}"))
+            .and_then(|bytes| crate::image_ops::crop_image(&bytes, crop.rect));
+        let (bytes, ext, cw, ch) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.core.status_msg = e;
+                return;
+            }
+        };
+        let file_name = src.rsplit('/').next().unwrap_or(&src).to_string();
+        let new_name = format!("{}.{ext}", crate::image_ops::cropped_stem(&file_name));
+        match self.save_attachment(&new_name, &bytes) {
+            Ok(new_rel) => {
+                if let Some(core) = self
+                    .data
+                    .qdoc_states
+                    .get_mut(rel)
+                    .and_then(|s| s.core.as_mut())
+                {
+                    core.checkpoint(crate::qdoc::editor::core::EditKind::Other);
+                    if let Some(b) = core.block_mut(crop.block) {
+                        if let BlockKind::Image {
+                            src: s,
+                            crop: c,
+                            width,
+                            height,
+                            ..
+                        } = &mut b.kind
+                        {
+                            *s = new_rel.clone();
+                            *c = None;
+                            // Display width keeps its share/px; the
+                            // height follows the new aspect.
+                            if let Some(w) = *width {
+                                *height = Some(w * ch as f32 / cw.max(1) as f32);
+                            }
+                        }
+                    }
+                }
+                self.qdoc_save(rel);
+                self.core.status_msg = format!("已裁剪为 {new_rel}（原图保留）");
+            }
+            Err(e) => self.core.status_msg = e,
+        }
+    }
+
+    fn qdoc_crop_cancel(&mut self, rel: &str) {
+        if let Some(state) = self.data.qdoc_states.get_mut(rel) {
+            state.crop = None;
+            state.resize_drag = None;
+        }
+    }
+
     /// Force-reload an open 富文档 from disk (property write-back
     /// from .base/panel changed the file under the editor).
     pub(crate) fn qdoc_reload(&mut self, rel: &str) {
@@ -1102,6 +1276,10 @@ impl AppView {
                 self.qdoc_comment_start_block(rel, block);
                 return;
             }
+            BlockAction::ImageCrop => {
+                self.qdoc_crop_start(rel, block);
+                return;
+            }
             BlockAction::ImageAlign(align) => core.set_align(&[block], align),
             BlockAction::ImageShare(share) => {
                 core.checkpoint(crate::qdoc::editor::core::EditKind::Other);
@@ -1135,6 +1313,36 @@ impl AppView {
     /// Screenshot staging for slash/drag states (OBNOTE_DEMO).
     pub fn qdoc_demo_stage(&mut self, rel: &str, stage: &str) {
         self.qdoc_ensure(rel);
+        if stage == "crop" {
+            // 摆态：运行时生成一张渐变 PNG 进附件（二进制不进快照
+            // 推送，同示例多维表），插图片块并进入裁剪模式。
+            let png = crate::image_ops::demo_png(960, 540);
+            let _ = vaultfs::atomic_write(&self.core.index.root, "附件/裁剪演示.png", &png);
+            self.core.index.upsert_other_file("附件/裁剪演示.png");
+            let mut img_id = None;
+            if let Some(core) = self
+                .data
+                .qdoc_states
+                .get_mut(rel)
+                .and_then(|s| s.core.as_mut())
+            {
+                let anchor = core.doc.blocks.get(1).map(|b| b.id).unwrap_or(TITLE);
+                let block = image_block("附件/裁剪演示.png");
+                img_id = Some(block.id);
+                core.insert_after(anchor, block);
+            }
+            if let Some(id) = img_id {
+                self.qdoc_crop_start(rel, id);
+                if let Some(state) = self.data.qdoc_states.get_mut(rel) {
+                    if let Some(crop) = &mut state.crop {
+                        crop.ratio = Some(4. / 3.);
+                        crop.rect = crate::image_ops::crop_with_ratio(crop.rect, 4. / 3., crop.nat);
+                    }
+                    state.scroll.set_offset(point(px(0.), px(-300.)));
+                }
+            }
+            return;
+        }
         let Some(state) = self.data.qdoc_states.get_mut(rel) else {
             return;
         };
@@ -1269,7 +1477,7 @@ impl AppView {
                 let anchor = top.first().copied().unwrap_or(TITLE);
                 core.sel = Selection::caret(Pos::new(anchor, 0));
                 let html = "<h2>粘贴进来的标题</h2><p>从<strong>飞书</strong>复制的段落，带<a href=\"https://example.com\">链接</a>与<em>斜体</em>。</p><ul><li>第一项<ul><li>嵌套子项</li></ul></li><li>第二项</li></ul><blockquote><p>引用一句</p></blockquote><table><tr><th>列甲</th><th>列乙</th></tr><tr><td>1</td><td>2</td></tr></table><pre><code class=\"language-rust\">fn main() {}</code></pre>";
-                qdoc_paste_clipboard(core, Some("粘贴进来的标题"), Some(html), false, None);
+                let _ = qdoc_paste_clipboard(core, Some("粘贴进来的标题"), Some(html), None, None);
                 state.scroll.set_offset(point(px(0.), px(0.)));
             }
             _ => {}
@@ -1400,6 +1608,24 @@ impl AppView {
             return false; // IME composition owns the keyboard
         }
         self.qdoc_ensure(&rel);
+        // Crop mode owns Esc (cancel, nothing written) and Enter
+        // (confirm: new attachment file, original kept).
+        if self
+            .data
+            .qdoc_states
+            .get(&rel)
+            .map(|s| s.crop.is_some())
+            .unwrap_or(false)
+            && matches!(ks.key.as_str(), "escape" | "enter")
+        {
+            if ks.key == "escape" {
+                self.qdoc_crop_cancel(&rel);
+            } else {
+                self.qdoc_crop_confirm(&rel);
+            }
+            cx.notify();
+            return true;
+        }
         // Link/caption inline inputs own Enter/Backspace.
         let inline_input = self
             .data
@@ -1700,24 +1926,26 @@ impl AppView {
         let clip_paste = if secondary && ks.key == "v" {
             let item = cx.read_from_clipboard();
             let text = item.as_ref().and_then(|i| i.text());
-            let has_image = item
-                .as_ref()
-                .map(|i| {
-                    i.entries()
-                        .iter()
-                        .any(|e| matches!(e, gpui::ClipboardEntry::Image(_)))
+            // GPUI's platform clipboard already surfaces image
+            // bytes (macOS PNG/TIFF, Windows CF_DIB→BMP/PNG,
+            // Wayland image offers); format is sniffed later.
+            let image = item.as_ref().and_then(|i| {
+                i.entries().iter().find_map(|e| match e {
+                    gpui::ClipboardEntry::Image(img) => Some(img.bytes.clone()),
+                    _ => None,
                 })
-                .unwrap_or(false);
+            });
             Some((
                 text,
                 crate::clipboard_html::read_html(),
-                has_image,
+                image,
                 self.data.qdoc_clip_stash.clone(),
             ))
         } else {
             None
         };
         let mut clip_copy: Option<(String, Vec<Block>)> = None;
+        let mut paste_image: Option<Vec<u8>> = None;
         let mut handled = true;
         {
             let Some(state) = self.data.qdoc_states.get_mut(&rel) else {
@@ -1782,14 +2010,16 @@ impl AppView {
                     }
                 }
                 "v" if secondary => {
-                    if let Some((text, html, has_image, stash)) = &clip_paste {
-                        qdoc_paste_clipboard(
+                    if let Some((text, html, image, stash)) = &clip_paste {
+                        if let PasteOutcome::Image(bytes) = qdoc_paste_clipboard(
                             core,
                             text.as_deref(),
                             html.as_deref(),
-                            *has_image,
+                            image.as_deref(),
                             stash.as_ref(),
-                        );
+                        ) {
+                            paste_image = Some(bytes);
+                        }
                     }
                 }
                 "escape" => core.clear_block_sel(),
@@ -1804,6 +2034,18 @@ impl AppView {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
             }
             self.data.qdoc_clip_stash = Some((text, blocks));
+        }
+        if let Some(bytes) = paste_image {
+            // Screenshot / copied picture: store in the attachment
+            // folder and insert an image block at the caret (one
+            // undo step via paste_blocks).
+            match self.save_pasted_image(&bytes) {
+                Ok(src) => {
+                    self.qdoc_insert_blocks(&rel, vec![image_block(&src)]);
+                    self.core.status_msg = format!("已存入附件 {src}");
+                }
+                Err(e) => self.core.status_msg = e,
+            }
         }
         if handled {
             self.qdoc_save(&rel);
@@ -2131,6 +2373,41 @@ impl AppView {
                     .and_then(|s| s.resize_drag.clone());
                 let Some(drag) = drag else { return };
                 let x = f32::from(event.position.x);
+                let y = f32::from(event.position.y);
+                if let ResizeDrag::Crop {
+                    corner,
+                    start,
+                    start_rect,
+                } = &drag
+                {
+                    if let Some(s) = this.data.qdoc_states.get_mut(&rel_move_outer) {
+                        if let Some(crop) = &mut s.crop {
+                            let b = *crop.bounds.borrow();
+                            let (bw, bh) = (f32::from(b.size.width), f32::from(b.size.height));
+                            if bw > 1. && bh > 1. {
+                                crop.rect = match corner {
+                                    Some(corner) => crate::image_ops::crop_drag_corner(
+                                        *start_rect,
+                                        *corner,
+                                        (
+                                            (x - f32::from(b.origin.x)) / bw,
+                                            (y - f32::from(b.origin.y)) / bh,
+                                        ),
+                                        crop.ratio,
+                                        crop.nat,
+                                    ),
+                                    None => crate::image_ops::crop_move(
+                                        *start_rect,
+                                        (x - start.0) / bw,
+                                        (y - start.1) / bh,
+                                    ),
+                                };
+                            }
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
                 if let Some(s) = this.data.qdoc_states.get_mut(&rel_move_outer) {
                     if let Some(core) = &mut s.core {
                         match &drag {
@@ -2174,6 +2451,7 @@ impl AppView {
                                     }
                                 }
                             }
+                            ResizeDrag::Crop { .. } => {}
                         }
                     }
                 }
@@ -2994,6 +3272,14 @@ impl AppView {
                     cx,
                 );
             }
+            panel = add(
+                panel,
+                "裁剪图片",
+                "scissors",
+                false,
+                BlockAction::ImageCrop,
+                cx,
+            );
         }
         panel = panel.child(div().h(px(1.)).my(px(4.)).bg(c(t.border)));
         panel = add(
@@ -3006,6 +3292,434 @@ impl AppView {
         );
         panel = add(panel, "删除块", "trash", true, BlockAction::Delete, cx);
         panel.into_any_element()
+    }
+
+    /// Image block: vault-local render (remote stays a placeholder,
+    /// never fetched), alignment/width share, right-edge resize,
+    /// caption edit, DocxXML `crop` attribute display, and crop
+    /// mode (drag rect/corners, ratio presets, confirm writes a
+    /// new attachment — see qdoc_crop_confirm).
+    #[allow(clippy::too_many_arguments)]
+    fn qdoc_image_block(
+        &mut self,
+        rel: &str,
+        b: &Block,
+        inner_w: f32,
+        group: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme();
+        let bid = b.id;
+        let BlockKind::Image {
+            src,
+            caption,
+            width: img_w,
+            share,
+            crop: crop_attr,
+            ..
+        } = &b.kind
+        else {
+            return div().into_any_element();
+        };
+        let (src, caption, img_w, share, crop_attr) =
+            (src.clone(), caption.clone(), *img_w, *share, *crop_attr);
+        let Some(path) = resolve_qdoc_image(&self.core.index.root, rel, &src) else {
+            let label = caption.clone().unwrap_or_else(|| src.clone());
+            let detail = if crate::schema_ui::is_remote_src(&src) {
+                format!("图片（远程，未加载）· {label}")
+            } else {
+                format!("图片 · {label}")
+            };
+            return qdoc_placeholder(&t, "image", &detail);
+        };
+        let crop_state = self
+            .data
+            .qdoc_states
+            .get(rel)
+            .and_then(|s| s.crop.clone())
+            .filter(|cs| cs.block == bid);
+        let display_w = share
+            .map(|sh| (inner_w * sh.clamp(0.05, 1.)).max(40.))
+            .or_else(|| img_w.map(|w| w.clamp(40., inner_w.max(40.))));
+        let align = b.align;
+        let mut col = div()
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .when(align == Align::Center, |d| d.items_center())
+            .when(align == Align::Right, |d| d.items_end());
+        let rel_img = rel.to_string();
+        let mut holder = div()
+            .id(SharedString::from(format!("qdoc-img-{}-{}", rel, bid.0)))
+            .relative()
+            .group(group.clone());
+
+        if let Some(cs) = &crop_state {
+            // Crop mode: explicit geometry so the overlay math is
+            // exact; full image shown, rect = visible part.
+            let (nw, nh) = (cs.nat.0.max(1) as f32, cs.nat.1.max(1) as f32);
+            let w = display_w.unwrap_or_else(|| nw.min(inner_w.max(40.)));
+            let h = w * nh / nw;
+            let rect = cs.rect;
+            let (rx, ry) = (rect[0] * w, rect[1] * h);
+            let (rw, rh) = ((rect[2] - rect[0]) * w, (rect[3] - rect[1]) * h);
+            holder = holder.w(px(w)).h(px(h)).flex_none();
+            holder = holder.child(img(path).w(px(w)).h(px(h)).rounded(px(8.)));
+            // Bounds recorder for drag fraction math.
+            let bounds_rc = cs.bounds.clone();
+            holder = holder.child(
+                canvas(
+                    move |bounds, _, _cx: &mut gpui::App| {
+                        *bounds_rc.borrow_mut() = bounds;
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+            // Dim outside the rect (four panes).
+            let dim = gpui::rgba(0x00000088);
+            for (x, y, pw, ph) in [
+                (0., 0., w, ry),
+                (0., ry + rh, w, h - ry - rh),
+                (0., ry, rx, rh),
+                (rx + rw, ry, w - rx - rw, rh),
+            ] {
+                if pw > 0. && ph > 0. {
+                    holder = holder.child(
+                        div()
+                            .absolute()
+                            .left(px(x))
+                            .top(px(y))
+                            .w(px(pw))
+                            .h(px(ph))
+                            .bg(dim),
+                    );
+                }
+            }
+            // Rect frame: drag inside moves the whole rect.
+            let rel_move = rel.to_string();
+            holder = holder.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "qdoc-crop-rect-{}-{}",
+                        rel, bid.0
+                    )))
+                    .absolute()
+                    .left(px(rx))
+                    .top(px(ry))
+                    .w(px(rw))
+                    .h(px(rh))
+                    .border_2()
+                    .border_color(c(t.accent))
+                    .cursor_move()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(st) = this.data.qdoc_states.get_mut(&rel_move) {
+                                if let Some(crop) = &st.crop {
+                                    st.resize_drag = Some(ResizeDrag::Crop {
+                                        corner: None,
+                                        start: (
+                                            f32::from(event.position.x),
+                                            f32::from(event.position.y),
+                                        ),
+                                        start_rect: crop.rect,
+                                    });
+                                }
+                            }
+                            cx.notify();
+                        }),
+                    ),
+            );
+            // Corner handles.
+            for (corner, hx, hy) in [
+                (0usize, rx, ry),
+                (1, rx + rw, ry),
+                (2, rx + rw, ry + rh),
+                (3, rx, ry + rh),
+            ] {
+                let rel_corner = rel.to_string();
+                holder = holder.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "qdoc-crop-handle-{}-{}-{}",
+                            rel, bid.0, corner
+                        )))
+                        .absolute()
+                        .left(px(hx - 7.))
+                        .top(px(hy - 7.))
+                        .w(px(14.))
+                        .h(px(14.))
+                        .rounded(px(3.))
+                        .bg(c(t.accent))
+                        .border_2()
+                        .border_color(gpui::white())
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(st) = this.data.qdoc_states.get_mut(&rel_corner) {
+                                    if let Some(crop) = &st.crop {
+                                        st.resize_drag = Some(ResizeDrag::Crop {
+                                            corner: Some(corner),
+                                            start: (
+                                                f32::from(event.position.x),
+                                                f32::from(event.position.y),
+                                            ),
+                                            start_rect: crop.rect,
+                                        });
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
+            col = col.child(holder);
+            // Toolbar: ratio presets + confirm/cancel.
+            let mut bar = div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .px(px(6.))
+                .py(px(4.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(c(t.modal_border))
+                .bg(c(t.modal_bg))
+                .shadow_md();
+            for (label, ratio) in [
+                ("自由", None),
+                ("1:1", Some(1.)),
+                ("4:3", Some(4. / 3.)),
+                ("16:9", Some(16. / 9.)),
+            ] {
+                let selected = cs.ratio == ratio;
+                let rel_ratio = rel.to_string();
+                bar = bar.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "qdoc-crop-ratio-{}-{}-{}",
+                            rel, bid.0, label
+                        )))
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(5.))
+                        .text_size(px(12.5))
+                        .cursor_pointer()
+                        .when(selected, |d| {
+                            d.bg(c(t.accent_deep)).text_color(gpui::white())
+                        })
+                        .when(!selected, |d| {
+                            d.text_color(c(t.text_muted))
+                                .hover(|st| st.bg(c(t.bg_hover)))
+                        })
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(st) = this.data.qdoc_states.get_mut(&rel_ratio) {
+                                if let Some(crop) = &mut st.crop {
+                                    crop.ratio = ratio;
+                                    if let Some(r) = ratio {
+                                        crop.rect = crate::image_ops::crop_with_ratio(
+                                            crop.rect, r, crop.nat,
+                                        );
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            let px_w = ((rect[2] - rect[0]) * nw).round() as u32;
+            let px_h = ((rect[3] - rect[1]) * nh).round() as u32;
+            bar = bar.child(
+                div()
+                    .px(px(4.))
+                    .text_size(px(12.))
+                    .text_color(c(t.text_faint))
+                    .child(format!("{px_w}×{px_h}")),
+            );
+            let rel_ok = rel.to_string();
+            bar = bar.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "qdoc-crop-confirm-{}-{}",
+                        rel, bid.0
+                    )))
+                    .px(px(10.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .bg(c(t.accent_deep))
+                    .text_size(px(12.5))
+                    .text_color(gpui::white())
+                    .cursor_pointer()
+                    .child("确认裁剪")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.qdoc_crop_confirm(&rel_ok);
+                        cx.notify();
+                    })),
+            );
+            let rel_cancel = rel.to_string();
+            bar = bar.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "qdoc-crop-cancel-{}-{}",
+                        rel, bid.0
+                    )))
+                    .px(px(10.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .text_size(px(12.5))
+                    .text_color(c(t.text_muted))
+                    .cursor_pointer()
+                    .hover(|st| st.bg(c(t.bg_hover)))
+                    .child("取消")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.qdoc_crop_cancel(&rel_cancel);
+                        cx.notify();
+                    })),
+            );
+            col = col.child(bar);
+            return col.into_any_element();
+        }
+
+        // Normal display. A DocxXML crop attribute (imported from
+        // Feishu/Quiet) shows only the visible part: overflow-hidden
+        // holder with the full image offset inside.
+        let nat = crop_attr.and_then(|_| crate::image_ops::dimensions_of_path(&path));
+        if let (Some(rect), Some((nw, nh))) = (crop_attr, nat) {
+            let rect = crate::image_ops::clamp_crop(rect);
+            let w = display_w
+                .unwrap_or_else(|| ((nw as f32) * (rect[2] - rect[0])).min(inner_w.max(40.)));
+            let full_w = w / (rect[2] - rect[0]);
+            let full_h = full_w * nh as f32 / nw.max(1) as f32;
+            let h = full_h * (rect[3] - rect[1]);
+            holder = holder
+                .w(px(w))
+                .h(px(h))
+                .flex_none()
+                .overflow_hidden()
+                .rounded(px(8.))
+                .child(
+                    img(path)
+                        .absolute()
+                        .left(px(-rect[0] * full_w))
+                        .top(px(-rect[1] * full_h))
+                        .w(px(full_w))
+                        .h(px(full_h)),
+                );
+        } else {
+            holder = holder
+                .when_some(display_w, |d, w| d.w(px(w)))
+                .when(display_w.is_none(), |d| d.max_w_full());
+            let mut image = img(path).rounded(px(8.)).max_w_full();
+            if let Some(w) = display_w {
+                image = image.w(px(w));
+            }
+            holder = holder.child(image);
+        }
+        // Double-click enters crop mode (block menu has it too).
+        let rel_dbl = rel.to_string();
+        holder = holder.on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+            if event.click_count() == 2 {
+                cx.stop_propagation();
+                this.qdoc_crop_start(&rel_dbl, bid);
+                cx.notify();
+            }
+        }));
+        // Right-edge resize handle (hover).
+        let start_w = display_w.unwrap_or(inner_w);
+        holder = holder.child(
+            div()
+                .id(SharedString::from(format!(
+                    "qdoc-img-resize-{}-{}",
+                    rel, bid.0
+                )))
+                .absolute()
+                .right(px(-4.))
+                .top(px(0.))
+                .bottom(px(0.))
+                .w(px(8.))
+                .cursor_col_resize()
+                .opacity(0.)
+                .group_hover(group.clone(), |st| st.opacity(1.))
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(3.))
+                        .top(px(0.))
+                        .bottom(px(0.))
+                        .w(px(2.))
+                        .rounded_full()
+                        .bg(c(t.accent)),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(st) = this.data.qdoc_states.get_mut(&rel_img) {
+                            if let Some(core) = &mut st.core {
+                                core.checkpoint(crate::qdoc::editor::core::EditKind::Other);
+                            }
+                            st.resize_drag = Some(ResizeDrag::Image {
+                                block: bid,
+                                start_x: f32::from(event.position.x),
+                                start_w,
+                                max_w: inner_w.max(40.),
+                            });
+                        }
+                        cx.notify();
+                    }),
+                ),
+        );
+        col = col.child(holder);
+        // Caption: click to edit inline, Enter/blur commits through
+        // the core checkpoint.
+        let editing = self
+            .data
+            .qdoc_states
+            .get(rel)
+            .and_then(|st| st.caption_edit.clone())
+            .filter(|(id, _)| *id == bid);
+        if let Some((_, text)) = editing {
+            col = col.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(c(t.text_muted))
+                    .child(format!("{text}▏（Enter 确认，Esc 取消）")),
+            );
+        } else {
+            let rel_cap = rel.to_string();
+            let cap_text = caption.clone().unwrap_or_default();
+            col = col.child(
+                div()
+                    .id(SharedString::from(format!("qdoc-cap-{}-{}", rel, bid.0)))
+                    .text_size(px(13.))
+                    .text_color(c(t.text_faint))
+                    .cursor_text()
+                    .child(if cap_text.is_empty() {
+                        "添加说明…".to_string()
+                    } else {
+                        cap_text.clone()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(st) = this.data.qdoc_states.get_mut(&rel_cap) {
+                            st.caption_edit = Some((bid, cap_text.clone()));
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        col.into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3175,143 +3889,7 @@ impl AppView {
             BlockKind::Table(table) => self.qdoc_table(
                 rel, b, table, marked, sel_lo, sel_hi, unit_idx, inner_w, window, cx,
             ),
-            BlockKind::Image {
-                src,
-                caption,
-                width: img_w,
-                share,
-                ..
-            } => {
-                // Vault-local images render for real; remote or
-                // unresolvable srcs stay placeholders — never fetched.
-                // Quiet-style: alignment (block align), width share
-                // or px width with right-edge drag resize, caption
-                // click-to-edit below.
-                match resolve_qdoc_image(&self.core.index.root, rel, src) {
-                    Some(path) => {
-                        let display_w = share
-                            .map(|sh| (inner_w * sh.clamp(0.05, 1.)).max(40.))
-                            .or_else(|| img_w.map(|w| w.clamp(40., inner_w.max(40.))));
-                        let align = b.align;
-                        let mut col = div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .when(align == Align::Center, |d| d.items_center())
-                            .when(align == Align::Right, |d| d.items_end());
-                        let rel_img = rel.to_string();
-                        let mut holder = div()
-                            .id(SharedString::from(format!("qdoc-img-{}-{}", rel, bid.0)))
-                            .relative()
-                            .group(group.clone())
-                            .when_some(display_w, |d, w| d.w(px(w)))
-                            .when(display_w.is_none(), |d| d.max_w_full());
-                        let mut image = img(path).rounded(px(8.)).max_w_full();
-                        if let Some(w) = display_w {
-                            image = image.w(px(w));
-                        }
-                        holder = holder.child(image);
-                        // Right-edge resize handle (hover).
-                        let start_w = display_w.unwrap_or(inner_w);
-                        holder = holder.child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "qdoc-img-resize-{}-{}",
-                                    rel, bid.0
-                                )))
-                                .absolute()
-                                .right(px(-4.))
-                                .top(px(0.))
-                                .bottom(px(0.))
-                                .w(px(8.))
-                                .cursor_col_resize()
-                                .opacity(0.)
-                                .group_hover(group.clone(), |st| st.opacity(1.))
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .right(px(3.))
-                                        .top(px(0.))
-                                        .bottom(px(0.))
-                                        .w(px(2.))
-                                        .rounded_full()
-                                        .bg(c(t.accent)),
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        if let Some(st) = this.data.qdoc_states.get_mut(&rel_img) {
-                                            if let Some(core) = &mut st.core {
-                                                core.checkpoint(
-                                                    crate::qdoc::editor::core::EditKind::Other,
-                                                );
-                                            }
-                                            st.resize_drag = Some(ResizeDrag::Image {
-                                                block: bid,
-                                                start_x: f32::from(event.position.x),
-                                                start_w,
-                                                max_w: inner_w.max(40.),
-                                            });
-                                        }
-                                        cx.notify();
-                                    }),
-                                ),
-                        );
-                        col = col.child(holder);
-                        // Caption: click to edit inline, Enter/blur
-                        // commits through the core checkpoint.
-                        let editing = self
-                            .data
-                            .qdoc_states
-                            .get(rel)
-                            .and_then(|st| st.caption_edit.clone())
-                            .filter(|(id, _)| *id == bid);
-                        if let Some((_, text)) = editing {
-                            col = col.child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(c(t.text_muted))
-                                    .child(format!("{text}▏（Enter 确认，Esc 取消）")),
-                            );
-                        } else {
-                            let rel_cap = rel.to_string();
-                            let cap_text = caption.clone().unwrap_or_default();
-                            col = col.child(
-                                div()
-                                    .id(SharedString::from(format!("qdoc-cap-{}-{}", rel, bid.0)))
-                                    .text_size(px(13.))
-                                    .text_color(c(t.text_faint))
-                                    .cursor_text()
-                                    .child(if cap_text.is_empty() {
-                                        "添加说明…".to_string()
-                                    } else {
-                                        cap_text.clone()
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        if let Some(st) = this.data.qdoc_states.get_mut(&rel_cap) {
-                                            st.caption_edit = Some((bid, cap_text.clone()));
-                                        }
-                                        cx.notify();
-                                    })),
-                            );
-                        }
-                        col.into_any_element()
-                    }
-                    None => {
-                        let label = caption.clone().unwrap_or_else(|| src.clone());
-                        let detail = if crate::schema_ui::is_remote_src(src) {
-                            format!("图片（远程，未加载）· {label}")
-                        } else {
-                            format!("图片 · {label}")
-                        };
-                        qdoc_placeholder(&t, "image", &detail)
-                    }
-                }
-            }
+            BlockKind::Image { .. } => self.qdoc_image_block(rel, b, inner_w, group.clone(), cx),
             BlockKind::Raw { tag, .. } => {
                 qdoc_placeholder(&t, "code", &format!("未支持的块 <{tag}>（原样保留）"))
             }
@@ -4916,6 +5494,35 @@ fn index_in_lines(lines: &[(usize, Arc<WrappedLine>, usize)], x: f32, y: f32, lh
     0
 }
 
+/// Image block for a vault-relative attachment path (paste/drop).
+pub(crate) fn image_block(src: &str) -> Block {
+    Block::new(
+        BlockKind::Image {
+            src_kind: "path".into(),
+            src: src.to_string(),
+            width: None,
+            height: None,
+            caption: None,
+            crop: None,
+            share: None,
+        },
+        RichText::default(),
+    )
+}
+
+/// File block for a dropped non-image attachment.
+pub(crate) fn file_block(src: &str, name: &str) -> Block {
+    Block::new(
+        BlockKind::File(model::FileBlock {
+            src_kind: "path".into(),
+            src: src.to_string(),
+            name: name.to_string(),
+            view: model::FileView::Card,
+        }),
+        RichText::default(),
+    )
+}
+
 fn qdoc_placeholder(t: &Theme, ic: &str, label: &str) -> AnyElement {
     div()
         .flex_1()
@@ -4936,42 +5543,60 @@ fn qdoc_placeholder(t: &Theme, ic: &str, label: &str) -> AnyElement {
 
 // --- caret movement over units ---------------------------------------
 
+/// What a paste still owes after the core borrow ends: a clipboard
+/// image must be written to the attachment folder by the caller
+/// (vault access lives on AppView), then inserted as a block.
+enum PasteOutcome {
+    Done,
+    Image(Vec<u8>),
+}
+
 /// Paste decision for a rich document, in order: our own copy
 /// (stash text still on the clipboard) restores exact blocks; HTML
-/// from another app (web/Feishu/Word) parses to blocks; spreadsheet
-/// TSV becomes a table; otherwise the text reads as Markdown.
-/// Every path is one undo step (core checkpoint). HTML over the cap
-/// falls back to the text flavor rather than parsing unbounded input.
+/// from another app (web/Feishu/Word) parses to blocks — unless it
+/// is only pictures and the clipboard also carries the image bytes
+/// themselves (copy-image / screenshot), which win over a remote
+/// placeholder; spreadsheet TSV becomes a table; a bare clipboard
+/// image (screenshot, copied picture) inserts as an image block;
+/// otherwise the text reads as Markdown. Every path is one undo
+/// step (core checkpoint). HTML over the cap falls back to the
+/// text flavor rather than parsing unbounded input.
 fn qdoc_paste_clipboard(
     core: &mut Core,
     text: Option<&str>,
     html: Option<&str>,
-    has_image: bool,
+    image: Option<&[u8]>,
     stash: Option<&(String, Vec<Block>)>,
-) {
+) -> PasteOutcome {
     const HTML_CAP: usize = 2_000_000;
     if let (Some(text), Some((stash_text, blocks))) = (text, stash) {
         if text == stash_text && !blocks.is_empty() {
             core.paste_blocks(blocks.clone());
-            return;
+            return PasteOutcome::Done;
         }
     }
     if let Some(html) = html.filter(|h| h.len() <= HTML_CAP) {
         let blocks = crate::qdoc::paste::html_to_blocks(html);
-        if let Some(blocks) = crate::qdoc::paste::rich_paste(Some(blocks), text, has_image) {
+        if let Some(blocks) = crate::qdoc::paste::rich_paste(Some(blocks), text, image.is_some()) {
             if !blocks.is_empty() {
                 core.paste_blocks(blocks);
-                return;
+                return PasteOutcome::Done;
             }
         }
     }
     if let Some(text) = text {
         if let Some(table) = crate::qdoc::paste::tsv_table(text) {
             core.paste_blocks(vec![table]);
-            return;
+            return PasteOutcome::Done;
         }
+    }
+    if let Some(bytes) = image {
+        return PasteOutcome::Image(bytes.to_vec());
+    }
+    if let Some(text) = text {
         core.paste_markdown(text);
     }
+    PasteOutcome::Done
 }
 
 fn qdoc_move(core: &mut Core, forward: bool, extend: bool) {
@@ -5119,7 +5744,7 @@ mod tests {
         // script/style/javascript: links never survive.
         let mut core = paste_core();
         let html = "<h2>标题</h2><p>正文 <b>粗</b> <a href=\"javascript:alert(1)\">坏链</a></p>            <script>alert(1)</script><style>p{color:red}</style>            <ul><li>一<ul><li>子</li></ul></li><li><input type=checkbox checked> 已办</li></ul>            <table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>";
-        qdoc_paste_clipboard(&mut core, Some("标题\n正文"), Some(html), false, None);
+        let _ = qdoc_paste_clipboard(&mut core, Some("标题\n正文"), Some(html), None, None);
         let xml = crate::qdoc::docxml::serialize(&core.doc);
         assert!(xml.contains("<h2>标题</h2>"), "{xml}");
         assert!(xml.contains("<b>粗</b>"), "{xml}");
@@ -5144,7 +5769,7 @@ mod tests {
             &mut core,
             Some("# 标题\n\n- 甲\n- 乙\n\n```rust\nfn x() {}\n```"),
             None,
-            false,
+            None,
             None,
         );
         let xml = crate::qdoc::docxml::serialize(&core.doc);
@@ -5164,11 +5789,54 @@ mod tests {
             &mut core,
             Some("原样块"),
             Some("<p>别的</p>"),
-            false,
+            None,
             Some(&stash),
         );
         let xml = crate::qdoc::docxml::serialize(&core.doc);
         assert!(xml.contains("原样块") && !xml.contains("别的"), "{xml}");
+    }
+
+    #[test]
+    fn image_paste_decision() {
+        let png = crate::image_ops::demo_png(4, 4);
+        // Screenshot: image bytes + a filename text flavor. The
+        // image wins; the filename must not paste as text.
+        let mut core = paste_core();
+        let out = qdoc_paste_clipboard(
+            &mut core,
+            Some("Screenshot 2026-12-26.png"),
+            None,
+            Some(&png),
+            None,
+        );
+        assert!(matches!(out, PasteOutcome::Image(b) if b == png));
+        // Copy-image from a browser: HTML is only an <img> (remote
+        // placeholder); the bytes win.
+        let mut core = paste_core();
+        let out = qdoc_paste_clipboard(
+            &mut core,
+            Some("https://example.com/a.png"),
+            Some("<img src=\"https://example.com/a.png\">"),
+            Some(&png),
+            None,
+        );
+        assert!(matches!(out, PasteOutcome::Image(_)));
+        // Rich text that merely contains an image keeps its HTML.
+        let mut core = paste_core();
+        let out = qdoc_paste_clipboard(
+            &mut core,
+            Some("正文"),
+            Some("<p>正文</p><img src=\"https://example.com/a.png\">"),
+            Some(&png),
+            None,
+        );
+        assert!(matches!(out, PasteOutcome::Done));
+        assert!(crate::qdoc::docxml::serialize(&core.doc).contains("正文"));
+        // Spreadsheet copy: TSV table beats the preview image.
+        let mut core = paste_core();
+        let out = qdoc_paste_clipboard(&mut core, Some("a\tb\n1\t2"), None, Some(&png), None);
+        assert!(matches!(out, PasteOutcome::Done));
+        assert!(crate::qdoc::docxml::serialize(&core.doc).contains("<table"));
     }
 
     #[test]

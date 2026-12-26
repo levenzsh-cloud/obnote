@@ -1251,7 +1251,9 @@ impl AppView {
                 | "p2-qdoc-equation"
                 | "p2-qdoc-equation-light"
                 | "p2-qdoc-paste"
-                | "p2-qdoc-paste-light" => {
+                | "p2-qdoc-paste-light"
+                | "p2-qdoc-crop"
+                | "p2-qdoc-crop-light" => {
                     view.space.layout =
                         Node::Leaf(Leaf::new(1, vec!["项目/富文档演示.xml".to_string()]));
                     view.space.focused_leaf = 1;
@@ -1260,7 +1262,9 @@ impl AppView {
                         view.core.settings.theme = ThemeKind::Light;
                         view.core.settings.theme_id = "light".into();
                     }
-                    let stage = if demo.contains("paste") {
+                    let stage = if demo.contains("crop") {
+                        "crop"
+                    } else if demo.contains("paste") {
                         "paste"
                     } else if demo.contains("comments") {
                         "comments"

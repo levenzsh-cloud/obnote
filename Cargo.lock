@@ -3801,6 +3801,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "html5ever",
+ "image",
  "markup5ever_rcdom",
  "notify",
  "quick-xml",

@@ -89,3 +89,11 @@ themselves round-trip through `docxml` in full; quote/merge/sidecar
 dropped). Taken whole because they are small and round-trip/shortcut
 correctness depends on them: `lang.rs`, `spacing.rs`; from
 `picture.rs` only `picture_row`.
+
+## image crate
+
+`image` 0.25 (MIT/Apache-2.0) is a direct dependency for pasted
+image validation/normalization (TIFF/BMP → PNG) and crop
+re-encoding (`src/image_ops.rs`), features limited to
+png/jpeg/gif/webp/bmp/tiff. It was already in the dependency tree
+via GPUI's platform crates at the same version.

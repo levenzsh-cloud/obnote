@@ -1236,15 +1236,9 @@ impl AppView {
                         })
                     });
                     if let Some(img) = image {
-                        let ext = match img.format {
-                            gpui::ImageFormat::Png => "png",
-                            gpui::ImageFormat::Jpeg => "jpg",
-                            gpui::ImageFormat::Webp => "webp",
-                            gpui::ImageFormat::Gif => "gif",
-                            gpui::ImageFormat::Svg => "svg",
-                            _ => "png",
-                        };
-                        if self.insert_attachment_bytes(&img.bytes, ext) {
+                        // Format is sniffed from the bytes inside
+                        // (a TIFF screenshot is not saved as .png).
+                        if self.insert_attachment_bytes(&img.bytes) {
                             edited = true;
                         }
                     } else if let Some(text) = item.and_then(|i| i.text()) {

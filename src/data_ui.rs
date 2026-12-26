@@ -3850,9 +3850,8 @@ impl AppView {
             )
     }
 
-    /// Save pasted/dropped image bytes into the attachment folder and
-    /// insert the embed link at the cursor. Returns true if handled.
-    pub fn insert_attachment_bytes(&mut self, bytes: &[u8], ext: &str) -> bool {
+    /// Configured attachment folder (设置→文件与链接), vault-relative.
+    pub(crate) fn attachment_folder(&self) -> String {
         let folder = self
             .core
             .settings
@@ -3860,11 +3859,34 @@ impl AppView {
             .trim()
             .trim_matches('/')
             .to_string();
-        let folder = if folder.is_empty() {
+        if folder.is_empty() || folder.split('/').any(|p| p == "..") {
             "附件".to_string()
         } else {
             folder
-        };
+        }
+    }
+
+    /// Write bytes into the attachment folder under a collision-free
+    /// name; returns the vault-relative path.
+    pub(crate) fn save_attachment(
+        &mut self,
+        file_name: &str,
+        bytes: &[u8],
+    ) -> Result<String, String> {
+        let folder = self.attachment_folder();
+        let root = self.core.index.root.clone();
+        let rel =
+            crate::image_ops::unique_attachment_rel(&folder, file_name, |r| root.join(r).exists());
+        vaultfs::atomic_write(&root, &rel, bytes).map_err(|e| format!("保存附件失败：{e}"))?;
+        self.core.index.upsert_other_file(&rel);
+        Ok(rel)
+    }
+
+    /// Validate + normalize clipboard image bytes (format sniffed,
+    /// TIFF/BMP re-encoded to PNG, size/pixel caps) and store them
+    /// as a timestamped attachment. Returns the vault-relative path.
+    pub(crate) fn save_pasted_image(&mut self, bytes: &[u8]) -> Result<String, String> {
+        let (bytes, ext) = crate::image_ops::prepare_for_vault(bytes)?;
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -3873,22 +3895,24 @@ impl AppView {
         // pasted_image_name includes its own attachments/ prefix; keep
         // only the file name and use the configured folder.
         let file = name.rsplit('/').next().unwrap_or(&name).to_string();
-        let mut rel = format!("{folder}/{file}");
-        let mut n = 1;
-        while self.core.index.root.join(&rel).exists() {
-            n += 1;
-            let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(&file);
-            rel = format!("{folder}/{stem} {n}.{ext}");
+        self.save_attachment(&file, &bytes)
+    }
+
+    /// .md paste: save the clipboard image and insert ![[..]] at the
+    /// cursor. Returns true if handled (false: status explains why).
+    pub fn insert_attachment_bytes(&mut self, bytes: &[u8]) -> bool {
+        match self.save_pasted_image(bytes) {
+            Ok(rel) => {
+                let link = format!("![[{}]]", rel.rsplit('/').next().unwrap_or(&rel));
+                self.insert_text_at_cursor(&link);
+                self.core.status_msg = format!("已存入附件 {rel}");
+                true
+            }
+            Err(e) => {
+                self.core.status_msg = e;
+                false
+            }
         }
-        if let Err(e) = vaultfs::atomic_write(&self.core.index.root, &rel, bytes) {
-            self.core.status_msg = format!("保存附件失败：{e}");
-            return false;
-        }
-        self.core.index.upsert_other_file(&rel);
-        let link = format!("![[{}]]", rel.rsplit('/').next().unwrap_or(&rel));
-        self.insert_text_at_cursor(&link);
-        self.core.status_msg = format!("已存入附件 {rel}");
-        true
     }
 
     pub fn insert_text_at_cursor(&mut self, text: &str) {
@@ -3906,15 +3930,26 @@ impl AppView {
         }
     }
 
-    /// Dropped external files: copy into attachment folder + link.
+    /// Dropped external files (GPUI ExternalPaths): images are
+    /// validated and inserted where the user is looking — image
+    /// blocks in a 富文档, ![[..]] in a .md; other files land in
+    /// the attachment folder with a link / file block. A dropped
+    /// .md is copied into the vault root and opened.
     pub fn handle_dropped_files(&mut self, paths: &[std::path::PathBuf]) {
+        const MAX_DROP_BYTES: u64 = 100 * 1024 * 1024;
+        let qdoc_rel = self.active_rel().filter(|r| r.ends_with(".xml"));
+        let mut qdoc_blocks: Vec<crate::qdoc::model::Block> = Vec::new();
         let mut inserted = 0;
+        let mut rejected: Option<String> = None;
         for path in paths {
             let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
+            if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_DROP_BYTES {
+                rejected = Some(format!("{name} 过大（上限 100 MB），未导入"));
+                continue;
+            }
             if name.ends_with(".md") {
-                // Dropped note: copy into vault root and open.
                 if let Ok(bytes) = std::fs::read(path) {
                     if vaultfs::atomic_write(&self.core.index.root, &name, &bytes).is_ok() {
                         let content = String::from_utf8_lossy(&bytes).into_owned();
@@ -3925,40 +3960,58 @@ impl AppView {
                 }
                 continue;
             }
-            let ext = name
-                .rsplit_once('.')
-                .map(|(_, e)| e.to_string())
-                .unwrap_or_default();
-            if let Ok(bytes) = std::fs::read(path) {
-                let folder = self
-                    .core
-                    .settings
-                    .attachment_folder
-                    .trim()
-                    .trim_matches('/')
-                    .to_string();
-                let folder = if folder.is_empty() {
-                    "附件".into()
-                } else {
-                    folder
-                };
-                let mut rel = format!("{folder}/{name}");
-                let mut n = 1;
-                while self.core.index.root.join(&rel).exists() {
-                    n += 1;
-                    let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
-                    rel = format!("{folder}/{stem} {n}.{ext}");
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            if crate::image_ops::sniff(&bytes).is_some() {
+                // Image: same validation/normalize as paste, but the
+                // dropped file keeps its own name (ext follows the
+                // sniffed/stored format, not the claimed one).
+                match crate::image_ops::prepare_for_vault(&bytes) {
+                    Ok((stored, ext)) => {
+                        let stem = name
+                            .rsplit_once('.')
+                            .map(|(s, _)| s)
+                            .unwrap_or(&name)
+                            .to_string();
+                        match self.save_attachment(&format!("{stem}.{ext}"), &stored) {
+                            Ok(rel) => {
+                                if qdoc_rel.is_some() {
+                                    qdoc_blocks.push(crate::qdoc_ui::image_block(&rel));
+                                } else {
+                                    let link =
+                                        format!("![[{}]]", rel.rsplit('/').next().unwrap_or(&rel));
+                                    self.insert_text_at_cursor(&link);
+                                }
+                                inserted += 1;
+                            }
+                            Err(e) => rejected = Some(e),
+                        }
+                    }
+                    Err(e) => rejected = Some(e),
                 }
-                if vaultfs::atomic_write(&self.core.index.root, &rel, &bytes).is_ok() {
-                    self.core.index.upsert_other_file(&rel);
-                    let link = format!("![[{}]]", rel.rsplit('/').next().unwrap_or(&rel));
-                    self.insert_text_at_cursor(&link);
+                continue;
+            }
+            match self.save_attachment(&name, &bytes) {
+                Ok(rel) => {
+                    if qdoc_rel.is_some() {
+                        qdoc_blocks.push(crate::qdoc_ui::file_block(&rel, &name));
+                    } else {
+                        let link = format!("![[{}]]", rel.rsplit('/').next().unwrap_or(&rel));
+                        self.insert_text_at_cursor(&link);
+                    }
                     inserted += 1;
                 }
+                Err(e) => rejected = Some(e),
             }
+        }
+        if let (Some(rel), false) = (&qdoc_rel, qdoc_blocks.is_empty()) {
+            self.qdoc_insert_blocks(rel, qdoc_blocks);
         }
         if inserted > 0 {
             self.core.status_msg = format!("已导入 {inserted} 个文件");
+        } else if let Some(e) = rejected {
+            self.core.status_msg = e;
         }
     }
 

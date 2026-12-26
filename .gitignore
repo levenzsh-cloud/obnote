@@ -13,3 +13,4 @@ crash.log
 
 # Generated at runtime in the sample vault (binary, not in snapshot pushes)
 sample-vault/项目/项目管理.sqlite
+sample-vault/附件/裁剪演示.png
